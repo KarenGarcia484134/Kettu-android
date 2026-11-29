@@ -244,14 +244,41 @@ class FixtureChannel(
                 """.trimIndent(),
             )
 
-            channel.respondJson(
-                "projects.list",
-                """
-                [
-                  { "path": "$projectPath", "name": "KettuApp", "missing": false, "lastOpenedAt": $nowMs }
-                ]
-                """.trimIndent(),
-            )
+            var demoProjectIcon: JsonElement = JsonNull
+            channel.handle("projects.list") {
+                buildJsonObject {
+                    put("path", projectPath)
+                    put("name", "KettuApp")
+                    put("missing", false)
+                    put("lastOpenedAt", nowMs)
+                    if (demoProjectIcon !is JsonNull) {
+                        put("icon", demoProjectIcon)
+                    }
+                }.let { JsonArray(listOf(it)) }
+            }
+            channel.handle("projects.update") { params ->
+                val targetPath = params.str("path") ?: projectPath
+                val requestedName = params.str("name")?.takeIf { it.isNotBlank() } ?: "KettuApp"
+                if (params.containsKey("icon")) {
+                    demoProjectIcon = params["icon"] ?: JsonNull
+                }
+                val updated = buildJsonObject {
+                    put("path", targetPath)
+                    put("name", requestedName)
+                    put("missing", false)
+                    put("lastOpenedAt", nowMs)
+                    if (demoProjectIcon !is JsonNull) {
+                        put("icon", demoProjectIcon)
+                    }
+                }
+                channel.tryEmitEvent(
+                    "projects.changed",
+                    buildJsonObject {
+                        put("projects", JsonArray(listOf(updated)))
+                    },
+                )
+                updated
+            }
 
             val sessions = KettuJson.parseToJsonElement(
                 """

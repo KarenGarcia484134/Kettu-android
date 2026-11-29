@@ -56,6 +56,7 @@ import sh.kettu.android.theme.KettuIconView
 import sh.kettu.android.theme.KettuType
 import sh.kettu.android.theme.Palette
 import sh.kettu.android.ui.common.DropdownMenu
+import sh.kettu.android.ui.common.ProjectIconMark
 import sh.kettu.android.ui.common.TypingDotsCapsule
 import sh.kettu.kit.model.BotAvatar
 import sh.kettu.kit.model.BotAvatarPalette
@@ -71,6 +72,7 @@ import sh.kettu.kit.model.BotRequestStatus
 import sh.kettu.kit.model.BotSessionRef
 import sh.kettu.kit.model.BotStatus
 import sh.kettu.kit.model.BotView
+import sh.kettu.kit.model.ProjectIcon
 import java.util.Locale
 import kotlin.math.abs
 
@@ -509,6 +511,7 @@ fun botRequestStatusColors(status: BotRequestStatus): Triple<String, Color, Colo
 fun BotDispatchCard(
     entry: BotDispatchEntry,
     onOpenSession: (() -> Unit)?,
+    projectIcon: ProjectIcon? = null,
     onDetachSession: (() -> Unit)? = null,
     onRetry: (() -> Unit)? = null,
     onCancel: (() -> Unit)? = null,
@@ -657,6 +660,12 @@ fun BotDispatchCard(
                 val project = entry.projectName.ifBlank { entry.projectPath.substringAfterLast('/') }
                 if (project.isNotBlank()) {
                     Text("·", style = KettuType.tag, color = colors.faint)
+                    ProjectIconMark(
+                        icon = projectIcon,
+                        size = 12.dp,
+                        defaultTint = colors.ink3,
+                        iconDefaultTint = colors.ink3,
+                    )
                     Text(
                         text = project,
                         style = KettuType.tag.copy(fontWeight = FontWeight.Medium),

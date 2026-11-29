@@ -93,6 +93,7 @@ import sh.kettu.android.ui.common.KettuCard
 import sh.kettu.android.ui.common.KettuSectionHeader
 import sh.kettu.android.ui.common.KettuTag
 import sh.kettu.android.ui.common.ModalBottomSheet
+import sh.kettu.android.ui.common.ProjectIconMark
 import sh.kettu.kit.client.artifactComments
 import sh.kettu.kit.client.artifacts
 import sh.kettu.kit.client.deleteArtifact
@@ -317,6 +318,7 @@ fun ArtifactsTabScreen(
     }
     // 采集各主机连接状态以便连接变更时重新拉取
     val hostStates = scopedHosts.map { it to it.state.collectAsState().value }
+    val hostStateById = remember(hostStates) { hostStates.associate { (h, st) -> h.id to st } }
     val onlineHosts = hostStates.filter { it.second.linkVisual == sh.kettu.android.ui.common.HostLinkVisual.Online }.map { it.first }
     val offlineHosts = hostStates.filter { it.second.linkVisual != sh.kettu.android.ui.common.HostLinkVisual.Online }.map { it.first }
     val onlineKey = onlineHosts.joinToString(",") { it.id }
@@ -824,29 +826,59 @@ fun ArtifactsTabScreen(
                                     first.artifact.project,
                                     first.artifact.scratch,
                                 )
+                                val projIcon = if (first.artifact.scratch) {
+                                    null
+                                } else {
+                                    hostStateById[first.host.id]?.projectIcon(first.artifact.project)
+                                }
                                 item(key = "proj_hdr_${first.host.id}_${first.artifact.project}_${first.artifact.scratch}") {
-                                    KettuSectionHeader(
-                                        title = projTitle,
-                                        count = groupItems.size,
-                                        trailing = {
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                            ) {
-                                                HostSystemIcon(
-                                                    system = first.host.state.value.platform,
-                                                    size = 12.dp,
-                                                    tint = colors.ink3,
-                                                )
-                                                Text(
-                                                    text = first.host.state.value.name,
-                                                    style = KettuType.facts,
-                                                    color = colors.ink3,
-                                                )
-                                            }
-                                        },
-                                        modifier = Modifier.padding(top = 6.dp),
-                                    )
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        if (first.artifact.scratch) {
+                                            KettuIconView(icon = KettuIcon.Chat, size = 14.dp, tint = colors.ink3)
+                                        } else {
+                                            ProjectIconMark(
+                                                icon = projIcon,
+                                                size = 15.dp,
+                                                defaultTint = colors.folder,
+                                                iconDefaultTint = colors.iconInk,
+                                            )
+                                        }
+                                        Text(
+                                            text = projTitle,
+                                            style = KettuType.section,
+                                            color = colors.ink2,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false),
+                                        )
+                                        Text(
+                                            text = groupItems.size.toString(),
+                                            style = KettuType.facts,
+                                            color = colors.faint,
+                                        )
+                                        Spacer(Modifier.weight(1f))
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            HostSystemIcon(
+                                                system = first.host.state.value.platform,
+                                                size = 12.dp,
+                                                tint = colors.ink3,
+                                            )
+                                            Text(
+                                                text = first.host.state.value.name,
+                                                style = KettuType.facts,
+                                                color = colors.ink3,
+                                            )
+                                        }
+                                    }
                                 }
                                 val pairs = groupItems.chunked(2)
                                 items(pairs, key = { row -> "proj_" + row.joinToString("_") { it.key } }) { pair ->
@@ -988,12 +1020,14 @@ fun ArtifactsTabScreen(
                 aid to artifactHostAgentName(item.host, aid)
             }.distinctBy { it.first }.sortedBy { it.second }
         }
-        val projectChoices = remember(allLiveItems, scopedHosts.size) {
+        val projectChoices = remember(allLiveItems, scopedHosts.size, hostStateById) {
             allLiveItems.map { item ->
                 val key = "${item.host.id}|${if (item.artifact.scratch) "" else item.artifact.project}"
                 val pName = artifactHostProjectName(item.host, item.artifact.project, item.artifact.scratch)
-                val display = if (scopedHosts.size > 1) "$pName · ${item.host.state.value.name}" else pName
-                key to display
+                val hostState = hostStateById[item.host.id]
+                val display = if (scopedHosts.size > 1) "$pName · ${hostState?.name ?: item.host.knownHost.name}" else pName
+                val pIcon = if (item.artifact.scratch) null else hostState?.projectIcon(item.artifact.project)
+                Triple(key, display, Pair(item.artifact.scratch, pIcon))
             }.distinctBy { it.first }.sortedBy { it.second }
         }
         ModalBottomSheet(
@@ -1088,16 +1122,42 @@ fun ArtifactsTabScreen(
                         checked = selectedProjects.isEmpty(),
                         onClick = { selectedProjects = emptySet() },
                     )
-                    projectChoices.forEach { (key, label) ->
+                    projectChoices.forEach { (key, label, meta) ->
                         val checked = key in selectedProjects
-                        SheetCheckRow(
-                            icon = KettuIcon.Folder,
-                            title = label,
-                            checked = checked,
-                            onClick = {
-                                selectedProjects = if (checked) selectedProjects - key else selectedProjects + key
-                            },
-                        )
+                        val (isScratch, projectIcon) = meta
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable {
+                                    selectedProjects = if (checked) selectedProjects - key else selectedProjects + key
+                                }
+                                .padding(horizontal = 10.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            if (isScratch) {
+                                KettuIconView(icon = KettuIcon.Chat, size = 18.dp, tint = colors.iconInk)
+                            } else {
+                                ProjectIconMark(
+                                    icon = projectIcon,
+                                    size = 18.dp,
+                                    defaultTint = colors.folder,
+                                    iconDefaultTint = colors.iconInk,
+                                )
+                            }
+                            Text(
+                                text = label,
+                                style = KettuType.rowTitle,
+                                color = colors.ink,
+                                modifier = Modifier.weight(1f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (checked) {
+                                KettuIconView(icon = KettuIcon.Check, size = 18.dp, tint = colors.control)
+                            }
+                        }
                     }
                 }
                 Spacer(Modifier.height(18.dp))

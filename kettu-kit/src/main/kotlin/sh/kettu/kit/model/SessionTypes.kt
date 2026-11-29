@@ -344,6 +344,11 @@ data class Project(
     val pinnedAt: Double? = null,
     /** 用户手动排序后的序号；未排序或旧主机为 null。 */
     val order: Int? = null,
+    /** True when the project uses a user-defined display name instead of the folder basename. */
+    val customName: Boolean? = null,
+    /** Custom sidebar icon (built-in icon with optional preset color, or emoji); null uses the default folder mark. */
+    @Serializable(with = LenientProjectIconSerializer::class)
+    val icon: ProjectIcon? = null,
 ) {
     val id: String get() = path
 }

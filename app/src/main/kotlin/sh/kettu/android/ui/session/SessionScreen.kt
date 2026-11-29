@@ -999,36 +999,44 @@ fun SessionScreen(
 
                                     is ThreadEntry.PluginDenial -> PluginDenialCard(entry.entry)
 
-                                    is ThreadEntry.BotDispatch -> BotDispatchCard(
-                                        entry = entry.entry,
-                                        onOpenSession = entry.entry.sessionId?.let { sid ->
-                                            {
-                                                val targetHostId = entry.entry.targetHostId?.takeIf { it.isNotBlank() } ?: host.id
-                                                onNavigate(AppRoute.Session(SessionRef(targetHostId, sid)))
-                                            }
-                                        },
-                                        onDetachSession = entry.entry.sessionId?.takeIf { isOnline }?.let { sid ->
-                                            {
-                                                val targetHost = entry.entry.targetHostId
-                                                    ?.takeIf { it.isNotBlank() }
-                                                    ?.let { app.hostById(it) }
-                                                    ?: host
-                                                targetHost.detachBotSession(sid) {
-                                                    app.showToast(KettuStrings.t("Detached to normal session"))
+                                    is ThreadEntry.BotDispatch -> {
+                                        val dispatchHost = entry.entry.targetHostId
+                                            ?.takeIf { it.isNotBlank() }
+                                            ?.let { app.hostById(it) }
+                                            ?: host
+                                        val dispatchHostState = if (dispatchHost.id == host.id) {
+                                            hostState
+                                        } else {
+                                            dispatchHost.state.collectAsState().value
+                                        }
+                                        BotDispatchCard(
+                                            entry = entry.entry,
+                                            projectIcon = dispatchHostState.projectIcon(entry.entry.projectPath),
+                                            onOpenSession = entry.entry.sessionId?.let { sid ->
+                                                {
+                                                    val targetHostId = entry.entry.targetHostId?.takeIf { it.isNotBlank() } ?: host.id
+                                                    onNavigate(AppRoute.Session(SessionRef(targetHostId, sid)))
                                                 }
-                                            }
-                                        },
-                                        onRetry = if (isOnline) {
-                                            { host.retryPendingBotRequest(entry.entry.requestId) }
-                                        } else {
-                                            null
-                                        },
-                                        onCancel = if (isOnline) {
-                                            { host.cancelBotRequest(entry.entry.requestId) }
-                                        } else {
-                                            null
-                                        },
-                                    )
+                                            },
+                                            onDetachSession = entry.entry.sessionId?.takeIf { isOnline }?.let { sid ->
+                                                {
+                                                    dispatchHost.detachBotSession(sid) {
+                                                        app.showToast(KettuStrings.t("Detached to normal session"))
+                                                    }
+                                                }
+                                            },
+                                            onRetry = if (isOnline) {
+                                                { host.retryPendingBotRequest(entry.entry.requestId) }
+                                            } else {
+                                                null
+                                            },
+                                            onCancel = if (isOnline) {
+                                                { host.cancelBotRequest(entry.entry.requestId) }
+                                            } else {
+                                                null
+                                            },
+                                        )
+                                    }
 
                                     is ThreadEntry.BotHandoff -> BotHandoffRow(
                                         entry = entry.entry,

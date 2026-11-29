@@ -88,6 +88,7 @@ import sh.kettu.android.ui.common.KettuCard
 import sh.kettu.android.ui.common.KettuSectionHeader
 import sh.kettu.android.ui.common.KettuSegmentedControl
 import sh.kettu.android.ui.common.KettuSwitch
+import sh.kettu.android.ui.common.ProjectIconMark
 import sh.kettu.android.ui.common.KettuTag
 import sh.kettu.android.ui.common.ModalBottomSheet
 import sh.kettu.android.ui.common.bottomSafeWithImePadding
@@ -655,11 +656,20 @@ fun NewSessionScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            KettuIconView(
-                                icon = if (selectedProjectPath == null) KettuIcon.Sparkles else KettuIcon.Folder,
-                                size = 18.dp,
-                                tint = if (selectedProjectPath == null) colors.ink2 else colors.folder,
-                            )
+                            if (selectedProjectPath == null) {
+                                KettuIconView(
+                                    icon = KettuIcon.Sparkles,
+                                    size = 18.dp,
+                                    tint = colors.ink2,
+                                )
+                            } else {
+                                ProjectIconMark(
+                                    icon = selectedHostState?.projectIcon(selectedProjectPath),
+                                    size = 18.dp,
+                                    defaultTint = colors.folder,
+                                    iconDefaultTint = colors.iconInk,
+                                )
+                            }
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = KettuStrings.t("Project"),
@@ -1531,7 +1541,12 @@ private fun ProjectPickerSheetContent(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    KettuIconView(icon = KettuIcon.Folder, size = 18.dp, tint = colors.folder)
+                    ProjectIconMark(
+                        icon = p.icon,
+                        size = 18.dp,
+                        defaultTint = colors.folder,
+                        iconDefaultTint = colors.iconInk,
+                    )
                     Column(modifier = Modifier.weight(1f)) {
                         Text(text = p.name, style = KettuType.rowTitle, color = colors.ink)
                         Text(

@@ -127,6 +127,7 @@ import sh.kettu.kit.model.BotRequestStatus
 import sh.kettu.kit.model.BotStatus
 import sh.kettu.kit.model.BotView
 import sh.kettu.kit.model.OpenRequests
+import sh.kettu.kit.model.ProjectIcon
 import sh.kettu.kit.model.ThreadEntry
 import sh.kettu.kit.model.ThreadRequest
 import sh.kettu.kit.model.ToolEntry
@@ -198,6 +199,15 @@ fun BotChatScreen(
     val allHostPairs = appState.hosts.map { it to it.state.collectAsState().value }
     fun resolveTargetHost(targetHostId: String?): HostModel? =
         if (targetHostId.isNullOrBlank()) host else app.hostById(targetHostId)
+
+    fun resolveProjectIcon(targetHostId: String?, projectPath: String?): ProjectIcon? {
+        if (projectPath.isNullOrBlank()) return null
+        val targetHost = resolveTargetHost(targetHostId)
+        val matchedState = allHostPairs.firstOrNull { it.first.id == targetHost?.id }?.second
+            ?: targetHost?.state?.value
+            ?: hostState
+        return matchedState.projectIcon(projectPath)
+    }
 
     // Collect waiting_user requests for this Bot for the bottom thumb-zone Approval Dock.
     val waitingWorkApprovals = remember(botRequests, allHostPairs, bot.id) {
@@ -542,6 +552,10 @@ fun BotChatScreen(
 
                                         is ThreadEntry.BotDispatch -> BotDispatchCard(
                                             entry = entry.entry,
+                                            projectIcon = resolveProjectIcon(
+                                                entry.entry.targetHostId,
+                                                entry.entry.projectPath,
+                                            ),
                                             onOpenSession = entry.entry.sessionId?.let { sid ->
                                                 { openWorkSession(entry.entry.targetHostId, sid) }
                                             },
@@ -787,6 +801,7 @@ fun BotChatScreen(
             bot = bot,
             host = host,
             requests = botRequests,
+            resolveProjectIcon = ::resolveProjectIcon,
             onOpenSession = { targetHostId, sid ->
                 showWorkSheet = false
                 openWorkSession(targetHostId, sid)
@@ -1357,6 +1372,7 @@ private fun BotWorkDrawerSheet(
     bot: BotView,
     host: HostModel,
     requests: List<BotRequest>,
+    resolveProjectIcon: (targetHostId: String?, projectPath: String?) -> ProjectIcon?,
     onOpenSession: (targetHostId: String?, sessionId: String) -> Unit,
     onDetachSession: (targetHostId: String?, sessionId: String) -> Unit,
     onRetryRequest: (String) -> Unit,
@@ -1447,6 +1463,7 @@ private fun BotWorkDrawerSheet(
                         )
                         BotDispatchCard(
                             entry = asEntry,
+                            projectIcon = resolveProjectIcon(req.targetHostId, req.projectPath),
                             onOpenSession = req.sessionId?.let { sid ->
                                 { onOpenSession(req.targetHostId, sid) }
                             },

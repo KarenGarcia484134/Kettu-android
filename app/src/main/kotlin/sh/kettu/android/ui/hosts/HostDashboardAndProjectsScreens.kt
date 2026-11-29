@@ -88,6 +88,8 @@ import sh.kettu.android.ui.common.KettuSegmentedControl
 import sh.kettu.android.ui.common.KettuSwitch
 import sh.kettu.android.ui.common.KettuTag
 import sh.kettu.android.ui.common.ModalBottomSheet
+import sh.kettu.android.ui.common.ProjectIconMark
+import sh.kettu.android.ui.common.ProjectIconPickerSheet
 import sh.kettu.kit.client.addProject
 import sh.kettu.kit.client.completePath
 import sh.kettu.kit.client.gitStatus
@@ -103,6 +105,7 @@ import sh.kettu.kit.model.HostLoad
 import sh.kettu.kit.model.HostPowerLoad
 import sh.kettu.kit.model.HostUpdateStatus
 import sh.kettu.kit.model.LiveLoad
+import sh.kettu.kit.model.ProjectIcon
 import sh.kettu.kit.model.LoadLevel
 import sh.kettu.kit.model.PathCompletion
 import sh.kettu.kit.model.Project
@@ -1358,6 +1361,7 @@ fun HostProjectsScreen(
 
     var query by remember { mutableStateOf("") }
     var showAddSheet by remember { mutableStateOf(false) }
+    var editingIconProject by remember { mutableStateOf<Project?>(null) }
 
     val filtered = remember(hostUi.projects, query) {
         val q = query.trim().lowercase(Locale.ROOT)
@@ -1441,14 +1445,30 @@ fun HostProjectsScreen(
                                 modifier = Modifier
                                     .size(38.dp)
                                     .clip(RoundedCornerShape(10.dp))
-                                    .background(if (project.missing) colors.dangerTint else colors.subtle),
+                                    .background(if (project.missing) colors.dangerTint else colors.subtle)
+                                    .then(
+                                        if (online && !project.missing) {
+                                            Modifier.clickable { editingIconProject = project }
+                                        } else {
+                                            Modifier
+                                        },
+                                    ),
                                 contentAlignment = Alignment.Center,
                             ) {
-                                KettuIconView(
-                                    icon = if (project.missing) KettuIcon.Alert else KettuIcon.Folder,
-                                    size = 19.dp,
-                                    tint = if (project.missing) colors.dangerStrong else colors.folder,
-                                )
+                                if (project.missing) {
+                                    KettuIconView(
+                                        icon = KettuIcon.Alert,
+                                        size = 19.dp,
+                                        tint = colors.dangerStrong,
+                                    )
+                                } else {
+                                    ProjectIconMark(
+                                        icon = project.icon,
+                                        size = 19.dp,
+                                        defaultTint = colors.folder,
+                                        iconDefaultTint = colors.iconInk,
+                                    )
+                                }
                             }
                             Column(modifier = Modifier.weight(1f)) {
                                 Row(
@@ -1511,6 +1531,26 @@ fun HostProjectsScreen(
                 onClose = { showAddSheet = false },
             )
         }
+    }
+
+    editingIconProject?.let { target ->
+        val liveProject = hostUi.projects.firstOrNull { it.path == target.path } ?: target
+        ProjectIconPickerSheet(
+            project = liveProject,
+            online = online,
+            onDismiss = { editingIconProject = null },
+            onSave = { nextIcon -> host.updateProjectIcon(liveProject.path, nextIcon) },
+            onSaved = { nextIcon ->
+                editingIconProject = null
+                app.showToast(
+                    if (nextIcon == null) {
+                        KettuStrings.t("Project icon reset")
+                    } else {
+                        KettuStrings.t("Project icon updated")
+                    },
+                )
+            },
+        )
     }
 }
 
@@ -1745,6 +1785,7 @@ fun ProjectDetailScreen(
     var wtSaving by remember { mutableStateOf(false) }
     var wtError by remember { mutableStateOf<String?>(null) }
     var confirmRemoveProject by remember { mutableStateOf(false) }
+    var showIconPicker by remember { mutableStateOf(false) }
 
     LaunchedEffect(host.id, projectPath, online) {
         if (!online) return@LaunchedEffect
@@ -1801,10 +1842,19 @@ fun ProjectDetailScreen(
                             modifier = Modifier
                                 .size(44.dp)
                                 .clip(RoundedCornerShape(12.dp))
-                                .background(colors.subtle),
+                                .background(colors.subtle)
+                                .border(0.5.dp, colors.line, RoundedCornerShape(12.dp))
+                                .clickable(enabled = online && !project.missing) {
+                                    showIconPicker = true
+                                },
                             contentAlignment = Alignment.Center,
                         ) {
-                            KettuIconView(icon = KettuIcon.Folder, size = 22.dp, tint = colors.folder)
+                            ProjectIconMark(
+                                icon = project.icon,
+                                size = 22.dp,
+                                defaultTint = colors.folder,
+                                iconDefaultTint = colors.iconInk,
+                            )
                         }
                         Column(modifier = Modifier.weight(1f)) {
                             Text(text = project.name, style = KettuType.navTitle, color = colors.ink)
@@ -1824,6 +1874,24 @@ fun ProjectDetailScreen(
                                     KettuIconView(icon = KettuIcon.Branch, size = 13.dp, tint = colors.ink3)
                                     Text(text = gitBranch!!, style = KettuType.facts, color = colors.ink2)
                                 }
+                            }
+                        }
+                        if (online && !project.missing) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(colors.subtle)
+                                    .clickable { showIconPicker = true }
+                                    .padding(horizontal = 9.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                KettuIconView(icon = KettuIcon.Paint, size = 13.dp, tint = colors.ink2)
+                                Text(
+                                    text = KettuStrings.t("Customize icon"),
+                                    style = KettuType.tag.copy(fontWeight = FontWeight.Medium),
+                                    color = colors.ink2,
+                                )
                             }
                         }
                     }
@@ -1925,6 +1993,8 @@ fun ProjectDetailScreen(
                             if (idx > 0) HostCardDivider()
                             HostSessionRow(
                                 session = s,
+                                projectName = project.name,
+                                projectIcon = project.icon,
                                 onClick = { onNavigate(AppRoute.Session(SessionRef(host.id, s.id))) },
                             )
                         }
@@ -2126,6 +2196,25 @@ fun ProjectDetailScreen(
             },
         )
     }
+
+    if (showIconPicker) {
+        ProjectIconPickerSheet(
+            project = project,
+            online = online,
+            onDismiss = { showIconPicker = false },
+            onSave = { nextIcon -> host.updateProjectIcon(project.path, nextIcon) },
+            onSaved = { nextIcon ->
+                showIconPicker = false
+                app.showToast(
+                    if (nextIcon == null) {
+                        KettuStrings.t("Project icon reset")
+                    } else {
+                        KettuStrings.t("Project icon updated")
+                    },
+                )
+            },
+        )
+    }
 }
 
 // ============================================================================
@@ -2218,12 +2307,19 @@ fun HostSessionsScreen(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 items(filtered, key = { it.id }) { session ->
+                    val matchedProject = if (session.scratch) {
+                        null
+                    } else {
+                        hostUi.projects.firstOrNull { it.path == session.projectPath }
+                    }
                     KettuCard(
                         modifier = Modifier.fillMaxWidth(),
                         padding = PaddingValues(0.dp),
                     ) {
                         HostSessionRow(
                             session = session,
+                            projectName = matchedProject?.name,
+                            projectIcon = matchedProject?.icon,
                             onClick = { onNavigate(AppRoute.Session(SessionRef(host.id, session.id))) },
                             onTogglePin = { host.togglePinSession(session.id, !session.isPinned) },
                             onArchive = { host.archiveSession(session.id) },
@@ -2238,6 +2334,8 @@ fun HostSessionsScreen(
 @Composable
 private fun HostSessionRow(
     session: SessionSummary,
+    projectName: String? = null,
+    projectIcon: ProjectIcon? = null,
     onClick: () -> Unit,
     onTogglePin: (() -> Unit)? = null,
     onArchive: (() -> Unit)? = null,
@@ -2271,18 +2369,36 @@ private fun HostSessionRow(
                     modifier = Modifier.weight(1f),
                 )
             }
+            val resolvedProjectName = if (session.scratch) {
+                KettuStrings.t("No project")
+            } else {
+                projectName?.takeIf { it.isNotBlank() } ?: session.projectPath.substringAfterLast('/')
+            }
             val meta = buildList {
-                add(if (session.scratch) KettuStrings.t("No project") else session.projectPath.substringAfterLast('/'))
+                add(resolvedProjectName)
                 session.branch?.takeIf { it.isNotBlank() }?.let { add(it) }
                 formatRelativeMs(session.updatedAt).takeIf { it.isNotBlank() }?.let { add(it) }
             }.joinToString(" · ")
-            Text(
-                text = meta,
-                style = KettuType.facts,
-                color = colors.ink3,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                if (!session.scratch) {
+                    ProjectIconMark(
+                        icon = projectIcon,
+                        size = 12.dp,
+                        defaultTint = colors.ink3,
+                        iconDefaultTint = colors.ink3,
+                    )
+                }
+                Text(
+                    text = meta,
+                    style = KettuType.facts,
+                    color = colors.ink3,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
         if (session.permissionCount > 0) {
             AttentionCountBadge(count = session.permissionCount)
@@ -2401,16 +2517,39 @@ fun ArchivedSessionsScreen(
                                         )
                                     }
                                 }
-                                Text(
-                                    text = listOfNotNull(
-                                        if (s.scratch) KettuStrings.t("No project") else s.projectPath.substringAfterLast('/'),
-                                        formatRelativeMs(s.archivedAt ?: s.updatedAt).takeIf { it.isNotBlank() },
-                                    ).joinToString(" · "),
-                                    style = KettuType.facts,
-                                    color = colors.ink3,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                                val matchedProject = if (s.scratch) {
+                                    null
+                                } else {
+                                    hostUi.projects.firstOrNull { it.path == s.projectPath }
+                                }
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    if (!s.scratch) {
+                                        ProjectIconMark(
+                                            icon = matchedProject?.icon,
+                                            size = 12.dp,
+                                            defaultTint = colors.ink3,
+                                            iconDefaultTint = colors.ink3,
+                                        )
+                                    }
+                                    Text(
+                                        text = listOfNotNull(
+                                            if (s.scratch) {
+                                                KettuStrings.t("No project")
+                                            } else {
+                                                matchedProject?.name?.takeIf { it.isNotBlank() }
+                                                    ?: s.projectPath.substringAfterLast('/')
+                                            },
+                                            formatRelativeMs(s.archivedAt ?: s.updatedAt).takeIf { it.isNotBlank() },
+                                        ).joinToString(" · "),
+                                        style = KettuType.facts,
+                                        color = colors.ink3,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                             }
                         }
                         Spacer(Modifier.height(10.dp))

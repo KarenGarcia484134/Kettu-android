@@ -11,6 +11,7 @@ import sh.kettu.kit.core.HostRpcException
 import sh.kettu.kit.model.BranchList
 import sh.kettu.kit.model.ChangedFile
 import sh.kettu.kit.model.CommitDetails
+import sh.kettu.kit.model.FieldPatch
 import sh.kettu.kit.model.FileContent
 import sh.kettu.kit.model.FileDiff
 import sh.kettu.kit.model.FileList
@@ -22,6 +23,7 @@ import sh.kettu.kit.model.IssueLookup
 import sh.kettu.kit.model.MediaRead
 import sh.kettu.kit.model.ModelJson
 import sh.kettu.kit.model.Project
+import sh.kettu.kit.model.ProjectIcon
 import sh.kettu.kit.model.ProjectWorktreeSettings
 import sh.kettu.kit.model.PullRequest
 import sh.kettu.kit.model.PullRequestDraft
@@ -38,6 +40,29 @@ import sh.kettu.kit.model.SessionSummary
 
 suspend fun HostClient.addProject(path: String): Project =
     call("projects.add", buildJsonObject { put("path", path) })
+
+/** Updates a project's display name, folders, or custom icon (pass FieldPatch.Set(null) to reset icon). */
+suspend fun HostClient.updateProject(
+    path: String,
+    name: FieldPatch<String?> = FieldPatch.Unchanged,
+    folders: List<String>? = null,
+    icon: FieldPatch<ProjectIcon?> = FieldPatch.Unchanged,
+): Project = call("projects.update", buildJsonObject {
+    put("path", path)
+    if (name is FieldPatch.Set) {
+        put("name", name.value?.let { JsonPrimitive(it) } ?: JsonNull)
+    }
+    if (folders != null) {
+        put("folders", JsonArray(folders.map { JsonPrimitive(it) }))
+    }
+    if (icon is FieldPatch.Set) {
+        put("icon", icon.value?.toWireJson() ?: JsonNull)
+    }
+})
+
+/** Convenience RPC for setting or clearing a project's custom icon. */
+suspend fun HostClient.updateProjectIcon(path: String, icon: ProjectIcon?): Project =
+    updateProject(path = path, icon = FieldPatch.Set(icon))
 
 suspend fun HostClient.removeProject(path: String) {
     send("projects.remove", buildJsonObject { put("path", path) })

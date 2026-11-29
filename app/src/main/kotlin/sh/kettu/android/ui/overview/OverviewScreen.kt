@@ -78,6 +78,7 @@ import sh.kettu.android.ui.common.KettuSectionHeader
 import sh.kettu.android.ui.common.KettuTag
 import sh.kettu.android.ui.common.LinkConfirmationDialog
 import sh.kettu.android.ui.common.PlanProgressRing
+import sh.kettu.android.ui.common.ProjectIconMark
 import sh.kettu.android.ui.common.TypingDotsCapsule
 import sh.kettu.android.ui.common.WorkflowSegmentedRing
 import sh.kettu.android.ui.home.HomeChild
@@ -751,12 +752,43 @@ private fun OverviewFlowContent(
             if (grouping == OverviewGrouping.ByProject) {
                 val byProject = filtered.groupBy { it.projectLabel }.entries.sortedBy { it.key.lowercase() }
                 byProject.forEach { (project, groupItems) ->
+                    val sampleNode = groupItems.firstOrNull()?.node
+                    val projectIcon = if (sampleNode == null || sampleNode.scratch) {
+                        null
+                    } else {
+                        sampleNode.hostState.projectIcon(sampleNode.projectPath)
+                    }
                     item(key = "proj_hdr/$project") {
-                        KettuSectionHeader(
-                            title = project,
-                            count = groupItems.size,
-                            modifier = Modifier.padding(horizontal = 0.dp),
-                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 6.dp, bottom = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(7.dp),
+                        ) {
+                            if (sampleNode?.scratch == true) {
+                                KettuIconView(icon = KettuIcon.Chat, size = 14.dp, tint = colors.ink3)
+                            } else {
+                                ProjectIconMark(
+                                    icon = projectIcon,
+                                    size = 15.dp,
+                                    defaultTint = colors.folder,
+                                    iconDefaultTint = colors.iconInk,
+                                )
+                            }
+                            Text(
+                                text = project,
+                                style = KettuType.section,
+                                color = colors.ink2,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = groupItems.size.toString(),
+                                style = KettuType.facts,
+                                color = colors.faint,
+                            )
+                        }
                     }
                     items(groupItems, key = { "flow/${it.id}" }) { item ->
                         OverviewWorkCard(

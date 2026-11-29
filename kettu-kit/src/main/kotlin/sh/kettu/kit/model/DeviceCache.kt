@@ -190,6 +190,17 @@ class HostCache {
         loaded = true
     }
 
+    /** Inserts or updates a single project entry in place without reordering existing items. */
+    fun upsertProject(project: Project) {
+        val index = projects.indexOfFirst { it.path == project.path }
+        projects = if (index >= 0) {
+            projects.toMutableList().also { it[index] = project }
+        } else {
+            projects + project
+        }
+        loaded = true
+    }
+
     /** 仅替换 Agent 状态列表。 */
     fun loadAgents(agents: List<AgentStatus>) {
         this.agents = agents

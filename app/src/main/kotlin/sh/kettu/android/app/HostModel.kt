@@ -46,6 +46,8 @@ import sh.kettu.kit.client.startBotChannelPairing
 import sh.kettu.kit.client.tasks
 import sh.kettu.kit.client.testBotChannel
 import sh.kettu.kit.client.unwatchLoad
+import sh.kettu.kit.client.updateProject
+import sh.kettu.kit.client.updateProjectIcon
 import sh.kettu.kit.client.updateStatus
 import sh.kettu.kit.client.watchLoad
 import sh.kettu.kit.core.HostChannel
@@ -63,6 +65,7 @@ import sh.kettu.kit.model.BotView
 import sh.kettu.kit.model.CachedThread
 import sh.kettu.kit.model.DeviceCache
 import sh.kettu.kit.model.DraftStore
+import sh.kettu.kit.model.FieldPatch
 import sh.kettu.kit.model.HostAdminEvent
 import sh.kettu.kit.model.HostCache
 import sh.kettu.kit.model.HostDetails
@@ -75,6 +78,7 @@ import sh.kettu.kit.model.LiveLoad
 import sh.kettu.kit.model.OpenRequests
 import sh.kettu.kit.model.PlanLimit
 import sh.kettu.kit.model.Project
+import sh.kettu.kit.model.ProjectIcon
 import sh.kettu.kit.model.SessionDraft
 import sh.kettu.kit.model.SessionSummary
 import sh.kettu.kit.model.TaskSummary
@@ -159,6 +163,11 @@ data class HostUiState(
     val loaded: Boolean = false,
     val actionError: String? = null,
 ) {
+    /** Looks up a project's custom icon by its primary folder path, or null for the default folder. */
+    fun projectIcon(path: String?): ProjectIcon? {
+        if (path.isNullOrBlank()) return null
+        return projects.firstOrNull { it.path == path }?.icon
+    }
     /** 主机最近一次上报的更新状态。 */
     val updateStatus: HostUpdateStatus?
         get() = updateTracker.status
@@ -1597,6 +1606,36 @@ class HostModel(
                 persistLists()
             }
             code
+        }
+
+    /** Updates a project's custom icon (or resets it to the default folder when [icon] is null). */
+    suspend fun updateProjectIcon(projectPath: String, icon: ProjectIcon?): Result<Project> =
+        runCatching {
+            val updated = client.updateProjectIcon(projectPath, icon)
+            hostCache.upsertProject(updated)
+            publishCache()
+            persistLists()
+            updated
+        }
+
+    /** Updates project metadata (display name, folders, or custom icon) on the host. */
+    suspend fun updateProject(
+        projectPath: String,
+        name: FieldPatch<String?> = FieldPatch.Unchanged,
+        folders: List<String>? = null,
+        icon: FieldPatch<ProjectIcon?> = FieldPatch.Unchanged,
+    ): Result<Project> =
+        runCatching {
+            val updated = client.updateProject(
+                path = projectPath,
+                name = name,
+                folders = folders,
+                icon = icon,
+            )
+            hostCache.upsertProject(updated)
+            publishCache()
+            persistLists()
+            updated
         }
 
     fun reportActionError(message: String?) {

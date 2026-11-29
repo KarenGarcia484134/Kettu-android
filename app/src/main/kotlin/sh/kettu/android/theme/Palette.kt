@@ -4,6 +4,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import sh.kettu.kit.model.ProjectIconColor
 
 /**
  * Kettu 全量语义色板，浅色/深色与桌面端及 iOS 端 Palette.swift 保持 1:1 精确色值对齐。
@@ -124,10 +125,31 @@ data class KettuColors(
     val usageBlue: Color,
     val usageOrange: Color,
     val usageRed: Color,
+    // Theme-adapted preset colors for custom project icons (matching desktop tokens.css).
+    val projectIconRed: Color,
+    val projectIconOrange: Color,
+    val projectIconYellow: Color,
+    val projectIconGreen: Color,
+    val projectIconBlue: Color,
+    val projectIconPurple: Color,
+    val projectIconPink: Color,
+    val projectIconSlate: Color,
 ) {
     /** 70%/90% 限额文字色（圆环色在浅色模式下文字对比度不足，故使用深语义色）。 */
     val planWarnText: Color get() = warning
     val planBadText: Color get() = danger
+
+    /** Resolves a theme-adapted preset color token for built-in project icons. */
+    fun projectIconColor(color: ProjectIconColor): Color = when (color) {
+        ProjectIconColor.Red -> projectIconRed
+        ProjectIconColor.Orange -> projectIconOrange
+        ProjectIconColor.Yellow -> projectIconYellow
+        ProjectIconColor.Green -> projectIconGreen
+        ProjectIconColor.Blue -> projectIconBlue
+        ProjectIconColor.Purple -> projectIconPurple
+        ProjectIconColor.Pink -> projectIconPink
+        ProjectIconColor.Slate -> projectIconSlate
+    }
 }
 
 private fun hex(rgb: Long, alpha: Float = 1f): Color = Color(rgb or 0xFF000000L).copy(alpha = alpha)
@@ -236,6 +258,14 @@ val LightKettuColors = KettuColors(
     usageBlue = hex(0x2A78D6),
     usageOrange = hex(0xD46A00),
     usageRed = hex(0xDC3F3A),
+    projectIconRed = hex(0xCF4237),
+    projectIconOrange = hex(0xD45E16),
+    projectIconYellow = hex(0xB07908),
+    projectIconGreen = hex(0x2A854E),
+    projectIconBlue = hex(0x246FD1),
+    projectIconPurple = hex(0x7A56C4),
+    projectIconPink = hex(0xC44474),
+    projectIconSlate = hex(0x626D7C),
 )
 
 val DarkKettuColors = KettuColors(
@@ -342,6 +372,14 @@ val DarkKettuColors = KettuColors(
     usageBlue = hex(0x3987E5),
     usageOrange = hex(0xF2A03D),
     usageRed = hex(0xE5605A),
+    projectIconRed = hex(0xF07B72),
+    projectIconOrange = hex(0xF5904C),
+    projectIconYellow = hex(0xE6B84C),
+    projectIconGreen = hex(0x5CC185),
+    projectIconBlue = hex(0x68A6F8),
+    projectIconPurple = hex(0xA98BE8),
+    projectIconPink = hex(0xEB7CA4),
+    projectIconSlate = hex(0x9AA4B2),
 )
 
 val LocalKettuColors = staticCompositionLocalOf { LightKettuColors }

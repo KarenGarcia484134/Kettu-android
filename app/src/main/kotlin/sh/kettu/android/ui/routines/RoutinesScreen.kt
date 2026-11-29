@@ -93,6 +93,7 @@ import sh.kettu.android.ui.common.KettuSegmentedControl
 import sh.kettu.android.ui.common.KettuSwitch
 import sh.kettu.android.ui.common.KettuTag
 import sh.kettu.android.ui.common.ModalBottomSheet
+import sh.kettu.android.ui.common.ProjectIconMark
 import sh.kettu.android.ui.common.TypingDotsCapsule
 import sh.kettu.kit.client.cancelRun
 import sh.kettu.kit.client.createRoutine
@@ -1062,7 +1063,12 @@ private fun RoutineRowCard(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
-                    KettuIconView(KettuIcon.Folder, size = 13.dp, tint = colors.ink3)
+                    ProjectIconMark(
+                        icon = hState.projectIcon(routine.projectPath),
+                        size = 13.dp,
+                        defaultTint = colors.ink3,
+                        iconDefaultTint = colors.ink3,
+                    )
                     Text(
                         text = projectName,
                         style = KettuType.facts,
@@ -1911,7 +1917,18 @@ fun RoutineDetailScreen(
                                 PickerRow(
                                     label = tr(isZh, "Project", "项目目录"),
                                     value = projDisplay,
-                                    leading = { KettuIconView(KettuIcon.Folder, size = 18.dp, tint = colors.folder) },
+                                    leading = {
+                                        if (editProjectPath == null) {
+                                            KettuIconView(KettuIcon.Globe, size = 18.dp, tint = colors.ink2)
+                                        } else {
+                                            ProjectIconMark(
+                                                icon = hState.projectIcon(editProjectPath),
+                                                size = 18.dp,
+                                                defaultTint = colors.folder,
+                                                iconDefaultTint = colors.iconInk,
+                                            )
+                                        }
+                                    },
                                     onClick = { showProjectPicker = true },
                                 )
                                 HorizontalDivider(thickness = 0.5.dp, color = colors.lineSubtle)
@@ -2561,7 +2578,18 @@ fun NewRoutineScreen(
                     PickerRow(
                         label = tr(isZh, "Project", "项目目录"),
                         value = projLabel,
-                        leading = { KettuIconView(KettuIcon.Folder, size = 18.dp, tint = colors.folder) },
+                        leading = {
+                            if (projectPath == null) {
+                                KettuIconView(KettuIcon.Globe, size = 18.dp, tint = colors.ink2)
+                            } else {
+                                ProjectIconMark(
+                                    icon = hState?.projectIcon(projectPath),
+                                    size = 18.dp,
+                                    defaultTint = colors.folder,
+                                    iconDefaultTint = colors.iconInk,
+                                )
+                            }
+                        },
                         onClick = { showProjectPicker = true },
                     )
                     HorizontalDivider(thickness = 0.5.dp, color = colors.lineSubtle)
@@ -3454,7 +3482,12 @@ private fun ProjectPickerSheet(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    KettuIconView(KettuIcon.Folder, size = 18.dp, tint = colors.folder)
+                    ProjectIconMark(
+                        icon = project.icon,
+                        size = 18.dp,
+                        defaultTint = colors.folder,
+                        iconDefaultTint = colors.iconInk,
+                    )
                     Column(modifier = Modifier.weight(1f)) {
                         Text(text = project.name, style = KettuType.rowTitle, color = colors.ink)
                         Text(

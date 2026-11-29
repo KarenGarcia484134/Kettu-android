@@ -9,11 +9,15 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.yield
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
@@ -27,6 +31,9 @@ import sh.kettu.kit.model.AgentOptions
 import sh.kettu.kit.model.AgentStatus
 import sh.kettu.kit.model.DeviceCache
 import sh.kettu.kit.model.Project
+import sh.kettu.kit.model.ProjectIcon
+import sh.kettu.kit.model.ProjectIconColor
+import sh.kettu.kit.model.ProjectIconName
 import sh.kettu.kit.model.SessionOrigin
 import sh.kettu.kit.model.SessionStatus
 import sh.kettu.kit.model.SessionSummary
@@ -526,6 +533,67 @@ class HostSyncTest {
             yield()
             assertEquals(setOf("s1", "s2"), hostModel.state.value.visibleSessions.map { it.id }.toSet())
             assertTrue(hostModel.state.value.archivedSessions.isEmpty())
+        } finally {
+            hostModel.stop()
+            deviceCache.close()
+        }
+    }
+
+    @Test
+    fun `HostModel updateProjectIcon updates state, By-project groups, and disk cache cleanly`(@TempDir tempDir: File) = runBlocking {
+        val deviceCache = DeviceCache(folder = tempDir, delayMillis = 10L)
+        val recordedIconParams = mutableListOf<JsonElement?>()
+        val channel = FakeHostChannel { method, params ->
+            when (method) {
+                "sessions.list" -> KettuJson.encodeToJsonElement(listOf(session("s1", projectPath = "/work/kettu")))
+                "projects.list" -> KettuJson.encodeToJsonElement(listOf(project("/work/kettu", "Kettu")))
+                "agents.list" -> KettuJson.encodeToJsonElement(emptyList<AgentStatus>())
+                "agents.options" -> KettuJson.encodeToJsonElement(emptyList<AgentOptions>())
+                "tasks.list" -> KettuJson.encodeToJsonElement(emptyList<TaskSummary>())
+                "projects.update" -> {
+                    val iconEl = params["icon"]
+                    recordedIconParams.add(iconEl)
+                    buildJsonObject {
+                        put("path", "/work/kettu")
+                        put("name", "Kettu")
+                        if (iconEl != null && iconEl !is JsonNull) {
+                            put("icon", iconEl)
+                        }
+                    }
+                }
+                else -> null
+            }
+        }
+
+        val hostModel = HostModel(
+            knownHost = testKnownHost(),
+            channel = channel,
+            deviceCache = deviceCache,
+            dispatcher = Dispatchers.Unconfined,
+        )
+        try {
+            assertNull(hostModel.state.value.projectIcon("/work/kettu"))
+
+            val builtIn = ProjectIcon.Icon(ProjectIconName.Terminal, ProjectIconColor.Blue)
+            val setResult = hostModel.updateProjectIcon("/work/kettu", builtIn)
+            assertTrue(setResult.isSuccess)
+            assertEquals(builtIn, hostModel.state.value.projectIcon("/work/kettu"))
+
+            val groups = buildHomeProjectGroups(
+                hostState = hostModel.state.value,
+                hostNodes = buildHostHomeTree(hostModel, hostModel.state.value),
+                projectFilter = null,
+            )
+            assertEquals(builtIn, groups.single { it.path == "/work/kettu" }.icon)
+
+            val emoji = ProjectIcon.Emoji("🦊")
+            assertTrue(hostModel.updateProjectIcon("/work/kettu", emoji).isSuccess)
+            assertEquals(emoji, hostModel.state.value.projectIcon("/work/kettu"))
+
+            val resetResult = hostModel.updateProjectIcon("/work/kettu", null)
+            assertTrue(resetResult.isSuccess)
+            assertNull(hostModel.state.value.projectIcon("/work/kettu"))
+            assertEquals(JsonNull, recordedIconParams.last())
         } finally {
             hostModel.stop()
             deviceCache.close()

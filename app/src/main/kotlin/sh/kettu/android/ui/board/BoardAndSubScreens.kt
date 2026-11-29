@@ -77,6 +77,7 @@ import sh.kettu.android.ui.common.KettuCard
 import sh.kettu.android.ui.common.KettuSectionHeader
 import sh.kettu.android.ui.common.KettuSwitch
 import sh.kettu.android.ui.common.KettuTag
+import sh.kettu.android.ui.common.ProjectIconMark
 import sh.kettu.android.ui.composer.pickMode
 import sh.kettu.android.ui.files.buildHighlightedLines
 import sh.kettu.android.ui.main.SecondaryTopBar
@@ -1025,12 +1026,29 @@ fun NewSubSessionScreen(
                         )
                         hostUi.projects.forEach { proj ->
                             val picked = chosenProjectPath == proj.path
-                            KettuTag(
-                                text = proj.name,
-                                color = if (picked) colors.primaryInk else colors.ink2,
-                                background = if (picked) colors.primaryBg else colors.subtle,
-                                modifier = Modifier.clickable { chosenProjectPath = proj.path },
-                            )
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(if (picked) colors.primaryBg else colors.subtle)
+                                    .clickable { chosenProjectPath = proj.path }
+                                    .padding(horizontal = 7.dp, vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                ProjectIconMark(
+                                    icon = proj.icon,
+                                    size = 12.dp,
+                                    defaultTint = if (picked) colors.primaryInk else colors.folder,
+                                    iconDefaultTint = if (picked) colors.primaryInk else colors.iconInk,
+                                )
+                                Text(
+                                    text = proj.name,
+                                    style = KettuType.tag,
+                                    color = if (picked) colors.primaryInk else colors.ink2,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                     }
                 }

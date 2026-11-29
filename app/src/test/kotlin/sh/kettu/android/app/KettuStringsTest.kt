@@ -156,6 +156,18 @@ class KettuStringsTest {
                 "Skills" to "技能",
                 "Instructions" to "指令",
                 "Other" to "其他",
+                "Customize icon" to "自定义图标",
+                "Icons" to "图标",
+                "Emoji" to "表情符号",
+                "Reset to default" to "恢复默认",
+                "Search icons…" to "搜索图标…",
+                "No matching icons." to "没有匹配的图标。",
+                "Icon color" to "图标颜色",
+                "Type or paste an emoji…" to "输入或粘贴单个 Emoji…",
+                "Enter a single emoji." to "请输入单个 Emoji。",
+                "Project icon updated" to "项目图标已更新",
+                "Project icon reset" to "已恢复默认项目图标",
+                "Project details" to "项目详情",
             )
             for ((en, zh) in keyNewSamples) {
                 assertEquals(zh, KettuStrings.t(en), "Unexpected zh-Hans translation for key: $en")

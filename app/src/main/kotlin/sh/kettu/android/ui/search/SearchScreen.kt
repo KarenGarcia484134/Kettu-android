@@ -82,6 +82,7 @@ import sh.kettu.android.ui.common.HostLinkVisual
 import sh.kettu.android.ui.common.KettuCard
 import sh.kettu.android.ui.common.KettuSectionHeader
 import sh.kettu.android.ui.common.KettuTag
+import sh.kettu.android.ui.common.ProjectIconMark
 import sh.kettu.android.ui.common.WorkflowSegmentedRing
 import sh.kettu.android.ui.home.displayTitle
 import sh.kettu.android.ui.home.formatRelativeClock
@@ -1235,7 +1236,12 @@ private fun SearchProjectRow(
                 .background(colors.subtle),
             contentAlignment = Alignment.Center,
         ) {
-            KettuIconView(icon = KettuIcon.Folder, size = 18.dp, tint = colors.folder)
+            ProjectIconMark(
+                icon = item.project.icon,
+                size = 18.dp,
+                defaultTint = colors.folder,
+                iconDefaultTint = colors.iconInk,
+            )
         }
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(
