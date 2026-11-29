@@ -690,5 +690,22 @@
   "To add or remove other devices, open Settings › Remote access on %@.": "要添加或移除其他设备，请在 %@ 上打开 设置 › 远程访问。",
   "To add or remove other devices, run kettu pair or manage devices on %@.": "要添加或移除其他设备，请在 %@ 上运行 kettu pair 或直接管理设备。",
   "Verification code": "验证码",
-  "Verification code: %@": "验证码：%@"
+  "Verification code: %@": "验证码：%@",
+  "Attachment": "附件",
+  "Battery %@": "电池功率 %@",
+  "Battery charging %@": "电池充电 %@",
+  "Battery discharging %@": "电池放电 %@",
+  "Battery idle %@": "电池空闲 %@",
+  "Battery power": "电池功率",
+  "Collapse queue": "收起队列",
+  "CPU package power only": "仅 CPU 封装功耗",
+  "CPU power": "CPU 功耗",
+  "CPU power %@": "CPU 功耗 %@",
+  "Expand queue": "展开队列",
+  "Power": "功耗",
+  "Queue paused · %lld": "队列已暂停 · %lld",
+  "Queued message": "排队中的消息",
+  "System power": "整机功耗",
+  "System power %@": "整机功耗 %@",
+  "^[%lld comment](inflect: true)": "%lld 条批注"
 }

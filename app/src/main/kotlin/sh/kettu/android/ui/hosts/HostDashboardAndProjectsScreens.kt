@@ -7,6 +7,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -98,6 +100,7 @@ import sh.kettu.kit.client.worktreeSettings
 import sh.kettu.kit.model.BranchName
 import sh.kettu.kit.model.HostBattery
 import sh.kettu.kit.model.HostLoad
+import sh.kettu.kit.model.HostPowerLoad
 import sh.kettu.kit.model.HostUpdateStatus
 import sh.kettu.kit.model.LiveLoad
 import sh.kettu.kit.model.LoadLevel
@@ -774,7 +777,10 @@ private fun DashboardFigureTile(
 }
 
 @Composable
-internal fun BatteryStatusBar(battery: HostBattery) {
+internal fun BatteryStatusBar(
+    battery: HostBattery,
+    power: HostPowerLoad? = null,
+) {
     val colors = Palette.colors
     val accent = when (battery.level) {
         LoadLevel.CRITICAL -> colors.dangerStrong
@@ -784,11 +790,12 @@ internal fun BatteryStatusBar(battery: HostBattery) {
     val pct = battery.percent?.roundToInt()
     val icon = when {
         battery.charging -> KettuIcon.BatteryCharging
-        pct != null && pct <= 20 -> KettuIcon.BatteryLow
         pct != null && pct <= 5 -> KettuIcon.BatteryEmpty
+        pct != null && pct <= 20 -> KettuIcon.BatteryLow
         else -> KettuIcon.BatteryFull
     }
     val timeText = formatMinutesLeft(battery.minutesLeft)
+    val batteryWattsText = buildHostPowerDisplaySpec(power)?.batteryWattsCompact
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -804,6 +811,7 @@ internal fun BatteryStatusBar(battery: HostBattery) {
                 if (pct != null) append("$pct%") else append(KettuStrings.t("Battery"))
                 if (battery.charging) append(" · ${KettuStrings.t("Charging")}")
                 else if (battery.onBattery) append(" · ${KettuStrings.t("On battery")}")
+                if (batteryWattsText != null) append(" · $batteryWattsText")
                 if (timeText != null) {
                     append(
                         if (battery.charging) " · ${KettuStrings.tf("%@ to full", timeText)}"
@@ -853,6 +861,7 @@ private enum class LoadTimeWindow(val label: String, val durationMs: Long) {
     OneHour("1h", 60 * 60_000L),
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun HostLoadScreen(
     app: AppModel,
@@ -955,23 +964,27 @@ fun HostLoadScreen(
                         LoadLevel.OK -> colors.fox
                     }
 
+                    val powerSpec = buildHostPowerDisplaySpec(load.power)
+
                     KettuCard(modifier = Modifier.fillMaxWidth()) {
-                        Row(
+                        FlowRow(
                             modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            itemVerticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                                ChartLegendItem(
-                                    label = "CPU",
-                                    value = "${load.cpu.percent.roundToInt()}%",
-                                    color = colors.control,
-                                )
-                                ChartLegendItem(
-                                    label = KettuStrings.t("Memory"),
-                                    value = "${load.memory.percent.roundToInt()}%",
-                                    color = memLineColor,
-                                )
+                            ChartLegendItem(
+                                label = "CPU",
+                                value = "${load.cpu.percent.roundToInt()}%",
+                                color = colors.control,
+                            )
+                            ChartLegendItem(
+                                label = KettuStrings.t("Memory"),
+                                value = "${load.memory.percent.roundToInt()}%",
+                                color = memLineColor,
+                            )
+                            if (powerSpec?.primaryKind != null) {
+                                PowerHeaderBadge(spec = powerSpec)
                             }
                         }
 
@@ -1182,13 +1195,31 @@ fun HostLoadScreen(
                     }
                 }
 
-                // 详细硬件指标卡：Battery
+                // Detailed hardware metric card: Power (omitted completely when power is absent).
+                load.power?.let { power ->
+                    val powerSpec = buildHostPowerDisplaySpec(power)
+                    if (powerSpec != null && (powerSpec.primaryKind != null || load.battery == null)) {
+                        item {
+                            PowerDetailCard(
+                                power = power,
+                                hasBatteryCard = load.battery != null,
+                            )
+                        }
+                    }
+                }
+
+                // Detailed hardware metric card: Battery (includes battery charge/discharge watts when present).
                 load.battery?.let { bat ->
+                    val batteryPowerDetail = buildHostPowerDisplaySpec(load.power)?.batteryPowerDetail
                     item {
                         KettuCard(modifier = Modifier.fillMaxWidth()) {
                             Text(text = KettuStrings.t("Battery"), style = KettuType.rowTitle, color = colors.ink)
                             Spacer(Modifier.height(8.dp))
-                            BatteryStatusBar(battery = bat)
+                            BatteryStatusBar(battery = bat, power = load.power)
+                            if (batteryPowerDetail != null) {
+                                Spacer(Modifier.height(8.dp))
+                                BatteryPowerDetailRow(detailText = batteryPowerDetail)
+                            }
                         }
                     }
                 }

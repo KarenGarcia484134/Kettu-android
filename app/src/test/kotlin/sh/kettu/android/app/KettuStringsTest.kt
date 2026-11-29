@@ -129,6 +129,8 @@ class KettuStringsTest {
                 "src/main/kotlin/sh/kettu/android/ui/hosts/HostManageAndSettingsScreens.kt",
                 "src/main/kotlin/sh/kettu/android/ui/hosts/HostsAndPairingScreens.kt",
                 "src/main/kotlin/sh/kettu/android/ui/hosts/HostDashboardAndProjectsScreens.kt",
+                "src/main/kotlin/sh/kettu/android/ui/hosts/HostLoadPowerUi.kt",
+                "src/main/kotlin/sh/kettu/android/ui/composer/ComposerQueuePanel.kt",
                 "src/main/kotlin/sh/kettu/android/ui/common/KettuControls.kt",
                 "src/main/kotlin/sh/kettu/android/ui/common/HostFolderBrowserSheet.kt",
                 "src/main/kotlin/sh/kettu/android/system/KettuNotificationManager.kt",

@@ -437,8 +437,12 @@ internal fun HostLoadOverviewCard(
                 }
             }
 
+            load.power?.let { power ->
+                PowerStatusBar(power = power, hasBatteryBar = load.battery != null)
+            }
+
             load.battery?.let { battery ->
-                BatteryStatusBar(battery = battery)
+                BatteryStatusBar(battery = battery, power = load.power)
             }
         }
     }

@@ -106,7 +106,7 @@ import sh.kettu.kit.model.SessionUsage
 import sh.kettu.kit.remote.MAX_UPLOAD_BYTES
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
-import sh.kettu.kit.model.QueuedPrompt
+import sh.kettu.kit.model.QueuePresentationState
 import sh.kettu.kit.model.ReplyAnnotation
 import sh.kettu.kit.model.SlashCommand
 import sh.kettu.kit.model.ThreadEntry
@@ -187,7 +187,12 @@ fun ComposerTray(
     var showCommandsSheet by remember { mutableStateOf(false) }
     var showHistorySheet by remember { mutableStateOf(false) }
     var showSteerMenu by remember { mutableStateOf(false) }
-    var queueExpanded by remember { mutableStateOf(true) }
+    var queuePresentation by remember(sessionState.ref.sessionId) {
+        mutableStateOf(QueuePresentationState(expanded = false))
+    }
+    LaunchedEffect(sessionState.queuedPrompts.size) {
+        queuePresentation = queuePresentation.onQueueSizeChanged(sessionState.queuedPrompts.size)
+    }
 
     // 项目文件缓存（供 @ 提及模糊搜索使用）
     var projectFiles by remember(projectFolder) { mutableStateOf<List<String>>(emptyList()) }
@@ -342,7 +347,7 @@ fun ComposerTray(
             )
         }
 
-        // 3. 主机运行中排队消息列表
+        // 3. Message queue preview above the composer (default collapsed, expand on tap).
         AnimatedVisibility(
             visible = sessionState.queuedPrompts.isNotEmpty(),
             enter = expandVertically() + fadeIn(),
@@ -351,13 +356,18 @@ fun ComposerTray(
             QueuedPromptsStrip(
                 prompts = sessionState.queuedPrompts,
                 paused = view?.queuePaused == true,
-                expanded = queueExpanded,
-                onToggleExpanded = { queueExpanded = !queueExpanded },
-                onResumeQueue = {
-                    scope.launch { runCatching { host.client.resumeQueue(sessionState.ref.sessionId) } }
-                },
+                isRunning = sessionState.isRunning,
+                expanded = queuePresentation.expanded,
+                imeVisible = cornerMetrics.imeVisible,
+                sendingPromptId = sessionState.sendingQueuedPromptId,
+                ownDeviceName = hostState.deviceName,
+                sessionTitleLookup = { sid -> host.sessionSummary(sid)?.title },
+                onToggleExpanded = { queuePresentation = queuePresentation.toggle() },
+                onCollapse = { queuePresentation = queuePresentation.collapse() },
+                onResumeQueue = { sessionModel.resumeQueue() },
                 onSendNow = { sessionModel.sendQueuedNow(it) },
-                onUnqueue = { sessionModel.unqueuePrompt(it) },
+                onEditPrompt = { sessionModel.editQueuedPrompt(it) },
+                onRemovePrompt = { sessionModel.removeQueuedPrompt(it) },
             )
         }
 
@@ -1051,108 +1061,6 @@ private fun unsentLabel(message: UnsentMessage): String {
             }
         }
         .joinToString(", ")
-}
-
-@Composable
-private fun QueuedPromptsStrip(
-    prompts: List<QueuedPrompt>,
-    paused: Boolean,
-    expanded: Boolean,
-    onToggleExpanded: () -> Unit,
-    onResumeQueue: () -> Unit,
-    onSendNow: (String) -> Unit,
-    onUnqueue: (String) -> Unit,
-) {
-    val colors = Palette.colors
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 12.dp)
-            .padding(top = 6.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .background(colors.card)
-            .border(0.5.dp, colors.line, RoundedCornerShape(12.dp))
-            .padding(horizontal = 10.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable(onClick = onToggleExpanded),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            KettuIconView(icon = KettuIcon.Queue, size = 14.dp, tint = colors.control)
-            Text(
-                text = if (paused) {
-                    KettuStrings.tf("Queue paused · %lld", prompts.size)
-                } else {
-                    KettuStrings.tf("%lld queued", prompts.size)
-                },
-                style = KettuType.facts.copy(fontWeight = FontWeight.SemiBold),
-                color = colors.ink,
-                modifier = Modifier.weight(1f),
-            )
-            if (paused) {
-                Text(
-                    text = KettuStrings.t("Resume"),
-                    style = KettuType.facts.copy(fontWeight = FontWeight.SemiBold),
-                    color = colors.control,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .clickable(onClick = onResumeQueue)
-                        .padding(horizontal = 6.dp, vertical = 2.dp),
-                )
-            }
-            KettuIconView(
-                icon = if (expanded) KettuIcon.ChevronDown else KettuIcon.ChevronUp,
-                size = 14.dp,
-                tint = colors.ink3,
-            )
-        }
-
-        if (expanded) {
-            prompts.forEachIndexed { idx, prompt ->
-                if (idx > 0) HorizontalDivider(color = colors.lineSubtle, thickness = 0.5.dp)
-                val preview = prompt.content.plainText().trim().ifEmpty {
-                    prompt.comments?.text ?: KettuStrings.t("Queued message")
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Text(
-                        text = preview.replace("\n", " "),
-                        style = KettuType.facts,
-                        color = colors.ink2,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Text(
-                        text = KettuStrings.t("Send now"),
-                        style = KettuType.tag.copy(fontWeight = FontWeight.SemiBold),
-                        color = colors.control,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(colors.primaryBg)
-                            .clickable { onSendNow(prompt.id) }
-                            .padding(horizontal = 7.dp, vertical = 3.dp),
-                    )
-                    KettuIconView(
-                        icon = KettuIcon.Close,
-                        size = 14.dp,
-                        tint = colors.ink3,
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .clickable { onUnqueue(prompt.id) }
-                            .padding(3.dp),
-                    )
-                }
-            }
-        }
-    }
 }
 
 @Composable

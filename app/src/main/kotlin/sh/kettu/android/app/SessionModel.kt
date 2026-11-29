@@ -38,6 +38,7 @@ import sh.kettu.kit.model.PastedText
 import sh.kettu.kit.model.PlanEntry
 import sh.kettu.kit.model.QueuedPrompt
 import sh.kettu.kit.model.ReplyAnnotation
+import sh.kettu.kit.model.extractDraftPayload
 import sh.kettu.kit.model.SessionDraft
 import sh.kettu.kit.model.SessionSummary
 import sh.kettu.kit.model.SessionUsage
@@ -92,6 +93,8 @@ data class SessionUiState(
     /** Optimistic config-option picks applied immediately while `sessions.setConfigOption` settles. */
     val pendingConfigPicks: Map<String, ConfigValue> = emptyMap(),
     val answers: SessionAnswers = SessionAnswers(),
+    /** Queued prompt id currently in flight for `sessions.sendNow`, preventing duplicate taps. */
+    val sendingQueuedPromptId: String? = null,
 ) {
     /** The composer holds something to send. */
     val hasDraftPayload: Boolean
@@ -926,11 +929,73 @@ class SessionModel(
     }
 
     fun unqueuePrompt(id: String) {
-        scope.launch { runCatching { host.client.unqueue(ref.sessionId, id) } }
+        scope.launch {
+            runCatching { host.client.unqueue(ref.sessionId, id) }
+                .onFailure { host.reportActionError(it.message) }
+        }
     }
 
+    /** Removes a queued prompt and cleans up any uploaded attachments carried by it. */
+    fun removeQueuedPrompt(prompt: QueuedPrompt) {
+        scope.launch {
+            runCatching { host.client.unqueue(ref.sessionId, prompt.id) }
+                .onSuccess {
+                    val attachmentIds = prompt.extractDraftPayload().attachments.map { it.id }
+                    attachmentIds.forEach { attachmentId ->
+                        runCatching { host.client.removeAttachment(attachmentId) }
+                    }
+                }
+                .onFailure { host.reportActionError(it.message) }
+        }
+    }
+
+    /**
+     * Moves a queued prompt back into the composer for editing.
+     * Unqueues on the host first so a failed RPC never duplicates the item into the draft.
+     */
+    fun editQueuedPrompt(prompt: QueuedPrompt) {
+        scope.launch {
+            runCatching { host.client.unqueue(ref.sessionId, prompt.id) }
+                .onSuccess {
+                    val payload = prompt.extractDraftPayload()
+                    editDraft { cur ->
+                        cur.copy(
+                            draft = when {
+                                payload.text.isEmpty() -> cur.draft
+                                cur.draft.isEmpty() -> payload.text
+                                else -> payload.text + "\n" + cur.draft
+                            },
+                            attachments = (payload.attachments + cur.attachments).distinctBy { it.id },
+                            pendingFiles = (payload.links + cur.pendingFiles).distinct(),
+                        )
+                    }
+                }
+                .onFailure { host.reportActionError(it.message) }
+        }
+    }
+
+    /** Sends a queued prompt immediately, ignoring duplicate taps while an RPC is in flight. */
     fun sendQueuedNow(id: String) {
-        scope.launch { runCatching { host.client.sendNow(ref.sessionId, id) } }
+        if (_state.value.sendingQueuedPromptId != null) return
+        _state.update { it.copy(sendingQueuedPromptId = id) }
+        scope.launch {
+            try {
+                runCatching { host.client.sendNow(ref.sessionId, id) }
+                    .onFailure { host.reportActionError(it.message) }
+            } finally {
+                _state.update { cur ->
+                    if (cur.sendingQueuedPromptId == id) cur.copy(sendingQueuedPromptId = null) else cur
+                }
+            }
+        }
+    }
+
+    /** Resumes a paused session queue on the host. */
+    fun resumeQueue() {
+        scope.launch {
+            runCatching { host.client.resumeQueue(ref.sessionId) }
+                .onFailure { host.reportActionError(it.message) }
+        }
     }
 
     /**

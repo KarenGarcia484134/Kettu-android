@@ -1064,7 +1064,7 @@ private fun HostListItemCard(
     }
 }
 
-/** 列表行内嵌的精简双指标负载条（CPU + Memory）。 */
+/** Compact inline CPU + Memory (+ optional primary power draw) load strip for host list rows. */
 @Composable
 private fun CompactLoadStrip(load: HostLoad) {
     val colors = Palette.colors
@@ -1075,13 +1075,14 @@ private fun CompactLoadStrip(load: HostLoad) {
         LoadLevel.WARN -> colors.limitWarn
         LoadLevel.OK -> colors.violet
     }
+    val powerSpec = buildHostPowerDisplaySpec(load.power)
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(8.dp))
             .background(colors.subtle)
             .padding(horizontal = 10.dp, vertical = 6.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Row(
@@ -1137,6 +1138,27 @@ private fun CompactLoadStrip(load: HostLoad) {
                 style = KettuType.tag.copy(fontWeight = FontWeight.SemiBold),
                 color = colors.ink2,
             )
+        }
+        if (powerSpec?.compactChipText != null && powerSpec.headerBadgeText != null) {
+            Row(
+                modifier = Modifier.semantics(mergeDescendants = true) {
+                    contentDescription = powerSpec.headerBadgeText
+                },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                KettuIconView(icon = KettuIcon.Bolt, size = 12.dp, tint = colors.fox)
+                Text(
+                    text = powerSpec.compactChipText,
+                    style = KettuType.tag.copy(
+                        fontWeight = FontWeight.SemiBold,
+                        fontFeatureSettings = "tnum",
+                    ),
+                    color = colors.ink2,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
         }
     }
 }

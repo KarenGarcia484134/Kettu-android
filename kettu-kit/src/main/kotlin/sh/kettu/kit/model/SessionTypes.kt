@@ -114,20 +114,22 @@ data class HostBattery(
         }
 }
 
-/** 主机实时总负载快照：CPU、内存、磁盘、磁盘 IO、网络与电池。 */
+/** Real-time host load snapshot: CPU, memory, disk, disk I/O, network, battery, and optional power. */
 @Serializable(with = HostLoadSerializer::class)
 data class HostLoad(
-    /** 采集时间戳（毫秒）。 */
+    /** Collection timestamp in milliseconds since epoch. */
     val at: Double,
     val cpu: Cpu,
     val memory: Memory,
-    /** 读取失败时为 null。 */
+    /** Null when disk metrics could not be read. */
     val disk: Disk? = null,
     val io: Io? = null,
     val network: Network? = null,
-    /** 无电池（或 Windows 插电运行）时为 null。 */
+    /** Null without a battery or on Windows while running on mains power. */
     val battery: HostBattery? = null,
-    /** 守护进程运行在容器中时为 true，此时 CPU/内存为其配额上限。 */
+    /** Optional unprivileged power consumption readings in watts; null when unavailable. */
+    val power: HostPowerLoad? = null,
+    /** True when the daemon runs in a container and CPU/memory reflect container limits. */
     val container: Boolean = false,
 ) {
     @Serializable
@@ -224,12 +226,12 @@ private object MemoryStateSerializer : KSerializer<HostLoad.MemoryState> {
     override fun deserialize(decoder: Decoder): HostLoad.MemoryState = HostLoad.MemoryState.fromRaw(decoder.decodeString())
 }
 
-/** 宽容解码 HostLoad：任一可选子项解析失败时忽略该子项而非让整条读数失败。 */
+/** Resilient HostLoad serializer: malformed optional sub-objects are ignored instead of failing the snapshot. */
 private object HostLoadSerializer : KSerializer<HostLoad> {
     override val descriptor: SerialDescriptor = buildClassSerialDescriptor("HostLoad")
 
     override fun serialize(encoder: Encoder, value: HostLoad) {
-        val jsonEncoder = encoder as? JsonEncoder ?: throw SerializationException("HostLoad 仅支持 JSON 编码")
+        val jsonEncoder = encoder as? JsonEncoder ?: throw SerializationException("HostLoad only supports JSON encoding")
         val obj = buildJsonObject {
             put("at", value.at)
             put("cpu", ModelJson.encodeToJsonElement(value.cpu))
@@ -238,18 +240,19 @@ private object HostLoadSerializer : KSerializer<HostLoad> {
             value.io?.let { put("io", ModelJson.encodeToJsonElement(it)) }
             value.network?.let { put("network", ModelJson.encodeToJsonElement(it)) }
             value.battery?.let { put("battery", ModelJson.encodeToJsonElement(it)) }
+            value.power?.let { put("power", ModelJson.encodeToJsonElement(it)) }
             put("container", value.container)
         }
         jsonEncoder.encodeJsonElement(obj)
     }
 
     override fun deserialize(decoder: Decoder): HostLoad {
-        val jsonDecoder = decoder as? JsonDecoder ?: throw SerializationException("HostLoad 仅支持 JSON 解码")
+        val jsonDecoder = decoder as? JsonDecoder ?: throw SerializationException("HostLoad only supports JSON decoding")
         val obj = jsonDecoder.decodeJsonElement() as? JsonObject
-            ?: throw SerializationException("HostLoad 必须是 JSON 对象")
-        val at = obj.double("at") ?: throw SerializationException("缺少 at 字段")
-        val cpuEl = obj["cpu"] ?: throw SerializationException("缺少 cpu 字段")
-        val memEl = obj["memory"] ?: throw SerializationException("缺少 memory 字段")
+            ?: throw SerializationException("HostLoad must be a JSON object")
+        val at = obj.double("at") ?: throw SerializationException("Missing at field")
+        val cpuEl = obj["cpu"] ?: throw SerializationException("Missing cpu field")
+        val memEl = obj["memory"] ?: throw SerializationException("Missing memory field")
         val cpu = ModelJson.decodeFromJsonElement<HostLoad.Cpu>(cpuEl)
         val memory = ModelJson.decodeFromJsonElement<HostLoad.Memory>(memEl)
         val disk = obj["disk"]?.takeIf { it !is JsonNull }
@@ -260,8 +263,20 @@ private object HostLoadSerializer : KSerializer<HostLoad> {
             ?.let { runCatching { ModelJson.decodeFromJsonElement<HostLoad.Network>(it) }.getOrNull() }
         val battery = obj["battery"]?.takeIf { it !is JsonNull }
             ?.let { runCatching { ModelJson.decodeFromJsonElement<HostBattery>(it) }.getOrNull() }
+        val power = obj["power"]?.takeIf { it !is JsonNull }
+            ?.let { HostPowerLoad.parse(it) }
         val container = obj.bool("container") == true
-        return HostLoad(at, cpu, memory, disk, io, network, battery, container)
+        return HostLoad(
+            at = at,
+            cpu = cpu,
+            memory = memory,
+            disk = disk,
+            io = io,
+            network = network,
+            battery = battery,
+            power = power,
+            container = container,
+        )
     }
 }
 
