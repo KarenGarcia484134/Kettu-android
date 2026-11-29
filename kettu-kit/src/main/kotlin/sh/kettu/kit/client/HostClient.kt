@@ -360,6 +360,38 @@ class HostClient(
             if (entryId != null) put("entryId", entryId)
         })
 
+    /**
+     * Rewinds the session to before [entryId], setting aside turns from it onward until the next
+     * send and returning the message content for the composer. [draft] is saved on the host so
+     * [putBack] can restore what the composer held before the edit.
+     */
+    suspend fun rewind(
+        sessionId: String,
+        entryId: String,
+        draft: List<UserContent>,
+    ): List<UserContent> {
+        val result = channel.request(
+            "sessions.rewind",
+            buildJsonObject {
+                put("sessionId", sessionId)
+                put("entryId", entryId)
+                put("draft", ModelJson.encodeToJsonElement(draft))
+            },
+        ) as? JsonObject
+        val raw = result?.get("content") ?: return emptyList()
+        return ModelJson.decodeFromJsonElement(raw)
+    }
+
+    /** Restores the turns set aside by [rewind] and returns the draft saved before the edit. */
+    suspend fun putBack(sessionId: String): List<UserContent> {
+        val result = channel.request(
+            "sessions.putBack",
+            buildJsonObject { put("sessionId", sessionId) },
+        ) as? JsonObject
+        val raw = result?.get("draft") ?: return emptyList()
+        return ModelJson.decodeFromJsonElement(raw)
+    }
+
     // ------------------------------------------------------------------------
     // 权限审批、问答、切换 Agent、设备与项目 MCP 授权
     // ------------------------------------------------------------------------

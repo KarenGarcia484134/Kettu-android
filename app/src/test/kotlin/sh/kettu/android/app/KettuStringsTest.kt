@@ -168,6 +168,12 @@ class KettuStringsTest {
                 "Project icon updated" to "项目图标已更新",
                 "Project icon reset" to "已恢复默认项目图标",
                 "Project details" to "项目详情",
+                "Edit from here" to "从这里重新编辑",
+                "Edit from here?" to "从这里重新编辑？",
+                "File changes since stay as they are" to "之后的文件改动保持原样",
+                "Files changed since go back as they were; Put back restores them" to "之后改过的文件会退回原样，放回原处可以恢复",
+                "Put back" to "放回原处",
+                "Rewound 1 turn" to "已回退 1 轮",
             )
             for ((en, zh) in keyNewSamples) {
                 assertEquals(zh, KettuStrings.t(en), "Unexpected zh-Hans translation for key: $en")

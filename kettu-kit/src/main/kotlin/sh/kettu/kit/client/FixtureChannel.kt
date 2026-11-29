@@ -150,6 +150,7 @@ class FixtureChannel(
                     "name": "Claude Code",
                     "state": "ready",
                     "version": "2.0.14",
+                    "capabilities": { "rewind": true },
                     "account": { "kind": "account", "label": "Claude Max", "email": "demo@kettu.sh", "tier": "5x" },
                     "limits": [
                       { "window": "five_hour", "label": "5-hour", "usedPercent": 32.0, "resetsAt": ${nowMs + 7_200_000.0}, "state": "ok", "observedAt": $nowMs },
@@ -161,6 +162,7 @@ class FixtureChannel(
                     "name": "Codex",
                     "state": "ready",
                     "version": "0.9.4",
+                    "capabilities": { "rewind": true },
                     "account": { "kind": "account", "label": "ChatGPT Pro", "email": "demo@kettu.sh" },
                     "limits": []
                   }
@@ -388,12 +390,120 @@ class FixtureChannel(
                 )
                 put("seq", 2)
             }
+            val demoEntries = (snapshotJson["entries"] as JsonArray)
+                .map { it as JsonObject }
+                .toMutableList()
+            var demoSeq = 2
+            var demoSetAside: List<JsonObject>? = null
+            var demoSavedDraft: JsonArray = JsonArray(emptyList())
+            val demoRewindLock = Any()
+
+            fun buildDemoSnapshot(): JsonObject = synchronized(demoRewindLock) {
+                val baseSession = snapshotJson["session"] as JsonObject
+                val sessionObj = if (demoSetAside != null) {
+                    val turns = demoSetAside!!.count { it.str("kind") == "user" }
+                    JsonObject(baseSession + ("rewound" to buildJsonObject { put("turns", turns) }))
+                } else {
+                    baseSession
+                }
+                buildJsonObject {
+                    put("session", sessionObj)
+                    put("entries", JsonArray(demoEntries.toList()))
+                    put("seq", demoSeq)
+                }
+            }
+
             val benchSnapshot = if (bench) BenchThread.snapshot(nowMs) else null
             channel.handle("sessions.open") { params ->
-                if (benchSnapshot != null && params.str("sessionId") == BenchThread.SESSION_ID) benchSnapshot else snapshotJson
+                if (benchSnapshot != null && params.str("sessionId") == BenchThread.SESSION_ID) benchSnapshot else buildDemoSnapshot()
             }
             channel.handle("sessions.snapshot") { params ->
-                if (benchSnapshot != null && params.str("sessionId") == BenchThread.SESSION_ID) benchSnapshot else snapshotJson
+                if (benchSnapshot != null && params.str("sessionId") == BenchThread.SESSION_ID) benchSnapshot else buildDemoSnapshot()
+            }
+            channel.handle("sessions.rewind") { params ->
+                val sid = params.str("sessionId") ?: sessionId
+                val entryId = params.str("entryId") ?: throw HostRpcException("invalid", "Missing entryId")
+                val incomingDraft = params["draft"] as? JsonArray ?: JsonArray(emptyList())
+                val (content, nextSeq, turns) = synchronized(demoRewindLock) {
+                    val idx = demoEntries.indexOfFirst { it.str("id") == entryId }
+                    if (idx < 0) throw HostRpcException("restricted", "Entry cannot be rewound")
+                    val targetContent = demoEntries[idx]["content"] as? JsonArray ?: JsonArray(emptyList())
+                    val removed = demoEntries.subList(idx, demoEntries.size).toList()
+                    demoEntries.subList(idx, demoEntries.size).clear()
+                    if (demoSetAside == null) demoSavedDraft = incomingDraft
+                    demoSetAside = removed + (demoSetAside ?: emptyList())
+                    demoSeq += 1
+                    val totalTurns = demoSetAside!!.count { it.str("kind") == "user" }
+                    Triple(targetContent, demoSeq, totalTurns)
+                }
+                channel.tryEmitEvent(
+                    "session.patches",
+                    buildJsonObject {
+                        put(
+                            "batch",
+                            buildJsonObject {
+                                put("sessionId", sid)
+                                put("seq", nextSeq)
+                                put(
+                                    "patches",
+                                    JsonArray(
+                                        listOf(
+                                            buildJsonObject {
+                                                put("op", "thread.truncate")
+                                                put("id", entryId)
+                                            },
+                                            buildJsonObject {
+                                                put("op", "session.update")
+                                                put(
+                                                    "changes",
+                                                    buildJsonObject {
+                                                        put("rewound", buildJsonObject { put("turns", turns) })
+                                                    },
+                                                )
+                                            },
+                                        ),
+                                    ),
+                                )
+                            },
+                        )
+                    },
+                )
+                buildJsonObject { put("content", content) }
+            }
+            channel.handle("sessions.putBack") { params ->
+                val sid = params.str("sessionId") ?: sessionId
+                val (restoredEntries, restoredDraft, nextSeq) = synchronized(demoRewindLock) {
+                    val aside = demoSetAside ?: throw HostRpcException("restricted", "Nothing to put back")
+                    demoEntries.addAll(aside)
+                    val draft = demoSavedDraft
+                    demoSetAside = null
+                    demoSavedDraft = JsonArray(emptyList())
+                    demoSeq += 1
+                    Triple(aside, draft, demoSeq)
+                }
+                val patches = restoredEntries.map { entry ->
+                    buildJsonObject {
+                        put("op", "entry.add")
+                        put("entry", entry)
+                    }
+                } + buildJsonObject {
+                    put("op", "session.update")
+                    put("changes", buildJsonObject { put("rewound", JsonNull) })
+                }
+                channel.tryEmitEvent(
+                    "session.patches",
+                    buildJsonObject {
+                        put(
+                            "batch",
+                            buildJsonObject {
+                                put("sessionId", sid)
+                                put("seq", nextSeq)
+                                put("patches", JsonArray(patches))
+                            },
+                        )
+                    },
+                )
+                buildJsonObject { put("draft", restoredDraft) }
             }
             channel.respondOk("sessions.watch")
             channel.respondOk("sessions.unwatch")

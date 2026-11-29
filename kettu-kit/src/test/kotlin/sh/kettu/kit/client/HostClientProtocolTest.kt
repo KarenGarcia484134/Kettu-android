@@ -654,6 +654,39 @@ class HostClientProtocolTest {
         assertEquals("Renamed", channel.lastRequest?.params?.str("name"))
     }
 
+    @Test
+    fun `sessions rewind and putBack encode protocol parameters and round-trip through FixtureChannel demo`() = runTest {
+        val channel = FixtureChannel.demo()
+        val client = HostClient(channel)
+
+        val agents = client.agents()
+        assertEquals(true, agents.first { it.id == "claude-code" }.capabilities?.rewind)
+        assertEquals(true, agents.first { it.id == "codex" }.capabilities?.rewind)
+
+        val draft = listOf(UserContent.Text("unfinished draft"))
+        val rewoundContent = client.rewind("sess-demo-1", "e-1", draft)
+        assertEquals("sessions.rewind", channel.lastRequest?.method)
+        assertEquals("sess-demo-1", channel.lastRequest?.params?.str("sessionId"))
+        assertEquals("e-1", channel.lastRequest?.params?.str("entryId"))
+        assertEquals("unfinished draft", channel.lastRequest?.params?.get("draft")!!.jsonArray[0].jsonObject.str("text"))
+        assertTrue(rewoundContent.isNotEmpty())
+
+        val afterRewindSnap = client.snapshot("sess-demo-1")
+        val afterRewindState = sh.kettu.kit.model.ThreadState.fromSnapshot(afterRewindSnap)
+        assertTrue(afterRewindState.entries.isEmpty())
+        assertEquals(1, afterRewindState.session.rewound?.turns)
+
+        val restoredDraft = client.putBack("sess-demo-1")
+        assertEquals("sessions.putBack", channel.lastRequest?.method)
+        assertEquals("sess-demo-1", channel.lastRequest?.params?.str("sessionId"))
+        assertEquals(listOf(UserContent.Text("unfinished draft")), restoredDraft)
+
+        val afterPutBackSnap = client.snapshot("sess-demo-1")
+        val afterPutBackState = sh.kettu.kit.model.ThreadState.fromSnapshot(afterPutBackSnap)
+        assertEquals(2, afterPutBackState.entries.size)
+        assertNull(afterPutBackState.session.rewound)
+    }
+
     private val UserContent.kindName: String
         get() = when (this) {
             is UserContent.Text -> "text"

@@ -38,6 +38,8 @@ import sh.kettu.kit.model.PastedText
 import sh.kettu.kit.model.PlanEntry
 import sh.kettu.kit.model.QueuedPrompt
 import sh.kettu.kit.model.ReplyAnnotation
+import sh.kettu.kit.model.RewoundView
+import sh.kettu.kit.model.extractContentDraftPayload
 import sh.kettu.kit.model.extractDraftPayload
 import sh.kettu.kit.model.SessionDraft
 import sh.kettu.kit.model.SessionSummary
@@ -95,11 +97,19 @@ data class SessionUiState(
     val answers: SessionAnswers = SessionAnswers(),
     /** Queued prompt id currently in flight for `sessions.sendNow`, preventing duplicate taps. */
     val sendingQueuedPromptId: String? = null,
+    /** True while `sessions.rewind` is in flight, preventing duplicate edit-from-here requests. */
+    val rewinding: Boolean = false,
+    /** True while `sessions.putBack` is in flight, disabling the Put back button. */
+    val puttingBack: Boolean = false,
 ) {
     /** The composer holds something to send. */
     val hasDraftPayload: Boolean
         get() = draft.isNotBlank() || pasted.isNotEmpty() || attachments.isNotEmpty() ||
             pendingFiles.isNotEmpty() || annotations.isNotEmpty()
+
+    /** Active set-aside turns from Edit from here until the next send or Put back. */
+    val rewound: RewoundView?
+        get() = sessionView?.rewound
 
     /** Session config options overlaid with any in-flight optimistic selections. */
     val configOptions: List<ConfigOption>
@@ -880,6 +890,80 @@ class SessionModel(
         }
     }
 
+    /**
+     * Rewinds the session to before [entryId], sending the current composer draft to the host for
+     * Put back and prepending the rewound message content above what the composer held.
+     */
+    fun editFromMessage(entryId: String) {
+        if (!host.isOnline) {
+            host.reportActionError(KettuStrings.t("Host is offline"))
+            return
+        }
+        val cur = _state.value
+        if (cur.rewinding || cur.puttingBack) return
+        val draftSnapshot = buildDraftContent(cur)
+        _state.update { it.copy(rewinding = true) }
+        scope.launch {
+            try {
+                val content = host.client.rewind(ref.sessionId, entryId, draftSnapshot)
+                val payload = extractContentDraftPayload(content)
+                editDraft { latest ->
+                    val mergedDraft = when {
+                        payload.text.isEmpty() -> latest.draft
+                        latest.draft.isBlank() -> payload.text
+                        else -> "${payload.text}\n\n${latest.draft}"
+                    }
+                    latest.copy(
+                        draft = mergedDraft,
+                        attachments = (payload.attachments + latest.attachments).distinctBy { it.id },
+                        pendingFiles = (payload.links + latest.pendingFiles).distinct(),
+                        replyInsteadMode = false,
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                val reason = e.message?.takeIf { it.isNotBlank() } ?: KettuStrings.t("Something went wrong")
+                host.reportActionError(KettuStrings.tf("Could not edit from here: %@", reason))
+            } finally {
+                _state.update { it.copy(rewinding = false) }
+            }
+        }
+    }
+
+    /** Restores turns set aside by Edit from here and restores the composer draft saved before it. */
+    fun putBackRewound() {
+        if (!host.isOnline) {
+            host.reportActionError(KettuStrings.t("Host is offline"))
+            return
+        }
+        val cur = _state.value
+        if (cur.puttingBack || cur.rewinding) return
+        _state.update { it.copy(puttingBack = true) }
+        scope.launch {
+            try {
+                val draft = host.client.putBack(ref.sessionId)
+                val payload = extractContentDraftPayload(draft)
+                editDraft { latest ->
+                    latest.copy(
+                        draft = payload.text,
+                        pasted = emptyList(),
+                        annotations = emptyList(),
+                        attachments = payload.attachments,
+                        pendingFiles = payload.links,
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                val reason = e.message?.takeIf { it.isNotBlank() } ?: KettuStrings.t("Something went wrong")
+                host.reportActionError(KettuStrings.tf("Could not put back: %@", reason))
+            } finally {
+                _state.update { it.copy(puttingBack = false) }
+            }
+        }
+    }
+
     fun setConfigOption(optionId: String, value: ConfigValue) {
         _state.update { it.copy(pendingConfigPicks = it.pendingConfigPicks + (optionId to value)) }
         scope.launch {
@@ -1055,6 +1139,17 @@ class SessionModel(
             runCatching {
                 host.client.sideClear(ref.sessionId)
                 reloadSnapshot()
+            }
+        }
+    }
+
+    private fun buildDraftContent(state: SessionUiState): List<UserContent> {
+        val text = buildPromptText(composedBody(state), state.annotations)
+        return buildList {
+            if (text.isNotEmpty()) add(UserContent.Text(text))
+            state.attachments.forEach { add(UserContent.Ref(ContentRef.AttachmentRef(it))) }
+            state.pendingFiles.forEach { filePath ->
+                add(UserContent.Ref(ContentRef.Link(uri = filePath, name = filePath.substringAfterLast('/'))))
             }
         }
     }

@@ -1496,6 +1496,7 @@ internal fun UserMessageBubble(
     onOpenFile: (String) -> Unit,
     onOpenImage: (ConversationImage, ByteArray?) -> Unit,
     onCopied: () -> Unit,
+    onEditFromHere: (() -> Unit)? = null,
 ) {
     val colors = Palette.colors
     val clipboard = LocalClipboardManager.current
@@ -1519,6 +1520,13 @@ internal fun UserMessageBubble(
     var showMenu by remember(entry.id) { mutableStateOf(false) }
     var expandedLong by rememberSaveable(entry.id) { mutableStateOf(false) }
     val isLongMessage = remember(text) { text.count { it == '\n' } >= 6 || text.length > 260 }
+    val hasMenuActions = text.isNotEmpty() || onEditFromHere != null
+    val openContextMenu = {
+        if (hasMenuActions) {
+            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+            showMenu = true
+        }
+    }
     val bubbleShape = RoundedCornerShape(20.dp)
     val showBubble = text.isNotEmpty() || otherRefs.isNotEmpty() || !entry.attached.isNullOrEmpty() || imageAttachments.isEmpty()
 
@@ -1536,6 +1544,7 @@ internal fun UserMessageBubble(
                 sessionId = sessionId,
                 host = host,
                 onOpenImage = onOpenImage,
+                onLongClick = if (hasMenuActions) openContextMenu else null,
             )
         }
 
@@ -1549,12 +1558,7 @@ internal fun UserMessageBubble(
                         onClick = {
                             if (isLongMessage && !expandedLong) expandedLong = true
                         },
-                        onLongClick = {
-                            if (text.isNotEmpty()) {
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                showMenu = true
-                            }
-                        },
+                        onLongClick = openContextMenu,
                     )
                     .padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -1627,7 +1631,7 @@ internal fun UserMessageBubble(
         }
     }
 
-    if (showMenu && text.isNotEmpty()) {
+    if (showMenu && hasMenuActions) {
         ModalBottomSheet(
             onDismissRequest = { showMenu = false },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -1645,16 +1649,28 @@ internal fun UserMessageBubble(
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                 )
                 HorizontalDivider(thickness = 0.5.dp, color = colors.lineSubtle)
-                MessageContextMenuRow(
-                    icon = KettuIcon.Copy,
-                    label = KettuStrings.t("Copy"),
-                    onClick = {
-                        clipboard.setText(AnnotatedString(text))
-                        onCopied()
-                        showMenu = false
-                    },
-                )
-                if (isLongMessage && !expandedLong) {
+                if (onEditFromHere != null) {
+                    MessageContextMenuRow(
+                        icon = KettuIcon.Edit,
+                        label = KettuStrings.t("Edit from here"),
+                        onClick = {
+                            showMenu = false
+                            onEditFromHere()
+                        },
+                    )
+                }
+                if (text.isNotEmpty()) {
+                    MessageContextMenuRow(
+                        icon = KettuIcon.Copy,
+                        label = KettuStrings.t("Copy"),
+                        onClick = {
+                            clipboard.setText(AnnotatedString(text))
+                            onCopied()
+                            showMenu = false
+                        },
+                    )
+                }
+                if (text.isNotEmpty() && isLongMessage && !expandedLong) {
                     MessageContextMenuRow(
                         icon = KettuIcon.Chat,
                         label = KettuStrings.t("Show full message"),
@@ -2585,8 +2601,12 @@ internal fun PluginDenialCard(entry: PluginDenialEntry) {
 }
 
 @Composable
-internal fun TurnEndRow(entry: TurnEndEntry) {
+internal fun TurnEndRow(
+    entry: TurnEndEntry,
+    onEditCancelledTurn: (() -> Unit)? = null,
+) {
     val colors = Palette.colors
+    val showCancelledEdit = entry.stopReason == StopReason.CANCELLED && onEditCancelledTurn != null
     if (entry.stopReason == StopReason.END_TURN && entry.durationMs < 1500.0) return
     val reasonLabel = when (entry.stopReason) {
         StopReason.END_TURN -> null
@@ -2600,9 +2620,21 @@ internal fun TurnEndRow(entry: TurnEndEntry) {
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 4.dp),
-        horizontalArrangement = Arrangement.Center,
+        horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(text = text, style = KettuType.tag, color = colors.threadFaint)
+        if (showCancelledEdit) {
+            Text(
+                text = KettuStrings.t("Edit"),
+                style = KettuType.tag.copy(fontWeight = FontWeight.SemiBold),
+                color = colors.control,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable(onClick = onEditCancelledTurn)
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+            )
+        }
     }
 }
 
@@ -3042,6 +3074,7 @@ private fun SentImageAttachmentsRow(
     sessionId: String,
     host: HostModel,
     onOpenImage: (ConversationImage, ByteArray?) -> Unit,
+    onLongClick: (() -> Unit)? = null,
 ) {
     val single = attachments.size == 1
     FlowRow(
@@ -3057,6 +3090,7 @@ private fun SentImageAttachmentsRow(
                 width = if (single) 168.dp else 102.dp,
                 height = if (single) 126.dp else 102.dp,
                 onOpenImage = onOpenImage,
+                onLongClick = onLongClick,
             )
         }
     }
@@ -3155,6 +3189,7 @@ private fun AttachmentImageTile(
     width: Dp,
     height: Dp,
     onOpenImage: (ConversationImage, ByteArray?) -> Unit,
+    onLongClick: (() -> Unit)? = null,
 ) {
     val item = remember(attachment) { ConversationImage.Attached(attachment) }
     val thumbBytes = remember(attachment.id, attachment.thumb) { decodeImageDataUrl(attachment.thumb) }
@@ -3188,9 +3223,11 @@ private fun AttachmentImageTile(
             val cachedFull = fullBytes ?: blobCacheKey?.let { sessionBlobCache.get(it) }
             onOpenImage(item, cachedFull)
         },
+        onLongClick = onLongClick,
     )
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ThreadImageThumbnail(
     previewBytes: ByteArray?,
@@ -3199,6 +3236,7 @@ private fun ThreadImageThumbnail(
     width: Dp,
     height: Dp,
     onClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null,
 ) {
     val colors = Palette.colors
     val context = LocalContext.current
@@ -3213,7 +3251,13 @@ private fun ThreadImageThumbnail(
             .clip(shape)
             .background(colors.subtle)
             .border(0.5.dp, colors.line, shape)
-            .clickable(onClick = onClick),
+            .let { base ->
+                if (onLongClick != null) {
+                    base.combinedClickable(onClick = onClick, onLongClick = onLongClick)
+                } else {
+                    base.clickable(onClick = onClick)
+                }
+            },
         contentAlignment = Alignment.Center,
     ) {
         if (previewBytes != null) {

@@ -95,6 +95,7 @@ import sh.kettu.android.ui.common.ModalBottomSheet
 import sh.kettu.android.ui.common.ProjectIconMark
 import sh.kettu.android.ui.common.bottomSafeWithImePadding
 import sh.kettu.android.ui.common.rememberBottomCornerMetrics
+import sh.kettu.android.ui.session.formatRewoundTurnsLabel
 import sh.kettu.kit.client.files
 import sh.kettu.kit.model.ActiveSpeed
 import sh.kettu.kit.model.ConfigOption
@@ -388,6 +389,25 @@ fun ComposerTray(
                     summarize = sessionState.summarizeBeforeSwitch,
                     onToggleSummarize = { sessionModel.setSummarizeBeforeSwitch(it) },
                     onCancel = { sessionModel.cancelAgentSwitch() },
+                )
+            }
+        }
+
+        // 4.5. Pending Edit from here banner showing set-aside turns and Put back action.
+        val rewound = sessionState.rewound
+        AnimatedVisibility(
+            visible = rewound != null,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut(),
+        ) {
+            if (rewound != null) {
+                RewoundBanner(
+                    turns = rewound.turns,
+                    busy = sessionState.puttingBack || !isOnline || isArchived,
+                    onPutBack = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        sessionModel.putBackRewound()
+                    },
                 )
             }
         }
@@ -1066,6 +1086,47 @@ private fun unsentLabel(message: UnsentMessage): String {
             }
         }
         .joinToString(", ")
+}
+
+@Composable
+private fun RewoundBanner(
+    turns: Int,
+    busy: Boolean,
+    onPutBack: () -> Unit,
+) {
+    val colors = Palette.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp)
+            .padding(top = 6.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(colors.composerCard)
+            .border(0.5.dp, colors.line, RoundedCornerShape(12.dp))
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        KettuIconView(icon = KettuIcon.Undo, size = 14.dp, tint = colors.ink2)
+        Text(
+            text = formatRewoundTurnsLabel(turns),
+            style = KettuType.facts.copy(fontWeight = FontWeight.Medium),
+            color = colors.ink2,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Text(
+            text = KettuStrings.t("Put back"),
+            style = KettuType.facts.copy(fontWeight = FontWeight.SemiBold),
+            color = if (busy) colors.ink3 else colors.control,
+            modifier = Modifier
+                .alpha(if (busy) 0.55f else 1f)
+                .clip(RoundedCornerShape(6.dp))
+                .clickable(enabled = !busy, onClick = onPutBack)
+                .padding(horizontal = 6.dp, vertical = 2.dp),
+        )
+    }
 }
 
 @Composable

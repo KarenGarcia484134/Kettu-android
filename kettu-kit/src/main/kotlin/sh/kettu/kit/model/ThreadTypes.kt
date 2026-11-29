@@ -667,6 +667,8 @@ data class TurnEndEntry(
     val id: String,
     val stopReason: StopReason,
     val durationMs: Double,
+    /** Context tokens reported when this turn ended, used for prompt cache resend estimates. */
+    val used: Int? = null,
 )
 
 /** 对话中的 Git 提交/推送/PR 卡片条目。 */
