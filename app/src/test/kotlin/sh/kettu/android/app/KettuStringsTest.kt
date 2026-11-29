@@ -115,54 +115,108 @@ class KettuStringsTest {
     }
 
     @Test
-    fun `设置与主机管理页面的全部词条均具备简体中文翻译`() {
+    fun composerPlusSheetAndKeyNewStringsHaveSimplifiedChineseTranslations() {
+        val prev = KettuStrings.currentLocale
+        try {
+            KettuStrings.currentLocale = "zh-CN"
+            val composerPlusSheet = mapOf(
+                "Add to message" to "添加到消息",
+                "Photo library" to "相册",
+                "Attach an image from this device" to "从本设备添加图片",
+                "Choose file" to "选择文件",
+                "Upload a file to the host" to "上传文件到主机",
+                "Mention project file" to "引用项目文件",
+                "Fuzzy search files in this workspace" to "模糊搜索工作区文件",
+                "Slash commands" to "斜杠命令",
+                "Browse available session commands" to "浏览当前会话可用命令",
+                "Sent history" to "发送历史",
+                "Reuse a previous message" to "复用之前发过的消息",
+                "Ask in side chat" to "在侧聊中提问",
+                "Ask a quick /btw question without interrupting" to "不打断当前任务，快速发起 /btw 提问",
+            )
+            for ((en, zh) in composerPlusSheet) {
+                assertEquals(zh, KettuStrings.t(en), "Unexpected zh-Hans translation for composer sheet key: $en")
+            }
+
+            val keyNewSamples = mapOf(
+                "Attachments and tools" to "附件与工具",
+                "Queue next" to "排队发送",
+                "Steer now" to "立即插入",
+                "Auto-edit" to "接受编辑",
+                "Bypass" to "完全访问",
+                "Summarize context" to "总结上下文",
+                "Working tree is clean" to "工作区很干净，没有改动",
+                "Commit & Push" to "提交并推送",
+                "Render timed out" to "渲染超时",
+                "Settings › Remote access" to "设置 › 远程访问",
+                "Kettu · Plan limits" to "Kettu · 套餐限额",
+                "Open Kettu to sync limits" to "打开 Kettu 以同步限额",
+                "All quiet across your computers" to "你的电脑目前一切安静",
+                "Skill" to "技能",
+                "Skills" to "技能",
+                "Instructions" to "指令",
+                "Other" to "其他",
+            )
+            for ((en, zh) in keyNewSamples) {
+                assertEquals(zh, KettuStrings.t(en), "Unexpected zh-Hans translation for key: $en")
+            }
+
+            assertEquals("1.2k tokens，耗时 3.5 秒", KettuStrings.tf("%@ tokens in %@ s", "1.2k", "3.5"))
+            assertEquals("@kettu/demo · 累计 42 次（本周 7 次）", KettuStrings.tf("@%@/%@ · %lld total (%lld this week)", "kettu", "demo", 42, 7))
+            assertEquals("未提交：2 · 未推送：1 · 已合并：是", KettuStrings.tf("Uncommitted: %lld · Unpushed: %lld · Merged: %@", 2, 1, KettuStrings.t("Yes")))
+            assertEquals("提交 3 个回答", KettuStrings.tf("Submit %d answers", 3))
+            assertEquals("第 2 轮", KettuStrings.tf("R%lld", 2))
+            assertEquals("2 个运行中", KettuStrings.tf("%lld running", 2))
+
+            KettuStrings.currentLocale = "en"
+            for (en in composerPlusSheet.keys) {
+                assertEquals(en, KettuStrings.t(en), "English locale should return original key: $en")
+            }
+        } finally {
+            KettuStrings.currentLocale = prev
+        }
+    }
+
+    @Test
+    fun allAppKotlinSourcesHaveSimplifiedChineseTranslations() {
         val prev = KettuStrings.currentLocale
         try {
             KettuStrings.currentLocale = "zh-CN"
             val moduleDir = listOf(File("."), File("app")).firstOrNull {
                 File(it, "src/main/kotlin/sh/kettu/android/ui/settings").isDirectory
-            } ?: error("未找到 app 源码目录")
+            } ?: error("App source directory not found")
 
-            val auditedPaths = listOf(
-                "src/main/kotlin/sh/kettu/android/ui/settings/YouAndSettingsScreens.kt",
-                "src/main/kotlin/sh/kettu/android/ui/settings/PhoneReportAndMoreScreens.kt",
-                "src/main/kotlin/sh/kettu/android/ui/hosts/HostManageAndSettingsScreens.kt",
-                "src/main/kotlin/sh/kettu/android/ui/hosts/HostsAndPairingScreens.kt",
-                "src/main/kotlin/sh/kettu/android/ui/hosts/HostDashboardAndProjectsScreens.kt",
-                "src/main/kotlin/sh/kettu/android/ui/hosts/HostLoadPowerUi.kt",
-                "src/main/kotlin/sh/kettu/android/ui/composer/ComposerQueuePanel.kt",
-                "src/main/kotlin/sh/kettu/android/ui/common/KettuControls.kt",
-                "src/main/kotlin/sh/kettu/android/ui/common/HostFolderBrowserSheet.kt",
-                "src/main/kotlin/sh/kettu/android/system/KettuNotificationManager.kt",
-                "src/main/kotlin/sh/kettu/android/app/AppModel.kt",
-                "src/main/kotlin/sh/kettu/android/app/HostModel.kt",
-                "src/main/kotlin/sh/kettu/android/ui/main/KettuAppRoot.kt",
-                "src/main/kotlin/sh/kettu/android/ui/main/SecondaryRouteHost.kt",
-                "src/main/kotlin/sh/kettu/android/ui/welcome/WelcomeScreen.kt",
-                "src/main/kotlin/sh/kettu/android/ui/composer/ModelPickerSheet.kt",
-                "src/main/kotlin/sh/kettu/android/share/ShareActivity.kt",
-                "src/main/kotlin/sh/kettu/android/ui/bots/BotComponents.kt",
-                "src/main/kotlin/sh/kettu/android/ui/bots/BotChannelsSheet.kt",
-                "src/main/kotlin/sh/kettu/android/ui/bots/BotsListScreen.kt",
-                "src/main/kotlin/sh/kettu/android/ui/bots/BotChatScreen.kt",
-            )
+            val sourceRoot = File(moduleDir, "src/main/kotlin")
+            val kotlinFiles = sourceRoot
+                .walkTopDown()
+                .filter { it.isFile && it.extension == "kt" && it.name != "KettuStrings.kt" }
+                .sortedBy { it.relativeTo(moduleDir).path }
+                .toList()
+            assertTrue(kotlinFiles.isNotEmpty(), "Expected Kotlin source files under ${sourceRoot.path}")
 
-            // 明确允许在中英文间保持一致的技术专有名词或品牌名
+            // Brand names, protocol abbreviations, and canonical product view labels shared across locales.
             val allowedSameAsEnglish = setOf(
                 "API key",
                 "Bot",
                 "Bots",
+                "CLI",
                 "Cloudflare Workers",
+                "Flow",
+                "Flowchart",
                 "Git",
                 "GitHub",
                 "Harness",
                 "Harnesses",
+                "Inbox",
                 "Kettu",
                 "Kettu daemon",
                 "Kettu daemon %@",
                 "MCP",
                 "OAuth",
+                "PR",
+                "Pace",
                 "SSH",
+                "Timeline",
                 "URL",
                 "tokens",
             )
@@ -171,13 +225,11 @@ class KettuStringsTest {
             val hasAsciiWord = Regex("""[A-Za-z]{2,}""")
             val untranslated = mutableListOf<String>()
 
-            for (rel in auditedPaths) {
-                val file = File(moduleDir, rel)
-                assertTrue(file.isFile, "审计目标文件不存在：$rel")
+            for (file in kotlinFiles) {
+                val rel = file.relativeTo(moduleDir).path
                 val text = file.readText()
                 for (match in callRegex.findAll(text)) {
                     val raw = match.groupValues[1]
-                    // 忽略包含非转义 Kotlin 字符串插值的字面量
                     if (Regex("""(?<!\\)\$""").containsMatchIn(raw)) continue
                     val key = unescapeKotlinString(raw)
                     if (!hasAsciiWord.containsMatchIn(key)) continue
@@ -192,15 +244,40 @@ class KettuStringsTest {
 
             assertTrue(
                 untranslated.isEmpty(),
-                "以下设置/主机管理页面词条缺少简体中文翻译：\n" + untranslated.distinct().joinToString("\n"),
+                "Missing zh-Hans translations for KettuStrings calls:\n" + untranslated.distinct().joinToString("\n"),
             )
-            // 同时验证切换到英文时原样返回英文词条
+
             KettuStrings.currentLocale = "en"
             assertFalse(KettuStrings.isChinese())
             assertEquals("Host settings", KettuStrings.t("Host settings"))
         } finally {
             KettuStrings.currentLocale = prev
         }
+    }
+
+    @Test
+    fun androidXmlStringResourcesStayInSyncForSimplifiedChinese() {
+        val moduleDir = listOf(File("."), File("app")).firstOrNull {
+            File(it, "src/main/res/values/strings.xml").isFile
+        } ?: error("App resources directory not found")
+
+        val enXml = File(moduleDir, "src/main/res/values/strings.xml").readText()
+        val zhXml = File(moduleDir, "src/main/res/values-zh-rCN/strings.xml").readText()
+
+        val entryRegex = Regex("""<string\s+name="([^"]+)">([^<]*)</string>""")
+        val enEntries = entryRegex.findAll(enXml).associate { it.groupValues[1] to it.groupValues[2] }
+        val zhEntries = entryRegex.findAll(zhXml).associate { it.groupValues[1] to it.groupValues[2] }
+
+        val allowedSameInXml = setOf("app_name", "share_to_kettu")
+        val missingKeys = enEntries.keys - zhEntries.keys
+        assertTrue(missingKeys.isEmpty(), "Missing keys in values-zh-rCN/strings.xml: $missingKeys")
+
+        val untranslatedKeys = enEntries.entries
+            .filter { (name, enVal) ->
+                name !in allowedSameInXml && (zhEntries[name].isNullOrBlank() || zhEntries[name] == enVal)
+            }
+            .map { it.key }
+        assertTrue(untranslatedKeys.isEmpty(), "Untranslated keys in values-zh-rCN/strings.xml: $untranslatedKeys")
     }
 
     /** 反转义 Kotlin 字符串字面量中的常见转义序列，还原真实查表键。 */

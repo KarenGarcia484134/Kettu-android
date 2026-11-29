@@ -1615,7 +1615,12 @@ private fun RequestsSystemCard(
                     color = colors.ink,
                 )
                 Text(
-                    text = "${system.blocks.size} blocks · ${formatCompactInt(totalChars)} chars · $totalTools tools",
+                    text = KettuStrings.tf(
+                        "%lld blocks · %@ chars · %lld tools",
+                        system.blocks.size,
+                        formatCompactInt(totalChars),
+                        totalTools,
+                    ),
                     style = KettuType.facts,
                     color = colors.ink3,
                 )
@@ -1640,7 +1645,7 @@ private fun RequestsSystemCard(
                             .padding(8.dp),
                     ) {
                         Text(
-                            text = "Block ${idx + 1} (${formatCompactInt(block.chars)} chars)",
+                            text = KettuStrings.tf("Block %lld (%@ chars)", idx + 1, formatCompactInt(block.chars)),
                             style = KettuType.tag,
                             color = colors.ink3,
                         )

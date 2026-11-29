@@ -890,7 +890,7 @@ fun FileViewerScreen(
                         KettuIconView(icon = KettuIcon.AlertCircle, size = 32.dp, tint = colors.warning)
                         Text(text = KettuStrings.t("File is too large to preview"), style = KettuType.navTitle, color = colors.ink)
                         Text(
-                            text = "${formatByteSize(large.size)} (limit ${formatByteSize(large.limit)})",
+                            text = KettuStrings.tf("%@ (limit %@)", formatByteSize(large.size), formatByteSize(large.limit)),
                             style = KettuType.facts,
                             color = colors.ink3,
                         )

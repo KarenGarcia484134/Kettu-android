@@ -364,7 +364,7 @@ internal fun WhatsNewSettingsSubScreen(
                 ),
                 WhatsNewHighlight(
                     icon = KettuIcon.Artifacts,
-                    title = "Artifacts · Routines · Usage · Hosts · Marketplace",
+                    title = "产物 · 定时任务 · 用量 · 电脑 · 应用市场",
                     detail = "全套移动端原生管理：离线渲染 Mermaid/KaTeX/SVG、定时任务调度、套餐限额与热力图用量分析、多机管理与社区市场。",
                 ),
                 WhatsNewHighlight(

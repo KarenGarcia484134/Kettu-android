@@ -1669,7 +1669,13 @@ private fun MineListingManageSheet(
         ) {
             Text(text = listing.name, style = KettuType.navTitle, color = colors.ink)
             Text(
-                text = "@${listing.handle}/${listing.slug} · ${listing.installs.total} total (${listing.installs.week} this week)",
+                text = KettuStrings.tf(
+                    "@%@/%@ · %lld total (%lld this week)",
+                    listing.handle,
+                    listing.slug,
+                    listing.installs.total,
+                    listing.installs.week,
+                ),
                 style = KettuType.facts,
                 color = colors.ink3,
             )
@@ -1733,7 +1739,7 @@ private fun MineListingManageSheet(
                         Column(modifier = Modifier.weight(1f)) {
                             Text(text = "v${ver.version} · ${ver.status.rawValue}", style = KettuType.rowTitle, color = colors.ink)
                             Text(
-                                text = "${ver.files} files · ${formatMarketBytes(ver.bytes)}",
+                                text = KettuStrings.tf("%lld files · %@", ver.files, formatMarketBytes(ver.bytes)),
                                 style = KettuType.facts,
                                 color = colors.ink3,
                             )
@@ -3540,10 +3546,10 @@ private fun WorkflowStatPill(label: String, value: String, modifier: Modifier = 
 }
 
 private fun kindLabel(kind: String): String = when (kind) {
-    "mcp-server" -> "MCP"
-    "skill" -> "Skill"
-    "workflow" -> "Workflow"
-    "agent-plugin", "plugin" -> "Plugin"
+    "mcp-server" -> KettuStrings.t("MCP")
+    "skill" -> KettuStrings.t("Skill")
+    "workflow" -> KettuStrings.t("Workflow")
+    "agent-plugin", "plugin" -> KettuStrings.t("Plugin")
     else -> kind
 }
 

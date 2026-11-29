@@ -32,6 +32,7 @@ import androidx.glance.unit.ColorProvider
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import sh.kettu.android.app.KettuStrings
 import sh.kettu.android.app.MainActivity
 import java.io.File
 
@@ -125,7 +126,7 @@ private fun PlanLimitsWidgetContent(snapshot: WidgetPlanSnapshot) {
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = "Kettu · Plan limits",
+                text = KettuStrings.t("Kettu · Plan limits"),
                 style = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.Medium, color = ColorProvider(Color(0xFF6E6E6E))),
             )
         }
@@ -133,7 +134,7 @@ private fun PlanLimitsWidgetContent(snapshot: WidgetPlanSnapshot) {
         if (snapshot.accounts.isEmpty()) {
             Box(modifier = GlanceModifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text(
-                    text = "Open Kettu to sync limits",
+                    text = KettuStrings.t("Open Kettu to sync limits"),
                     style = TextStyle(fontSize = 13.sp, color = ColorProvider(Color(0xFF9A9A9A))),
                 )
             }
@@ -206,13 +207,13 @@ private fun SessionsWidgetContent(snapshot: WidgetSessionsSnapshot) {
             Spacer(GlanceModifier.width(10.dp))
             if (snapshot.waitingCount > 0) {
                 Text(
-                    text = "${snapshot.waitingCount} waiting",
+                    text = KettuStrings.tf("%lld waiting", snapshot.waitingCount),
                     style = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.Medium, color = ColorProvider(Color(0xFFC2410C))),
                 )
                 Spacer(GlanceModifier.width(8.dp))
             }
             Text(
-                text = "${snapshot.runningCount} running",
+                text = KettuStrings.tf("%lld running", snapshot.runningCount),
                 style = TextStyle(fontSize = 12.sp, color = ColorProvider(Color(0xFF5C5C5C))),
             )
         }
@@ -220,7 +221,7 @@ private fun SessionsWidgetContent(snapshot: WidgetSessionsSnapshot) {
         if (snapshot.topSessions.isEmpty()) {
             Box(modifier = GlanceModifier.fillMaxSize(), contentAlignment = Alignment.CenterStart) {
                 Text(
-                    text = "All quiet across your computers",
+                    text = KettuStrings.t("All quiet across your computers"),
                     style = TextStyle(fontSize = 13.sp, color = ColorProvider(Color(0xFF9A9A9A))),
                 )
             }

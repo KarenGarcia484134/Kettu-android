@@ -33,6 +33,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
+import sh.kettu.android.app.KettuStrings
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import java.lang.ref.WeakReference
@@ -303,7 +304,7 @@ internal object RichBlockRenderer {
 
         val jsInvocation = buildRenderInvocation(key)
         val rawResponse = evaluateRenderAsync(view, jsInvocation)
-            ?: return RichRenderResult.Failed(message = "Render timed out")
+            ?: return RichRenderResult.Failed(message = KettuStrings.t("Render timed out"))
 
         val parsed = runCatching { json.parseToJsonElement(rawResponse) as? JsonObject }.getOrNull()
             ?: return RichRenderResult.Failed(message = "")

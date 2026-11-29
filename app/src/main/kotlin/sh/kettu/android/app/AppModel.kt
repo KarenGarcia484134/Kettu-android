@@ -899,7 +899,7 @@ class AppModel(val context: Context) {
 
         val topItems = (waitingSessions + runningSessions).distinctBy { it.second.id }.take(2).map { (h, s) ->
             WidgetSessionItem(
-                title = s.title.orEmpty().ifBlank { "Untitled session" },
+                title = s.title.orEmpty().ifBlank { KettuStrings.t("Untitled session") },
                 hostName = h.state.value.name,
                 waiting = s.permissionCount > 0,
                 running = s.status.isRunning,

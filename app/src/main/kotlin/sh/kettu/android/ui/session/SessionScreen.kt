@@ -2396,7 +2396,12 @@ private fun WorktreeInspectRemoveSheet(
                             color = if (atStake) colors.dangerStrong else colors.success,
                         )
                         Text(
-                            text = "Uncommitted: ${info.uncommitted} · Unpushed: ${info.unpushed} · Merged: ${if (info.merged) "Yes" else "No"}",
+                            text = KettuStrings.tf(
+                                "Uncommitted: %lld · Unpushed: %lld · Merged: %@",
+                                info.uncommitted,
+                                info.unpushed,
+                                if (info.merged) KettuStrings.t("Yes") else KettuStrings.t("No"),
+                            ),
                             style = KettuType.tag,
                             color = colors.ink2,
                         )

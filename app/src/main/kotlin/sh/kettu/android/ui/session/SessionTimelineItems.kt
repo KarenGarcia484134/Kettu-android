@@ -1354,7 +1354,8 @@ internal fun ToolCallCard(
                                 }
                                 else -> KettuStrings.tf(
                                     "Output omitted (%@)",
-                                    d.lines?.let { "$it lines · ${formatByteSize(d.size)}" } ?: formatByteSize(d.size),
+                                    d.lines?.let { KettuStrings.tf("%lld lines · %@", it, formatByteSize(d.size)) }
+                                        ?: formatByteSize(d.size),
                                 )
                             }
                             DigestExpandBanner(
@@ -2498,7 +2499,7 @@ internal fun TaskDeliveryCard(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = "${entry.steps} steps · ${formatShortDuration(entry.durationMs)}",
+                    text = KettuStrings.tf("%lld steps · %@", entry.steps, formatShortDuration(entry.durationMs)),
                     style = KettuType.tag,
                     color = colors.ink3,
                 )

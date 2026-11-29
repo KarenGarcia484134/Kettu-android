@@ -986,7 +986,7 @@ private fun BoxScope.PairStageArt(paired: Boolean) {
                 }
                 Spacer(Modifier.height(10.dp))
                 Text(
-                    text = "Settings › Remote access",
+                    text = KettuStrings.t("Settings › Remote access"),
                     style = KettuType.tag,
                     color = colors.ink3,
                 )

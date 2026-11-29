@@ -1594,7 +1594,7 @@ private fun CommitTreeRow(
                         Text(text = details.body, style = KettuType.facts, color = colors.ink2)
                     }
                     Text(
-                        text = "${details.authorName} · ${details.files.size} files",
+                        text = KettuStrings.tf("%@ · %lld files", details.authorName, details.files.size),
                         style = KettuType.tag,
                         color = colors.ink3,
                     )

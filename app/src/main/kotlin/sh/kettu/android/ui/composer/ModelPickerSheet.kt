@@ -587,7 +587,11 @@ fun ModelPickerSheet(
                                     grouped.forEach { (groupName, items) ->
                                         if (grouped.size > 1 && groupName.isNotBlank()) {
                                             Text(
-                                                text = groupName.uppercase(),
+                                                text = if (groupName == "Other") {
+                                                    KettuStrings.t("Other")
+                                                } else {
+                                                    groupName.uppercase()
+                                                },
                                                 style = KettuType.tag.copy(
                                                     fontSize = 10.sp,
                                                     letterSpacing = 0.6.sp,
@@ -1565,11 +1569,10 @@ private fun OutputSpeedSection(speed: OutputSpeed) {
                     )
                 }
                 Text(
-                    text = String.format(
-                        Locale.US,
-                        "%s tokens in %.1f s",
+                    text = KettuStrings.tf(
+                        "%@ tokens in %@ s",
                         formatCompactTokenCount(speed.last.tokens),
-                        speed.last.ms / 1000.0,
+                        String.format(Locale.US, "%.1f", speed.last.ms / 1000.0),
                     ),
                     style = KettuType.tag,
                     color = colors.ink3,

@@ -3535,7 +3535,7 @@ private fun UsageFilterSheet(
             // 2. Agent 筛选
             if (agents.isNotEmpty()) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(text = "Agent", style = KettuType.section, color = colors.ink3)
+                    Text(text = KettuStrings.t("Agent"), style = KettuType.section, color = colors.ink3)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
