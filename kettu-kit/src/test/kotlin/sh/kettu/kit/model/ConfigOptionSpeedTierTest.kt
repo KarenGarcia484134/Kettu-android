@@ -1,0 +1,361 @@
+package sh.kettu.kit.model
+
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+import sh.kettu.kit.client.FixtureChannel
+import sh.kettu.kit.client.HostClient
+import sh.kettu.kit.core.KettuJson
+import sh.kettu.kit.core.str
+
+/**
+ * Unit tests for multi-tier Codex speed selection (`service-tier`), legacy boolean fast toggles,
+ * start-config persistence/validation, and `sessions.setConfigOption` payload formatting.
+ */
+class ConfigOptionSpeedTierTest {
+
+    private fun decodeOptions(json: String): List<ConfigOption> =
+        KettuJson.decodeFromString(json)
+
+    private fun codexMultiTierJson(
+        model: String = "gpt-5.4",
+        tier: String = "default",
+        idleOnly: Boolean? = null,
+    ): String {
+        val idleField = if (idleOnly != null) """, "idleOnly": $idleOnly""" else ""
+        return """
+            [
+              {
+                "id": "mode",
+                "name": "Mode",
+                "category": "mode",
+                "type": "select",
+                "value": "auto",
+                "choices": [
+                  { "value": "read-only", "name": "Read only" },
+                  { "value": "auto", "name": "Auto" }
+                ]
+              },
+              {
+                "id": "collaboration_mode",
+                "name": "Collaboration",
+                "category": "other",
+                "type": "select",
+                "value": "default",
+                "choices": [
+                  { "value": "default", "name": "Default" },
+                  { "value": "plan", "name": "Plan" }
+                ]
+              },
+              {
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "type": "select",
+                "value": "$model",
+                "choices": [
+                  { "value": "gpt-5.4", "name": "GPT-5.4" },
+                  { "value": "gpt-5.4-mini", "name": "GPT-5.4 Mini" }
+                ]
+              },
+              {
+                "id": "reasoning_effort",
+                "name": "Reasoning effort",
+                "category": "thought_level",
+                "type": "select",
+                "value": "medium",
+                "choices": [
+                  { "value": "low", "name": "Low" },
+                  { "value": "medium", "name": "Medium" },
+                  { "value": "high", "name": "High" }
+                ]
+              },
+              {
+                "id": "service-tier",
+                "name": "Speed",
+                "description": "Processing speed tier for the session",
+                "category": "model_config",
+                "type": "select",
+                "value": "$tier"$idleField,
+                "choices": [
+                  { "value": "default", "name": "Standard", "description": "Standard speed and usage" },
+                  { "value": "priority", "name": "Fast", "description": "1.5x speed, more usage" },
+                  { "value": "ultrafast", "name": "Ultrafast", "description": "Fastest available responses, highest usage" }
+                ]
+              }
+            ]
+        """.trimIndent()
+    }
+
+    private fun legacyBooleanFastJson(optionId: String = "fast-mode", enabled: Boolean = true): String = """
+        [
+          {
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "value": "gpt-5.3",
+            "choices": [
+              { "value": "gpt-5.3", "name": "GPT-5.3" }
+            ]
+          },
+          {
+            "id": "$optionId",
+            "name": "Fast mode",
+            "description": "1.5x speed, more usage",
+            "category": "model_config",
+            "type": "boolean",
+            "value": $enabled
+          }
+        ]
+    """.trimIndent()
+
+    @Test
+    fun `parses service-tier select and separates modelConfigSelects from boolean switches`() {
+        val multi = decodeOptions(codexMultiTierJson(tier = "priority", idleOnly = true))
+        assertTrue(multi.switches().isEmpty())
+        assertEquals(listOf("service-tier"), multi.modelConfigSelects().map { it.id })
+
+        val speed = multi.modelConfigSelects().single()
+        assertTrue(speed.isSelect)
+        assertTrue(speed.isModelConfigSelect)
+        assertTrue(speed.isSpeedSelect)
+        assertFalse(speed.isBoolean)
+        assertFalse(speed.isFast)
+        assertEquals(true, speed.idleOnly)
+        assertEquals("priority", speed.stringValue)
+        assertEquals("Fast", speed.activeChoice?.name)
+        assertEquals("1.5x speed, more usage", speed.activeChoice?.description)
+
+        // Legacy boolean fast-mode remains a switch and never appears in modelConfigSelects.
+        val legacy = decodeOptions(legacyBooleanFastJson(optionId = "fast-mode", enabled = true))
+        assertEquals(listOf("fast-mode"), legacy.switches().map { it.id })
+        assertTrue(legacy.modelConfigSelects().isEmpty())
+        assertTrue(legacy.switches().single().isFast)
+    }
+
+    @Test
+    fun `detects active speed across standard, fast, ultrafast, localized labels, legacy boolean, and non-speed selects`() {
+        val standard = decodeOptions(codexMultiTierJson(tier = "default"))
+        assertNull(standard.activeSpeed())
+        assertFalse(standard.isFastOn())
+
+        val fast = decodeOptions(codexMultiTierJson(tier = "priority"))
+        assertEquals(
+            ActiveSpeed(tier = ActiveSpeed.Tier.FAST, label = "Fast", isSelect = true),
+            fast.activeSpeed(),
+        )
+        assertFalse(fast.activeSpeed()!!.isUltrafast)
+        assertTrue(fast.isFastOn())
+
+        val ultrafast = decodeOptions(codexMultiTierJson(tier = "ultrafast"))
+        assertEquals(
+            ActiveSpeed(tier = ActiveSpeed.Tier.ULTRAFAST, label = "Ultrafast", isSelect = true),
+            ultrafast.activeSpeed(),
+        )
+        assertTrue(ultrafast.activeSpeed()!!.isUltrafast)
+        assertTrue(ultrafast.isFastOn())
+
+        // Localized Chinese host labels and alias tier values (standard / fast / ultra_fast / ultra-fast).
+        val localized = decodeOptions(
+            """
+            [
+              {
+                "id": "service-tier",
+                "name": "速度",
+                "category": "model_config",
+                "type": "select",
+                "value": "ultra_fast",
+                "choices": [
+                  { "value": "standard", "name": "标准", "description": "标准速度与用量" },
+                  { "value": "fast", "name": "快速", "description": "1.5 倍速度，用量更多" },
+                  { "value": "ultra_fast", "name": "极速", "description": "最快响应速度，用量最高" },
+                  { "value": "tier-turbo", "name": "Ultra-Fast", "description": "Peak speed" }
+                ]
+              }
+            ]
+            """.trimIndent(),
+        )
+        assertEquals(
+            ActiveSpeed(tier = ActiveSpeed.Tier.ULTRAFAST, label = "极速", isSelect = true),
+            localized.activeSpeed(),
+        )
+        assertNull(localized.showing(mapOf("service-tier" to ConfigValue.Text("standard"))).activeSpeed())
+        assertEquals(
+            ActiveSpeed(tier = ActiveSpeed.Tier.FAST, label = "快速", isSelect = true),
+            localized.showing(mapOf("service-tier" to ConfigValue.Text("fast"))).activeSpeed(),
+        )
+        assertEquals(
+            ActiveSpeed(tier = ActiveSpeed.Tier.ULTRAFAST, label = "Ultra-Fast", isSelect = true),
+            localized.showing(mapOf("service-tier" to ConfigValue.Text("tier-turbo"))).activeSpeed(),
+        )
+
+        // Legacy boolean fast / fast-mode switches still report active non-select speed when enabled.
+        val legacyOn = decodeOptions(legacyBooleanFastJson(optionId = "fast-mode", enabled = true))
+        assertEquals(
+            ActiveSpeed(tier = ActiveSpeed.Tier.FAST, label = "Fast mode", isSelect = false),
+            legacyOn.activeSpeed(),
+        )
+        val claudeOff = decodeOptions(legacyBooleanFastJson(optionId = "fast", enabled = false))
+        assertNull(claudeOff.activeSpeed())
+        assertEquals(
+            ActiveSpeed(tier = ActiveSpeed.Tier.FAST, label = "Fast mode", isSelect = false),
+            claudeOff.showing(mapOf("fast" to ConfigValue.Bool(true))).activeSpeed(),
+        )
+
+        // Non-speed model_config selects render in modelConfigSelects without triggering speed indicators.
+        val nonSpeed = decodeOptions(
+            """
+            [
+              {
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "type": "select",
+                "value": "gpt-5.4",
+                "choices": [{ "value": "gpt-5.4", "name": "GPT-5.4" }]
+              },
+              {
+                "id": "reasoning-summary",
+                "name": "Reasoning summary",
+                "category": "model_config",
+                "type": "select",
+                "value": "detailed",
+                "choices": [
+                  { "value": "auto", "name": "Auto" },
+                  { "value": "detailed", "name": "Detailed" }
+                ]
+              }
+            ]
+            """.trimIndent(),
+        )
+        assertEquals(listOf("reasoning-summary"), nonSpeed.modelConfigSelects().map { it.id })
+        assertFalse(nonSpeed.modelConfigSelects().single().isSpeedSelect)
+        assertNull(nonSpeed.activeSpeed())
+    }
+
+    @Test
+    fun `carries remembered and picked service-tier through startConfig, showing, startValues, and HostCache`() {
+        val baseConfig = decodeOptions(codexMultiTierJson(tier = "default"))
+        val entry = AgentOptions(
+            agentId = "codex",
+            config = baseConfig,
+            remembered = mapOf("service-tier" to ConfigValue.Text("ultrafast")),
+            observedAt = 1.0,
+        )
+
+        val rememberedShown = entry.startConfig()
+        assertEquals(
+            ConfigValue.Text("ultrafast"),
+            rememberedShown.first { it.id == "service-tier" }.value,
+        )
+        assertEquals(
+            ActiveSpeed(tier = ActiveSpeed.Tier.ULTRAFAST, label = "Ultrafast", isSelect = true),
+            rememberedShown.activeSpeed(),
+        )
+        assertEquals(
+            ConfigValue.Text("ultrafast"),
+            rememberedShown.startValues(emptyMap())["service-tier"],
+        )
+
+        // Explicit user pick overrides remembered value cleanly.
+        val pickedStandard = entry.startConfig(mapOf("service-tier" to ConfigValue.Text("default")))
+        assertEquals(
+            ConfigValue.Text("default"),
+            pickedStandard.first { it.id == "service-tier" }.value,
+        )
+        assertNull(pickedStandard.activeSpeed())
+        assertEquals(
+            ConfigValue.Text("default"),
+            rememberedShown.startValues(mapOf("service-tier" to ConfigValue.Text("default")))["service-tier"],
+        )
+
+        val pickedFast = rememberedShown.showing(mapOf("service-tier" to ConfigValue.Text("priority")))
+        assertEquals(
+            ActiveSpeed(tier = ActiveSpeed.Tier.FAST, label = "Fast", isSelect = true),
+            pickedFast.activeSpeed(),
+        )
+
+        // Invalid choice values and wrong value types are ignored safely.
+        val invalidChoice = rememberedShown.showing(mapOf("service-tier" to ConfigValue.Text("unknown")))
+        assertEquals(
+            ConfigValue.Text("ultrafast"),
+            invalidChoice.first { it.id == "service-tier" }.value,
+        )
+        val wrongType = rememberedShown.showing(mapOf("service-tier" to ConfigValue.Bool(true)))
+        assertEquals(
+            ConfigValue.Text("ultrafast"),
+            wrongType.first { it.id == "service-tier" }.value,
+        )
+
+        // HostCache applies agent.options events preserving service-tier selects and remembered picks.
+        val cache = HostCache()
+        val eventJson = KettuJson.parseToJsonElement(
+            """
+            {
+              "type": "agent.options",
+              "options": {
+                "agentId": "codex",
+                "config": ${codexMultiTierJson(tier = "ultrafast")},
+                "levels": {},
+                "remembered": { "service-tier": "ultrafast" },
+                "observedAt": 3
+              }
+            }
+            """.trimIndent(),
+        )
+        val event = HostEventMessage.fromJson(eventJson)
+        cache.apply(event)
+        val cached = cache.agentOptions.firstOrNull { it.agentId == "codex" }
+        assertNotNull(cached)
+        assertEquals(listOf("service-tier"), cached!!.config.modelConfigSelects().map { it.id })
+        assertEquals(
+            ActiveSpeed(tier = ActiveSpeed.Tier.ULTRAFAST, label = "Ultrafast", isSelect = true),
+            cached.config.activeSpeed(),
+        )
+    }
+
+    @Test
+    fun `setConfigOption formats string service-tier and boolean fast payloads accurately`() = runTest {
+        val channel = FixtureChannel().respondOk("sessions.setConfigOption")
+        val client = HostClient(channel)
+
+        client.setConfigOption("s1", "service-tier", ConfigValue.Text("ultrafast"))
+        client.setConfigOption("s1", "service-tier", ConfigValue.Text("default"))
+        client.setConfigOption("s1", "fast-mode", ConfigValue.Bool(true))
+        client.setConfigOption("s1", "fast", ConfigValue.Bool(false))
+
+        assertEquals(4, channel.recorded.size)
+
+        val r0 = channel.recorded[0]
+        assertEquals("sessions.setConfigOption", r0.method)
+        assertEquals("s1", r0.params.str("sessionId"))
+        assertEquals("service-tier", r0.params.str("optionId"))
+        assertEquals(JsonPrimitive("ultrafast"), r0.params["value"])
+        assertTrue((r0.params["value"] as JsonPrimitive).isString)
+
+        val r1 = channel.recorded[1]
+        assertEquals("sessions.setConfigOption", r1.method)
+        assertEquals("service-tier", r1.params.str("optionId"))
+        assertEquals(JsonPrimitive("default"), r1.params["value"])
+        assertTrue((r1.params["value"] as JsonPrimitive).isString)
+
+        val r2 = channel.recorded[2]
+        assertEquals("sessions.setConfigOption", r2.method)
+        assertEquals("fast-mode", r2.params.str("optionId"))
+        assertEquals(true, (r2.params["value"] as JsonPrimitive).booleanOrNull)
+        assertFalse((r2.params["value"] as JsonPrimitive).isString)
+
+        val r3 = channel.recorded[3]
+        assertEquals("sessions.setConfigOption", r3.method)
+        assertEquals("fast", r3.params.str("optionId"))
+        assertEquals(false, (r3.params["value"] as JsonPrimitive).booleanOrNull)
+        assertFalse((r3.params["value"] as JsonPrimitive).isString)
+    }
+}

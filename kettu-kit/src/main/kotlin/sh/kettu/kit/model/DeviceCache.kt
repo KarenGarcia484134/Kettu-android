@@ -1,0 +1,748 @@
+package sh.kettu.kit.model
+
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.JsonObject
+import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
+
+// ============================================================================
+// 会话归档继承与默认/归档列表统一筛选规则（1:1 对照桌面端与 iOS HostModel）
+// ============================================================================
+
+/**
+ * 判断指定会话是否已归档（自身带有 `archivedAt`，或沿 `parentId` 链向上的任一祖先已归档）。
+ * 桌面端整树归档父会话时仅对父会话写入 `archivedAt`，子会话随父树一同隐藏，不会提升回默认列表。
+ */
+fun isSessionArchived(summariesById: Map<String, SessionSummary>, sessionId: String): Boolean {
+    val seen = hashSetOf<String>()
+    var current = summariesById[sessionId]
+    while (current != null && seen.add(current.id)) {
+        if (current.archivedAt != null) return true
+        current = current.parentId?.let { summariesById[it] }
+    }
+    return false
+}
+
+/**
+ * 返回默认会话列表应展示的顶层未归档会话（排除自身或祖先已归档、预热会话、子会话以及 Routine/Task 会话）。
+ */
+fun filterVisibleSessions(summariesById: Map<String, SessionSummary>): List<SessionSummary> =
+    summariesById.values.filter {
+        it.prepared == null &&
+            it.parentId == null &&
+            (it.origin == SessionOrigin.USER || it.origin == SessionOrigin.SUBAGENT) &&
+            !it.isHiddenFromNormalProjectList &&
+            !isSessionArchived(summariesById, it.id)
+    }
+
+/**
+ * 返回所有未归档的用户发起会话（包含未随父归档的子会话，排除预热会话、Subagent 与 Routine/Task）。
+ */
+fun filterActiveUserSessions(summariesById: Map<String, SessionSummary>): List<SessionSummary> =
+    summariesById.values.filter {
+        it.origin == SessionOrigin.USER &&
+            !it.isHiddenFromNormalProjectList &&
+            it.prepared == null &&
+            !isSessionArchived(summariesById, it.id)
+    }
+
+/**
+ * 返回归档页面应展示的会话（按 `archivedAt` 降序）：
+ * 包含顶层归档会话，以及父会话未归档而单独归档的子会话；排除 Subagent、预热会话及随已归档父会话一并隐藏的子会话。
+ */
+fun filterArchivedSessions(summariesById: Map<String, SessionSummary>): List<SessionSummary> =
+    summariesById.values
+        .filter { summary ->
+            summary.archivedAt != null &&
+                summary.prepared == null &&
+                summary.origin != SessionOrigin.SUBAGENT &&
+                !summary.isBotMain &&
+                !(summary.parentId?.let { isSessionArchived(summariesById, it) } == true)
+        }
+        .sortedByDescending { it.archivedAt ?: it.updatedAt }
+
+// ============================================================================
+// 主机内存态列表缓存与本地磁盘离线缓存（1:1 对照 HostCache.swift / DeviceCache.swift）
+// ============================================================================
+
+/** 单台主机在本地内存中的列表缓存（含离线会话乐观归档与步骤会话保留逻辑）。 */
+class HostCache {
+    private val _summaries = linkedMapOf<String, SessionSummary>()
+    private val _tasks = linkedMapOf<String, TaskSummary>()
+    private val _bots = linkedMapOf<String, BotView>()
+    private val _botRequests = linkedMapOf<String, BotRequest>()
+    private var _botChannels: List<BotChannelView> = emptyList()
+    private val archiving = hashMapOf<String, Double>()
+    private val leaving = hashMapOf<String, LeavingSubSession>()
+
+    private data class LeavingSubSession(
+        val at: Double,
+        val parentId: String,
+        var reported: String?,
+    )
+
+    val summaries: Map<String, SessionSummary> get() = _summaries.toMap()
+    var projects: List<Project> = emptyList()
+        private set
+    var agents: List<AgentStatus> = emptyList()
+        private set
+    var agentOptions: List<AgentOptions> = emptyList()
+        private set
+    val tasks: Map<String, TaskSummary> get() = _tasks.toMap()
+    /** The host's Bots, dispatch requests, and installed plugin Bot channels. */
+    val bots: Map<String, BotView> get() = _bots.toMap()
+    val botRequests: Map<String, BotRequest> get() = _botRequests.toMap()
+    val botChannels: List<BotChannelView> get() = _botChannels
+    /** 当前连接专属的预热会话。 */
+    var prepared: SessionSummary? = null
+        private set
+    /** 是否至少从主机或离线缓存加载过一次列表。 */
+    var loaded: Boolean = false
+        private set
+
+    /** 判断会话自身或其任一祖先是否已归档。 */
+    fun isArchived(sessionId: String): Boolean = isSessionArchived(_summaries, sessionId)
+
+    /** 默认顶层活跃会话列表。 */
+    fun visibleSessions(): List<SessionSummary> = filterVisibleSessions(_summaries)
+
+    /** 全部活跃的用户会话（含未随父归档的子会话）。 */
+    fun activeUserSessions(): List<SessionSummary> = filterActiveUserSessions(_summaries)
+
+    /** 归档会话页列表（按归档时间降序）。 */
+    fun archivedSessions(): List<SessionSummary> = filterArchivedSessions(_summaries)
+
+    /** 载入主机返回的最新会话、项目、Agent 及选项列表。 */
+    fun load(
+        sessions: List<SessionSummary>,
+        projects: List<Project>,
+        agents: List<AgentStatus>,
+        agentOptions: List<AgentOptions>,
+    ) {
+        loadSessions(sessions)
+        this.projects = projects
+        this.agents = agents
+        this.agentOptions = agentOptions
+        loaded = true
+    }
+
+    /** 仅替换会话摘要列表（保留已知的 Workflow 步骤会话），用于部分 RPC 成功时增量刷新。 */
+    fun loadSessions(sessions: List<SessionSummary>) {
+        // 主机普通列表不包含 Workflow 步骤会话，刷新时保留已知步骤会话，随任务一起清理
+        val steps = _summaries.filterValues { it.origin == SessionOrigin.TASK }
+        _summaries.clear()
+        for ((id, step) in steps) _summaries[id] = step
+        for (session in sessions) {
+            _summaries[session.id] = listed(session)
+        }
+        prepared = null
+        loaded = true
+    }
+
+    /**
+     * 应用主机 `sessions.list` 增量同步结果（支持 `session-list-delta`）：
+     * - [full] 为 true 时全量替换普通会话列表（保留 Workflow 步骤会话）；
+     * - [full] 为 false 时仅删除 [removed] 并按 [changed] 执行 upsert。
+     */
+    fun applySessionsDelta(
+        full: Boolean,
+        changed: List<SessionSummary>,
+        removed: List<String>,
+    ) {
+        if (full) {
+            loadSessions(changed)
+            return
+        }
+        for (sessionId in removed) {
+            _summaries.remove(sessionId)
+            archiving.remove(sessionId)
+            leaving.remove(sessionId)
+            if (prepared?.id == sessionId) prepared = null
+        }
+        for (session in changed) {
+            val info = session.prepared
+            if (info != null) {
+                val current = prepared
+                val newer = current == null ||
+                    current.id == session.id ||
+                    (current.prepared?.openedAt ?: 0.0) <= info.openedAt
+                if (newer && session.status == SessionStatus.READY) {
+                    prepared = session
+                }
+            } else {
+                if (prepared?.id == session.id) prepared = null
+                _summaries[session.id] = listed(session)
+            }
+        }
+        loaded = true
+    }
+
+    /** 仅替换项目列表（全量替换，避免已删除项目残留）。 */
+    fun loadProjects(projects: List<Project>) {
+        this.projects = projects
+        loaded = true
+    }
+
+    /** 仅替换 Agent 状态列表。 */
+    fun loadAgents(agents: List<AgentStatus>) {
+        this.agents = agents
+        loaded = true
+    }
+
+    /** 仅替换 Agent 选项列表。 */
+    fun loadAgentOptions(agentOptions: List<AgentOptions>) {
+        this.agentOptions = agentOptions
+        loaded = true
+    }
+
+    /** 载入主机返回的 Workflow 任务列表，并清理已消失任务的残留步骤会话。 */
+    fun loadTasks(tasks: List<TaskSummary>) {
+        _tasks.clear()
+        for (task in tasks) _tasks[task.id] = task
+        _summaries.entries.removeAll { (_, s) ->
+            val taskId = s.task?.taskId ?: return@removeAll false
+            taskId !in _tasks
+        }
+    }
+
+    /** Loads Bots, dispatch requests, and installed plugin Bot channels from bots.list. */
+    fun loadBots(list: BotList) {
+        _bots.clear()
+        for (bot in list.bots) _bots[bot.id] = bot
+        _botRequests.clear()
+        for (req in list.requests) _botRequests[req.id] = req
+        _botChannels = list.channels
+    }
+
+    /** Upserts a single channel view returned by bots.channelConfigure or pairing. */
+    fun upsertBotChannel(channel: BotChannelView) {
+        val next = _botChannels.toMutableList()
+        val idx = next.indexOfFirst { it.channelKey == channel.channelKey }
+        if (idx >= 0) next[idx] = channel else next.add(channel)
+        _botChannels = next
+    }
+
+    /** 增量补充列表外的会话摘要（例如 Workflow 任务页加载的步骤会话）。 */
+    fun addSessions(sessions: List<SessionSummary>) {
+        for (session in sessions) _summaries[session.id] = session
+    }
+
+    /** 将主机推送的列表类事件应用到内存缓存。 */
+    fun apply(event: HostEventMessage) {
+        when (event) {
+            is HostEventMessage.SessionSummaryUpdated -> {
+                val summary = event.summary
+                val info = summary.prepared
+                if (info != null) {
+                    val current = prepared
+                    val newer = current == null ||
+                        current.id == summary.id ||
+                        (current.prepared?.openedAt ?: 0.0) <= info.openedAt
+                    if (newer && summary.status == SessionStatus.READY) {
+                        prepared = summary
+                    }
+                } else {
+                    if (prepared?.id == summary.id) prepared = null
+                    _summaries[summary.id] = listed(summary)
+                }
+            }
+            is HostEventMessage.SessionRemoved -> {
+                _summaries.remove(event.sessionId)
+                archiving.remove(event.sessionId)
+                leaving.remove(event.sessionId)
+                if (prepared?.id == event.sessionId) prepared = null
+            }
+            is HostEventMessage.AgentStatusUpdated -> {
+                val next = agents.toMutableList()
+                val idx = next.indexOfFirst { it.id == event.status.id }
+                if (idx >= 0) next[idx] = event.status else next.add(event.status)
+                agents = next
+            }
+            is HostEventMessage.AgentRemoved -> {
+                agents = agents.filterNot { it.id == event.agentId }
+                agentOptions = agentOptions.filterNot { it.agentId == event.agentId }
+            }
+            is HostEventMessage.AgentOptionsUpdated -> {
+                val next = agentOptions.toMutableList()
+                val idx = next.indexOfFirst { it.agentId == event.options.agentId }
+                if (idx >= 0) next[idx] = event.options else next.add(event.options)
+                agentOptions = next
+            }
+            is HostEventMessage.ProjectsChanged -> projects = event.projects
+            is HostEventMessage.TaskChanged -> _tasks[event.task.id] = event.task
+            is HostEventMessage.TaskRemoved -> {
+                _tasks.remove(event.taskId)
+                _summaries.entries.removeAll { (_, s) -> s.task?.taskId == event.taskId }
+            }
+            is HostEventMessage.BotChanged -> {
+                _bots[event.bot.id] = event.bot
+            }
+            is HostEventMessage.BotRemoved -> {
+                _bots.remove(event.botId)
+                _botRequests.entries.removeAll { it.value.botId == event.botId }
+            }
+            is HostEventMessage.BotRequestUpdated -> {
+                _botRequests[event.request.id] = event.request
+            }
+            is HostEventMessage.BotChannelsChanged -> {
+                _botChannels = event.channels
+            }
+            is HostEventMessage.SessionPatches,
+            is HostEventMessage.Other,
+            -> Unit
+        }
+    }
+
+    /** 乐观标记会话为已归档（`subSessions = false` 时把子会话临时提升到顶层列表）。 */
+    fun archiveNow(id: String, subSessions: Boolean, at: Double) {
+        archiving[id] = at
+        _summaries[id]?.let { current ->
+            if (current.archivedAt == null) _summaries[id] = current.copy(archivedAt = at)
+        }
+        if (subSessions) return
+        for (kid in listedSubSessionsOf(id)) {
+            val parentId = kid.parentId ?: continue
+            leaving[kid.id] = LeavingSubSession(at = at, parentId = parentId, reported = parentId)
+            _summaries[kid.id] = kid.copy(parentId = null)
+        }
+    }
+
+    /** 归档 RPC 落地后提交或回滚乐观状态。 */
+    fun archiveSettled(id: String, at: Double, archived: Boolean) {
+        if (archiving[id] != at) return
+        archiving.remove(id)
+        if (!archived) {
+            _summaries[id]?.let { current ->
+                if (current.archivedAt == at) _summaries[id] = current.copy(archivedAt = null)
+            }
+        }
+        val toRestore = leaving.entries.filter { it.value.at == at }
+        for ((kidId, left) in toRestore) {
+            leaving.remove(kidId)
+            if (!archived || left.reported != null) {
+                _summaries[kidId]?.let { kid ->
+                    _summaries[kidId] = kid.copy(parentId = left.parentId)
+                }
+            }
+        }
+    }
+
+    /** 导出为可持久化至磁盘的 [CachedLists]。 */
+    fun cached(savedAtMillis: Long = System.currentTimeMillis()): CachedLists = CachedLists(
+        savedAt = savedAtMillis,
+        sessions = _summaries.values.toList(),
+        projects = projects,
+        agents = agents,
+        agentOptions = agentOptions,
+        tasks = _tasks.values.toList(),
+        bots = _bots.values.toList(),
+        botRequests = _botRequests.values.toList(),
+        botChannels = _botChannels,
+    )
+
+    /** 从磁盘离线缓存初始化列表。 */
+    fun loadCached(cached: CachedLists) {
+        load(
+            sessions = cached.sessions,
+            projects = cached.projects,
+            agents = cached.agents,
+            agentOptions = cached.agentOptions,
+        )
+        loadTasks(cached.tasks ?: emptyList())
+        loadBots(
+            BotList(
+                bots = cached.bots ?: emptyList(),
+                requests = cached.botRequests ?: emptyList(),
+                channels = cached.botChannels ?: emptyList(),
+            ),
+        )
+    }
+
+    /** 按 ID 查询 Agent 名称；未知时返回 `"the agent"`。 */
+    fun agentName(agentId: String?): String =
+        agents.firstOrNull { it.id == agentId }?.name ?: "the agent"
+
+    /** 主机关闭连接时，如属于被移除/被拒则彻底清空本地缓存。 */
+    fun closed(reason: ClosingReason) {
+        if (!reason.forgetsDevice) return
+        _summaries.clear()
+        _tasks.clear()
+        _bots.clear()
+        _botRequests.clear()
+        _botChannels = emptyList()
+        archiving.clear()
+        leaving.clear()
+        projects = emptyList()
+        agents = emptyList()
+        agentOptions = emptyList()
+        prepared = null
+        loaded = false
+    }
+
+    private fun listed(summary: SessionSummary): SessionSummary {
+        var shown = summary
+        val at = archiving[summary.id]
+        if (at != null && shown.archivedAt == null) {
+            shown = shown.copy(archivedAt = at)
+        }
+        val left = leaving[summary.id]
+        if (left != null) {
+            left.reported = summary.parentId
+            shown = shown.copy(parentId = null)
+        }
+        return shown
+    }
+
+    private fun listedSubSessionsOf(id: String): List<SessionSummary> =
+        _summaries.values.filter { it.parentId == id }.flatMap { kid ->
+            if (kid.origin == SessionOrigin.SUBAGENT) {
+                listedSubSessionsOf(kid.id)
+            } else if (kid.archivedAt == null) {
+                listOf(kid)
+            } else {
+                emptyList()
+            }
+        }
+}
+
+/** 磁盘序列化的主机列表缓存。 */
+@Serializable
+data class CachedLists(
+    /** 保存时间戳（Unix 毫秒）。 */
+    val savedAt: Long,
+    val sessions: List<SessionSummary> = emptyList(),
+    val projects: List<Project> = emptyList(),
+    val agents: List<AgentStatus> = emptyList(),
+    val agentOptions: List<AgentOptions> = emptyList(),
+    val tasks: List<TaskSummary>? = null,
+    /** Null in cache files saved before Bots support. */
+    val bots: List<BotView>? = null,
+    val botRequests: List<BotRequest>? = null,
+    val botChannels: List<BotChannelView>? = null,
+)
+
+/** 磁盘序列化的单会话离线对话流缓存。 */
+@Serializable
+data class CachedThread(
+    /** 保存时间戳（Unix 毫秒）。 */
+    val savedAt: Long,
+    val session: JsonObject,
+    val entries: List<JsonObject> = emptyList(),
+)
+
+/**
+ * 本地离线磁盘缓存：启动时立刻绘制列表与最近对话，防抖批量原子写盘，按条数/字节数裁剪并按 LRU 淘汰旧会话。
+ */
+class DeviceCache(
+    val folder: File,
+    val limits: Limits = Limits(),
+    /** 静默防抖延迟（毫秒）：流式输出期间连续更新会推迟落盘，等待静默后再写盘。 */
+    private val delayMillis: Long = 2_000L,
+    /** 最长等待上限（毫秒）：持续流式输出时最多间隔此时长强制落盘一次，防止无限推迟。 */
+    private val maxWaitMillis: Long = 10_000L,
+    private val nowMs: () -> Long = { System.currentTimeMillis() },
+) {
+    data class Limits(
+        /** 每台主机最多保留最近保存的会话数。 */
+        val threadsPerHost: Int = 10,
+        /** 单个会话最多保留末尾多少条条目。 */
+        val entriesPerThread: Int = 500,
+        /** 单个会话最大序列化字节数（避免图片条目撑爆缓存）。 */
+        val bytesPerThread: Int = 512 * 1024,
+    )
+
+    @Serializable
+    private data class Envelope<T>(
+        val version: Int = 1,
+        val content: T,
+    )
+
+    private sealed class Content {
+        abstract val savedAt: Long
+
+        data class Lists(val lists: CachedLists) : Content() {
+            override val savedAt: Long get() = lists.savedAt
+        }
+
+        data class Thread(val snapshot: ThreadCacheSnapshot, override val savedAt: Long) : Content()
+    }
+
+    private data class Pending(
+        val hostId: String,
+        val generation: Int,
+        val cleared: Int,
+        val content: Content,
+    )
+
+    private val lock = Any()
+    private val pending = linkedMapOf<File, Pending>()
+    private var scheduledTask: ScheduledFuture<*>? = null
+    private var firstDirtyAtMs: Long = 0L
+    private val generations = hashMapOf<String, Int>()
+    private var cleared = 0
+
+    /** 按条目 ID 缓存已完成条目（引用不变）的 UTF-8 字节数，避免每次写盘重复序列化未变动条目。 */
+    private val sizeCacheLock = Any()
+    private val entryByteSizes = object : LinkedHashMap<String, Pair<JsonObject, Int>>(512, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<JsonObject, Int>>?): Boolean =
+            size > MAX_CACHED_ENTRY_SIZES
+    }
+
+    /** 统计实际执行 JSON 字节长度编码的条目次数（仅供单元测试断言缓存命中）。 */
+    internal var encodedEntryCountForTest: Int = 0
+        private set
+
+    private val executor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { runnable ->
+        Thread(runnable, "kettu-device-cache").apply { isDaemon = true }
+    }
+
+    // ------------------------------------------------------------------------
+    // 读取接口
+    // ------------------------------------------------------------------------
+
+    fun lists(hostId: String): CachedLists? {
+        val file = listsFile(hostId)
+        val mem = synchronized(lock) { pending[file]?.content as? Content.Lists }
+        if (mem != null) return mem.lists
+        return readFile<CachedLists>(file)
+    }
+
+    fun thread(sessionId: String, hostId: String): CachedThread? {
+        val file = threadFile(sessionId, hostId)
+        val mem = synchronized(lock) { pending[file]?.content as? Content.Thread }
+        if (mem != null) {
+            trimmed(mem.snapshot, mem.savedAt)?.let { return it }
+        }
+        return readFile<CachedThread>(file)
+    }
+
+    private inline fun <reified T> readFile(file: File): T? {
+        if (!file.isFile) return null
+        return runCatching {
+            val text = file.readText(Charsets.UTF_8)
+            val saved = ModelJson.decodeFromString<Envelope<T>>(text)
+            if (saved.version == 1) saved.content else null
+        }.getOrNull()
+    }
+
+    // ------------------------------------------------------------------------
+    // 写入与清理接口
+    // ------------------------------------------------------------------------
+
+    fun save(lists: CachedLists, hostId: String) {
+        put(Content.Lists(lists), listsFile(hostId), hostId)
+    }
+
+    fun save(thread: ThreadState, hostId: String, savedAtMillis: Long = System.currentTimeMillis()) {
+        // 仅提取末尾条目不可变引用构成轻快照，避免在主线程深拷贝整棵 ThreadState
+        val snapshot = thread.cacheSnapshot(limits.entriesPerThread)
+        put(Content.Thread(snapshot, savedAtMillis), threadFile(snapshot.sessionId, hostId), hostId)
+    }
+
+    private fun put(content: Content, file: File, hostId: String) {
+        synchronized(lock) {
+            val now = nowMs()
+            if (firstDirtyAtMs == 0L) {
+                firstDirtyAtMs = now
+            }
+            pending[file] = Pending(
+                hostId = hostId,
+                generation = generations[hostId] ?: 0,
+                cleared = cleared,
+                content = content,
+            )
+            val effectiveMaxWait = maxWaitMillis.coerceAtLeast(delayMillis)
+            val remainingMax = (firstDirtyAtMs + effectiveMaxWait - now).coerceAtLeast(0L)
+            val waitMs = minOf(delayMillis, remainingMax)
+            scheduledTask?.cancel(false)
+            scheduledTask = executor.schedule({ writePending() }, waitMs, TimeUnit.MILLISECONDS)
+        }
+    }
+
+    /** 异步立即将待写数据刷入磁盘（例如应用切到后台前调用）。 */
+    fun flush() {
+        synchronized(lock) {
+            scheduledTask?.cancel(false)
+            scheduledTask = null
+        }
+        executor.execute { writePending() }
+    }
+
+    /** 同步将待写数据刷入磁盘并等待完成（便于测试和退出前落盘）。 */
+    fun flushNow() {
+        synchronized(lock) {
+            scheduledTask?.cancel(false)
+            scheduledTask = null
+        }
+        executor.submit { writePending() }.get()
+    }
+
+    /** 删除指定主机的所有磁盘缓存与待写队列项。 */
+    fun remove(hostId: String) {
+        synchronized(lock) {
+            generations[hostId] = (generations[hostId] ?: 0) + 1
+            pending.entries.removeAll { it.value.hostId == hostId }
+            if (pending.isEmpty()) {
+                scheduledTask?.cancel(false)
+                scheduledTask = null
+                firstDirtyAtMs = 0L
+            }
+        }
+        synchronized(sizeCacheLock) { entryByteSizes.clear() }
+        val target = hostFolder(hostId)
+        executor.submit {
+            if (target.exists()) target.deleteRecursively()
+        }.get()
+    }
+
+    /** 清空全部主机的缓存文件与待写队列。 */
+    fun removeAll() {
+        synchronized(lock) {
+            cleared += 1
+            pending.clear()
+            scheduledTask?.cancel(false)
+            scheduledTask = null
+            firstDirtyAtMs = 0L
+        }
+        synchronized(sizeCacheLock) { entryByteSizes.clear() }
+        executor.submit {
+            if (folder.exists()) folder.deleteRecursively()
+        }.get()
+    }
+
+    /** 计算缓存目录当前占用的总字节数。 */
+    fun size(): Long {
+        if (!folder.exists()) return 0L
+        return folder.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+    }
+
+    /** 关闭内部写盘线程（可选生命周期回收）。 */
+    fun close() {
+        flushNow()
+        executor.shutdown()
+    }
+
+    private fun writePending() {
+        val work: List<Pair<File, Pending>> = synchronized(lock) {
+            scheduledTask = null
+            firstDirtyAtMs = 0L
+            val snapshot = pending.entries.map { it.key to it.value }
+            pending.clear()
+            snapshot
+        }
+        // 按保存时间升序写盘，保证文件修改时间与保存顺序一致
+        for ((file, item) in work.sortedBy { it.second.content.savedAt }) {
+            val ok = runCatching { writeSingle(item.content, file) }.isSuccess
+            if (!ok) {
+                synchronized(lock) {
+                    if (pending[file] == null &&
+                        (generations[item.hostId] ?: 0) == item.generation &&
+                        cleared == item.cleared
+                    ) {
+                        pending[file] = item
+                    }
+                }
+            }
+        }
+    }
+
+    private fun writeSingle(content: Content, file: File) {
+        val jsonText = when (content) {
+            is Content.Lists -> ModelJson.encodeToString(Envelope(version = 1, content = content.lists))
+            is Content.Thread -> {
+                val cached = trimmed(content.snapshot, content.savedAt) ?: return
+                ModelJson.encodeToString(Envelope(version = 1, content = cached))
+            }
+        }
+        val parent = file.parentFile
+        if (parent != null && !parent.exists()) {
+            parent.mkdirs()
+        }
+        val tmp = File(parent, "${file.name}.tmp")
+        tmp.writeText(jsonText, Charsets.UTF_8)
+        runCatching {
+            Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+        }.recoverCatching {
+            Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        }.getOrThrow()
+
+        if (content is Content.Thread) {
+            file.setLastModified(content.savedAt)
+            if (parent != null) evictThreads(parent)
+        }
+    }
+
+    /** 从对话末尾倒序截取满足条数与字节数上限的连续条目；若有条目但一条都放不下则返回 null。 */
+    private fun trimmed(snapshot: ThreadCacheSnapshot, savedAt: Long): CachedThread? {
+        val selected = ArrayList<JsonObject>(minOf(snapshot.entriesNewestFirst.size, limits.entriesPerThread))
+        var bytes = 0
+        for ((id, entry) in snapshot.entriesNewestFirst) {
+            if (selected.size >= limits.entriesPerThread) break
+            val size = encodedEntryBytes(id, entry)
+            if (bytes + size > limits.bytesPerThread) break
+            bytes += size
+            selected.add(entry)
+        }
+        if (selected.isEmpty() && snapshot.totalEntries > 0) return null
+        return CachedThread(
+            savedAt = savedAt,
+            session = snapshot.sessionJson,
+            entries = selected.asReversed(),
+        )
+    }
+
+    /** 查询或计算单条原始 JSON 的 UTF-8 序列化字节数；未变更条目按引用直接命中缓存。 */
+    private fun encodedEntryBytes(id: String, entry: JsonObject): Int {
+        synchronized(sizeCacheLock) {
+            val cached = entryByteSizes[id]
+            if (cached != null && cached.first === entry) {
+                return cached.second
+            }
+        }
+        val computed = ModelJson.encodeToString(entry).toByteArray(Charsets.UTF_8).size
+        synchronized(sizeCacheLock) {
+            encodedEntryCountForTest += 1
+            entryByteSizes[id] = entry to computed
+        }
+        return computed
+    }
+
+    private fun evictThreads(threadsDir: File) {
+        val files = threadsDir.listFiles { f -> f.isFile && f.extension == "json" } ?: return
+        if (files.size <= limits.threadsPerHost) return
+        val newestFirst = files.sortedByDescending { it.lastModified() }
+        for (old in newestFirst.drop(limits.threadsPerHost)) {
+            old.delete()
+        }
+    }
+
+    private fun hostFolder(hostId: String): File = File(folder, hashId(hostId))
+    private fun listsFile(hostId: String): File = File(hostFolder(hostId), "lists.json")
+    private fun threadFile(sessionId: String, hostId: String): File =
+        File(File(hostFolder(hostId), "threads"), "${hashId(sessionId)}.json")
+
+    companion object {
+        private const val MAX_CACHED_ENTRY_SIZES = 2_048
+
+        /** 取 SHA-256 前 16 字节的 32 位十六进制串作为安全文件名。 */
+        internal fun hashId(id: String): String {
+            val digest = MessageDigest.getInstance("SHA-256").digest(id.toByteArray(Charsets.UTF_8))
+            val sb = StringBuilder(32)
+            for (i in 0 until 16) {
+                val v = digest[i].toInt() and 0xFF
+                sb.append(HEX[v ushr 4])
+                sb.append(HEX[v and 0x0F])
+            }
+            return sb.toString()
+        }
+
+        private const val HEX = "0123456789abcdef"
+    }
+}

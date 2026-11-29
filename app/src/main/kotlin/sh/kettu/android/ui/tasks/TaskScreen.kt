@@ -1,0 +1,3089 @@
+package sh.kettu.android.ui.tasks
+
+import android.content.Intent
+import android.graphics.Paint
+import android.graphics.Typeface
+import android.net.Uri
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.launch
+import sh.kettu.android.app.AppModel
+import sh.kettu.android.app.AppRoute
+import sh.kettu.android.app.HostModel
+import sh.kettu.android.app.KettuStrings
+import sh.kettu.android.app.SessionRef
+import sh.kettu.android.app.TaskRef
+import sh.kettu.android.theme.AgentMark
+import sh.kettu.android.theme.KettuColors
+import sh.kettu.android.theme.KettuIcon
+import sh.kettu.android.theme.KettuIconView
+import sh.kettu.android.theme.KettuType
+import sh.kettu.android.theme.LocalLanguageVersion
+import sh.kettu.android.theme.Palette
+import sh.kettu.android.ui.common.AlertDialog
+import sh.kettu.android.ui.common.DotMatrix
+import sh.kettu.android.ui.common.DropdownMenu
+import sh.kettu.android.ui.common.KettuButton
+import sh.kettu.android.ui.common.KettuButtonStyle
+import sh.kettu.android.ui.common.KettuCard
+import sh.kettu.android.ui.common.KettuMarkdown
+import sh.kettu.android.ui.common.KettuSectionHeader
+import sh.kettu.android.ui.common.KettuSegmentedControl
+import sh.kettu.android.ui.common.KettuTag
+import sh.kettu.android.ui.common.LinkConfirmationDialog
+import sh.kettu.android.ui.common.ModalBottomSheet
+import sh.kettu.android.ui.common.SegmentStepState
+import sh.kettu.android.ui.common.WorkflowSegmentedRing
+import sh.kettu.android.ui.main.SecondaryTopBar
+import sh.kettu.kit.client.addTaskNote
+import sh.kettu.kit.client.answerStep
+import sh.kettu.kit.client.artifactComments
+import sh.kettu.kit.client.artifactFile
+import sh.kettu.kit.client.cancelTask
+import sh.kettu.kit.client.comment
+import sh.kettu.kit.client.deleteTask
+import sh.kettu.kit.client.pinStep
+import sh.kettu.kit.client.publishTaskWorkflow
+import sh.kettu.kit.client.readArtifact
+import sh.kettu.kit.client.retryStep
+import sh.kettu.kit.client.reviewRound
+import sh.kettu.kit.client.saveTaskWorkflow
+import sh.kettu.kit.client.task
+import sh.kettu.kit.client.taskSessions
+import sh.kettu.kit.client.updateTask
+import sh.kettu.kit.model.AgentOptions
+import sh.kettu.kit.model.AgentStatus
+import sh.kettu.kit.model.ArtifactTypeName
+import sh.kettu.kit.model.BlockedReason
+import sh.kettu.kit.model.CommentAnchor
+import sh.kettu.kit.model.CommentThread
+import sh.kettu.kit.model.ConfigOption
+import sh.kettu.kit.model.HostEventMessage
+import sh.kettu.kit.model.Pace
+import sh.kettu.kit.model.RoundState
+import sh.kettu.kit.model.RoundView
+import sh.kettu.kit.model.SessionSummary
+import sh.kettu.kit.model.StepBy
+import sh.kettu.kit.model.StepPick
+import sh.kettu.kit.model.StepState
+import sh.kettu.kit.model.StuckReason
+import sh.kettu.kit.model.TaskDeliveryEntry
+import sh.kettu.kit.model.TaskEnd
+import sh.kettu.kit.model.TaskNeed
+import sh.kettu.kit.model.TaskStatus
+import sh.kettu.kit.model.TaskView
+import sh.kettu.kit.model.Workflow
+import sh.kettu.kit.model.WorkflowStep
+import sh.kettu.kit.model.menuAgents
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sin
+
+// ============================================================================
+// Workflow 任务编排主屏幕与文档审阅屏幕（1:1 复刻 iOS TaskScreen / TaskDocumentScreen）
+// ============================================================================
+
+private enum class TaskViewMode { Timeline, Flowchart }
+
+/**
+ * Workflow 任务编排详情页。
+ *
+ * 支持顶部菜单操作（置顶、未读、重命名、归档、保存/发布 Workflow、取消与删除），
+ * 以及 Timeline 竖向步骤时间线与可拖拽缩放 Canvas 流程图双视图切换。
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun TaskScreen(
+    app: AppModel,
+    host: HostModel,
+    taskRef: TaskRef,
+    onBack: () -> Unit,
+    onNavigate: (AppRoute) -> Unit,
+) {
+    val langVersion = LocalLanguageVersion.current
+    val colors = Palette.colors
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val hostUi by host.state.collectAsState()
+
+    var taskView by remember(taskRef) { mutableStateOf<TaskView?>(null) }
+    var sessions by remember(taskRef) { mutableStateOf<List<SessionSummary>>(emptyList()) }
+    var loading by remember(taskRef) { mutableStateOf(true) }
+    var removed by remember(taskRef) { mutableStateOf(false) }
+    var loadError by remember(taskRef) { mutableStateOf<String?>(null) }
+    var actionError by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+
+    var viewMode by remember { mutableStateOf(TaskViewMode.Timeline) }
+    var menuExpanded by remember { mutableStateOf(false) }
+    var showRenameDialog by remember { mutableStateOf(false) }
+    var renameDraft by remember { mutableStateOf("") }
+    var showCancelConfirm by remember { mutableStateOf(false) }
+    var showDeleteConfirm by remember { mutableStateOf(false) }
+    var pendingExternalUrl by remember { mutableStateOf<String?>(null) }
+
+    var pickingStepId by remember { mutableStateOf<String?>(null) }
+    var selectedFlowStepId by remember { mutableStateOf<String?>(null) }
+    var noteDraft by remember { mutableStateOf("") }
+
+    // 供失败步骤重试、审阅意见或人工步骤回答使用的独立备注状态
+    val stepNotes = remember { mutableStateMapOf<String, String>() }
+
+    suspend fun reload(silent: Boolean = false) {
+        if (!silent && taskView == null) loading = true
+        runCatching {
+            val view = host.client.task(taskRef.taskId)
+            val list = runCatching { host.client.taskSessions(taskRef.taskId) }.getOrDefault(emptyList())
+            taskView = view
+            sessions = list
+            loadError = null
+            removed = false
+        }.onFailure { err ->
+            if (taskView == null) loadError = err.message ?: KettuStrings.t("Couldn't open this task")
+        }
+        loading = false
+    }
+
+    // 首次载入并清未读
+    LaunchedEffect(host.id, taskRef.taskId) {
+        reload()
+        val current = taskView
+        if (current != null && current.summary.unread) {
+            runCatching {
+                taskView = host.client.updateTask(taskRef.taskId, unread = false)
+                host.refreshAll()
+            }
+        }
+    }
+
+    // 实时监听主机任务变更与删除事件
+    LaunchedEffect(host.id, taskRef.taskId) {
+        host.channel.events.collect { raw ->
+            val msg = HostEventMessage.fromJsonOrNull(raw.payload, raw.name) ?: return@collect
+            when (msg) {
+                is HostEventMessage.TaskChanged -> {
+                    if (msg.task.id == taskRef.taskId) reload(silent = true)
+                }
+                is HostEventMessage.TaskRemoved -> {
+                    if (msg.taskId == taskRef.taskId) removed = true
+                }
+                else -> Unit
+            }
+        }
+    }
+
+    fun runTaskAction(
+        successToast: String? = null,
+        afterSuccess: (() -> Unit)? = null,
+        block: suspend () -> TaskView?,
+    ) {
+        if (busy) return
+        busy = true
+        scope.launch {
+            runCatching {
+                val updated = block()
+                if (updated != null) taskView = updated
+                host.refreshAll()
+                val refreshedSessions = runCatching { host.client.taskSessions(taskRef.taskId) }.getOrNull()
+                if (refreshedSessions != null) sessions = refreshedSessions
+                if (!successToast.isNullOrBlank()) app.showToast(successToast)
+                afterSuccess?.invoke()
+            }.onFailure { err ->
+                actionError = err.message ?: KettuStrings.t("Something went wrong")
+            }
+            busy = false
+        }
+    }
+
+    val currentView = taskView
+    val localeKey = remember(langVersion) { if (KettuStrings.isChinese()) "zh-CN" else "en" }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(colors.app)
+            .navigationBarsPadding()
+            .imePadding(),
+    ) {
+        // 顶部导航栏：分段进度环 + 标题 + 副标题 + 任务操作菜单
+        TaskTopBar(
+            view = currentView,
+            localeKey = localeKey,
+            menuExpanded = menuExpanded,
+            onMenuToggle = { menuExpanded = it },
+            onBack = onBack,
+            onTogglePin = {
+                val v = currentView ?: return@TaskTopBar
+                val nextPin = v.summary.pinnedAt == null
+                runTaskAction(
+                    successToast = if (nextPin) KettuStrings.t("Pinned") else KettuStrings.t("Unpinned"),
+                ) {
+                    host.client.updateTask(v.id, pinned = nextPin)
+                }
+            },
+            onToggleArchive = {
+                val v = currentView ?: return@TaskTopBar
+                val nextArchive = v.summary.archivedAt == null
+                runTaskAction(
+                    successToast = if (nextArchive) KettuStrings.t("Archived") else KettuStrings.t("Restored"),
+                ) {
+                    host.client.updateTask(v.id, archived = nextArchive)
+                }
+            },
+            onRename = {
+                renameDraft = currentView?.title.orEmpty()
+                showRenameDialog = true
+            },
+            onSaveWorkflow = {
+                val v = currentView ?: return@TaskTopBar
+                runTaskAction(successToast = KettuStrings.t("Saved to your library")) {
+                    host.client.saveTaskWorkflow(v.id)
+                    null
+                }
+            },
+            onPublishWorkflow = {
+                val v = currentView ?: return@TaskTopBar
+                runTaskAction(successToast = KettuStrings.t("Publish request sent")) {
+                    host.client.publishTaskWorkflow(v.id)
+                    null
+                }
+            },
+            onCancelTask = { showCancelConfirm = true },
+            onDeleteTask = { showDeleteConfirm = true },
+            onRefresh = { scope.launch { reload() } },
+        )
+
+        // 主体状态分发
+        when {
+            removed -> {
+                TaskCenteredState(
+                    icon = KettuIcon.Flowchart,
+                    title = KettuStrings.t("This task is gone"),
+                    detail = KettuStrings.t("It was deleted, or its computer no longer lists it."),
+                )
+            }
+            loading && currentView == null -> {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(color = colors.control)
+                }
+            }
+            currentView == null -> {
+                TaskCenteredState(
+                    icon = if (host.isOnline) KettuIcon.Alert else KettuIcon.WifiOff,
+                    title = KettuStrings.t("Couldn't open this task"),
+                    detail = loadError ?: KettuStrings.t("Its computer isn't connected. It shows again once it is."),
+                    actionLabel = KettuStrings.t("Try again"),
+                    onAction = { scope.launch { reload() } },
+                )
+            }
+            else -> {
+                // 视图分段切换：Timeline / Flowchart
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(colors.app)
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                ) {
+                    KettuSegmentedControl(
+                        options = listOf(
+                            TaskViewMode.Timeline to KettuStrings.t("Timeline"),
+                            TaskViewMode.Flowchart to KettuStrings.t("Flowchart"),
+                        ),
+                        selected = viewMode,
+                        onSelect = { viewMode = it },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+
+                if (viewMode == TaskViewMode.Timeline) {
+                    TaskTimelineContent(
+                        view = currentView,
+                        sessions = sessions,
+                        agents = hostUi.agents,
+                        host = host,
+                        taskRef = taskRef,
+                        localeKey = localeKey,
+                        busy = busy,
+                        stepNotes = stepNotes,
+                        noteDraft = noteDraft,
+                        onNoteDraftChange = { noteDraft = it },
+                        onSendNote = {
+                            val text = noteDraft.trim()
+                            if (text.isNotEmpty()) {
+                                noteDraft = ""
+                                runTaskAction(successToast = KettuStrings.t("Note added")) {
+                                    host.client.addTaskNote(currentView.id, text)
+                                }
+                            }
+                        },
+                        onPickStep = { pickingStepId = it },
+                        onOpenSession = { sid ->
+                            onNavigate(AppRoute.Session(SessionRef(host.id, sid)))
+                        },
+                        onOpenDocument = { roundId ->
+                            onNavigate(AppRoute.TaskDocument(taskRef, roundId))
+                        },
+                        onOpenExternalUrl = { url -> pendingExternalUrl = url },
+                        onOpenArtifact = { artifactId ->
+                            onNavigate(AppRoute.Artifact(host.id, artifactId))
+                        },
+                        onOpenFile = { relPath ->
+                            onNavigate(AppRoute.FileViewer(host.id, currentView.summary.projectPath, relPath))
+                        },
+                        onRetryStep = { stepId, note ->
+                            runTaskAction(successToast = KettuStrings.t("Retrying step")) {
+                                host.client.retryStep(currentView.id, stepId, note.trim().ifEmpty { null })
+                            }
+                        },
+                        onReviewRound = { roundId, approve, note ->
+                            runTaskAction(
+                                successToast = if (approve) KettuStrings.t("Approved") else KettuStrings.t("Sent back"),
+                            ) {
+                                host.client.reviewRound(currentView.id, roundId, approve, note.trim().ifEmpty { null })
+                            }
+                        },
+                        onAnswerStep = { roundId, outcome, note ->
+                            runTaskAction(successToast = KettuStrings.t("Submitted")) {
+                                host.client.answerStep(currentView.id, roundId, outcome, note.trim().ifEmpty { null })
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+                } else {
+                    TaskFlowchartContent(
+                        view = currentView,
+                        localeKey = localeKey,
+                        selectedStepId = selectedFlowStepId,
+                        onSelectStep = { selectedFlowStepId = it },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
+    }
+
+    // 流程图节点点击弹出的底部步骤详情卡
+    val flowStep = selectedFlowStepId?.let { id ->
+        currentView?.workflow?.steps?.firstOrNull { it.id == id }
+    }
+    if (currentView != null && flowStep != null) {
+        ModalBottomSheet(
+            onDismissRequest = { selectedFlowStepId = null },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = colors.card,
+        ) {
+            FlowNodeDetailSheet(
+                view = currentView,
+                step = flowStep,
+                agents = hostUi.agents,
+                localeKey = localeKey,
+                busy = busy,
+                noteValue = stepNotes[flowStep.id].orEmpty(),
+                onNoteChange = { stepNotes[flowStep.id] = it },
+                onPickAgent = {
+                    selectedFlowStepId = null
+                    pickingStepId = flowStep.id
+                },
+                onOpenSession = { sid ->
+                    selectedFlowStepId = null
+                    onNavigate(AppRoute.Session(SessionRef(host.id, sid)))
+                },
+                onOpenDocument = { roundId ->
+                    selectedFlowStepId = null
+                    onNavigate(AppRoute.TaskDocument(taskRef, roundId))
+                },
+                onRetry = { note ->
+                    selectedFlowStepId = null
+                    runTaskAction(successToast = KettuStrings.t("Retrying step")) {
+                        host.client.retryStep(currentView.id, flowStep.id, note.trim().ifEmpty { null })
+                    }
+                },
+                onReview = { roundId, approve, note ->
+                    selectedFlowStepId = null
+                    runTaskAction(
+                        successToast = if (approve) KettuStrings.t("Approved") else KettuStrings.t("Sent back"),
+                    ) {
+                        host.client.reviewRound(currentView.id, roundId, approve, note.trim().ifEmpty { null })
+                    }
+                },
+                onAnswer = { roundId, outcome, note ->
+                    selectedFlowStepId = null
+                    runTaskAction(successToast = KettuStrings.t("Submitted")) {
+                        host.client.answerStep(currentView.id, roundId, outcome, note.trim().ifEmpty { null })
+                    }
+                },
+            )
+        }
+    }
+
+    // 步骤「Who」指派 Agent / Auto 底部面板
+    val pickStep = pickingStepId?.let { id ->
+        currentView?.workflow?.steps?.firstOrNull { it.id == id }
+    }
+    if (currentView != null && pickStep != null) {
+        ModalBottomSheet(
+            onDismissRequest = { pickingStepId = null },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = colors.card,
+        ) {
+            StepPickSheet(
+                stepName = currentView.workflow.stepName(pickStep.id, localeKey),
+                currentPin = currentView.pins[pickStep.id],
+                agents = hostUi.agents.menuAgents(),
+                agentOptions = hostUi.agentOptions,
+                onSelect = { pick ->
+                    pickingStepId = null
+                    runTaskAction(
+                        successToast = if (pick == null) KettuStrings.t("Set to Auto") else KettuStrings.t("Step updated"),
+                    ) {
+                        host.client.pinStep(currentView.id, pickStep.id, pick)
+                    }
+                },
+            )
+        }
+    }
+
+    // 重命名任务弹窗
+    if (showRenameDialog && currentView != null) {
+        AlertDialog(
+            onDismissRequest = { showRenameDialog = false },
+            containerColor = colors.card,
+            title = { Text(KettuStrings.t("Rename task"), style = KettuType.navTitle, color = colors.ink) },
+            text = {
+                OutlinedTextField(
+                    value = renameDraft,
+                    onValueChange = { renameDraft = it },
+                    singleLine = true,
+                    placeholder = { Text(KettuStrings.t("Title")) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val trimmed = renameDraft.trim().take(120)
+                        showRenameDialog = false
+                        if (trimmed.isNotEmpty() && trimmed != currentView.title) {
+                            runTaskAction(successToast = KettuStrings.t("Renamed")) {
+                                host.client.updateTask(currentView.id, title = trimmed)
+                            }
+                        }
+                    },
+                ) {
+                    Text(KettuStrings.t("Rename"), color = colors.control)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRenameDialog = false }) {
+                    Text(KettuStrings.t("Cancel"), color = colors.ink2)
+                }
+            },
+        )
+    }
+
+    // 取消任务确认弹窗
+    if (showCancelConfirm && currentView != null) {
+        AlertDialog(
+            onDismissRequest = { showCancelConfirm = false },
+            containerColor = colors.card,
+            title = {
+                Text(
+                    text = KettuStrings.tf("Cancel “%@”?", currentView.title),
+                    style = KettuType.navTitle,
+                    color = colors.ink,
+                )
+            },
+            text = {
+                Text(
+                    text = if (currentView.summary.branch == null) {
+                        KettuStrings.t("The steps at work stop. Their sessions stay, so you can read what was done.")
+                    } else {
+                        KettuStrings.t("The steps at work stop. Their sessions, the task's worktree and its branch stay.")
+                    },
+                    style = KettuType.body,
+                    color = colors.ink2,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showCancelConfirm = false
+                        runTaskAction(successToast = KettuStrings.t("Task cancelled")) {
+                            host.client.cancelTask(currentView.id)
+                        }
+                    },
+                ) {
+                    Text(KettuStrings.t("Cancel task"), color = colors.dangerStrong)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showCancelConfirm = false }) {
+                    Text(KettuStrings.t("Keep running"), color = colors.ink2)
+                }
+            },
+        )
+    }
+
+    // 删除任务确认弹窗
+    if (showDeleteConfirm && currentView != null) {
+        AlertDialog(
+            onDismissRequest = { showDeleteConfirm = false },
+            containerColor = colors.card,
+            title = {
+                Text(
+                    text = KettuStrings.tf("Delete “%@”?", currentView.title),
+                    style = KettuType.navTitle,
+                    color = colors.ink,
+                )
+            },
+            text = {
+                val branch = currentView.summary.branch
+                Text(
+                    text = if (branch != null) {
+                        KettuStrings.tf("The task and its steps' sessions can't be restored. The branch %@ and its worktree stay.", branch)
+                    } else {
+                        KettuStrings.t("The task and its steps' sessions can't be restored. Archive keeps them.")
+                    },
+                    style = KettuType.body,
+                    color = colors.ink2,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showDeleteConfirm = false
+                        runTaskAction(
+                            successToast = KettuStrings.t("Task deleted"),
+                            afterSuccess = onBack,
+                        ) {
+                            host.client.deleteTask(currentView.id)
+                            null
+                        }
+                    },
+                ) {
+                    Text(KettuStrings.t("Delete"), color = colors.dangerStrong)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteConfirm = false }) {
+                    Text(KettuStrings.t("Cancel"), color = colors.ink2)
+                }
+            },
+        )
+    }
+
+    // 操作错误弹窗
+    if (actionError != null) {
+        AlertDialog(
+            onDismissRequest = { actionError = null },
+            containerColor = colors.card,
+            title = { Text(KettuStrings.t("Something went wrong"), style = KettuType.navTitle, color = colors.ink) },
+            text = { Text(actionError.orEmpty(), style = KettuType.body, color = colors.ink2) },
+            confirmButton = {
+                TextButton(onClick = { actionError = null }) {
+                    Text(KettuStrings.t("OK"), color = colors.control)
+                }
+            },
+        )
+    }
+
+    // 外链确认弹窗（SEC-6）
+    if (pendingExternalUrl != null) {
+        val url = pendingExternalUrl!!
+        LinkConfirmationDialog(
+            url = url,
+            onConfirm = {
+                pendingExternalUrl = null
+                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+            },
+            onDismiss = { pendingExternalUrl = null },
+        )
+    }
+}
+
+// ============================================================================
+// 待审阅任务文档屏幕（TaskDocumentScreen）
+// ============================================================================
+
+/**
+ * 任务步骤提交的文档审阅页。
+ *
+ * 使用 `KettuMarkdown` 渲染该轮次交付的 Markdown 文档与历史批注，
+ * 底部支持撰写审阅意见并调用 `reviewRound` 批准（Approve）或退回修改（Request changes）。
+ */
+@Composable
+fun TaskDocumentScreen(
+    app: AppModel,
+    host: HostModel,
+    taskRef: TaskRef,
+    roundId: String,
+    onBack: () -> Unit,
+    onNavigate: (AppRoute) -> Unit,
+) {
+    val langVersion = LocalLanguageVersion.current
+    val colors = Palette.colors
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val hostUi by host.state.collectAsState()
+
+    var taskView by remember(taskRef, roundId) { mutableStateOf<TaskView?>(null) }
+    var markdown by remember(taskRef, roundId) { mutableStateOf<String?>(null) }
+    var comments by remember(taskRef, roundId) { mutableStateOf<List<CommentThread>>(emptyList()) }
+    var loading by remember(taskRef, roundId) { mutableStateOf(true) }
+    var errorText by remember(taskRef, roundId) { mutableStateOf<String?>(null) }
+    var reviewNote by remember { mutableStateOf("") }
+    var commentDraft by remember { mutableStateOf("") }
+    var submitting by remember { mutableStateOf(false) }
+    var pendingExternalUrl by remember { mutableStateOf<String?>(null) }
+
+    val localeKey = remember(langVersion) { if (KettuStrings.isChinese()) "zh-CN" else "en" }
+
+    suspend fun loadDocument() {
+        loading = true
+        errorText = null
+        runCatching {
+            val view = host.client.task(taskRef.taskId)
+            taskView = view
+            val round = view.rounds.firstOrNull { it.id == roundId }
+            val doc = round?.document
+            if (doc != null) {
+                val artifactContent = host.client.readArtifact(doc.artifactId, doc.version)
+                val mdText = if (artifactContent.type?.name == ArtifactTypeName.DOCUMENT.rawValue ||
+                    artifactContent.has(ArtifactTypeName.DOCUMENT.entry)
+                ) {
+                    host.client.artifactFile(doc.artifactId, doc.version, ArtifactTypeName.DOCUMENT.entry)
+                        .toString(Charsets.UTF_8)
+                } else {
+                    artifactContent.html.ifBlank {
+                        runCatching {
+                            host.client.artifactFile(doc.artifactId, doc.version, ArtifactTypeName.DOCUMENT.entry)
+                                .toString(Charsets.UTF_8)
+                        }.getOrDefault("")
+                    }
+                }
+                markdown = mdText
+                comments = runCatching { host.client.artifactComments(doc.artifactId) }.getOrDefault(emptyList())
+            } else {
+                errorText = KettuStrings.t("No document")
+            }
+        }.onFailure { err ->
+            errorText = err.message ?: KettuStrings.t("Couldn't open this document")
+        }
+        loading = false
+    }
+
+    LaunchedEffect(host.id, taskRef.taskId, roundId) {
+        loadDocument()
+    }
+
+    val currentView = taskView
+    val currentRound = currentView?.rounds?.firstOrNull { it.id == roundId }
+    val currentDoc = currentRound?.document
+    val isReviewing = currentView?.needs?.any { it is TaskNeed.Review && it.roundId == roundId } == true
+    val stepTitle = currentView?.let { v ->
+        currentRound?.let { r -> v.workflow.stepName(r.stepId, localeKey) }
+    } ?: KettuStrings.t("Document")
+
+    val subtitle = currentDoc?.let { d ->
+        if (isReviewing) {
+            KettuStrings.tf("Version %lld · waiting for your review", d.version)
+        } else {
+            KettuStrings.tf("Version %lld", d.version)
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(colors.app)
+            .navigationBarsPadding()
+            .imePadding(),
+    ) {
+        SecondaryTopBar(
+            title = stepTitle,
+            subtitle = subtitle,
+            onBack = onBack,
+            trailing = {
+                if (currentDoc != null) {
+                    Box(
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clip(CircleShape)
+                            .background(colors.card)
+                            .border(0.5.dp, colors.line, CircleShape)
+                            .clickable { onNavigate(AppRoute.Artifact(host.id, currentDoc.artifactId)) },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        KettuIconView(icon = KettuIcon.External, size = 16.dp, tint = colors.ink)
+                    }
+                }
+            },
+        )
+
+        when {
+            loading -> {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(color = colors.control)
+                }
+            }
+            errorText != null || currentDoc == null -> {
+                TaskCenteredState(
+                    icon = KettuIcon.Doc,
+                    title = KettuStrings.t("Couldn't open this document"),
+                    detail = errorText ?: KettuStrings.t("No document"),
+                    actionLabel = KettuStrings.t("Try again"),
+                    onAction = { scope.launch { loadDocument() } },
+                )
+            }
+            else -> {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    // 纸张样式文档卡片
+                    KettuCard(
+                        modifier = Modifier.fillMaxWidth(),
+                        backgroundColor = colors.planPaper,
+                        borderColor = colors.line,
+                        padding = PaddingValues(16.dp),
+                    ) {
+                        Text(
+                            text = currentDoc.title.ifBlank { stepTitle },
+                            style = KettuType.navTitle.copy(fontWeight = FontWeight.Bold),
+                            color = colors.threadInk,
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        val agentLabel = currentRound?.by?.agentId?.let { id ->
+                            hostUi.agents.firstOrNull { it.id == id }?.name ?: id
+                        }
+                        val byline = listOfNotNull(
+                            currentView?.title,
+                            KettuStrings.tf("Version %lld", currentDoc.version),
+                            agentLabel,
+                        ).joinToString(" · ")
+                        Text(
+                            text = byline,
+                            style = KettuType.facts,
+                            color = colors.threadMuted,
+                        )
+                        Spacer(Modifier.height(12.dp))
+                        HorizontalDivider(thickness = 0.5.dp, color = colors.line)
+                        Spacer(Modifier.height(12.dp))
+
+                        val md = markdown.orEmpty()
+                        if (md.isBlank()) {
+                            Text(
+                                text = KettuStrings.t("This document is empty."),
+                                style = KettuType.body,
+                                color = colors.ink3,
+                            )
+                        } else {
+                            KettuMarkdown(
+                                markdown = md,
+                                onLinkClick = { url -> pendingExternalUrl = url },
+                            )
+                        }
+                    }
+
+                    // 已有批注线程展示与快速补充批注
+                    val openThreads = remember(comments) { comments.filter { !it.isResolved } }
+                    KettuCard(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            KettuIconView(icon = KettuIcon.Comment, size = 16.dp, tint = colors.ink2)
+                            Text(
+                                text = KettuStrings.t("Comments"),
+                                style = KettuType.rowTitle,
+                                color = colors.ink,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (openThreads.isNotEmpty()) {
+                                KettuTag(
+                                    text = openThreads.size.toString(),
+                                    color = colors.control,
+                                    background = colors.controlTint,
+                                )
+                            }
+                        }
+                        if (openThreads.isNotEmpty()) {
+                            Spacer(Modifier.height(10.dp))
+                            openThreads.forEachIndexed { idx, thread ->
+                                if (idx > 0) {
+                                    HorizontalDivider(
+                                        modifier = Modifier.padding(vertical = 8.dp),
+                                        thickness = 0.5.dp,
+                                        color = colors.lineSubtle,
+                                    )
+                                }
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    if (thread.anchor.text.isNotBlank()) {
+                                        Text(
+                                            text = "“${thread.anchor.text}”",
+                                            style = KettuType.facts,
+                                            color = colors.ink3,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    thread.comments.forEach { c ->
+                                        Text(
+                                            text = "${c.author.person}: ${c.body}",
+                                            style = KettuType.body,
+                                            color = colors.ink,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(colors.subtle)
+                                    .padding(horizontal = 10.dp, vertical = 9.dp),
+                            ) {
+                                if (commentDraft.isEmpty()) {
+                                    Text(
+                                        text = KettuStrings.t("Add a comment on this document…"),
+                                        style = KettuType.facts,
+                                        color = colors.faint,
+                                    )
+                                }
+                                BasicTextField(
+                                    value = commentDraft,
+                                    onValueChange = { commentDraft = it },
+                                    textStyle = KettuType.facts.copy(color = colors.ink),
+                                    cursorBrush = SolidColor(colors.control),
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                            KettuButton(
+                                text = KettuStrings.t("Add"),
+                                style = KettuButtonStyle.Subtle,
+                                compact = true,
+                                enabled = !submitting && commentDraft.isNotBlank(),
+                                onClick = {
+                                    val body = commentDraft.trim()
+                                    if (body.isEmpty()) return@KettuButton
+                                    submitting = true
+                                    scope.launch {
+                                        runCatching {
+                                            val created = host.client.comment(
+                                                id = currentDoc.artifactId,
+                                                anchor = CommentAnchor.page(
+                                                    version = currentDoc.version,
+                                                    page = null,
+                                                    path = ArtifactTypeName.DOCUMENT.entry,
+                                                ),
+                                                body = body,
+                                            )
+                                            comments = comments + created
+                                            commentDraft = ""
+                                            app.showToast(KettuStrings.t("Comment added"))
+                                        }.onFailure { err ->
+                                            app.showToast(err.message ?: KettuStrings.t("Something went wrong"))
+                                        }
+                                        submitting = false
+                                    }
+                                },
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(12.dp))
+                }
+
+                // 底部审阅操作栏（支持输入审阅意见、Request changes 或 Approve）
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(colors.card)
+                        .border(0.5.dp, colors.line)
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    if (isReviewing) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(colors.subtle)
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                        ) {
+                            if (reviewNote.isEmpty()) {
+                                Text(
+                                    text = KettuStrings.t("Add a review note (optional)…"),
+                                    style = KettuType.body,
+                                    color = colors.faint,
+                                )
+                            }
+                            BasicTextField(
+                                value = reviewNote,
+                                onValueChange = { reviewNote = it },
+                                textStyle = KettuType.body.copy(color = colors.ink),
+                                cursorBrush = SolidColor(colors.control),
+                                minLines = 1,
+                                maxLines = 4,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            KettuButton(
+                                text = KettuStrings.t("Request changes"),
+                                icon = KettuIcon.Undo,
+                                style = KettuButtonStyle.Subtle,
+                                enabled = !submitting,
+                                onClick = {
+                                    submitting = true
+                                    scope.launch {
+                                        runCatching {
+                                            host.client.reviewRound(
+                                                taskId = taskRef.taskId,
+                                                roundId = roundId,
+                                                approve = false,
+                                                note = reviewNote.trim().ifEmpty { null },
+                                            )
+                                            host.refreshAll()
+                                            app.showToast(KettuStrings.t("Sent back for changes"))
+                                            onBack()
+                                        }.onFailure { err ->
+                                            app.showToast(err.message ?: KettuStrings.t("Something went wrong"))
+                                        }
+                                        submitting = false
+                                    }
+                                },
+                                modifier = Modifier.weight(1f),
+                            )
+                            KettuButton(
+                                text = KettuStrings.t("Approve"),
+                                icon = KettuIcon.Check,
+                                style = KettuButtonStyle.Primary,
+                                enabled = !submitting,
+                                onClick = {
+                                    submitting = true
+                                    scope.launch {
+                                        runCatching {
+                                            host.client.reviewRound(
+                                                taskId = taskRef.taskId,
+                                                roundId = roundId,
+                                                approve = true,
+                                                note = reviewNote.trim().ifEmpty { null },
+                                            )
+                                            host.refreshAll()
+                                            app.showToast(KettuStrings.t("Approved"))
+                                            onBack()
+                                        }.onFailure { err ->
+                                            app.showToast(err.message ?: KettuStrings.t("Something went wrong"))
+                                        }
+                                        submitting = false
+                                    }
+                                },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = KettuStrings.t("This version has already been reviewed or is read-only."),
+                            style = KettuType.facts,
+                            color = colors.ink3,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    if (pendingExternalUrl != null) {
+        val url = pendingExternalUrl!!
+        LinkConfirmationDialog(
+            url = url,
+            onConfirm = {
+                pendingExternalUrl = null
+                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+            },
+            onDismiss = { pendingExternalUrl = null },
+        )
+    }
+}
+
+// ============================================================================
+// 顶栏与操作菜单
+// ============================================================================
+
+@Composable
+private fun TaskTopBar(
+    view: TaskView?,
+    localeKey: String,
+    menuExpanded: Boolean,
+    onMenuToggle: (Boolean) -> Unit,
+    onBack: () -> Unit,
+    onTogglePin: () -> Unit,
+    onToggleArchive: () -> Unit,
+    onRename: () -> Unit,
+    onSaveWorkflow: () -> Unit,
+    onPublishWorkflow: () -> Unit,
+    onCancelTask: () -> Unit,
+    onDeleteTask: () -> Unit,
+    onRefresh: () -> Unit,
+) {
+    val colors = Palette.colors
+    val summary = view?.summary
+    val ringSegments = remember(summary?.steps) {
+        summary?.steps?.map { it.state.toSegmentState() } ?: emptyList()
+    }
+    val workflowTitle = view?.workflow?.text(localeKey)?.first ?: summary?.workflowName.orEmpty()
+    val subtitle = buildList {
+        if (workflowTitle.isNotBlank()) add(workflowTitle)
+        if (summary != null && summary.steps.isNotEmpty()) {
+            val done = summary.steps.count { it.state == StepState.DONE }
+            add("$done/${summary.steps.size}")
+        }
+        summary?.branch?.takeIf { it.isNotBlank() }?.let { add(it) }
+    }.joinToString(" · ")
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(colors.app)
+            .statusBarsPadding(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(54.dp)
+                .padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(38.dp)
+                    .clip(CircleShape)
+                    .background(colors.card)
+                    .border(0.5.dp, colors.line, CircleShape)
+                    .clickable(onClick = onBack),
+                contentAlignment = Alignment.Center,
+            ) {
+                KettuIconView(icon = KettuIcon.Back, size = 18.dp, tint = colors.ink)
+            }
+
+            Row(
+                modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (ringSegments.isNotEmpty()) {
+                    WorkflowSegmentedRing(steps = ringSegments, size = 24.dp, strokeWidth = 2.8.dp)
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = view?.title ?: KettuStrings.t("Task"),
+                        style = KettuType.navTitle,
+                        color = colors.ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (subtitle.isNotBlank()) {
+                        Text(
+                            text = subtitle,
+                            style = KettuType.tag,
+                            color = colors.ink3,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+
+            Box {
+                Box(
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(CircleShape)
+                        .background(colors.card)
+                        .border(0.5.dp, colors.line, CircleShape)
+                        .clickable { onMenuToggle(true) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    KettuIconView(icon = KettuIcon.More, size = 18.dp, tint = colors.ink)
+                }
+
+                DropdownMenu(
+                    expanded = menuExpanded,
+                    onDismissRequest = { onMenuToggle(false) },
+                    modifier = Modifier.background(colors.card),
+                ) {
+                    if (summary != null) {
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    if (summary.pinnedAt == null) KettuStrings.t("Pin") else KettuStrings.t("Unpin"),
+                                    style = KettuType.body,
+                                    color = colors.ink,
+                                )
+                            },
+                            leadingIcon = {
+                                KettuIconView(
+                                    icon = if (summary.pinnedAt == null) KettuIcon.Pin else KettuIcon.Unpin,
+                                    size = 18.dp,
+                                    tint = colors.ink,
+                                )
+                            },
+                            onClick = {
+                                onMenuToggle(false)
+                                onTogglePin()
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text(KettuStrings.t("Rename…"), style = KettuType.body, color = colors.ink) },
+                            leadingIcon = { KettuIconView(icon = KettuIcon.Edit, size = 18.dp, tint = colors.ink) },
+                            onClick = {
+                                onMenuToggle(false)
+                                onRename()
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    if (summary.archivedAt == null) KettuStrings.t("Archive") else KettuStrings.t("Unarchive"),
+                                    style = KettuType.body,
+                                    color = colors.ink,
+                                )
+                            },
+                            leadingIcon = { KettuIconView(icon = KettuIcon.Archive, size = 18.dp, tint = colors.ink) },
+                            onClick = {
+                                onMenuToggle(false)
+                                onToggleArchive()
+                            },
+                        )
+                        HorizontalDivider(thickness = 0.5.dp, color = colors.lineSubtle)
+                        DropdownMenuItem(
+                            text = { Text(KettuStrings.t("Save workflow"), style = KettuType.body, color = colors.ink) },
+                            leadingIcon = { KettuIconView(icon = KettuIcon.Save, size = 18.dp, tint = colors.ink) },
+                            onClick = {
+                                onMenuToggle(false)
+                                onSaveWorkflow()
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text(KettuStrings.t("Publish workflow"), style = KettuType.body, color = colors.ink) },
+                            leadingIcon = { KettuIconView(icon = KettuIcon.Upload, size = 18.dp, tint = colors.ink) },
+                            onClick = {
+                                onMenuToggle(false)
+                                onPublishWorkflow()
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text(KettuStrings.t("Refresh"), style = KettuType.body, color = colors.ink) },
+                            leadingIcon = { KettuIconView(icon = KettuIcon.Refresh, size = 18.dp, tint = colors.ink) },
+                            onClick = {
+                                onMenuToggle(false)
+                                onRefresh()
+                            },
+                        )
+                        HorizontalDivider(thickness = 0.5.dp, color = colors.lineSubtle)
+                        if (summary.status == TaskStatus.RUNNING) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(KettuStrings.t("Cancel task…"), style = KettuType.body, color = colors.dangerStrong)
+                                },
+                                leadingIcon = {
+                                    KettuIconView(icon = KettuIcon.StopCircle, size = 18.dp, tint = colors.dangerStrong)
+                                },
+                                onClick = {
+                                    onMenuToggle(false)
+                                    onCancelTask()
+                                },
+                            )
+                        }
+                        DropdownMenuItem(
+                            text = { Text(KettuStrings.t("Delete…"), style = KettuType.body, color = colors.dangerStrong) },
+                            leadingIcon = { KettuIconView(icon = KettuIcon.Trash, size = 18.dp, tint = colors.dangerStrong) },
+                            onClick = {
+                                onMenuToggle(false)
+                                onDeleteTask()
+                            },
+                        )
+                    }
+                }
+            }
+        }
+        HorizontalDivider(thickness = 0.5.dp, color = colors.lineSubtle)
+    }
+}
+
+// ============================================================================
+// Timeline 竖向步骤时间线视图
+// ============================================================================
+
+@Composable
+private fun TaskTimelineContent(
+    view: TaskView,
+    sessions: List<SessionSummary>,
+    agents: List<AgentStatus>,
+    host: HostModel,
+    taskRef: TaskRef,
+    localeKey: String,
+    busy: Boolean,
+    stepNotes: MutableMap<String, String>,
+    noteDraft: String,
+    onNoteDraftChange: (String) -> Unit,
+    onSendNote: () -> Unit,
+    onPickStep: (String) -> Unit,
+    onOpenSession: (String) -> Unit,
+    onOpenDocument: (String) -> Unit,
+    onOpenExternalUrl: (String) -> Unit,
+    onOpenArtifact: (String) -> Unit,
+    onOpenFile: (String) -> Unit,
+    onRetryStep: (stepId: String, note: String) -> Unit,
+    onReviewRound: (roundId: String, approve: Boolean, note: String) -> Unit,
+    onAnswerStep: (roundId: String, outcome: String, note: String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = Palette.colors
+    val summaryByStep = remember(view.summary.steps) { view.summary.steps.associateBy { it.id } }
+    val roundsByStep = remember(view.rounds) { view.rounds.groupBy { it.stepId } }
+    val needsByStep = remember(view.needs) { view.needs.groupBy { it.stepIdOrNull } }
+    val sessionsById = remember(sessions) { sessions.associateBy { it.id } }
+
+    Column(modifier = modifier.fillMaxWidth()) {
+        LazyColumn(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            // 需求说明与元数据摘要卡
+            item(key = "brief") {
+                KettuCard(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        TaskStatusTag(status = view.status, end = view.summary.end)
+                        KettuTag(
+                            text = paceLabel(view.pace),
+                            color = colors.info,
+                            background = colors.infoTint,
+                        )
+                        if (view.summary.branch != null) {
+                            KettuTag(
+                                text = view.summary.branch!!,
+                                color = colors.ink2,
+                                background = colors.subtle,
+                            )
+                        }
+                    }
+                    if (view.text.isNotBlank()) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            text = view.text,
+                            style = KettuType.body,
+                            color = colors.ink,
+                        )
+                    }
+                    if (!view.paceReason.isNullOrBlank()) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = view.paceReason!!,
+                            style = KettuType.facts,
+                            color = colors.ink3,
+                        )
+                    }
+                }
+            }
+
+            // 交付物清单（若有）
+            val deliverables = view.deliverables.orEmpty()
+            if (deliverables.isNotEmpty()) {
+                item(key = "deliverables") {
+                    KettuCard(modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            text = KettuStrings.t("Deliverables"),
+                            style = KettuType.section,
+                            color = colors.ink3,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        deliverables.forEachIndexed { idx, item ->
+                            if (idx > 0) {
+                                HorizontalDivider(
+                                    modifier = Modifier.padding(vertical = 8.dp),
+                                    thickness = 0.5.dp,
+                                    color = colors.lineSubtle,
+                                )
+                            }
+                            DeliverableRow(
+                                item = item,
+                                onOpenExternalUrl = onOpenExternalUrl,
+                                onOpenArtifact = onOpenArtifact,
+                                onOpenFile = onOpenFile,
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 步骤时间线标题
+            item(key = "steps_head") {
+                KettuSectionHeader(
+                    title = KettuStrings.t("Steps"),
+                    count = view.workflow.steps.size,
+                    modifier = Modifier.padding(horizontal = 0.dp),
+                )
+            }
+
+            // 每个步骤节点卡片
+            items(view.workflow.steps, key = { it.id }) { step ->
+                val stepSummary = summaryByStep[step.id]
+                val stepRounds = roundsByStep[step.id].orEmpty()
+                val stepNeeds = needsByStep[step.id].orEmpty()
+                val stepPin = view.pins[step.id]
+                val state = stepSummary?.state ?: StepState.NOT_REACHED
+                val stepIndex = view.workflow.stepIndex(step.id) ?: 0
+                val isLast = stepIndex == view.workflow.steps.lastIndex
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    // 左侧竖向时间线轨道与状态点
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier.width(24.dp),
+                    ) {
+                        Spacer(Modifier.height(14.dp))
+                        StepStateGlyph(state = state)
+                        if (!isLast) {
+                            Spacer(Modifier.height(6.dp))
+                            Box(
+                                modifier = Modifier
+                                    .width(2.dp)
+                                    .height(48.dp)
+                                    .background(
+                                        if (state == StepState.DONE) colors.ok.copy(alpha = 0.45f) else colors.line,
+                                        RoundedCornerShape(1.dp),
+                                    ),
+                            )
+                        }
+                    }
+
+                    // 右侧步骤卡片
+                    TaskStepCard(
+                        view = view,
+                        step = step,
+                        stepName = view.workflow.stepName(step.id, localeKey),
+                        state = state,
+                        pin = stepPin,
+                        rounds = stepRounds,
+                        needs = stepNeeds,
+                        sessionsById = sessionsById,
+                        agents = agents,
+                        busy = busy,
+                        noteValue = stepNotes[step.id].orEmpty(),
+                        onNoteChange = { stepNotes[step.id] = it },
+                        onPickWho = { onPickStep(step.id) },
+                        onOpenSession = onOpenSession,
+                        onOpenDocument = onOpenDocument,
+                        onRetry = { onRetryStep(step.id, stepNotes[step.id].orEmpty()) },
+                        onReview = { roundId, approve ->
+                            onReviewRound(roundId, approve, stepNotes[step.id].orEmpty())
+                        },
+                        onAnswer = { roundId, outcome ->
+                            onAnswerStep(roundId, outcome, stepNotes[step.id].orEmpty())
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+
+            // 任务备注历史（Notes）
+            if (view.notes.isNotEmpty()) {
+                item(key = "notes_head") {
+                    KettuSectionHeader(
+                        title = KettuStrings.t("Notes"),
+                        count = view.notes.size,
+                        modifier = Modifier.padding(horizontal = 0.dp),
+                    )
+                }
+                items(view.notes.size, key = { idx -> "note_$idx" }) { idx ->
+                    val n = view.notes[idx]
+                    KettuCard(modifier = Modifier.fillMaxWidth()) {
+                        Text(text = n.text, style = KettuType.body, color = colors.ink)
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = formatShortTime(n.at),
+                            style = KettuType.tag,
+                            color = colors.ink3,
+                        )
+                    }
+                }
+            }
+
+            item { Spacer(Modifier.height(12.dp)) }
+        }
+
+        // 底部追加 Note 输入条（运行中任务可随时补充备注；已结束任务同样支持追加备忘或展示结束提示）
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(colors.tray)
+                .border(0.5.dp, colors.line)
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(colors.composerCard)
+                        .border(0.5.dp, colors.line, RoundedCornerShape(12.dp))
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                ) {
+                    if (noteDraft.isEmpty()) {
+                        Text(
+                            text = KettuStrings.t("Add a note to this task…"),
+                            style = KettuType.body,
+                            color = colors.faint,
+                        )
+                    }
+                    BasicTextField(
+                        value = noteDraft,
+                        onValueChange = onNoteDraftChange,
+                        textStyle = KettuType.body.copy(color = colors.ink),
+                        cursorBrush = SolidColor(colors.control),
+                        maxLines = 4,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(if (noteDraft.isNotBlank() && !busy) colors.control else colors.subtle)
+                        .clickable(enabled = noteDraft.isNotBlank() && !busy, onClick = onSendNote),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    KettuIconView(
+                        icon = KettuIcon.Send,
+                        size = 18.dp,
+                        tint = if (noteDraft.isNotBlank() && !busy) Color.White else colors.faint,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TaskStepCard(
+    view: TaskView,
+    step: WorkflowStep,
+    stepName: String,
+    state: StepState,
+    pin: StepPick?,
+    rounds: List<RoundView>,
+    needs: List<TaskNeed>,
+    sessionsById: Map<String, SessionSummary>,
+    agents: List<AgentStatus>,
+    busy: Boolean,
+    noteValue: String,
+    onNoteChange: (String) -> Unit,
+    onPickWho: () -> Unit,
+    onOpenSession: (String) -> Unit,
+    onOpenDocument: (String) -> Unit,
+    onRetry: () -> Unit,
+    onReview: (roundId: String, approve: Boolean) -> Unit,
+    onAnswer: (roundId: String, outcome: String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = Palette.colors
+    val latestRound = rounds.lastOrNull()
+    val effectiveAgentId = pin?.agentId ?: latestRound?.by?.agentId
+    val effectiveAgentName = effectiveAgentId?.let { id ->
+        agents.firstOrNull { it.id == id }?.name ?: id
+    }
+    var showRetryInput by remember(step.id, state) { mutableStateOf(false) }
+
+    val borderColor = when (state) {
+        StepState.NEEDS_YOU -> colors.att.copy(alpha = 0.45f)
+        StepState.ERROR -> colors.dangerBorder
+        StepState.RUNNING -> colors.fox.copy(alpha = 0.40f)
+        else -> colors.line
+    }
+
+    KettuCard(
+        modifier = modifier,
+        borderColor = borderColor,
+        padding = PaddingValues(13.dp),
+    ) {
+        // 第一行：步骤名 + 「Who」执行者按钮
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = stepName,
+                    style = KettuType.rowTitle,
+                    color = colors.ink,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = stepStateLabel(state, rounds.size),
+                    style = KettuType.facts,
+                    color = stepStateColor(state, colors),
+                )
+            }
+
+            if (step.by == StepBy.YOU) {
+                KettuTag(
+                    text = KettuStrings.t("You"),
+                    color = colors.paneYouInk,
+                    background = colors.controlTint,
+                )
+            } else {
+                // Who 指派胶囊（点击弹出 StepPickSheet）
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(if (pin == null && effectiveAgentId == null) colors.violetTint else colors.subtle)
+                        .border(0.5.dp, colors.line, RoundedCornerShape(999.dp))
+                        .clickable(enabled = !busy, onClick = onPickWho)
+                        .padding(horizontal = 9.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    if (effectiveAgentId != null) {
+                        AgentMark(agentId = effectiveAgentId, size = 14.dp)
+                        Text(
+                            text = effectiveAgentName ?: effectiveAgentId,
+                            style = KettuType.tag,
+                            color = colors.ink,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    } else {
+                        KettuIconView(icon = KettuIcon.Auto, size = 13.dp, tint = colors.violet)
+                        Text(
+                            text = KettuStrings.t("Auto"),
+                            style = KettuType.tag,
+                            color = colors.violet,
+                        )
+                    }
+                    KettuIconView(icon = KettuIcon.ChevronDown, size = 12.dp, tint = colors.ink3)
+                }
+            }
+        }
+
+        // 轮次执行记录
+        if (rounds.isNotEmpty()) {
+            Spacer(Modifier.height(10.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                rounds.forEach { round ->
+                    val sessionSummary = round.sessionId?.let { sessionsById[it] }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(colors.subtle)
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = KettuStrings.tf("Round %lld", round.n),
+                                style = KettuType.tag.copy(fontWeight = FontWeight.SemiBold),
+                                color = colors.ink2,
+                            )
+                            if (!round.outcome.isNullOrBlank()) {
+                                KettuTag(
+                                    text = round.outcome!!,
+                                    color = colors.success,
+                                    background = colors.successTint,
+                                )
+                            }
+                            Spacer(Modifier.weight(1f))
+                            val dur = formatRoundDuration(round.startedAt, round.endedAt)
+                            if (dur.isNotEmpty()) {
+                                Text(text = dur, style = KettuType.tag, color = colors.ink3)
+                            }
+                        }
+
+                        if (!round.note.isNullOrBlank()) {
+                            Text(
+                                text = round.note!!,
+                                style = KettuType.facts,
+                                color = colors.ink,
+                            )
+                        }
+
+                        if (round.stuck != null) {
+                            Text(
+                                text = stuckReasonText(round.stuck!!.reason, round.stuck!!.detail),
+                                style = KettuType.facts,
+                                color = colors.dangerStrong,
+                            )
+                        }
+
+                        // 关联会话与交付文档跳转按钮
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (!round.sessionId.isNullOrBlank()) {
+                                KettuButton(
+                                    text = sessionSummary?.title?.takeIf { it.isNotBlank() }
+                                        ?: KettuStrings.t("Open session"),
+                                    icon = KettuIcon.Chat,
+                                    style = KettuButtonStyle.Subtle,
+                                    compact = true,
+                                    onClick = { onOpenSession(round.sessionId!!) },
+                                )
+                            }
+                            if (round.document != null) {
+                                KettuButton(
+                                    text = round.document!!.title.ifBlank { KettuStrings.t("Review document") },
+                                    icon = KettuIcon.Doc,
+                                    style = KettuButtonStyle.Primary,
+                                    compact = true,
+                                    onClick = { onOpenDocument(round.id) },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 需要用户处理的事项（审阅 / 人工步骤选择结果 / 会话等待 / 卡住或受阻）
+        if (needs.isNotEmpty()) {
+            Spacer(Modifier.height(10.dp))
+            needs.forEach { need ->
+                TaskNeedActionBox(
+                    need = need,
+                    step = step,
+                    busy = busy,
+                    noteValue = noteValue,
+                    onNoteChange = onNoteChange,
+                    onOpenDocument = onOpenDocument,
+                    onOpenSession = onOpenSession,
+                    onReview = onReview,
+                    onAnswer = onAnswer,
+                    onRetry = onRetry,
+                    onPickWho = onPickWho,
+                )
+                Spacer(Modifier.height(6.dp))
+            }
+        }
+
+        // 失败步骤（即使无显式 TaskNeed）也允许带备注一键 Retry
+        val hasFailedOrStuck = state == StepState.ERROR || latestRound?.state == RoundState.STUCK
+        if (hasFailedOrStuck && needs.none { it is TaskNeed.Stuck }) {
+            Spacer(Modifier.height(8.dp))
+            AnimatedVisibility(visible = showRetryInput) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(colors.subtle)
+                            .padding(10.dp),
+                    ) {
+                        if (noteValue.isEmpty()) {
+                            Text(
+                                text = KettuStrings.t("Note for retry (optional)…"),
+                                style = KettuType.facts,
+                                color = colors.faint,
+                            )
+                        }
+                        BasicTextField(
+                            value = noteValue,
+                            onValueChange = onNoteChange,
+                            textStyle = KettuType.facts.copy(color = colors.ink),
+                            cursorBrush = SolidColor(colors.control),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        KettuButton(
+                            text = KettuStrings.t("Retry step"),
+                            icon = KettuIcon.Refresh,
+                            style = KettuButtonStyle.Primary,
+                            compact = true,
+                            enabled = !busy,
+                            onClick = {
+                                showRetryInput = false
+                                onRetry()
+                            },
+                        )
+                        KettuButton(
+                            text = KettuStrings.t("Cancel"),
+                            style = KettuButtonStyle.Ghost,
+                            compact = true,
+                            onClick = { showRetryInput = false },
+                        )
+                    }
+                }
+            }
+            if (!showRetryInput) {
+                KettuButton(
+                    text = KettuStrings.t("Retry step"),
+                    icon = KettuIcon.Refresh,
+                    style = KettuButtonStyle.Danger,
+                    compact = true,
+                    enabled = !busy,
+                    onClick = { showRetryInput = true },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TaskNeedActionBox(
+    need: TaskNeed,
+    step: WorkflowStep,
+    busy: Boolean,
+    noteValue: String,
+    onNoteChange: (String) -> Unit,
+    onOpenDocument: (String) -> Unit,
+    onOpenSession: (String) -> Unit,
+    onReview: (roundId: String, approve: Boolean) -> Unit,
+    onAnswer: (roundId: String, outcome: String) -> Unit,
+    onRetry: () -> Unit,
+    onPickWho: () -> Unit,
+) {
+    val colors = Palette.colors
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(colors.attTint)
+            .border(0.5.dp, colors.att.copy(alpha = 0.25f), RoundedCornerShape(12.dp))
+            .padding(11.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        when (need) {
+            is TaskNeed.Review -> {
+                Text(
+                    text = KettuStrings.t("Waiting for your review"),
+                    style = KettuType.buttonSmall,
+                    color = colors.att,
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(colors.card)
+                        .border(0.5.dp, colors.line, RoundedCornerShape(8.dp))
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                ) {
+                    if (noteValue.isEmpty()) {
+                        Text(
+                            text = KettuStrings.t("Review note (optional)…"),
+                            style = KettuType.facts,
+                            color = colors.faint,
+                        )
+                    }
+                    BasicTextField(
+                        value = noteValue,
+                        onValueChange = onNoteChange,
+                        textStyle = KettuType.facts.copy(color = colors.ink),
+                        cursorBrush = SolidColor(colors.control),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    KettuButton(
+                        text = KettuStrings.t("Approve"),
+                        icon = KettuIcon.Check,
+                        style = KettuButtonStyle.Primary,
+                        compact = true,
+                        enabled = !busy,
+                        onClick = { onReview(need.roundId, true) },
+                    )
+                    KettuButton(
+                        text = KettuStrings.t("Request changes"),
+                        icon = KettuIcon.Undo,
+                        style = KettuButtonStyle.Subtle,
+                        compact = true,
+                        enabled = !busy,
+                        onClick = { onReview(need.roundId, false) },
+                    )
+                    KettuButton(
+                        text = KettuStrings.t("Document"),
+                        icon = KettuIcon.Doc,
+                        style = KettuButtonStyle.Ghost,
+                        compact = true,
+                        onClick = { onOpenDocument(need.roundId) },
+                    )
+                }
+            }
+            is TaskNeed.Person -> {
+                Text(
+                    text = step.hint?.takeIf { it.isNotBlank() } ?: KettuStrings.t("Your turn to complete this step"),
+                    style = KettuType.buttonSmall,
+                    color = colors.att,
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(colors.card)
+                        .border(0.5.dp, colors.line, RoundedCornerShape(8.dp))
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                ) {
+                    if (noteValue.isEmpty()) {
+                        Text(
+                            text = KettuStrings.t("Add a note…"),
+                            style = KettuType.facts,
+                            color = colors.faint,
+                        )
+                    }
+                    BasicTextField(
+                        value = noteValue,
+                        onValueChange = onNoteChange,
+                        textStyle = KettuType.facts.copy(color = colors.ink),
+                        cursorBrush = SolidColor(colors.control),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                val choices = step.outcomes.ifEmpty {
+                    listOf(sh.kettu.kit.model.WorkflowOutcome(name = "done"))
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    choices.forEachIndexed { idx, outcome ->
+                        KettuButton(
+                            text = outcome.name,
+                            style = if (idx == 0) KettuButtonStyle.Primary else KettuButtonStyle.Subtle,
+                            compact = true,
+                            enabled = !busy,
+                            onClick = { onAnswer(need.roundId, outcome.name) },
+                        )
+                    }
+                }
+            }
+            is TaskNeed.Asking -> {
+                Text(
+                    text = KettuStrings.t("This step's session is waiting for your answer."),
+                    style = KettuType.facts,
+                    color = colors.att,
+                )
+                KettuButton(
+                    text = KettuStrings.t("Open session"),
+                    icon = KettuIcon.External,
+                    style = KettuButtonStyle.Primary,
+                    compact = true,
+                    onClick = { onOpenSession(need.sessionId) },
+                )
+            }
+            is TaskNeed.Stuck -> {
+                Text(
+                    text = stuckReasonText(need.reason, need.detail),
+                    style = KettuType.facts,
+                    color = colors.dangerStrong,
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(colors.card)
+                        .border(0.5.dp, colors.line, RoundedCornerShape(8.dp))
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                ) {
+                    if (noteValue.isEmpty()) {
+                        Text(
+                            text = KettuStrings.t("Note for retry (optional)…"),
+                            style = KettuType.facts,
+                            color = colors.faint,
+                        )
+                    }
+                    BasicTextField(
+                        value = noteValue,
+                        onValueChange = onNoteChange,
+                        textStyle = KettuType.facts.copy(color = colors.ink),
+                        cursorBrush = SolidColor(colors.control),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                KettuButton(
+                    text = KettuStrings.t("Retry step"),
+                    icon = KettuIcon.Refresh,
+                    style = KettuButtonStyle.Primary,
+                    compact = true,
+                    enabled = !busy,
+                    onClick = onRetry,
+                )
+            }
+            is TaskNeed.Blocked -> {
+                Text(
+                    text = blockedReasonText(need.reason),
+                    style = KettuType.facts,
+                    color = colors.att,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    KettuButton(
+                        text = KettuStrings.t("Choose agent"),
+                        icon = KettuIcon.User,
+                        style = KettuButtonStyle.Primary,
+                        compact = true,
+                        onClick = onPickWho,
+                    )
+                    KettuButton(
+                        text = KettuStrings.t("Retry"),
+                        icon = KettuIcon.Refresh,
+                        style = KettuButtonStyle.Subtle,
+                        compact = true,
+                        enabled = !busy,
+                        onClick = onRetry,
+                    )
+                }
+            }
+            is TaskNeed.EndMerge -> {
+                val msg = need.error ?: if (need.conflicts.isNotEmpty()) {
+                    KettuStrings.tf("Merge conflicts in %lld files", need.conflicts.size)
+                } else {
+                    KettuStrings.t("Final merge needs attention.")
+                }
+                Text(text = msg, style = KettuType.facts, color = colors.dangerStrong)
+            }
+            TaskNeed.Unknown -> Unit
+        }
+    }
+}
+
+@Composable
+private fun DeliverableRow(
+    item: TaskDeliveryEntry.Deliverable,
+    onOpenExternalUrl: (String) -> Unit,
+    onOpenArtifact: (String) -> Unit,
+    onOpenFile: (String) -> Unit,
+) {
+    val colors = Palette.colors
+    val (icon, title, detail, onClick) = when (item) {
+        is TaskDeliveryEntry.Deliverable.PullRequest -> Quad(
+            KettuIcon.Pr,
+            KettuStrings.t("Pull request"),
+            item.url,
+            { onOpenExternalUrl(item.url) },
+        )
+        is TaskDeliveryEntry.Deliverable.Document -> Quad(
+            KettuIcon.Doc,
+            item.title.ifBlank { KettuStrings.t("Document") },
+            KettuStrings.tf("Version %lld", item.version),
+            { onOpenArtifact(item.artifactId) },
+        )
+        is TaskDeliveryEntry.Deliverable.File -> Quad(
+            KettuIcon.File,
+            item.title.ifBlank { item.path.substringAfterLast('/') },
+            item.detail ?: item.path,
+            { onOpenFile(item.path) },
+        )
+        is TaskDeliveryEntry.Deliverable.Link -> Quad(
+            KettuIcon.Link,
+            item.title.ifBlank { item.url },
+            item.detail ?: item.url,
+            { onOpenExternalUrl(item.url) },
+        )
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        KettuIconView(icon = icon, size = 18.dp, tint = colors.control)
+        Column(modifier = Modifier.weight(1f)) {
+            Text(text = title, style = KettuType.rowTitle, color = colors.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(text = detail, style = KettuType.facts, color = colors.ink3, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        KettuIconView(icon = KettuIcon.ChevronRight, size = 16.dp, tint = colors.faint)
+    }
+}
+
+private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
+
+// ============================================================================
+// Flowchart 可拖动平移与双指缩放 Canvas 流程图（1:1 复刻 TaskFlowLayout.swift）
+// ============================================================================
+
+private data class FlowLayoutNode(
+    val stepId: String,
+    val title: String,
+    val state: StepState,
+    val rounds: Int,
+    val by: StepBy,
+    val x: Float,
+    val y: Float,
+    val width: Float,
+    val height: Float,
+    val row: Int,
+)
+
+private data class FlowLayoutEnd(
+    val end: TaskEnd,
+    val cx: Float,
+    val cy: Float,
+    val radius: Float,
+)
+
+private data class FlowLayoutEdge(
+    val points: List<Offset>,
+    val label: String,
+    val labelPos: Offset,
+    val back: Boolean,
+    val taken: Int,
+)
+
+private data class FlowGraphLayout(
+    val width: Float,
+    val height: Float,
+    val nodes: List<FlowLayoutNode>,
+    val ends: List<FlowLayoutEnd>,
+    val edges: List<FlowLayoutEdge>,
+)
+
+/** 按 Workflow 步骤拓扑分层计算 Canvas 坐标（并行步骤同排、退回边排在右侧独立泳道）。 */
+private fun computeFlowGraphLayout(view: TaskView, localeKey: String): FlowGraphLayout {
+    val workflow = view.workflow
+    val stepSummaries = view.summary.steps.associateBy { it.id }
+    val arrowMap = view.arrows.associateBy { "${it.from}\u0000${it.outcome}" }
+
+    // 1. 计算每个步骤所在层级（行号）
+    val rowOf = LinkedHashMap<String, Int>()
+    workflow.steps.forEachIndexed { index, step ->
+        val incomingRows = workflow.steps.take(index).mapNotNull { prev ->
+            val hasForward = prev.outcomes.any { !workflow.isBack(prev.id, it) && step.id in it.to }
+            if (hasForward) rowOf[prev.id] else null
+        }
+        val prevRow = if (index == 0) -1 else (rowOf[workflow.steps[index - 1].id] ?: 0)
+        rowOf[step.id] = if (incomingRows.isEmpty()) prevRow + 1 else (incomingRows.maxOrNull() ?: 0) + 1
+    }
+
+    val rowCount = (rowOf.values.maxOrNull() ?: 0) + 1
+    val byRow = Array(rowCount) { mutableListOf<WorkflowStep>() }
+    workflow.steps.forEach { step -> byRow[rowOf[step.id] ?: 0].add(step) }
+
+    val wideW = 240f
+    val narrowW = 176f
+    val nodeH = 74f
+    val colGap = 20f
+    val rowGap = 44f
+    val padX = 36f
+    val padTop = 28f
+    val laneStart = 28f
+    val laneGap = 22f
+
+    fun widthForRow(count: Int) = if (count > 1) narrowW else wideW
+    fun rowTotalWidth(count: Int, w: Float) = count * w + max(0, count - 1) * colGap
+    val maxRowW = byRow.maxOfOrNull { rowTotalWidth(it.size, widthForRow(it.size)) } ?: wideW
+
+    val nodes = mutableListOf<FlowLayoutNode>()
+    val nodeById = LinkedHashMap<String, FlowLayoutNode>()
+
+    for (r in 0 until rowCount) {
+        val list = byRow[r]
+        val w = widthForRow(list.size)
+        val startX = padX + (maxRowW - rowTotalWidth(list.size, w)) / 2f
+        val y = padTop + r * (nodeH + rowGap)
+        list.forEachIndexed { c, step ->
+            val sum = stepSummaries[step.id]
+            val node = FlowLayoutNode(
+                stepId = step.id,
+                title = workflow.stepName(step.id, localeKey),
+                state = sum?.state ?: StepState.NOT_REACHED,
+                rounds = sum?.rounds ?: 0,
+                by = step.by,
+                x = startX + c * (w + colGap),
+                y = y,
+                width = w,
+                height = nodeH,
+                row = r,
+            )
+            nodes.add(node)
+            nodeById[step.id] = node
+        }
+    }
+
+    // 2. 底部终结节点（Done / Dropped）
+    val usedEnds = listOf(TaskEnd.DONE, TaskEnd.DROPPED).filter { end ->
+        workflow.steps.any { s -> s.outcomes.any { it.end == end } }
+    }
+    val endY = padTop + rowCount * (nodeH + rowGap) + 16f
+    val endRadius = 18f
+    val ends = usedEnds.mapIndexed { idx, end ->
+        val spacing = 120f
+        val totalEndW = (usedEnds.size - 1) * spacing
+        val cx = padX + maxRowW / 2f - totalEndW / 2f + idx * spacing
+        FlowLayoutEnd(end = end, cx = cx, cy = endY, radius = endRadius)
+    }
+    val endByType = ends.associateBy { it.end }
+
+    // 3. 构建有向连线（前向边与右侧泳道退回边）
+    val edges = mutableListOf<FlowLayoutEdge>()
+    var backLaneIdx = 0
+    val rightBaseX = padX + maxRowW
+
+    for (step in workflow.steps) {
+        val fromNode = nodeById[step.id] ?: continue
+        val forwardOutcomes = step.outcomes.filter { !workflow.isBack(step.id, it) }
+        val backOutcomes = step.outcomes.filter { workflow.isBack(step.id, it) }
+
+        forwardOutcomes.forEachIndexed { idx, outcome ->
+            val taken = arrowMap["${step.id}\u0000${outcome.name}"]?.taken ?: 0
+            val exitX = fromNode.x + fromNode.width * (idx + 1f) / (forwardOutcomes.size + 1f)
+            val startY = fromNode.y + fromNode.height
+
+            if (outcome.end != null) {
+                val endNode = endByType[outcome.end]
+                if (endNode != null) {
+                    val midY = (startY + (endNode.cy - endNode.radius)) / 2f
+                    val pts = if (abs(exitX - endNode.cx) < 2f) {
+                        listOf(Offset(exitX, startY), Offset(endNode.cx, endNode.cy - endNode.radius))
+                    } else {
+                        listOf(
+                            Offset(exitX, startY),
+                            Offset(exitX, midY),
+                            Offset(endNode.cx, midY),
+                            Offset(endNode.cx, endNode.cy - endNode.radius),
+                        )
+                    }
+                    edges.add(
+                        FlowLayoutEdge(
+                            points = pts,
+                            label = outcome.name,
+                            labelPos = Offset((exitX + endNode.cx) / 2f, midY - 6f),
+                            back = false,
+                            taken = taken,
+                        ),
+                    )
+                }
+            } else {
+                outcome.to.forEach { targetId ->
+                    val target = nodeById[targetId] ?: return@forEach
+                    val tx = target.x + target.width / 2f
+                    val ty = target.y
+                    val midY = startY + rowGap * 0.52f
+                    val pts = if (target.row > fromNode.row + 1) {
+                        val bypassX = padX - 16f - idx * 6f
+                        val beforeY = ty - rowGap * 0.45f
+                        listOf(
+                            Offset(exitX, startY),
+                            Offset(exitX, midY),
+                            Offset(bypassX, midY),
+                            Offset(bypassX, beforeY),
+                            Offset(tx, beforeY),
+                            Offset(tx, ty),
+                        )
+                    } else if (abs(exitX - tx) < 2f) {
+                        listOf(Offset(exitX, startY), Offset(tx, ty))
+                    } else {
+                        listOf(
+                            Offset(exitX, startY),
+                            Offset(exitX, midY),
+                            Offset(tx, midY),
+                            Offset(tx, ty),
+                        )
+                    }
+                    edges.add(
+                        FlowLayoutEdge(
+                            points = pts,
+                            label = if (forwardOutcomes.size > 1) outcome.name else "",
+                            labelPos = Offset((exitX + tx) / 2f, midY - 6f),
+                            back = false,
+                            taken = taken,
+                        ),
+                    )
+                }
+            }
+        }
+
+        // 退回边排布在右侧泳道
+        backOutcomes.forEach { outcome ->
+            val taken = arrowMap["${step.id}\u0000${outcome.name}"]?.taken ?: 0
+            outcome.to.forEach { targetId ->
+                val target = nodeById[targetId] ?: return@forEach
+                val laneX = rightBaseX + laneStart + backLaneIdx * laneGap
+                backLaneIdx++
+                val startPt = Offset(fromNode.x + fromNode.width, fromNode.y + fromNode.height * 0.62f)
+                val endPt = Offset(target.x + target.width, target.y + target.height * 0.38f)
+                val pts = listOf(
+                    startPt,
+                    Offset(laneX, startPt.y),
+                    Offset(laneX, endPt.y),
+                    endPt,
+                )
+                val limitText = outcome.limit ?: workflow.sendBackLimit
+                val label = if (taken > 0) "${outcome.name} ($taken/$limitText)" else outcome.name
+                edges.add(
+                    FlowLayoutEdge(
+                        points = pts,
+                        label = label,
+                        labelPos = Offset(laneX + 6f, (startPt.y + endPt.y) / 2f),
+                        back = true,
+                        taken = taken,
+                    ),
+                )
+            }
+        }
+    }
+
+    val totalW = rightBaseX + padX + if (backLaneIdx > 0) laneStart + backLaneIdx * laneGap + 88f else 0f
+    val totalH = (if (ends.isNotEmpty()) endY + endRadius + 40f else padTop + rowCount * (nodeH + rowGap) + 40f)
+    return FlowGraphLayout(width = totalW, height = totalH, nodes = nodes, ends = ends, edges = edges)
+}
+
+@Composable
+private fun TaskFlowchartContent(
+    view: TaskView,
+    localeKey: String,
+    selectedStepId: String?,
+    onSelectStep: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = Palette.colors
+    val density = LocalDensity.current
+    val layout = remember(view, localeKey) { computeFlowGraphLayout(view, localeKey) }
+
+    var scale by remember(view.id) { mutableFloatStateOf(1f) }
+    var panOffset by remember(view.id) { mutableStateOf(Offset.Zero) }
+    var viewportSize by remember { mutableStateOf(Size.Zero) }
+
+    // 首次测量后自动居中适配宽度
+    LaunchedEffect(viewportSize, layout.width) {
+        if (viewportSize.width > 0f && layout.width > 0f && panOffset == Offset.Zero && scale == 1f) {
+            val contentPxW = with(density) { layout.width.dp.toPx() }
+            val fitScale = min(1.05f, (viewportSize.width * 0.92f) / contentPxW).coerceIn(0.55f, 1.2f)
+            scale = fitScale
+            panOffset = Offset(
+                x = (viewportSize.width - contentPxW * fitScale) / 2f,
+                y = with(density) { 12.dp.toPx() },
+            )
+        }
+    }
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .background(colors.desk),
+    ) {
+        val densityFactor = density.density
+        Canvas(
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(layout) {
+                    detectTransformGestures { centroid, pan, zoom, _ ->
+                        val oldScale = scale
+                        val nextScale = (oldScale * zoom).coerceIn(0.45f, 2.5f)
+                        val zoomFactor = nextScale / oldScale
+                        panOffset = centroid - (centroid - panOffset) * zoomFactor + pan
+                        scale = nextScale
+                    }
+                }
+                .pointerInput(layout, scale, panOffset) {
+                    detectTapGestures { tap ->
+                        // 将屏幕触点反算回流程图逻辑坐标（dp 空间）
+                        val lx = (tap.x - panOffset.x) / (scale * densityFactor)
+                        val ly = (tap.y - panOffset.y) / (scale * densityFactor)
+                        val hit = layout.nodes.firstOrNull { n ->
+                            lx in n.x..(n.x + n.width) && ly in n.y..(n.y + n.height)
+                        }
+                        if (hit != null) onSelectStep(hit.stepId)
+                    }
+                },
+        ) {
+            viewportSize = size
+            val s = scale * densityFactor
+            fun toScreen(p: Offset): Offset = Offset(panOffset.x + p.x * s, panOffset.y + p.y * s)
+
+            // 绘制淡点阵背景网格，增强画布空间感
+            val gridStep = 24f * s
+            if (gridStep >= 10f) {
+                val startX = ((panOffset.x % gridStep) + gridStep) % gridStep
+                val startY = ((panOffset.y % gridStep) + gridStep) % gridStep
+                val dotColor = colors.line.copy(alpha = 0.65f)
+                var gx = startX
+                while (gx < size.width) {
+                    var gy = startY
+                    while (gy < size.height) {
+                        drawCircle(color = dotColor, radius = 1.2f, center = Offset(gx, gy))
+                        gy += gridStep
+                    }
+                    gx += gridStep
+                }
+            }
+
+            // 绘制所有有向连线与箭头
+            val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                textSize = 10.5f * s
+                color = colors.ink3.toArgb()
+                typeface = Typeface.DEFAULT
+            }
+
+            for (edge in layout.edges) {
+                if (edge.points.size < 2) continue
+                val strokeColor = when {
+                    edge.taken > 0 && edge.back -> colors.warning
+                    edge.taken > 0 -> colors.ok
+                    edge.back -> colors.ink3.copy(alpha = 0.55f)
+                    else -> colors.lineStrong
+                }
+                val path = Path()
+                val first = toScreen(edge.points.first())
+                path.moveTo(first.x, first.y)
+                for (i in 1 until edge.points.size) {
+                    val pt = toScreen(edge.points[i])
+                    path.lineTo(pt.x, pt.y)
+                }
+                drawPath(
+                    path = path,
+                    color = strokeColor,
+                    style = Stroke(
+                        width = (if (edge.taken > 0) 2.2f else 1.5f) * s,
+                        cap = StrokeCap.Round,
+                        join = StrokeJoin.Round,
+                        pathEffect = if (edge.back && edge.taken == 0) {
+                            PathEffect.dashPathEffect(floatArrayOf(5f * s, 4f * s))
+                        } else {
+                            null
+                        },
+                    ),
+                )
+
+                // 终点箭头
+                val prevPt = toScreen(edge.points[edge.points.size - 2])
+                val endPt = toScreen(edge.points.last())
+                val angle = atan2((endPt.y - prevPt.y).toDouble(), (endPt.x - prevPt.x).toDouble())
+                val headLen = 7f * s
+                val spread = Math.toRadians(28.0)
+                val arrowPath = Path().apply {
+                    moveTo(endPt.x, endPt.y)
+                    lineTo(
+                        (endPt.x - headLen * cos(angle - spread)).toFloat(),
+                        (endPt.y - headLen * sin(angle - spread)).toFloat(),
+                    )
+                    lineTo(
+                        (endPt.x - headLen * cos(angle + spread)).toFloat(),
+                        (endPt.y - headLen * sin(angle + spread)).toFloat(),
+                    )
+                    close()
+                }
+                drawPath(path = arrowPath, color = strokeColor)
+
+                if (edge.label.isNotBlank()) {
+                    val lp = toScreen(edge.labelPos)
+                    drawIntoCanvas { canvas ->
+                        labelPaint.color = strokeColor.toArgb()
+                        canvas.nativeCanvas.drawText(edge.label, lp.x, lp.y, labelPaint)
+                    }
+                }
+            }
+
+            // 绘制每个步骤节点卡片
+            val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                textSize = 13.5f * s
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            }
+            val metaPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                textSize = 11f * s
+                typeface = Typeface.DEFAULT
+            }
+
+            for (node in layout.nodes) {
+                val topLeft = toScreen(Offset(node.x, node.y))
+                val cardSize = Size(node.width * s, node.height * s)
+                val radius = CornerRadius(12f * s, 12f * s)
+                val accent = stepStateColor(node.state, colors)
+                val isSelected = node.stepId == selectedStepId
+
+                val bgColor = when (node.state) {
+                    StepState.NEEDS_YOU -> colors.attTint
+                    StepState.ERROR -> colors.dangerTint
+                    else -> colors.card
+                }
+                drawRoundRect(color = bgColor, topLeft = topLeft, size = cardSize, cornerRadius = radius)
+                drawRoundRect(
+                    color = if (isSelected) colors.control else accent.copy(alpha = if (node.state == StepState.NOT_REACHED) 0.25f else 0.7f),
+                    topLeft = topLeft,
+                    size = cardSize,
+                    cornerRadius = radius,
+                    style = Stroke(width = (if (isSelected) 2.4f else 1.3f) * s),
+                )
+
+                // 节点左侧状态指示圆点
+                drawCircle(
+                    color = accent,
+                    radius = 5f * s,
+                    center = Offset(topLeft.x + 16f * s, topLeft.y + 24f * s),
+                )
+
+                // 节点文字（标题与状态副标题）
+                drawIntoCanvas { canvas ->
+                    titlePaint.color = colors.ink.toArgb()
+                    metaPaint.color = accent.toArgb()
+                    val maxTitleChars = max(6, (node.width / 10f).toInt())
+                    val shownTitle = if (node.title.length > maxTitleChars) {
+                        node.title.take(maxTitleChars - 1) + "…"
+                    } else {
+                        node.title
+                    }
+                    canvas.nativeCanvas.drawText(
+                        shownTitle,
+                        topLeft.x + 28f * s,
+                        topLeft.y + 28f * s,
+                        titlePaint,
+                    )
+                    val meta = buildString {
+                        append(stepStateLabel(node.state, node.rounds))
+                        if (node.by == StepBy.YOU) append(" · You")
+                    }
+                    canvas.nativeCanvas.drawText(
+                        meta,
+                        topLeft.x + 28f * s,
+                        topLeft.y + 49f * s,
+                        metaPaint,
+                    )
+                }
+            }
+
+            // 绘制底部终结圆点（Done / Dropped）
+            for (end in layout.ends) {
+                val center = toScreen(Offset(end.cx, end.cy))
+                val r = end.radius * s
+                val reached = view.summary.end == end.end
+                val endColor = when {
+                    end.end == TaskEnd.DONE && reached -> colors.ok
+                    end.end == TaskEnd.DONE -> colors.ok.copy(alpha = 0.35f)
+                    reached -> colors.ink2
+                    else -> colors.faint
+                }
+                drawCircle(color = colors.card, radius = r, center = center)
+                drawCircle(color = endColor, radius = r, center = center, style = Stroke(width = 2f * s))
+                drawIntoCanvas { canvas ->
+                    metaPaint.color = endColor.toArgb()
+                    val txt = if (end.end == TaskEnd.DONE) KettuStrings.t("Done") else KettuStrings.t("Dropped")
+                    val tw = metaPaint.measureText(txt)
+                    canvas.nativeCanvas.drawText(txt, center.x - tw / 2f, center.y + r + 14f * s, metaPaint)
+                }
+            }
+        }
+
+        // 右下角缩放复位控制条
+        Row(
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(16.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(colors.card)
+                .border(0.5.dp, colors.line, RoundedCornerShape(12.dp))
+                .padding(horizontal = 4.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clickable { scale = (scale * 0.85f).coerceIn(0.45f, 2.5f) },
+                contentAlignment = Alignment.Center,
+            ) {
+                KettuIconView(icon = KettuIcon.ZoomOut, size = 16.dp, tint = colors.ink)
+            }
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clickable {
+                        val contentPxW = with(density) { layout.width.dp.toPx() }
+                        val fitScale = if (viewportSize.width > 0f && contentPxW > 0f) {
+                            min(1.05f, (viewportSize.width * 0.92f) / contentPxW).coerceIn(0.55f, 1.2f)
+                        } else {
+                            1f
+                        }
+                        scale = fitScale
+                        panOffset = Offset(
+                            x = (viewportSize.width - contentPxW * fitScale) / 2f,
+                            y = with(density) { 12.dp.toPx() },
+                        )
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                KettuIconView(icon = KettuIcon.Fit, size = 16.dp, tint = colors.ink)
+            }
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clickable { scale = (scale * 1.18f).coerceIn(0.45f, 2.5f) },
+                contentAlignment = Alignment.Center,
+            ) {
+                KettuIconView(icon = KettuIcon.ZoomIn, size = 16.dp, tint = colors.ink)
+            }
+        }
+
+        // 左下角操作提示胶囊
+        Text(
+            text = KettuStrings.t("Tap a step to inspect"),
+            style = KettuType.tag,
+            color = colors.ink3,
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .padding(16.dp)
+                .clip(RoundedCornerShape(999.dp))
+                .background(colors.card.copy(alpha = 0.92f))
+                .border(0.5.dp, colors.line, RoundedCornerShape(999.dp))
+                .padding(horizontal = 10.dp, vertical = 5.dp),
+        )
+    }
+}
+
+// ============================================================================
+// 流程图节点底部详情卡 & 步骤指派 StepPickSheet
+// ============================================================================
+
+@Composable
+private fun FlowNodeDetailSheet(
+    view: TaskView,
+    step: WorkflowStep,
+    agents: List<AgentStatus>,
+    localeKey: String,
+    busy: Boolean,
+    noteValue: String,
+    onNoteChange: (String) -> Unit,
+    onPickAgent: () -> Unit,
+    onOpenSession: (String) -> Unit,
+    onOpenDocument: (String) -> Unit,
+    onRetry: (String) -> Unit,
+    onReview: (roundId: String, approve: Boolean, note: String) -> Unit,
+    onAnswer: (roundId: String, outcome: String, note: String) -> Unit,
+) {
+    val colors = Palette.colors
+    val stepSummary = view.summary.steps.firstOrNull { it.id == step.id }
+    val state = stepSummary?.state ?: StepState.NOT_REACHED
+    val rounds = view.rounds.filter { it.stepId == step.id }
+    val needs = view.needs.filter { it.stepIdOrNull == step.id }
+    val pin = view.pins[step.id]
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp, vertical = 8.dp)
+            .navigationBarsPadding(),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            StepStateGlyph(state = state)
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = view.workflow.stepName(step.id, localeKey),
+                    style = KettuType.navTitle,
+                    color = colors.ink,
+                )
+                Text(
+                    text = stepStateLabel(state, rounds.size),
+                    style = KettuType.facts,
+                    color = stepStateColor(state, colors),
+                )
+            }
+            if (step.by != StepBy.YOU) {
+                KettuButton(
+                    text = pin?.agentId?.let { id -> agents.firstOrNull { it.id == id }?.name ?: id }
+                        ?: KettuStrings.t("Auto"),
+                    icon = if (pin == null) KettuIcon.Auto else KettuIcon.User,
+                    style = KettuButtonStyle.Subtle,
+                    compact = true,
+                    onClick = onPickAgent,
+                )
+            }
+        }
+
+        if (step.prompt.isNotBlank()) {
+            Text(
+                text = step.prompt,
+                style = KettuType.facts,
+                color = colors.ink2,
+                maxLines = 4,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+
+        needs.forEach { need ->
+            TaskNeedActionBox(
+                need = need,
+                step = step,
+                busy = busy,
+                noteValue = noteValue,
+                onNoteChange = onNoteChange,
+                onOpenDocument = onOpenDocument,
+                onOpenSession = onOpenSession,
+                onReview = { roundId, approve -> onReview(roundId, approve, noteValue) },
+                onAnswer = { roundId, outcome -> onAnswer(roundId, outcome, noteValue) },
+                onRetry = { onRetry(noteValue) },
+                onPickWho = onPickAgent,
+            )
+        }
+
+        if (rounds.isNotEmpty()) {
+            Text(text = KettuStrings.t("Rounds"), style = KettuType.section, color = colors.ink3)
+            rounds.forEach { r ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(colors.subtle)
+                        .padding(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = KettuStrings.tf("Round %lld", r.n),
+                            style = KettuType.rowTitle,
+                            color = colors.ink,
+                        )
+                        val meta = listOfNotNull(
+                            r.outcome,
+                            formatRoundDuration(r.startedAt, r.endedAt).takeIf { it.isNotEmpty() },
+                        ).joinToString(" · ")
+                        if (meta.isNotEmpty()) {
+                            Text(text = meta, style = KettuType.facts, color = colors.ink3)
+                        }
+                    }
+                    if (r.document != null) {
+                        KettuButton(
+                            text = KettuStrings.t("Document"),
+                            style = KettuButtonStyle.Primary,
+                            compact = true,
+                            onClick = { onOpenDocument(r.id) },
+                        )
+                    }
+                    if (!r.sessionId.isNullOrBlank()) {
+                        KettuButton(
+                            text = KettuStrings.t("Session"),
+                            style = KettuButtonStyle.Subtle,
+                            compact = true,
+                            onClick = { onOpenSession(r.sessionId!!) },
+                        )
+                    }
+                }
+            }
+        }
+
+        if (state == StepState.ERROR && needs.none { it is TaskNeed.Stuck }) {
+            KettuButton(
+                text = KettuStrings.t("Retry step"),
+                icon = KettuIcon.Refresh,
+                style = KettuButtonStyle.Primary,
+                enabled = !busy,
+                onClick = { onRetry(noteValue) },
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+
+        Spacer(Modifier.height(12.dp))
+    }
+}
+
+/** 步骤指派底部面板：选择 Auto 或指派特定 Agent（含可选模型）。 */
+@Composable
+private fun StepPickSheet(
+    stepName: String,
+    currentPin: StepPick?,
+    agents: List<AgentStatus>,
+    agentOptions: List<AgentOptions>,
+    onSelect: (StepPick?) -> Unit,
+) {
+    val colors = Palette.colors
+    var expandedAgentId by remember { mutableStateOf(currentPin?.agentId) }
+    val optionsByAgent = remember(agentOptions) { agentOptions.associateBy { it.agentId } }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(max = 520.dp)
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp, vertical = 8.dp)
+            .navigationBarsPadding(),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = KettuStrings.t("Pin for this task"),
+            style = KettuType.navTitle,
+            color = colors.ink,
+        )
+        Text(
+            text = stepName,
+            style = KettuType.facts,
+            color = colors.ink3,
+        )
+
+        Spacer(Modifier.height(4.dp))
+
+        // Auto 选项
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(if (currentPin == null) colors.violetTint else colors.subtle)
+                .clickable { onSelect(null) }
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            KettuIconView(icon = KettuIcon.Auto, size = 18.dp, tint = colors.violet)
+            Column(modifier = Modifier.weight(1f)) {
+                Text(text = KettuStrings.t("Auto"), style = KettuType.rowTitle, color = colors.ink)
+                Text(
+                    text = KettuStrings.t("Let Kettu pick the best agent for this step"),
+                    style = KettuType.facts,
+                    color = colors.ink3,
+                )
+            }
+            if (currentPin == null) {
+                KettuIconView(icon = KettuIcon.Check, size = 18.dp, tint = colors.control)
+            }
+        }
+
+        // 各可用 Agent 选项
+        agents.forEach { agent ->
+            val isPickedAgent = currentPin?.agentId == agent.id
+            val modelChoices = optionsByAgent[agent.id]?.config
+                ?.firstOrNull { it.category == ConfigOption.Category.MODEL && !it.isBoolean }
+                ?.choices.orEmpty()
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(if (isPickedAgent) colors.controlTint else colors.subtle),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            if (modelChoices.isEmpty()) {
+                                onSelect(StepPick(agentId = agent.id))
+                            } else {
+                                expandedAgentId = if (expandedAgentId == agent.id) null else agent.id
+                            }
+                        }
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    AgentMark(agentId = agent.id, size = 20.dp)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(text = agent.name, style = KettuType.rowTitle, color = colors.ink)
+                        val detail = currentPin?.takeIf { isPickedAgent }?.model
+                            ?: agent.account?.label
+                            ?: agent.version
+                        if (!detail.isNullOrBlank()) {
+                            Text(text = detail, style = KettuType.facts, color = colors.ink3)
+                        }
+                    }
+                    if (isPickedAgent) {
+                        KettuIconView(icon = KettuIcon.Check, size = 18.dp, tint = colors.control)
+                    } else if (modelChoices.isNotEmpty()) {
+                        KettuIconView(
+                            icon = if (expandedAgentId == agent.id) KettuIcon.ChevronUp else KettuIcon.ChevronDown,
+                            size = 16.dp,
+                            tint = colors.ink3,
+                        )
+                    }
+                }
+
+                // 展开选择具体模型或使用该 Agent 默认模型
+                if (expandedAgentId == agent.id && modelChoices.isNotEmpty()) {
+                    HorizontalDivider(thickness = 0.5.dp, color = colors.lineSubtle)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onSelect(StepPick(agentId = agent.id, model = null, effort = null)) }
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = KettuStrings.t("Default model"),
+                            style = KettuType.facts,
+                            color = colors.ink,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (isPickedAgent && currentPin?.model == null) {
+                            KettuIconView(icon = KettuIcon.Check, size = 15.dp, tint = colors.control)
+                        }
+                    }
+                    modelChoices.take(12).forEach { choice ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onSelect(StepPick(agentId = agent.id, model = choice.value, effort = null)) }
+                                .padding(horizontal = 16.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = choice.name,
+                                style = KettuType.facts,
+                                color = colors.ink,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (isPickedAgent && currentPin?.model == choice.value) {
+                                KettuIconView(icon = KettuIcon.Check, size = 15.dp, tint = colors.control)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
+    }
+}
+
+// ============================================================================
+// 辅助渲染组件与格式化工具
+// ============================================================================
+
+@Composable
+private fun StepStateGlyph(state: StepState) {
+    val colors = Palette.colors
+    when (state) {
+        StepState.DONE -> KettuIconView(icon = KettuIcon.CheckCircle, size = 18.dp, tint = colors.ok)
+        StepState.RUNNING -> DotMatrix(size = 16.dp, color = colors.fox)
+        StepState.NEEDS_YOU -> Box(
+            modifier = Modifier
+                .size(16.dp)
+                .clip(CircleShape)
+                .background(colors.attRing),
+            contentAlignment = Alignment.Center,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(8.dp)
+                    .clip(CircleShape)
+                    .background(colors.attDot),
+            )
+        }
+        StepState.ERROR -> KettuIconView(icon = KettuIcon.AlertCircle, size = 18.dp, tint = colors.dangerStrong)
+        StepState.WAITING -> KettuIconView(icon = KettuIcon.Clock, size = 17.dp, tint = colors.ink3)
+        StepState.NOT_REACHED, StepState.UNKNOWN -> KettuIconView(icon = KettuIcon.Circle, size = 16.dp, tint = colors.faint)
+    }
+}
+
+@Composable
+private fun TaskStatusTag(status: TaskStatus, end: TaskEnd?) {
+    val colors = Palette.colors
+    val (label, fg, bg) = when (status) {
+        TaskStatus.RUNNING -> Triple(KettuStrings.t("Running"), colors.fox, colors.attTint)
+        TaskStatus.DONE -> Triple(
+            if (end == TaskEnd.DROPPED) KettuStrings.t("Dropped") else KettuStrings.t("Done"),
+            colors.success,
+            colors.successTint,
+        )
+        TaskStatus.DROPPED -> Triple(KettuStrings.t("Dropped"), colors.ink2, colors.subtle)
+        TaskStatus.CANCELLED -> Triple(KettuStrings.t("Cancelled"), colors.ink2, colors.subtle)
+        TaskStatus.UNKNOWN -> Triple(KettuStrings.t("Task"), colors.info, colors.infoTint)
+    }
+    KettuTag(text = label, color = fg, background = bg)
+}
+
+@Composable
+private fun TaskCenteredState(
+    icon: KettuIcon,
+    title: String,
+    detail: String,
+    actionLabel: String? = null,
+    onAction: (() -> Unit)? = null,
+) {
+    val colors = Palette.colors
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(28.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            KettuIconView(icon = icon, size = 34.dp, tint = colors.faint)
+            Text(text = title, style = KettuType.navTitle, color = colors.ink)
+            Text(text = detail, style = KettuType.facts, color = colors.ink3)
+            if (actionLabel != null && onAction != null) {
+                Spacer(Modifier.height(6.dp))
+                KettuButton(text = actionLabel, onClick = onAction, compact = true)
+            }
+        }
+    }
+}
+
+private fun StepState.toSegmentState(): SegmentStepState = when (this) {
+    StepState.DONE -> SegmentStepState.Done
+    StepState.RUNNING -> SegmentStepState.Running
+    StepState.NEEDS_YOU -> SegmentStepState.Waiting
+    StepState.ERROR -> SegmentStepState.Failed
+    StepState.WAITING, StepState.NOT_REACHED, StepState.UNKNOWN -> SegmentStepState.Pending
+}
+
+private fun stepStateColor(state: StepState, colors: KettuColors): Color = when (state) {
+    StepState.DONE -> colors.ok
+    StepState.RUNNING -> colors.fox
+    StepState.NEEDS_YOU -> colors.att
+    StepState.ERROR -> colors.dangerStrong
+    StepState.WAITING -> colors.ink2
+    StepState.NOT_REACHED, StepState.UNKNOWN -> colors.faint
+}
+
+private fun stepStateLabel(state: StepState, rounds: Int): String {
+    val base = when (state) {
+        StepState.DONE -> KettuStrings.t("Done")
+        StepState.RUNNING -> KettuStrings.t("Running")
+        StepState.NEEDS_YOU -> KettuStrings.t("Needs you")
+        StepState.ERROR -> KettuStrings.t("Failed")
+        StepState.WAITING -> KettuStrings.t("Waiting")
+        StepState.NOT_REACHED, StepState.UNKNOWN -> KettuStrings.t("Not reached")
+    }
+    return if (rounds > 1) "$base · ${KettuStrings.tf("Round %lld", rounds)}" else base
+}
+
+private fun paceLabel(pace: Pace): String = when (pace) {
+    Pace.QUICK -> KettuStrings.t("Quick")
+    Pace.BALANCED -> KettuStrings.t("Balanced")
+    Pace.THOROUGH -> KettuStrings.t("Thorough")
+}
+
+private fun stuckReasonText(reason: StuckReason, detail: String?): String {
+    val head = when (reason) {
+        StuckReason.SEND_BACK_LIMIT -> KettuStrings.t("Send-back limit reached")
+        StuckReason.NO_REPORT -> KettuStrings.t("The agent finished without reporting an outcome")
+        StuckReason.NO_PICK -> KettuStrings.t("No agent could be chosen for the next step")
+        StuckReason.PICKS_REFUSED -> KettuStrings.t("The chosen agent could not start")
+        StuckReason.SESSION_GONE -> KettuStrings.t("The step's session is gone")
+        StuckReason.START_FAILED -> KettuStrings.t("Could not start the step")
+        StuckReason.MERGE_FAILED -> KettuStrings.t("Could not merge step branches")
+        StuckReason.UNKNOWN -> KettuStrings.t("This step is stuck")
+    }
+    return if (detail.isNullOrBlank()) head else "$head: $detail"
+}
+
+private fun blockedReasonText(reason: BlockedReason): String = when (reason) {
+    is BlockedReason.Limit -> KettuStrings.tf("%@ hit its plan limit", reason.agentId)
+    is BlockedReason.Unusable -> "${reason.agentId}: ${reason.why}"
+    BlockedReason.NoAgent -> KettuStrings.t("No available agent on this computer")
+    BlockedReason.NoPicker -> KettuStrings.t("No agent available to choose who runs next")
+    is BlockedReason.Picking -> KettuStrings.t("Waiting for agent selection")
+    BlockedReason.Unknown -> KettuStrings.t("This step is blocked")
+}
+
+private fun formatRoundDuration(startedAt: Double?, endedAt: Double?): String {
+    if (startedAt == null || startedAt <= 0.0) return ""
+    val end = endedAt ?: System.currentTimeMillis().toDouble()
+    val sec = ((end - startedAt) / 1000.0).toLong().coerceAtLeast(0L)
+    return when {
+        sec < 60L -> "${sec}s"
+        sec < 3600L -> "${sec / 60L}m ${sec % 60L}s"
+        else -> "${sec / 3600L}h ${(sec % 3600L) / 60L}m"
+    }
+}
+
+private fun formatShortTime(epochMs: Double): String {
+    if (epochMs <= 0.0) return ""
+    val fmt = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
+    return fmt.format(Date(epochMs.toLong()))
+}

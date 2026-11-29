@@ -1,0 +1,2456 @@
+package sh.kettu.android.ui.hosts
+
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import sh.kettu.android.app.AppModel
+import sh.kettu.android.app.AppRoute
+import sh.kettu.android.app.HostManagePage
+import sh.kettu.android.app.HostModel
+import sh.kettu.android.app.HostUpdateBadge
+import sh.kettu.android.app.KettuStrings
+import sh.kettu.android.app.MarketTabKind
+import sh.kettu.android.app.NewSessionTarget
+import sh.kettu.android.app.SessionPanelKind
+import sh.kettu.android.app.SessionRef
+import sh.kettu.android.theme.AgentMark
+import sh.kettu.android.theme.HostSystemIcon
+import sh.kettu.android.theme.KettuIcon
+import sh.kettu.android.theme.KettuIconView
+import sh.kettu.android.theme.KettuType
+import sh.kettu.android.theme.LocalLanguageVersion
+import sh.kettu.android.theme.Palette
+import sh.kettu.android.ui.bots.BotWorkAttributionChip
+import sh.kettu.android.ui.bots.resolveBotSessionSourceLabel
+import sh.kettu.android.ui.common.AlertDialog
+import sh.kettu.android.ui.common.AttentionCountBadge
+import sh.kettu.android.ui.common.ConnectionStatusDot
+import sh.kettu.android.ui.common.DotMatrix
+import sh.kettu.android.ui.common.HostLinkVisual
+import sh.kettu.android.ui.common.KettuButton
+import sh.kettu.android.ui.common.KettuButtonStyle
+import sh.kettu.android.ui.common.KettuCard
+import sh.kettu.android.ui.common.KettuSectionHeader
+import sh.kettu.android.ui.common.KettuSegmentedControl
+import sh.kettu.android.ui.common.KettuSwitch
+import sh.kettu.android.ui.common.KettuTag
+import sh.kettu.android.ui.common.ModalBottomSheet
+import sh.kettu.kit.client.addProject
+import sh.kettu.kit.client.completePath
+import sh.kettu.kit.client.gitStatus
+import sh.kettu.kit.client.remoteStatus
+import sh.kettu.kit.client.removeProject
+import sh.kettu.kit.client.routines
+import sh.kettu.kit.client.setWorktreeSettings
+import sh.kettu.kit.client.usageTotal
+import sh.kettu.kit.client.worktreeSettings
+import sh.kettu.kit.model.BranchName
+import sh.kettu.kit.model.HostBattery
+import sh.kettu.kit.model.HostLoad
+import sh.kettu.kit.model.HostUpdateStatus
+import sh.kettu.kit.model.LiveLoad
+import sh.kettu.kit.model.LoadLevel
+import sh.kettu.kit.model.PathCompletion
+import sh.kettu.kit.model.Project
+import sh.kettu.kit.model.ProjectWorktreeSettings
+import sh.kettu.kit.model.RemoteAccessStatus
+import sh.kettu.kit.model.SessionSummary
+import sh.kettu.kit.model.UsageTotal
+import sh.kettu.kit.remote.OwnRelay
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+import kotlin.math.roundToInt
+
+// ============================================================================
+// 4. HostDashboardScreen：单台电脑主机仪表盘（实时负载 4 格卡 + 完整管理入口）
+// ============================================================================
+
+@Composable
+fun HostDashboardScreen(
+    app: AppModel,
+    host: HostModel,
+    onBack: () -> Unit,
+    onNavigate: (AppRoute) -> Unit,
+) {
+    val langVersion = LocalLanguageVersion.current
+    val _recomposeGuard = langVersion
+    val hostUi by host.state.collectAsState()
+    val regionSnapshot by app.regionSnapshot.collectAsState()
+    val colors = Palette.colors
+    val online = hostUi.linkVisual == HostLinkVisual.Online
+    val visualLink = hostUi.effectiveLinkVisual()
+    val details = hostUi.hostDetails
+    val updates = hostUi.updateStatus
+    val updateBadge = hostUi.updateBadge()
+
+    var remote by remember(host.id) { mutableStateOf<RemoteAccessStatus?>(null) }
+    var todayUsage by remember(host.id) { mutableStateOf<UsageTotal?>(null) }
+    var activeRoutinesCount by remember(host.id) { mutableStateOf<Int?>(null) }
+    var confirmForget by remember { mutableStateOf(false) }
+
+    // 进入仪表盘自动监听实时系统负载，离开自动停止释放租约
+    DisposableEffect(host.id) {
+        host.startWatchingLoad()
+        onDispose { host.stopWatchingLoad() }
+    }
+
+    LaunchedEffect(host.id, online) {
+        if (!online) return@LaunchedEffect
+        host.refreshUpdateAdminState()
+        runCatching { host.client.remoteStatus() }.onSuccess { remote = it }
+        runCatching {
+            val cal = Calendar.getInstance().apply {
+                set(Calendar.HOUR_OF_DAY, 0)
+                set(Calendar.MINUTE, 0)
+                set(Calendar.SECOND, 0)
+                set(Calendar.MILLISECOND, 0)
+            }
+            host.client.usageTotal(from = cal.timeInMillis.toDouble(), to = System.currentTimeMillis().toDouble())
+        }.onSuccess { todayUsage = it }
+        runCatching { host.client.routines() }.onSuccess { list ->
+            activeRoutinesCount = list.routines.count { it.state.rawValue == "on" }
+        }
+    }
+
+    val pendingUpdateVersion = remember(updates, hostUi.updateReadyVersion) {
+        when (val st = updates?.state) {
+            is HostUpdateStatus.State.Ready -> if (updates.dismissed != st.version) st.version else null
+            is HostUpdateStatus.State.Available -> if (updates.dismissed != st.version) st.version else null
+            else -> hostUi.updateReadyVersion
+        }
+    }
+
+    val activeSessions = remember(hostUi.sessions) { hostUi.visibleSessions }
+    val archivedCount = remember(hostUi.sessions) { hostUi.archivedSessions.size }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(colors.desk)
+            .navigationBarsPadding(),
+    ) {
+        HostPageTopBar(
+            title = hostUi.name,
+            subtitle = hostUi.displayReachLabel(regionSnapshot, app.regions.main).ifBlank { null },
+            onBack = onBack,
+            trailing = {
+                HostTopBarIconButton(
+                    icon = KettuIcon.NewSession,
+                    enabled = online,
+                    onClick = { onNavigate(AppRoute.NewSession(NewSessionTarget(hostId = host.id))) },
+                    contentDescription = KettuStrings.t("New session"),
+                )
+            },
+        )
+
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(top = 12.dp, bottom = 36.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            // 顶部主机信息卡
+            item {
+                KettuCard(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(50.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(colors.subtle),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            HostSystemIcon(system = hostUi.platform, size = 26.dp, tint = colors.ink)
+                        }
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Text(
+                                text = hostUi.name,
+                                style = KettuType.navTitle.copy(fontSize = 18.sp),
+                                color = colors.ink,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            val sysLabel = details?.system ?: platformDisplayName(hostUi.platform)
+                            val verLabel = hostUi.effectiveVersion
+                            Text(
+                                text = listOfNotNull(sysLabel, verLabel?.let { "Kettu $it" }).joinToString(" · "),
+                                style = KettuType.facts,
+                                color = colors.ink3,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                ConnectionStatusDot(state = visualLink, size = 7.dp)
+                                Text(
+                                    text = when {
+                                        !online && hostUi.isActivelyRestartingForUpdate() ->
+                                            KettuStrings.t("Restarting to install update…")
+                                        hostUi.linkVisual == HostLinkVisual.Online ->
+                                            hostUi.displayReachLabel(regionSnapshot, app.regions.main).ifBlank { KettuStrings.t("Online") }
+                                        hostUi.linkVisual == HostLinkVisual.Connecting -> KettuStrings.t("Connecting…")
+                                        hostUi.linkVisual == HostLinkVisual.Reconnecting -> KettuStrings.t("Reconnecting…")
+                                        hostUi.linkVisual == HostLinkVisual.Failed -> hostUi.displayNotice() ?: KettuStrings.t("Couldn't connect")
+                                        else -> hostUi.displayNotice() ?: KettuStrings.t("Offline")
+                                    },
+                                    style = KettuType.facts,
+                                    color = if (online) colors.ink2 else colors.ink3,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        if (hostUi.canRetry && host.remote != null && !hostUi.isActivelyRestartingForUpdate()) {
+                            KettuButton(
+                                text = KettuStrings.t("Retry"),
+                                icon = KettuIcon.Refresh,
+                                style = KettuButtonStyle.Subtle,
+                                compact = true,
+                                onClick = { host.remote.retry() },
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(14.dp))
+                    HorizontalDivider(thickness = 0.5.dp, color = colors.lineSubtle)
+                    Spacer(Modifier.height(12.dp))
+
+                    // 三格会话快速计数条（Running / Needs you / All）
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        DashboardFigureTile(
+                            count = hostUi.runningCount,
+                            label = KettuStrings.t("Running"),
+                            accent = if (hostUi.runningCount > 0) colors.fox else colors.ink,
+                            modifier = Modifier.weight(1f),
+                            onClick = { onNavigate(AppRoute.HostSessions(host.id, "running")) },
+                        )
+                        DashboardFigureTile(
+                            count = hostUi.waitingCount,
+                            label = KettuStrings.t("Needs you"),
+                            accent = if (hostUi.waitingCount > 0) colors.att else colors.ink,
+                            modifier = Modifier.weight(1f),
+                            onClick = { onNavigate(AppRoute.HostSessions(host.id, "waiting")) },
+                        )
+                        DashboardFigureTile(
+                            count = activeSessions.size,
+                            label = KettuStrings.t("All"),
+                            accent = colors.ink,
+                            modifier = Modifier.weight(1f),
+                            onClick = { onNavigate(AppRoute.HostSessions(host.id, "all")) },
+                        )
+                    }
+                }
+            }
+
+            // 更新生命周期与离线提示横幅（更新重启期间展示温和重连提示，而非通用离线告警）
+            val activePhase = updates?.effectivePhase
+            if (hostUi.isRestartingForUpdate) {
+                item {
+                    HostBanner(
+                        title = KettuStrings.tf("%@ is restarting to install an update.", hostUi.name),
+                        text = KettuStrings.t("This device will reconnect automatically once it finishes."),
+                        icon = KettuIcon.Refresh,
+                        tone = "info",
+                        actionLabel = KettuStrings.t("Details"),
+                        onAction = { onNavigate(AppRoute.HostManage(host.id, HostManagePage.Updates)) },
+                        modifier = Modifier.padding(horizontal = 16.dp),
+                    )
+                }
+            } else {
+                val completed = hostUi.completedUpdate
+                if (completed != null) {
+                    item {
+                        HostBanner(
+                            title = KettuStrings.tf("Updated to Kettu %@", completed.toVersion),
+                            text = KettuStrings.tf("Upgraded from %@ on %@.", completed.fromVersion, hostUi.name),
+                            icon = KettuIcon.CheckCircle,
+                            tone = "ok",
+                            onDismiss = { host.dismissCompletedUpdate() },
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                        )
+                    }
+                } else if (activePhase == HostUpdateStatus.Phase.AwaitingHostConfirmation) {
+                    item {
+                        HostBanner(
+                            title = KettuStrings.tf("Confirm on %@", hostUi.name),
+                            text = KettuStrings.t("Installer needs system confirmation on the computer"),
+                            icon = KettuIcon.Shield,
+                            tone = "fox",
+                            actionLabel = KettuStrings.t("Details"),
+                            onAction = { onNavigate(AppRoute.HostManage(host.id, HostManagePage.Updates)) },
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                        )
+                    }
+                } else if (activePhase == HostUpdateStatus.Phase.AwaitingConfirmation) {
+                    item {
+                        HostBanner(
+                            title = KettuStrings.t("Confirm update"),
+                            text = KettuStrings.tf("Work is still running on %@", hostUi.name),
+                            icon = KettuIcon.Alert,
+                            tone = "fox",
+                            actionLabel = KettuStrings.t("Confirm"),
+                            onAction = { onNavigate(AppRoute.HostManage(host.id, HostManagePage.Updates)) },
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                        )
+                    }
+                } else if (activePhase == HostUpdateStatus.Phase.WaitingForIdle) {
+                    item {
+                        HostBanner(
+                            text = KettuStrings.t("Waiting to restart"),
+                            icon = KettuIcon.Clock,
+                            tone = "info",
+                            actionLabel = KettuStrings.t("Details"),
+                            onAction = { onNavigate(AppRoute.HostManage(host.id, HostManagePage.Updates)) },
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                        )
+                    }
+                } else if (activePhase == HostUpdateStatus.Phase.Downloading) {
+                    val pct = (updates.downloadPercent ?: 0.0).roundToInt()
+                    val target = updates.targetVersion ?: ""
+                    item {
+                        HostBanner(
+                            text = KettuStrings.tf("Downloading %@ (%lld%%)", target, pct),
+                            icon = KettuIcon.Download,
+                            tone = "info",
+                            actionLabel = KettuStrings.t("Details"),
+                            onAction = { onNavigate(AppRoute.HostManage(host.id, HostManagePage.Updates)) },
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                        )
+                    }
+                } else if (!pendingUpdateVersion.isNullOrBlank()) {
+                    item {
+                        HostBanner(
+                            text = KettuStrings.tf("Kettu %@ is ready to install on %@", pendingUpdateVersion, hostUi.name),
+                            icon = KettuIcon.Download,
+                            tone = "info",
+                            actionLabel = KettuStrings.t("Update"),
+                            onAction = { onNavigate(AppRoute.HostManage(host.id, HostManagePage.Updates)) },
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                        )
+                    }
+                }
+
+                // 离线提示横幅（非更新重启期展示）
+                if (!online) {
+                    item {
+                        val notice = hostUi.displayNotice()
+                        val bannerText = if (!notice.isNullOrBlank()) {
+                            "$notice\n${KettuStrings.tf("You can still read saved sessions. Management actions wait until %@ is back.", hostUi.name)}"
+                        } else {
+                            KettuStrings.tf("You can still read saved sessions. Management actions wait until %@ is back.", hostUi.name)
+                        }
+                        HostBanner(
+                            text = bannerText,
+                            icon = KettuIcon.WifiOff,
+                            tone = "warn",
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                        )
+                    }
+                }
+            }
+
+            // Own relay connection detail card (mirrors iOS HostView.ownRelayConnection).
+            val ownOrigin = host.ownRelayEndpoint?.url ?: hostUi.ownRelay
+            val ownName = ownOrigin?.let { OwnRelay.name(it) } ?: hostUi.ownRelayName
+            ownName?.let { activeOwnName ->
+                item {
+                    KettuSectionHeader(title = KettuStrings.t("Connection"))
+                    Spacer(Modifier.height(4.dp))
+                    KettuCard(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp),
+                        padding = PaddingValues(0.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = KettuStrings.t("Route"),
+                                style = KettuType.rowTitle,
+                                color = colors.ink,
+                            )
+                            Text(
+                                text = if (hostUi.usesKettuRelay) {
+                                    KettuStrings.tf("Kettu relay and %@", activeOwnName)
+                                } else {
+                                    KettuStrings.tf("Its own relay, %@", activeOwnName)
+                                },
+                                style = KettuType.facts,
+                                color = colors.ink2,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (!hostUi.usesKettuRelay) {
+                            HorizontalDivider(
+                                modifier = Modifier.padding(start = 14.dp),
+                                thickness = 0.5.dp,
+                                color = colors.lineSubtle,
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = KettuStrings.t("Kettu account"),
+                                    style = KettuType.rowTitle,
+                                    color = colors.ink,
+                                )
+                                Text(
+                                    text = KettuStrings.t("Not needed for this computer"),
+                                    style = KettuType.facts,
+                                    color = colors.ink3,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = KettuStrings.tf(
+                            "On the local network this %@ switches to a direct connection by itself.",
+                            if (KettuStrings.isChinese()) "设备" else "device",
+                        ),
+                        style = KettuType.facts,
+                        color = colors.ink3,
+                        modifier = Modifier.padding(horizontal = 20.dp),
+                    )
+                }
+            }
+
+            // 4 格实时系统负载卡 + 电池条（点击进入 HostLoadScreen）
+            if (online) {
+                item {
+                    KettuSectionHeader(
+                        title = KettuStrings.t("Load"),
+                        trailing = {
+                            Text(
+                                text = KettuStrings.t("Details"),
+                                style = KettuType.buttonSmall,
+                                color = colors.primaryInk,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable { onNavigate(AppRoute.HostLoad(host.id)) }
+                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        },
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    HostLoadOverviewCard(
+                        load = hostUi.load,
+                        onClick = { onNavigate(AppRoute.HostLoad(host.id)) },
+                        modifier = Modifier.padding(horizontal = 16.dp),
+                    )
+                }
+            }
+
+            // 分组 1：Sessions（全部 / 运行中 / 已归档）
+            item {
+                KettuSectionHeader(title = KettuStrings.t("Sessions"))
+                Spacer(Modifier.height(4.dp))
+                KettuCard(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp),
+                    padding = PaddingValues(0.dp),
+                ) {
+                    HostNavRow(
+                        title = KettuStrings.t("All sessions"),
+                        icon = KettuIcon.Sessions,
+                        value = activeSessions.size.toString(),
+                        badgeCount = hostUi.waitingCount,
+                        onClick = { onNavigate(AppRoute.HostSessions(host.id, "all")) },
+                    )
+                    HostCardDivider()
+                    HostNavRow(
+                        title = KettuStrings.t("Running sessions"),
+                        icon = KettuIcon.Play,
+                        iconTint = if (hostUi.runningCount > 0) colors.fox else colors.iconInk,
+                        value = hostUi.runningCount.toString(),
+                        onClick = { onNavigate(AppRoute.HostSessions(host.id, "running")) },
+                    )
+                    HostCardDivider()
+                    HostNavRow(
+                        title = KettuStrings.t("Archived sessions"),
+                        icon = KettuIcon.Archive,
+                        value = archivedCount.toString(),
+                        onClick = { onNavigate(AppRoute.ArchivedSessions(host.id)) },
+                    )
+                }
+            }
+
+            // 分组 2：工作区与能力（Projects / Agents / Harnesses / Marketplace / Routines / Usage）
+            item {
+                KettuSectionHeader(title = KettuStrings.t("Workspace & Tools"))
+                Spacer(Modifier.height(4.dp))
+                KettuCard(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp),
+                    padding = PaddingValues(0.dp),
+                ) {
+                    HostNavRow(
+                        title = KettuStrings.t("Projects"),
+                        icon = KettuIcon.Folder,
+                        value = hostUi.projects.count { !it.missing }.toString(),
+                        onClick = { onNavigate(AppRoute.HostProjects(host.id)) },
+                    )
+                    HostCardDivider()
+                    HostNavRow(
+                        title = KettuStrings.t("Agents"),
+                        icon = KettuIcon.Bot,
+                        value = hostUi.agents.size.toString(),
+                        enabled = online,
+                        onClick = { onNavigate(AppRoute.HostManage(host.id, HostManagePage.Agents)) },
+                    )
+                    HostCardDivider()
+                    HostNavRow(
+                        title = KettuStrings.t("Harnesses"),
+                        icon = KettuIcon.Package,
+                        enabled = online,
+                        onClick = { onNavigate(AppRoute.HostManage(host.id, HostManagePage.Harnesses)) },
+                    )
+                    HostCardDivider()
+                    HostNavRow(
+                        title = KettuStrings.t("Marketplace"),
+                        icon = KettuIcon.Marketplace,
+                        enabled = online,
+                        onClick = { onNavigate(AppRoute.Marketplace(host.id, MarketTabKind.Discover)) },
+                    )
+                    HostCardDivider()
+                    HostNavRow(
+                        title = KettuStrings.t("Routines"),
+                        icon = KettuIcon.Routines,
+                        value = activeRoutinesCount?.let {
+                            if (it == 0) KettuStrings.t("None") else KettuStrings.tf("%lld on", it)
+                        },
+                        enabled = online,
+                        onClick = { onNavigate(AppRoute.Routines(host.id)) },
+                    )
+                    HostCardDivider()
+                    HostNavRow(
+                        title = KettuStrings.t("Usage"),
+                        icon = KettuIcon.Usage,
+                        value = todayUsage?.let { formatCompactTokens(it.total) + " " + KettuStrings.t("today") },
+                        enabled = online,
+                        onClick = { onNavigate(AppRoute.Usage(host.id)) },
+                    )
+                }
+            }
+
+            // 分组 3：主机管理与系统设置
+            item {
+                KettuSectionHeader(title = KettuStrings.t("Manage"))
+                Spacer(Modifier.height(4.dp))
+                KettuCard(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp),
+                    padding = PaddingValues(0.dp),
+                ) {
+                    HostNavRow(
+                        title = KettuStrings.t("Remote access"),
+                        icon = KettuIcon.Devices,
+                        value = remote?.let { KettuStrings.tf("%lld devices", it.devices.size) },
+                        enabled = online,
+                        onClick = { onNavigate(AppRoute.HostManage(host.id, HostManagePage.RemoteAccess)) },
+                    )
+                    HostCardDivider()
+                    HostNavRow(
+                        title = KettuStrings.t("Notifications"),
+                        icon = KettuIcon.Bell,
+                        enabled = online,
+                        onClick = { onNavigate(AppRoute.HostNotifications(host.id)) },
+                    )
+                    HostCardDivider()
+                    HostNavRow(
+                        title = KettuStrings.t("Host settings"),
+                        icon = KettuIcon.Settings,
+                        enabled = online,
+                        onClick = { onNavigate(AppRoute.HostSettings(host.id)) },
+                    )
+                    HostCardDivider()
+                    HostNavRow(
+                        title = KettuStrings.t("Memory"),
+                        icon = KettuIcon.Memory,
+                        enabled = online,
+                        onClick = { onNavigate(AppRoute.HostManage(host.id, HostManagePage.Memory)) },
+                    )
+                    HostCardDivider()
+                    HostNavRow(
+                        title = KettuStrings.t("Sharing"),
+                        icon = KettuIcon.Share,
+                        enabled = online,
+                        onClick = { onNavigate(AppRoute.HostManage(host.id, HostManagePage.Sharing)) },
+                    )
+                    HostCardDivider()
+                    HostNavRow(
+                        title = KettuStrings.t("Updates"),
+                        icon = KettuIcon.Download,
+                        tagText = updateBadge?.label,
+                        tagColor = if (updateBadge?.tone == HostUpdateBadge.Tone.Fox) colors.att else colors.primaryInk,
+                        tagBg = if (updateBadge?.tone == HostUpdateBadge.Tone.Fox) colors.attTint else colors.primaryBg,
+                        enabled = online || hostUi.isRestartingForUpdate,
+                        onClick = { onNavigate(AppRoute.HostManage(host.id, HostManagePage.Updates)) },
+                    )
+                    HostCardDivider()
+                    HostNavRow(
+                        title = KettuStrings.t("Report a problem"),
+                        icon = KettuIcon.Bug,
+                        enabled = online,
+                        onClick = { onNavigate(AppRoute.HostManage(host.id, HostManagePage.ReportProblem)) },
+                    )
+                }
+            }
+
+            // 危险区：忘记此电脑（二次确认后移除）
+            item {
+                KettuCard(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp),
+                    padding = PaddingValues(0.dp),
+                ) {
+                    HostNavRow(
+                        title = KettuStrings.t("Forget computer"),
+                        subtitle = KettuStrings.t("Removes this computer and its local cache from this device. Sessions stay on the computer."),
+                        icon = KettuIcon.Unlink,
+                        iconTint = colors.dangerStrong,
+                        titleColor = colors.dangerStrong,
+                        showChevron = false,
+                        onClick = { confirmForget = true },
+                    )
+                }
+            }
+        }
+    }
+
+    if (confirmForget) {
+        AlertDialog(
+            onDismissRequest = { confirmForget = false },
+            containerColor = colors.card,
+            title = {
+                Text(
+                    text = KettuStrings.tf("Forget %@?", hostUi.name),
+                    style = KettuType.navTitle,
+                    color = colors.ink,
+                )
+            },
+            text = {
+                Text(
+                    text = KettuStrings.tf(
+                        "Its cached sessions leave this device, and you will need to pair again to reconnect. Sessions and settings stay safe on %@.",
+                        hostUi.name,
+                    ),
+                    style = KettuType.facts,
+                    color = colors.ink2,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmForget = false
+                        app.removeHost(host.id)
+                        app.showToast(KettuStrings.tf("Removed %@", hostUi.name))
+                        onBack()
+                    },
+                ) {
+                    Text(KettuStrings.t("Forget"), color = colors.dangerStrong, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmForget = false }) {
+                    Text(KettuStrings.t("Cancel"), color = colors.ink2)
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun DashboardFigureTile(
+    count: Int,
+    label: String,
+    accent: Color,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val colors = Palette.colors
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(colors.subtle)
+            .clickable(onClick = onClick)
+            .padding(vertical = 10.dp, horizontal = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Text(
+            text = count.toString(),
+            style = KettuType.navTitle.copy(fontSize = 19.sp, fontWeight = FontWeight.SemiBold),
+            color = accent,
+        )
+        Spacer(Modifier.height(2.dp))
+        Text(
+            text = label,
+            style = KettuType.tag,
+            color = colors.ink3,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+internal fun BatteryStatusBar(battery: HostBattery) {
+    val colors = Palette.colors
+    val accent = when (battery.level) {
+        LoadLevel.CRITICAL -> colors.dangerStrong
+        LoadLevel.WARN -> colors.limitWarn
+        LoadLevel.OK -> if (battery.charging) colors.ok else colors.ink2
+    }
+    val pct = battery.percent?.roundToInt()
+    val icon = when {
+        battery.charging -> KettuIcon.BatteryCharging
+        pct != null && pct <= 20 -> KettuIcon.BatteryLow
+        pct != null && pct <= 5 -> KettuIcon.BatteryEmpty
+        else -> KettuIcon.BatteryFull
+    }
+    val timeText = formatMinutesLeft(battery.minutesLeft)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(colors.subtle)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        KettuIconView(icon = icon, size = 16.dp, tint = accent)
+        Text(
+            text = buildString {
+                if (pct != null) append("$pct%") else append(KettuStrings.t("Battery"))
+                if (battery.charging) append(" · ${KettuStrings.t("Charging")}")
+                else if (battery.onBattery) append(" · ${KettuStrings.t("On battery")}")
+                if (timeText != null) {
+                    append(
+                        if (battery.charging) " · ${KettuStrings.tf("%@ to full", timeText)}"
+                        else " · ${KettuStrings.tf("%@ left", timeText)}",
+                    )
+                }
+            },
+            style = KettuType.facts,
+            color = accent,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        if (pct != null) {
+            Box(
+                modifier = Modifier
+                    .width(56.dp)
+                    .height(6.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(colors.line),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth((pct / 100f).coerceIn(0f, 1f))
+                        .height(6.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(accent),
+                )
+            }
+        }
+    }
+}
+
+private fun formatCompactTokens(tokens: Int): String = when {
+    tokens >= 1_000_000 -> String.format(Locale.US, "%.1fM", tokens / 1_000_000.0)
+    tokens >= 1_000 -> String.format(Locale.US, "%.1fK", tokens / 1_000.0)
+    else -> tokens.toString()
+}
+
+// ============================================================================
+// 5. HostLoadScreen：实时双折线图 + 详细硬件指标页
+// ============================================================================
+
+private enum class LoadTimeWindow(val label: String, val durationMs: Long) {
+    FiveMin("5m", 5 * 60_000L),
+    FifteenMin("15m", 15 * 60_000L),
+    OneHour("1h", 60 * 60_000L),
+}
+
+@Composable
+fun HostLoadScreen(
+    app: AppModel,
+    host: HostModel,
+    onBack: () -> Unit,
+) {
+    val langVersion = LocalLanguageVersion.current
+    val _recomposeGuard = langVersion
+    val hostUi by host.state.collectAsState()
+    val colors = Palette.colors
+    var window by remember { mutableStateOf(LoadTimeWindow.FiveMin) }
+
+    DisposableEffect(host.id) {
+        host.startWatchingLoad()
+        onDispose { host.stopWatchingLoad() }
+    }
+
+    val live = hostUi.liveLoad
+    val load = live?.load ?: hostUi.load
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(colors.desk)
+            .navigationBarsPadding(),
+    ) {
+        HostPageTopBar(
+            title = KettuStrings.t("Load"),
+            subtitle = hostUi.name,
+            onBack = onBack,
+            trailing = if (load != null) {
+                {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(colors.successTint)
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(colors.online),
+                        )
+                        Text(text = KettuStrings.t("Live"), style = KettuType.tag, color = colors.success)
+                    }
+                }
+            } else null,
+        )
+
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            if (load == null) {
+                item {
+                    KettuCard(modifier = Modifier.fillMaxWidth()) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 28.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            if (hostUi.linkVisual == HostLinkVisual.Online) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(24.dp),
+                                    strokeWidth = 2.dp,
+                                    color = colors.control,
+                                )
+                                Text(
+                                    text = KettuStrings.t("Waiting for live metrics…"),
+                                    style = KettuType.facts,
+                                    color = colors.ink3,
+                                )
+                            } else {
+                                KettuIconView(icon = KettuIcon.WifiOff, size = 28.dp, tint = colors.faint)
+                                Text(
+                                    text = KettuStrings.tf("Opens once %@ is online.", hostUi.name),
+                                    style = KettuType.facts,
+                                    color = colors.ink3,
+                                )
+                            }
+                        }
+                    }
+                }
+            } else {
+                // 实时双折线图卡片（CPU 蓝线 + Memory 橙/压力色线）
+                item {
+                    val now = System.currentTimeMillis()
+                    val filtered = remember(live?.readings, window) {
+                        live?.readingsSince(now - window.durationMs).orEmpty()
+                    }
+                    val memLineColor = when (load.memory.level) {
+                        LoadLevel.CRITICAL -> colors.dangerStrong
+                        LoadLevel.WARN -> colors.limitWarn
+                        LoadLevel.OK -> colors.fox
+                    }
+
+                    KettuCard(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                                ChartLegendItem(
+                                    label = "CPU",
+                                    value = "${load.cpu.percent.roundToInt()}%",
+                                    color = colors.control,
+                                )
+                                ChartLegendItem(
+                                    label = KettuStrings.t("Memory"),
+                                    value = "${load.memory.percent.roundToInt()}%",
+                                    color = memLineColor,
+                                )
+                            }
+                        }
+
+                        Spacer(Modifier.height(10.dp))
+
+                        KettuSegmentedControl(
+                            options = LoadTimeWindow.entries.map { it to KettuStrings.t(it.label) },
+                            selected = window,
+                            onSelect = { window = it },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+
+                        Spacer(Modifier.height(14.dp))
+
+                        LiveLoadDualLineChart(
+                            readings = filtered,
+                            cpuColor = colors.control,
+                            memoryColor = memLineColor,
+                            gridColor = colors.line,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(168.dp),
+                        )
+
+                        Spacer(Modifier.height(6.dp))
+                        val fmt = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            val startText = filtered.firstOrNull()?.receivedAtMillis?.let { fmt.format(Date(it)) } ?: "-${window.label}"
+                            Text(text = startText, style = KettuType.tag, color = colors.faint)
+                            Text(text = "50%", style = KettuType.tag, color = colors.faint)
+                            Text(text = KettuStrings.t("Now"), style = KettuType.tag, color = colors.faint)
+                        }
+                    }
+                }
+
+                // 详细硬件指标卡：CPU
+                item {
+                    KettuCard(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            KettuIconView(icon = KettuIcon.Cpu, size = 18.dp, tint = colors.control)
+                            Text(text = "CPU", style = KettuType.rowTitle, color = colors.ink, modifier = Modifier.weight(1f))
+                            if (load.container) {
+                                KettuTag(
+                                    text = KettuStrings.t("Container quota"),
+                                    color = colors.primaryInk,
+                                    background = colors.primaryBg,
+                                )
+                            }
+                            Text(
+                                text = "${load.cpu.percent.roundToInt()}%",
+                                style = KettuType.navTitle,
+                                color = colors.control,
+                            )
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        val coresStr = if (load.cpu.cores == load.cpu.cores.roundToInt().toDouble()) {
+                            "${load.cpu.cores.roundToInt()}"
+                        } else {
+                            String.format(Locale.US, "%.1f", load.cpu.cores)
+                        }
+                        Text(
+                            text = if (load.container) {
+                                KettuStrings.tf("%@ CPU quota · container limit", coresStr)
+                            } else {
+                                KettuStrings.tf("%@ logical cores", coresStr)
+                            },
+                            style = KettuType.facts,
+                            color = colors.ink3,
+                        )
+                    }
+                }
+
+                // 详细硬件指标卡：Memory
+                item {
+                    val (stateText, stateColor, stateBg) = when (load.memory.state) {
+                        HostLoad.MemoryState.PLENTY -> Triple(KettuStrings.t("Plenty"), colors.success, colors.successTint)
+                        HostLoad.MemoryState.TIGHT -> Triple(KettuStrings.t("Tight"), colors.warning, colors.warningTint)
+                        HostLoad.MemoryState.CRITICAL -> Triple(KettuStrings.t("Critical"), colors.dangerStrong, colors.dangerTint)
+                        HostLoad.MemoryState.UNKNOWN -> Triple(KettuStrings.t("Normal"), colors.ink3, colors.subtle)
+                    }
+                    KettuCard(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            KettuIconView(icon = KettuIcon.Chip, size = 18.dp, tint = stateColor)
+                            Text(
+                                text = KettuStrings.t("Memory (RAM)"),
+                                style = KettuType.rowTitle,
+                                color = colors.ink,
+                                modifier = Modifier.weight(1f),
+                            )
+                            KettuTag(text = stateText, color = stateColor, background = stateBg)
+                            Text(
+                                text = "${load.memory.percent.roundToInt()}%",
+                                style = KettuType.navTitle,
+                                color = colors.ink,
+                            )
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = "${formatByteSize(load.memory.used)} / ${formatByteSize(load.memory.total)}",
+                            style = KettuType.facts,
+                            color = colors.ink3,
+                        )
+                    }
+                }
+
+                // 详细硬件指标卡：Disk & Disk I/O
+                item {
+                    KettuCard(modifier = Modifier.fillMaxWidth()) {
+                        val diskColor = when (load.disk?.level) {
+                            LoadLevel.CRITICAL -> colors.dangerStrong
+                            LoadLevel.WARN -> colors.limitWarn
+                            else -> colors.ok
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            KettuIconView(icon = KettuIcon.HardDrive, size = 18.dp, tint = diskColor)
+                            Text(
+                                text = load.disk?.name ?: KettuStrings.t("Disk"),
+                                style = KettuType.rowTitle,
+                                color = colors.ink,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                text = load.disk?.let { KettuStrings.tf("%@ free", formatByteSize(it.free)) } ?: "—",
+                                style = KettuType.rowTitle,
+                                color = diskColor,
+                            )
+                        }
+                        if (load.disk != null) {
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                text = KettuStrings.tf(
+                                    "%@ used of %@",
+                                    formatByteSize(load.disk!!.total - load.disk!!.free),
+                                    formatByteSize(load.disk!!.total),
+                                ),
+                                style = KettuType.facts,
+                                color = colors.ink3,
+                            )
+                        }
+                        if (load.io != null) {
+                            Spacer(Modifier.height(10.dp))
+                            HorizontalDivider(thickness = 0.5.dp, color = colors.lineSubtle)
+                            Spacer(Modifier.height(8.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = "${KettuStrings.t("Read")}: ${formatRate(load.io!!.readPerSecond)}",
+                                    style = KettuType.facts,
+                                    color = colors.ink2,
+                                )
+                                Text(
+                                    text = "${KettuStrings.t("Write")}: ${formatRate(load.io!!.writePerSecond)}",
+                                    style = KettuType.facts,
+                                    color = colors.ink2,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 详细硬件指标卡：Network
+                if (load.network != null) {
+                    item {
+                        KettuCard(modifier = Modifier.fillMaxWidth()) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                KettuIconView(icon = KettuIcon.Network, size = 18.dp, tint = colors.control)
+                                Text(
+                                    text = KettuStrings.t("Network"),
+                                    style = KettuType.rowTitle,
+                                    color = colors.ink,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                            Spacer(Modifier.height(8.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = "↓ ${KettuStrings.t("Download")}: ${formatRate(load.network!!.receivePerSecond)}",
+                                    style = KettuType.facts,
+                                    color = colors.ink2,
+                                )
+                                Text(
+                                    text = "↑ ${KettuStrings.t("Upload")}: ${formatRate(load.network!!.sendPerSecond)}",
+                                    style = KettuType.facts,
+                                    color = colors.ink2,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 详细硬件指标卡：Battery
+                load.battery?.let { bat ->
+                    item {
+                        KettuCard(modifier = Modifier.fillMaxWidth()) {
+                            Text(text = KettuStrings.t("Battery"), style = KettuType.rowTitle, color = colors.ink)
+                            Spacer(Modifier.height(8.dp))
+                            BatteryStatusBar(battery = bat)
+                        }
+                    }
+                }
+
+                // 隐私脚注
+                item {
+                    Text(
+                        text = KettuStrings.tf(
+                            "Only these totals are read while you look. They travel end-to-end encrypted between %@ and your device; nothing is stored.",
+                            hostUi.name,
+                        ),
+                        style = KettuType.facts,
+                        color = colors.ink3,
+                        modifier = Modifier.padding(horizontal = 4.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChartLegendItem(label: String, value: String, color: Color) {
+    val colors = Palette.colors
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Box(
+            modifier = Modifier
+                .size(width = 12.dp, height = 3.5.dp)
+                .clip(RoundedCornerShape(2.dp))
+                .background(color),
+        )
+        Text(text = label, style = KettuType.facts, color = colors.ink3)
+        Text(text = value, style = KettuType.facts.copy(fontWeight = FontWeight.SemiBold), color = colors.ink)
+    }
+}
+
+/** 自定义 Compose Canvas 实时双折线图（CPU 蓝线 + Memory 橙/告警色线 + 网格线 + 渐变面积）。 */
+@Composable
+private fun LiveLoadDualLineChart(
+    readings: List<LiveLoad.Reading>,
+    cpuColor: Color,
+    memoryColor: Color,
+    gridColor: Color,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        val padTop = 8.dp.toPx()
+        val padBottom = 6.dp.toPx()
+        val plotH = (h - padTop - padBottom).coerceAtLeast(1f)
+
+        // 绘制 0% / 25% / 50% / 75% / 100% 水平网格线
+        val dash = PathEffect.dashPathEffect(floatArrayOf(6f, 6f), 0f)
+        for (i in 0..4) {
+            val y = padTop + plotH * (i / 4f)
+            drawLine(
+                color = gridColor,
+                start = Offset(0f, y),
+                end = Offset(w, y),
+                strokeWidth = 1f,
+                pathEffect = if (i == 0 || i == 4) null else dash,
+            )
+        }
+
+        if (readings.isEmpty()) return@Canvas
+
+        fun drawSeries(values: List<Double>, strokeColor: Color, fillAlpha: Float) {
+            if (values.size == 1) {
+                val y = padTop + plotH * (1f - (values[0] / 100.0).toFloat().coerceIn(0f, 1f))
+                drawLine(strokeColor, Offset(0f, y), Offset(w, y), strokeWidth = 2.dp.toPx())
+                drawCircle(strokeColor, radius = 4.dp.toPx(), center = Offset(w - 4.dp.toPx(), y))
+                return
+            }
+            val linePath = Path()
+            val fillPath = Path()
+            val stepX = w / (values.size - 1).coerceAtLeast(1)
+            var lastX = 0f
+            var lastY = padTop + plotH
+            values.forEachIndexed { idx, v ->
+                val x = idx * stepX
+                val clamped = (v / 100.0).toFloat().coerceIn(0f, 1f)
+                val y = padTop + plotH * (1f - clamped)
+                if (idx == 0) {
+                    linePath.moveTo(x, y)
+                    fillPath.moveTo(x, padTop + plotH)
+                    fillPath.lineTo(x, y)
+                } else {
+                    linePath.lineTo(x, y)
+                    fillPath.lineTo(x, y)
+                }
+                lastX = x
+                lastY = y
+            }
+            fillPath.lineTo(lastX, padTop + plotH)
+            fillPath.close()
+
+            drawPath(
+                path = fillPath,
+                brush = Brush.verticalGradient(
+                    colors = listOf(strokeColor.copy(alpha = fillAlpha), Color.Transparent),
+                    startY = padTop,
+                    endY = padTop + plotH,
+                ),
+            )
+            drawPath(
+                path = linePath,
+                color = strokeColor,
+                style = Stroke(width = 2.2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
+            )
+            drawCircle(color = strokeColor, radius = 3.8.dp.toPx(), center = Offset(lastX, lastY))
+        }
+
+        drawSeries(readings.map { it.memory }, memoryColor, 0.14f)
+        drawSeries(readings.map { it.cpu }, cpuColor, 0.16f)
+    }
+}
+
+// ============================================================================
+// 6. HostProjectsScreen：主机项目列表 + 实时路径补全文件夹浏览添加 Sheet
+// ============================================================================
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun HostProjectsScreen(
+    app: AppModel,
+    host: HostModel,
+    onBack: () -> Unit,
+    onNavigate: (AppRoute) -> Unit,
+) {
+    val langVersion = LocalLanguageVersion.current
+    val _recomposeGuard = langVersion
+    val hostUi by host.state.collectAsState()
+    val colors = Palette.colors
+    val online = hostUi.linkVisual == HostLinkVisual.Online
+
+    var query by remember { mutableStateOf("") }
+    var showAddSheet by remember { mutableStateOf(false) }
+
+    val filtered = remember(hostUi.projects, query) {
+        val q = query.trim().lowercase(Locale.ROOT)
+        hostUi.projects
+            .filter { p -> q.isEmpty() || p.name.lowercase(Locale.ROOT).contains(q) || p.path.lowercase(Locale.ROOT).contains(q) }
+            .sortedWith(compareBy<Project> { it.missing }.thenByDescending { it.lastOpenedAt })
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(colors.desk)
+            .navigationBarsPadding(),
+    ) {
+        HostPageTopBar(
+            title = KettuStrings.t("Projects"),
+            subtitle = hostUi.name,
+            onBack = onBack,
+            trailing = {
+                HostTopBarIconButton(
+                    icon = KettuIcon.Plus,
+                    enabled = online,
+                    onClick = { showAddSheet = true },
+                    contentDescription = KettuStrings.t("Add project"),
+                )
+            },
+        )
+
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            item {
+                HostTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    placeholder = KettuStrings.t("Filter projects…"),
+                )
+            }
+
+            if (filtered.isEmpty()) {
+                item {
+                    KettuCard(modifier = Modifier.fillMaxWidth()) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 20.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            KettuIconView(icon = KettuIcon.Folder, size = 28.dp, tint = colors.faint)
+                            Text(
+                                text = KettuStrings.t("No projects found"),
+                                style = KettuType.rowTitle,
+                                color = colors.ink2,
+                            )
+                            if (online) {
+                                KettuButton(
+                                    text = KettuStrings.t("Open a project…"),
+                                    icon = KettuIcon.FolderAdd,
+                                    onClick = { showAddSheet = true },
+                                )
+                            }
+                        }
+                    }
+                }
+            } else {
+                items(filtered, key = { it.path }) { project ->
+                    val sessionCount = hostUi.activeUserSessions.count { it.projectPath == project.path && !it.scratch }
+                    KettuCard(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onNavigate(AppRoute.Project(host.id, project.path)) },
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (project.missing) colors.dangerTint else colors.subtle),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                KettuIconView(
+                                    icon = if (project.missing) KettuIcon.Alert else KettuIcon.Folder,
+                                    size = 19.dp,
+                                    tint = if (project.missing) colors.dangerStrong else colors.folder,
+                                )
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text(
+                                        text = project.name,
+                                        style = KettuType.rowTitle,
+                                        color = if (project.missing) colors.ink3 else colors.ink,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (project.missing) {
+                                        KettuTag(
+                                            text = KettuStrings.t("Missing"),
+                                            color = colors.dangerStrong,
+                                            background = colors.dangerTint,
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = project.path,
+                                    style = KettuType.code.copy(fontSize = 11.5.sp),
+                                    color = colors.ink3,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                val openedText = formatRelativeMs(project.lastOpenedAt)
+                                Text(
+                                    text = listOfNotNull(
+                                        KettuStrings.tf("%lld sessions", sessionCount),
+                                        openedText.takeIf { it.isNotBlank() },
+                                    ).joinToString(" · "),
+                                    style = KettuType.tag,
+                                    color = colors.faint,
+                                )
+                            }
+                            KettuIconView(icon = KettuIcon.ChevronRight, size = 16.dp, tint = colors.faint)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showAddSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showAddSheet = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = colors.card,
+        ) {
+            AddProjectPathBrowserSheet(
+                host = host,
+                onAdded = { added ->
+                    showAddSheet = false
+                    app.showToast(KettuStrings.tf("Added %@", added.name))
+                    onNavigate(AppRoute.Project(host.id, added.path))
+                },
+                onClose = { showAddSheet = false },
+            )
+        }
+    }
+}
+
+/** 基于 `host.client.completePath(...)` 的实时文件夹补全浏览器 Sheet。 */
+@Composable
+private fun AddProjectPathBrowserSheet(
+    host: HostModel,
+    onAdded: (Project) -> Unit,
+    onClose: () -> Unit,
+) {
+    val colors = Palette.colors
+    val scope = rememberCoroutineScope()
+    var typed by remember { mutableStateOf("~/") }
+    var completion by remember { mutableStateOf<PathCompletion?>(null) }
+    var loading by remember { mutableStateOf(false) }
+    var adding by remember { mutableStateOf(false) }
+    var errorText by remember { mutableStateOf<String?>(null) }
+
+    // 随输入实时防抖调用主机路径补全
+    LaunchedEffect(typed) {
+        delay(180)
+        loading = true
+        runCatching { host.client.completePath(typed.ifBlank { "~/" }) }
+            .onSuccess {
+                completion = it
+                errorText = null
+            }
+            .onFailure { errorText = it.message }
+        loading = false
+    }
+
+    val folders = remember(completion) {
+        completion?.entries?.filter { it.kind == "folder" }.orEmpty()
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = KettuStrings.t("Add a project"),
+                style = KettuType.navTitle,
+                color = colors.ink,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = KettuStrings.t("Cancel"),
+                style = KettuType.buttonSmall,
+                color = colors.ink2,
+                modifier = Modifier
+                    .clickable(onClick = onClose)
+                    .padding(6.dp),
+            )
+        }
+
+        HostTextField(
+            value = typed,
+            onValueChange = { typed = it },
+            placeholder = "/Users/you/Projects/my-app",
+            mono = true,
+            enabled = !adding,
+        )
+
+        // 当前所在目录与返回上一级快捷条
+        val currentFolder = completion?.folder
+        if (!currentFolder.isNullOrBlank()) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                KettuIconView(icon = KettuIcon.FolderOpen, size = 15.dp, tint = colors.folder)
+                Text(
+                    text = currentFolder,
+                    style = KettuType.code.copy(fontSize = 12.sp),
+                    color = colors.ink3,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                val parent = currentFolder.trimEnd('/', '\\').substringBeforeLast('/', "")
+                if (parent.isNotEmpty() && parent != currentFolder) {
+                    Text(
+                        text = KettuStrings.t("Up"),
+                        style = KettuType.tag.copy(fontWeight = FontWeight.SemiBold),
+                        color = colors.primaryInk,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(colors.primaryBg)
+                            .clickable { typed = "$parent/" }
+                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                    )
+                }
+            }
+        }
+
+        if (!errorText.isNullOrBlank()) {
+            HostBanner(text = errorText!!, tone = "danger")
+        }
+
+        // 实时文件夹补全列表
+        KettuCard(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(230.dp),
+            padding = PaddingValues(0.dp),
+        ) {
+            if (loading && folders.isEmpty()) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = colors.control)
+                }
+            } else if (folders.isEmpty()) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text(
+                        text = KettuStrings.t("No matching folders"),
+                        style = KettuType.facts,
+                        color = colors.ink3,
+                    )
+                }
+            } else {
+                LazyColumn(modifier = Modifier.fillMaxSize()) {
+                    items(folders, key = { it.name }) { entry ->
+                        val base = (completion?.folder ?: typed).trimEnd('/', '\\')
+                        val nextPath = if (base.isEmpty()) "/${entry.name}/" else "$base/${entry.name}/"
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { typed = nextPath }
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            KettuIconView(icon = KettuIcon.Folder, size = 17.dp, tint = colors.folder)
+                            Text(
+                                text = entry.name,
+                                style = KettuType.body,
+                                color = colors.ink,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (entry.repo == true) {
+                                KettuTag(
+                                    text = "Git",
+                                    color = colors.success,
+                                    background = colors.successTint,
+                                )
+                            }
+                            KettuIconView(icon = KettuIcon.ChevronRight, size = 14.dp, tint = colors.faint)
+                        }
+                        HostCardDivider()
+                    }
+                }
+            }
+        }
+
+        KettuButton(
+            text = if (adding) KettuStrings.t("Adding…") else KettuStrings.t("Add this folder"),
+            icon = KettuIcon.FolderAdd,
+            enabled = !adding && typed.trim().isNotEmpty(),
+            modifier = Modifier.fillMaxWidth(),
+            onClick = {
+                adding = true
+                errorText = null
+                val targetPath = typed.trim().trimEnd('/').ifEmpty { "/" }
+                scope.launch {
+                    runCatching {
+                        val added = host.client.addProject(targetPath)
+                        host.refreshAll()
+                        added
+                    }.onSuccess { onAdded(it) }
+                        .onFailure {
+                            errorText = it.message ?: KettuStrings.t("Could not add folder")
+                            adding = false
+                        }
+                }
+            },
+        )
+        Spacer(Modifier.height(6.dp))
+    }
+}
+
+// ============================================================================
+// 7. ProjectDetailScreen：项目详情（活跃会话、Files/Changes/Archived 入口 + Worktree 设置卡）
+// ============================================================================
+
+@Composable
+fun ProjectDetailScreen(
+    app: AppModel,
+    host: HostModel,
+    projectPath: String,
+    onBack: () -> Unit,
+    onNavigate: (AppRoute) -> Unit,
+) {
+    val langVersion = LocalLanguageVersion.current
+    val _recomposeGuard = langVersion
+    val hostUi by host.state.collectAsState()
+    val colors = Palette.colors
+    val scope = rememberCoroutineScope()
+    val online = hostUi.linkVisual == HostLinkVisual.Online
+
+    val project = remember(hostUi.projects, projectPath) {
+        hostUi.projects.firstOrNull { it.path == projectPath }
+            ?: Project(path = projectPath, name = projectPath.trimEnd('/', '\\').substringAfterLast('/'))
+    }
+    val projectSessions = remember(hostUi.sessions, projectPath) {
+        hostUi.activeUserSessions
+            .filter { it.projectPath == projectPath && !it.scratch }
+            .sortedByDescending { it.updatedAt }
+    }
+    val archivedCount = remember(hostUi.sessions, projectPath) {
+        hostUi.archivedSessions.count { it.projectPath == projectPath && !it.scratch }
+    }
+    val anchorSession = projectSessions.firstOrNull()
+
+    // Git 分支状态
+    var gitBranch by remember(projectPath) { mutableStateOf<String?>(null) }
+
+    // Worktree 设置编辑状态
+    var wtLoaded by remember(projectPath) { mutableStateOf(false) }
+    var wtTemplate by remember(projectPath) { mutableStateOf(ProjectWorktreeSettings.DEFAULT_TEMPLATE) }
+    var wtCopyLines by remember(projectPath) { mutableStateOf("") }
+    var wtSetup by remember(projectPath) { mutableStateOf("") }
+    var wtWaitForSetup by remember(projectPath) { mutableStateOf(false) }
+    var wtSaving by remember { mutableStateOf(false) }
+    var wtError by remember { mutableStateOf<String?>(null) }
+    var confirmRemoveProject by remember { mutableStateOf(false) }
+
+    LaunchedEffect(host.id, projectPath, online) {
+        if (!online) return@LaunchedEffect
+        runCatching { host.client.gitStatus(projectPath) }.onSuccess { st ->
+            gitBranch = st.head.branch
+        }
+        runCatching { host.client.worktreeSettings(projectPath) }.onSuccess { settings ->
+            wtTemplate = settings.branchTemplate
+            wtCopyLines = settings.copy.joinToString("\n")
+            wtSetup = settings.setup.orEmpty()
+            wtWaitForSetup = settings.waitForSetup
+            wtLoaded = true
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(colors.desk)
+            .navigationBarsPadding(),
+    ) {
+        HostPageTopBar(
+            title = project.name,
+            subtitle = hostUi.name,
+            onBack = onBack,
+            trailing = {
+                HostTopBarIconButton(
+                    icon = KettuIcon.NewSession,
+                    enabled = online && !project.missing,
+                    onClick = {
+                        onNavigate(AppRoute.NewSession(NewSessionTarget(hostId = host.id, projectPath = projectPath)))
+                    },
+                )
+            },
+        )
+
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(top = 12.dp, bottom = 36.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            // 项目概览卡 + 快捷入口（New session / Files / Changes / Archived）
+            item {
+                KettuCard(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(colors.subtle),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            KettuIconView(icon = KettuIcon.Folder, size = 22.dp, tint = colors.folder)
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(text = project.name, style = KettuType.navTitle, color = colors.ink)
+                            Text(
+                                text = project.path,
+                                style = KettuType.code.copy(fontSize = 11.5.sp),
+                                color = colors.ink3,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (!gitBranch.isNullOrBlank()) {
+                                Spacer(Modifier.height(3.dp))
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    KettuIconView(icon = KettuIcon.Branch, size = 13.dp, tint = colors.ink3)
+                                    Text(text = gitBranch!!, style = KettuType.facts, color = colors.ink2)
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.height(14.dp))
+                    KettuButton(
+                        text = KettuStrings.t("New session in this project"),
+                        icon = KettuIcon.NewSession,
+                        enabled = online && !project.missing,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = {
+                            onNavigate(AppRoute.NewSession(NewSessionTarget(hostId = host.id, projectPath = projectPath)))
+                        },
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        KettuButton(
+                            text = KettuStrings.t("Files"),
+                            icon = KettuIcon.Folder,
+                            style = KettuButtonStyle.Subtle,
+                            compact = true,
+                            enabled = online,
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                if (anchorSession != null) {
+                                    onNavigate(
+                                        AppRoute.SessionPanel(
+                                            SessionRef(host.id, anchorSession.id),
+                                            SessionPanelKind.Files,
+                                        ),
+                                    )
+                                } else {
+                                    app.showToast(KettuStrings.t("Start a session first to browse project files"))
+                                }
+                            },
+                        )
+                        KettuButton(
+                            text = KettuStrings.t("Changes"),
+                            icon = KettuIcon.GitCompare,
+                            style = KettuButtonStyle.Subtle,
+                            compact = true,
+                            enabled = online,
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                if (anchorSession != null) {
+                                    onNavigate(
+                                        AppRoute.SessionPanel(
+                                            SessionRef(host.id, anchorSession.id),
+                                            SessionPanelKind.Changes,
+                                        ),
+                                    )
+                                } else {
+                                    app.showToast(KettuStrings.t("Start a session first to inspect changes"))
+                                }
+                            },
+                        )
+                        KettuButton(
+                            text = "${KettuStrings.t("Archived")} ($archivedCount)",
+                            icon = KettuIcon.Archive,
+                            style = KettuButtonStyle.Subtle,
+                            compact = true,
+                            modifier = Modifier.weight(1f),
+                            onClick = { onNavigate(AppRoute.ArchivedSessions(host.id, projectPath)) },
+                        )
+                    }
+                }
+            }
+
+            // 该项目活跃会话列表
+            item {
+                KettuSectionHeader(title = KettuStrings.t("Active sessions"), count = projectSessions.size)
+            }
+            if (projectSessions.isEmpty()) {
+                item {
+                    KettuCard(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp),
+                    ) {
+                        Text(
+                            text = KettuStrings.t("No active sessions in this project yet."),
+                            style = KettuType.facts,
+                            color = colors.ink3,
+                        )
+                    }
+                }
+            } else {
+                item {
+                    KettuCard(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp),
+                        padding = PaddingValues(0.dp),
+                    ) {
+                        projectSessions.forEachIndexed { idx, s ->
+                            if (idx > 0) HostCardDivider()
+                            HostSessionRow(
+                                session = s,
+                                onClick = { onNavigate(AppRoute.Session(SessionRef(host.id, s.id))) },
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 可编辑保存的 Worktree 设置卡片
+            item {
+                KettuSectionHeader(title = KettuStrings.t("Worktree settings"))
+                Spacer(Modifier.height(4.dp))
+                KettuCard(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp),
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = KettuStrings.t("Branch template"),
+                                style = KettuType.facts.copy(fontWeight = FontWeight.Medium),
+                                color = colors.ink,
+                            )
+                            HostTextField(
+                                value = wtTemplate,
+                                onValueChange = { wtTemplate = it },
+                                placeholder = ProjectWorktreeSettings.DEFAULT_TEMPLATE,
+                                mono = true,
+                                enabled = online && !wtSaving,
+                            )
+                            val previewBranch = remember(wtTemplate) {
+                                BranchName.named("fix-login", wtTemplate) ?: ProjectWorktreeSettings.DEFAULT_TEMPLATE
+                            }
+                            Text(
+                                text = "${KettuStrings.t("Preview")}: $previewBranch",
+                                style = KettuType.tag,
+                                color = colors.ink3,
+                            )
+                        }
+
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = KettuStrings.t("Copy files into new worktree (one per line)"),
+                                style = KettuType.facts.copy(fontWeight = FontWeight.Medium),
+                                color = colors.ink,
+                            )
+                            HostTextField(
+                                value = wtCopyLines,
+                                onValueChange = { wtCopyLines = it },
+                                placeholder = ".env.local\nconfig/secrets.json",
+                                mono = true,
+                                singleLine = false,
+                                minLines = 2,
+                                maxLines = 5,
+                                enabled = online && !wtSaving,
+                            )
+                        }
+
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = KettuStrings.t("Setup command"),
+                                style = KettuType.facts.copy(fontWeight = FontWeight.Medium),
+                                color = colors.ink,
+                            )
+                            HostTextField(
+                                value = wtSetup,
+                                onValueChange = { wtSetup = it },
+                                placeholder = "pnpm install",
+                                mono = true,
+                                singleLine = false,
+                                minLines = 1,
+                                maxLines = 3,
+                                enabled = online && !wtSaving,
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = KettuStrings.t("Wait for setup before first message"),
+                                    style = KettuType.rowTitle,
+                                    color = colors.ink,
+                                )
+                                Text(
+                                    text = KettuStrings.t("Hold the first turn until files are copied and setup finishes."),
+                                    style = KettuType.facts,
+                                    color = colors.ink3,
+                                )
+                            }
+                            KettuSwitch(
+                                checked = wtWaitForSetup,
+                                onCheckedChange = { wtWaitForSetup = it },
+                                enabled = online && !wtSaving,
+                            )
+                        }
+
+                        if (!wtError.isNullOrBlank()) {
+                            HostBanner(text = wtError!!, tone = "danger")
+                        }
+
+                        KettuButton(
+                            text = if (wtSaving) KettuStrings.t("Saving…") else KettuStrings.t("Save worktree settings"),
+                            icon = KettuIcon.Save,
+                            enabled = online && !wtSaving,
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                wtSaving = true
+                                wtError = null
+                                val payload = ProjectWorktreeSettings(
+                                    branchTemplate = wtTemplate.trim().ifEmpty { ProjectWorktreeSettings.DEFAULT_TEMPLATE },
+                                    copy = wtCopyLines.lines().map { it.trim() }.filter { it.isNotEmpty() },
+                                    setup = wtSetup.trim().takeIf { it.isNotEmpty() },
+                                    waitForSetup = wtWaitForSetup,
+                                )
+                                scope.launch {
+                                    runCatching { host.client.setWorktreeSettings(projectPath, payload) }
+                                        .onSuccess {
+                                            app.showToast(KettuStrings.t("Worktree settings saved"))
+                                        }
+                                        .onFailure {
+                                            wtError = it.message ?: KettuStrings.t("Could not save settings")
+                                        }
+                                    wtSaving = false
+                                }
+                            },
+                        )
+                        if (!wtLoaded && online) {
+                            Text(
+                                text = KettuStrings.t("Syncing current settings from computer…"),
+                                style = KettuType.tag,
+                                color = colors.faint,
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 移除项目（仅从列表移除，不删除磁盘文件）
+            item {
+                KettuCard(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp),
+                    padding = PaddingValues(0.dp),
+                ) {
+                    HostNavRow(
+                        title = KettuStrings.t("Remove project from Kettu"),
+                        subtitle = KettuStrings.t("Files on disk are not deleted."),
+                        icon = KettuIcon.Trash,
+                        iconTint = colors.dangerStrong,
+                        titleColor = colors.dangerStrong,
+                        enabled = online,
+                        showChevron = false,
+                        onClick = { confirmRemoveProject = true },
+                    )
+                }
+            }
+        }
+    }
+
+    if (confirmRemoveProject) {
+        AlertDialog(
+            onDismissRequest = { confirmRemoveProject = false },
+            containerColor = colors.card,
+            title = { Text(KettuStrings.tf("Remove %@?", project.name), style = KettuType.navTitle, color = colors.ink) },
+            text = {
+                Text(
+                    KettuStrings.t("This removes the project from Kettu's list. Your folder and files stay untouched."),
+                    style = KettuType.facts,
+                    color = colors.ink2,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmRemoveProject = false
+                        scope.launch {
+                            runCatching {
+                                host.client.removeProject(projectPath)
+                                host.refreshAll()
+                                onBack()
+                            }.onFailure {
+                                app.showToast(it.message ?: KettuStrings.t("Could not remove project"))
+                            }
+                        }
+                    },
+                ) {
+                    Text(KettuStrings.t("Remove"), color = colors.dangerStrong, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmRemoveProject = false }) {
+                    Text(KettuStrings.t("Cancel"), color = colors.ink2)
+                }
+            },
+        )
+    }
+}
+
+// ============================================================================
+// 8. HostSessionsScreen 与 ArchivedSessionsScreen：主机全量会话与已归档会话
+// ============================================================================
+
+@Composable
+fun HostSessionsScreen(
+    app: AppModel,
+    host: HostModel,
+    filter: String = "all",
+    onBack: () -> Unit,
+    onNavigate: (AppRoute) -> Unit,
+) {
+    val langVersion = LocalLanguageVersion.current
+    val _recomposeGuard = langVersion
+    val hostUi by host.state.collectAsState()
+    val colors = Palette.colors
+
+    var currentFilter by remember(filter) {
+        mutableStateOf(
+            when (filter.lowercase(Locale.ROOT)) {
+                "running", "waiting" -> filter.lowercase(Locale.ROOT)
+                else -> "all"
+            },
+        )
+    }
+
+    val filtered = remember(hostUi.sessions, currentFilter) {
+        val visible = hostUi.visibleSessions
+        val list = when (currentFilter) {
+            "running" -> visible.filter { it.status.isRunning }
+            "waiting" -> visible.filter { it.permissionCount > 0 }
+            else -> visible
+        }
+        list.sortedWith(
+            compareByDescending<SessionSummary> { it.isPinned }
+                .thenByDescending { it.pinnedAt ?: 0.0 }
+                .thenByDescending { it.updatedAt },
+        )
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(colors.desk)
+            .navigationBarsPadding(),
+    ) {
+        HostPageTopBar(
+            title = KettuStrings.t("Sessions"),
+            subtitle = hostUi.name,
+            onBack = onBack,
+            trailing = {
+                HostTopBarIconButton(
+                    icon = KettuIcon.NewSession,
+                    enabled = hostUi.linkVisual == HostLinkVisual.Online,
+                    onClick = { onNavigate(AppRoute.NewSession(NewSessionTarget(hostId = host.id))) },
+                )
+            },
+        )
+
+        KettuSegmentedControl(
+            options = listOf(
+                "all" to KettuStrings.t("All"),
+                "running" to KettuStrings.t("Running"),
+                "waiting" to KettuStrings.t("Needs you"),
+            ),
+            selected = currentFilter,
+            onSelect = { currentFilter = it },
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+        )
+
+        if (filtered.isEmpty()) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    KettuIconView(icon = KettuIcon.Sessions, size = 32.dp, tint = colors.faint)
+                    Text(
+                        text = KettuStrings.t("No matching sessions"),
+                        style = KettuType.body,
+                        color = colors.ink3,
+                    )
+                }
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(filtered, key = { it.id }) { session ->
+                    KettuCard(
+                        modifier = Modifier.fillMaxWidth(),
+                        padding = PaddingValues(0.dp),
+                    ) {
+                        HostSessionRow(
+                            session = session,
+                            onClick = { onNavigate(AppRoute.Session(SessionRef(host.id, session.id))) },
+                            onTogglePin = { host.togglePinSession(session.id, !session.isPinned) },
+                            onArchive = { host.archiveSession(session.id) },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HostSessionRow(
+    session: SessionSummary,
+    onClick: () -> Unit,
+    onTogglePin: (() -> Unit)? = null,
+    onArchive: (() -> Unit)? = null,
+) {
+    val colors = Palette.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        AgentMark(agentId = session.agentId, size = 24.dp)
+        Column(modifier = Modifier.weight(1f)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (session.isPinned) {
+                    KettuIconView(icon = KettuIcon.Pin, size = 13.dp, tint = colors.control)
+                }
+                Text(
+                    text = session.title?.takeIf { it.isNotBlank() } ?: KettuStrings.t("Untitled session"),
+                    style = KettuType.rowTitle.copy(
+                        fontWeight = if (session.isUnread) FontWeight.SemiBold else FontWeight.Medium,
+                    ),
+                    color = colors.ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            val meta = buildList {
+                add(if (session.scratch) KettuStrings.t("No project") else session.projectPath.substringAfterLast('/'))
+                session.branch?.takeIf { it.isNotBlank() }?.let { add(it) }
+                formatRelativeMs(session.updatedAt).takeIf { it.isNotBlank() }?.let { add(it) }
+            }.joinToString(" · ")
+            Text(
+                text = meta,
+                style = KettuType.facts,
+                color = colors.ink3,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (session.permissionCount > 0) {
+            AttentionCountBadge(count = session.permissionCount)
+        } else if (session.status.isRunning) {
+            DotMatrix(size = 13.dp, color = colors.fox)
+        }
+        if (onTogglePin != null) {
+            Box(
+                modifier = Modifier
+                    .size(30.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onTogglePin),
+                contentAlignment = Alignment.Center,
+            ) {
+                KettuIconView(
+                    icon = if (session.isPinned) KettuIcon.Unpin else KettuIcon.Pin,
+                    size = 15.dp,
+                    tint = colors.ink3,
+                )
+            }
+        }
+        if (onArchive != null) {
+            Box(
+                modifier = Modifier
+                    .size(30.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onArchive),
+                contentAlignment = Alignment.Center,
+            ) {
+                KettuIconView(icon = KettuIcon.Archive, size = 15.dp, tint = colors.ink3)
+            }
+        }
+    }
+}
+
+/** 已归档会话列表页（支持查看、恢复 Unarchive 与二次确认永久删除）。 */
+@Composable
+fun ArchivedSessionsScreen(
+    app: AppModel,
+    host: HostModel,
+    projectPath: String? = null,
+    onBack: () -> Unit,
+    onNavigate: (AppRoute) -> Unit,
+) {
+    val langVersion = LocalLanguageVersion.current
+    val _recomposeGuard = langVersion
+    val hostUi by host.state.collectAsState()
+    val colors = Palette.colors
+    var deletingTarget by remember { mutableStateOf<SessionSummary?>(null) }
+
+    val archived = remember(hostUi.sessions, projectPath) {
+        hostUi.archivedSessions
+            .filter { projectPath == null || (!it.scratch && it.projectPath == projectPath) }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(colors.desk)
+            .navigationBarsPadding(),
+    ) {
+        HostPageTopBar(
+            title = KettuStrings.t("Archived sessions"),
+            subtitle = projectPath?.substringAfterLast('/') ?: hostUi.name,
+            onBack = onBack,
+        )
+
+        if (archived.isEmpty()) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    KettuIconView(icon = KettuIcon.Archive, size = 32.dp, tint = colors.faint)
+                    Text(
+                        text = KettuStrings.t("No archived sessions"),
+                        style = KettuType.body,
+                        color = colors.ink3,
+                    )
+                }
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(archived, key = { it.id }) { s ->
+                    KettuCard(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onNavigate(AppRoute.Session(SessionRef(host.id, s.id))) },
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            AgentMark(agentId = s.agentId, size = 24.dp)
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text(
+                                        text = s.title?.takeIf { it.isNotBlank() } ?: KettuStrings.t("Untitled session"),
+                                        style = KettuType.rowTitle,
+                                        color = colors.ink,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false),
+                                    )
+                                    // D9: Show a compact Bot badge on archived bot_work sessions.
+                                    s.bot?.let { botRef ->
+                                        BotWorkAttributionChip(
+                                            ref = botRef,
+                                            sourceBadgeLabel = resolveBotSessionSourceLabel(botRef, hostUi.botRequests),
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = listOfNotNull(
+                                        if (s.scratch) KettuStrings.t("No project") else s.projectPath.substringAfterLast('/'),
+                                        formatRelativeMs(s.archivedAt ?: s.updatedAt).takeIf { it.isNotBlank() },
+                                    ).joinToString(" · "),
+                                    style = KettuType.facts,
+                                    color = colors.ink3,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            KettuButton(
+                                text = KettuStrings.t("Unarchive"),
+                                icon = KettuIcon.Undo,
+                                style = KettuButtonStyle.Primary,
+                                compact = true,
+                                modifier = Modifier.weight(1f),
+                                onClick = {
+                                    host.unarchiveSession(s.id)
+                                    app.showToast(KettuStrings.t("Session restored"))
+                                },
+                            )
+                            KettuButton(
+                                text = KettuStrings.t("Delete"),
+                                icon = KettuIcon.Trash,
+                                style = KettuButtonStyle.Danger,
+                                compact = true,
+                                modifier = Modifier.weight(1f),
+                                onClick = { deletingTarget = s },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    deletingTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { deletingTarget = null },
+            containerColor = colors.card,
+            title = {
+                Text(
+                    text = KettuStrings.t("Delete session permanently?"),
+                    style = KettuType.navTitle,
+                    color = colors.ink,
+                )
+            },
+            text = {
+                Text(
+                    text = KettuStrings.tf(
+                        "“%@” and its conversation are deleted on %@.",
+                        target.title?.takeIf { it.isNotBlank() } ?: KettuStrings.t("Untitled session"),
+                        hostUi.name,
+                    ),
+                    style = KettuType.facts,
+                    color = colors.ink2,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        host.deleteSession(target.id)
+                        app.showToast(KettuStrings.t("Session deleted"))
+                        deletingTarget = null
+                    },
+                ) {
+                    Text(KettuStrings.t("Delete"), color = colors.dangerStrong, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingTarget = null }) {
+                    Text(KettuStrings.t("Cancel"), color = colors.ink2)
+                }
+            },
+        )
+    }
+}

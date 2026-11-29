@@ -1,0 +1,390 @@
+package sh.kettu.kit.client
+
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.put
+import sh.kettu.kit.core.HostRpcException
+import sh.kettu.kit.core.str
+import sh.kettu.kit.model.AgentOwnPlugins
+import sh.kettu.kit.model.BundlePlan
+import sh.kettu.kit.model.CatalogServer
+import sh.kettu.kit.model.CommunityDirectory
+import sh.kettu.kit.model.CommunityInstalled
+import sh.kettu.kit.model.CommunityListing
+import sh.kettu.kit.model.CommunityWorkflow
+import sh.kettu.kit.model.ConnectStart
+import sh.kettu.kit.model.InstalledKettuPlugin
+import sh.kettu.kit.model.KettuCommand
+import sh.kettu.kit.model.KettuRole
+import sh.kettu.kit.model.ListingChange
+import sh.kettu.kit.model.ListingVisibility
+import sh.kettu.kit.model.MarketAccount
+import sh.kettu.kit.model.MarketCatalog
+import sh.kettu.kit.model.MarketConnection
+import sh.kettu.kit.model.MarketPublished
+import sh.kettu.kit.model.MarketPublisher
+import sh.kettu.kit.model.MarketSearch
+import sh.kettu.kit.model.MarketServer
+import sh.kettu.kit.model.MarketSettings
+import sh.kettu.kit.model.MarketSkill
+import sh.kettu.kit.model.MarketSkillRepository
+import sh.kettu.kit.model.MarketSkills
+import sh.kettu.kit.model.MarketVersionFiles
+import sh.kettu.kit.model.McpStatus
+import sh.kettu.kit.model.MineListing
+import sh.kettu.kit.model.ModelJson
+import sh.kettu.kit.model.PluginLinkResult
+import sh.kettu.kit.model.PluginMentionResult
+import sh.kettu.kit.model.PluginPlan
+import sh.kettu.kit.model.PluginRefSource
+import sh.kettu.kit.model.PluginSettingValue
+import sh.kettu.kit.model.PluginSource
+import sh.kettu.kit.model.PublishPlan
+import sh.kettu.kit.model.PublishResult
+import sh.kettu.kit.model.SkillSource
+import sh.kettu.kit.model.WorkflowEntry
+
+// ============================================================================
+// Marketplace、MCP、Skills、社区市场、发布与 Plugins 全量 RPC
+// （1:1 对照 HostClient+Marketplace.swift / HostClient+Plugins.swift）
+// ============================================================================
+
+/** 旧版本主机不支持插件方法时返回的可操作提示文案。 */
+object PluginsUnavailable {
+    const val MESSAGE = "当前电脑上的 Kettu 版本不支持插件功能，请先更新主机端 Kettu 后重试。"
+}
+
+// ----------------------------------------------------------------------------
+// MCP 状态、目录、Skills 与配置读写
+// ----------------------------------------------------------------------------
+
+suspend fun HostClient.mcpStatus(): McpStatus = call("mcp.status")
+
+suspend fun HostClient.marketCatalog(refresh: Boolean = false): MarketCatalog =
+    call("market.catalog", if (refresh) buildJsonObject { put("refresh", true) } else JsonObject(emptyMap()))
+
+suspend fun HostClient.marketSearch(query: String): MarketSearch =
+    call("market.search", buildJsonObject { put("query", query) })
+
+suspend fun HostClient.marketKeys(): Map<String, List<String>> = call("market.keys")
+
+suspend fun HostClient.marketConnections(): Map<String, MarketConnection> = call("market.connections")
+
+suspend fun HostClient.marketSkills(refresh: Boolean = false): MarketSkills =
+    call("market.skills", if (refresh) buildJsonObject { put("refresh", true) } else JsonObject(emptyMap()))
+
+suspend fun HostClient.skillRepository(id: String, refresh: Boolean = false): MarketSkillRepository =
+    call("market.skillRepository", buildJsonObject {
+        put("id", id)
+        if (refresh) put("refresh", true)
+    })
+
+suspend fun HostClient.marketplace(): MarketSettings {
+    val settings = channel.request("settings.get") as? JsonObject
+    val el = settings?.get("marketplace")
+        ?: throw HostRpcException("internal", "主机 settings.get 缺少 marketplace 字段")
+    return ModelJson.decodeFromJsonElement(el)
+}
+
+private suspend fun HostClient.updateMarketplace(section: JsonObject): MarketSettings {
+    val answer = channel.request(
+        "settings.update",
+        buildJsonObject {
+            put("patch", buildJsonObject { put("marketplace", section) })
+        },
+    ) as? JsonObject
+    val el = answer?.get("marketplace")
+        ?: throw HostRpcException("internal", "主机 settings.update 缺少 marketplace 字段")
+    return ModelJson.decodeFromJsonElement(el)
+}
+
+suspend fun HostClient.setMarketServers(servers: List<MarketServer>): MarketSettings =
+    updateMarketplace(buildJsonObject { put("mcp", ModelJson.encodeToJsonElement(servers)) })
+
+suspend fun HostClient.setMarketSkills(skills: List<MarketSkill>): MarketSettings =
+    updateMarketplace(buildJsonObject { put("skills", ModelJson.encodeToJsonElement(skills)) })
+
+suspend fun HostClient.setMarketKeys(serverId: String, values: Map<String, String?>): Map<String, List<String>> =
+    call("marketplace.setKeys", buildJsonObject {
+        put("patch", buildJsonObject {
+            put("serverId", serverId)
+            put("values", JsonObject(values.mapValues { it.value?.let { v -> JsonPrimitive(v) } ?: JsonNull }))
+        })
+    })
+
+suspend fun HostClient.connectServer(serverId: String): ConnectStart =
+    call("market.connect", buildJsonObject { put("serverId", serverId) })
+
+suspend fun HostClient.cancelConnect(loginId: String) {
+    send("market.cancelConnect", buildJsonObject { put("loginId", loginId) })
+}
+
+suspend fun HostClient.disconnectServer(serverId: String) {
+    send("market.disconnect", buildJsonObject { put("serverId", serverId) })
+}
+
+suspend fun HostClient.addSkill(source: SkillSource): MarketSkill =
+    call("market.addSkill", buildJsonObject { put("source", source.toJson()) })
+
+/** 检测手动添加的远程 MCP URL 所需的 OAuth 流程（`browser`、`device` 或 null）。 */
+suspend fun HostClient.detectSignIn(url: String, headers: List<Pair<String, String>>): String? {
+    val answer = channel.request("market.detectSignIn", buildJsonObject {
+        put("url", url)
+        put(
+            "headers",
+            JsonArray(
+                headers.map { (name, value) ->
+                    buildJsonObject {
+                        put("name", name)
+                        put("value", value)
+                    }
+                },
+            ),
+        )
+    }) as? JsonObject
+    return (answer?.get("oauth") as? JsonObject)?.str("flow")
+}
+
+// ----------------------------------------------------------------------------
+// Kettu 社区市场与 .mcpb 包安装流程
+// ----------------------------------------------------------------------------
+
+suspend fun HostClient.marketCommunity(
+    query: String? = null,
+    kind: String? = null,
+    cursor: String? = null,
+    refresh: Boolean = false,
+): CommunityDirectory = call("market.community", buildJsonObject {
+    if (!query.isNullOrEmpty()) put("q", query)
+    if (kind != null) put("kind", kind)
+    if (cursor != null) put("cursor", cursor)
+    if (refresh) put("refresh", true)
+})
+
+suspend fun HostClient.communityListing(id: String): CommunityListing =
+    call("market.communityListing", buildJsonObject { put("id", id) })
+
+suspend fun HostClient.communityWorkflow(id: String): CommunityWorkflow =
+    call("market.communityWorkflow", buildJsonObject { put("id", id) })
+
+suspend fun HostClient.communityInstalled(refresh: Boolean = false): CommunityInstalled =
+    call("market.communityInstalled", if (refresh) buildJsonObject { put("refresh", true) } else JsonObject(emptyMap()))
+
+suspend fun HostClient.addCommunityWorkflow(id: String): WorkflowEntry =
+    call("market.addCommunityWorkflow", buildJsonObject { put("id", id) })
+
+suspend fun HostClient.reportCommunity(id: String, message: String) {
+    send("market.reportCommunity", buildJsonObject {
+        put("id", id)
+        put("message", message)
+    })
+}
+
+suspend fun HostClient.bundlePrepare(id: String): BundlePlan =
+    call("market.bundlePrepare", buildJsonObject { put("id", id) })
+
+suspend fun HostClient.bundleCommit(token: String, values: Map<String, String>): CatalogServer =
+    call("market.bundleCommit", buildJsonObject {
+        put("token", token)
+        put("values", JsonObject(values.mapValues { JsonPrimitive(it.value) }))
+    })
+
+suspend fun HostClient.bundleCancel(token: String) {
+    send("market.bundleCancel", buildJsonObject { put("token", token) })
+}
+
+// ----------------------------------------------------------------------------
+// Published 发布管理
+// ----------------------------------------------------------------------------
+
+suspend fun HostClient.marketAccount(): MarketAccount? {
+    val result = channel.request("market.account") as? JsonObject
+    val accountEl = result?.get("account")
+    if (accountEl == null || accountEl is JsonNull) return null
+    return ModelJson.decodeFromJsonElement(accountEl)
+}
+
+suspend fun HostClient.marketPublished(): MarketPublished = call("market.published")
+
+suspend fun HostClient.setPublisher(handle: String): MarketPublisher =
+    call("market.setPublisher", buildJsonObject { put("handle", handle) })
+
+suspend fun HostClient.updateListing(id: String, change: ListingChange): MineListing =
+    call("market.updateListing", buildJsonObject {
+        put("id", id)
+        put("change", change.toJson())
+    })
+
+suspend fun HostClient.withdrawVersion(id: String, version: String): MineListing =
+    call("market.withdrawVersion", buildJsonObject {
+        put("id", id)
+        put("version", version)
+    })
+
+suspend fun HostClient.deleteListing(id: String) {
+    send("market.deleteListing", buildJsonObject { put("id", id) })
+}
+
+suspend fun HostClient.versionFiles(id: String, version: String): MarketVersionFiles =
+    call("market.versionFiles", buildJsonObject {
+        put("id", id)
+        put("version", version)
+    })
+
+suspend fun HostClient.discardPublishDraft(id: String) {
+    send("market.discardPublishDraft", buildJsonObject { put("id", id) })
+}
+
+suspend fun HostClient.checkFolder(path: String, draftId: String? = null): PublishPlan =
+    call("market.checkFolder", buildJsonObject {
+        put("path", path)
+        if (draftId != null) put("draftId", draftId)
+    })
+
+suspend fun HostClient.publishFolder(
+    path: String,
+    draftId: String? = null,
+    visibility: ListingVisibility? = null,
+    notes: String? = null,
+    handle: String? = null,
+): PublishResult = call("market.publishFolder", buildJsonObject {
+    put("path", path)
+    if (draftId != null) put("draftId", draftId)
+    if (visibility != null) put("visibility", visibility.rawValue)
+    if (notes != null) put("notes", notes)
+    if (handle != null) put("handle", handle)
+})
+
+// ----------------------------------------------------------------------------
+// Plugins、命令与角色
+// ----------------------------------------------------------------------------
+
+@Serializable
+private data class PluginListWire(val plugins: List<InstalledKettuPlugin> = emptyList())
+
+@Serializable
+private data class PluginRefListWire(val plugins: List<PluginRefSource> = emptyList())
+
+@Serializable
+private data class CommandListWire(val commands: List<KettuCommand> = emptyList())
+
+@Serializable
+private data class RoleListWire(val roles: List<KettuRole> = emptyList())
+
+private suspend inline fun <reified T> HostClient.pluginCall(
+    method: String,
+    params: JsonObject = JsonObject(emptyMap()),
+): T = try {
+    call(method, params)
+} catch (e: HostRpcException) {
+    if (e.code == "unknown_method") throw HostRpcException(e.code, PluginsUnavailable.MESSAGE)
+    throw e
+}
+
+private suspend fun HostClient.pluginSend(
+    method: String,
+    params: JsonObject = JsonObject(emptyMap()),
+) {
+    try {
+        send(method, params)
+    } catch (e: HostRpcException) {
+        if (e.code == "unknown_method") throw HostRpcException(e.code, PluginsUnavailable.MESSAGE)
+        throw e
+    }
+}
+
+suspend fun HostClient.plugins(): List<InstalledKettuPlugin> =
+    pluginCall<PluginListWire>("plugins.list").plugins
+
+suspend fun HostClient.inspectPlugin(source: PluginSource): PluginPlan =
+    pluginCall("plugins.inspect", buildJsonObject { put("source", ModelJson.encodeToJsonElement(source)) })
+
+suspend fun HostClient.installPlugin(token: String): InstalledKettuPlugin =
+    pluginCall("plugins.install", buildJsonObject { put("token", token) })
+
+suspend fun HostClient.discardPlugin(token: String) {
+    pluginSend("plugins.discard", buildJsonObject { put("token", token) })
+}
+
+suspend fun HostClient.uninstallPlugin(id: String) {
+    pluginSend("plugins.uninstall", buildJsonObject { put("pluginId", id) })
+}
+
+suspend fun HostClient.setPluginEnabled(id: String, enabled: Boolean): InstalledKettuPlugin =
+    pluginCall("plugins.setEnabled", buildJsonObject {
+        put("pluginId", id)
+        put("enabled", enabled)
+    })
+
+suspend fun HostClient.setPluginSetting(
+    id: String,
+    key: String,
+    value: PluginSettingValue,
+): InstalledKettuPlugin = pluginCall("plugins.setSetting", buildJsonObject {
+    put("pluginId", id)
+    put("key", key)
+    put("value", value.toJson())
+})
+
+suspend fun HostClient.setPluginSecret(
+    id: String,
+    key: String,
+    value: String?,
+): InstalledKettuPlugin = pluginCall("plugins.setSecret", buildJsonObject {
+    put("pluginId", id)
+    put("key", key)
+    put("value", value?.let { JsonPrimitive(it) } ?: JsonNull)
+})
+
+suspend fun HostClient.checkPluginUpdates(id: String? = null): List<InstalledKettuPlugin> =
+    pluginCall<PluginListWire>(
+        "plugins.checkUpdates",
+        if (id != null) buildJsonObject { put("pluginId", id) } else JsonObject(emptyMap()),
+    ).plugins
+
+suspend fun HostClient.applyPluginUpdate(id: String): InstalledKettuPlugin =
+    pluginCall("plugins.applyUpdate", buildJsonObject { put("pluginId", id) })
+
+suspend fun HostClient.declinePluginUpdate(id: String): InstalledKettuPlugin =
+    pluginCall("plugins.declineUpdate", buildJsonObject { put("pluginId", id) })
+
+suspend fun HostClient.rollBackPlugin(id: String): InstalledKettuPlugin =
+    pluginCall("plugins.rollBack", buildJsonObject { put("pluginId", id) })
+
+suspend fun HostClient.ownPlugins(refresh: Boolean = false): AgentOwnPlugins =
+    call("market.ownPlugins", if (refresh) buildJsonObject { put("refresh", true) } else JsonObject(emptyMap()))
+
+suspend fun HostClient.pluginRefs(): List<PluginRefSource> =
+    pluginCall<PluginRefListWire>("plugins.refs").plugins
+
+suspend fun HostClient.searchMentions(
+    pluginId: String,
+    source: String,
+    query: String,
+): PluginMentionResult = pluginCall("plugins.mentionSearch", buildJsonObject {
+    put("pluginId", pluginId)
+    put("source", source)
+    put("query", query)
+})
+
+suspend fun HostClient.pluginLinkCard(
+    pluginId: String,
+    link: String,
+    url: String,
+): PluginLinkResult = pluginCall("plugins.linkCard", buildJsonObject {
+    put("pluginId", pluginId)
+    put("link", link)
+    put("url", url)
+})
+
+suspend fun HostClient.kettuCommands(): List<KettuCommand> =
+    pluginCall<CommandListWire>("commands.list").commands
+
+suspend fun HostClient.kettuRoles(): List<KettuRole> =
+    pluginCall<RoleListWire>("roles.list").roles

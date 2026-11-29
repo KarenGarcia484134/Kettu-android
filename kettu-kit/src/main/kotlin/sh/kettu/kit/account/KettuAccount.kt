@@ -1,0 +1,532 @@
+package sh.kettu.kit.account
+
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import sh.kettu.kit.core.KettuJson
+import sh.kettu.kit.remote.SecretStore
+import java.net.URI
+import java.net.URLDecoder
+
+/**
+ * 持久化保存本机登录态（仅存 refreshToken 与最近拉取的账号档案，accessToken 只保存在内存中）。
+ */
+class AccountStore(
+    private val store: SecretStore,
+) {
+    @Serializable
+    internal data class Stored(
+        val refreshToken: String,
+        val account: SignedInAccount,
+    )
+
+    internal fun read(): Stored? {
+        val raw = store.read(ITEM_KEY) ?: return null
+        return KettuJson.decodeFromString(Stored.serializer(), raw.toString(Charsets.UTF_8))
+    }
+
+    internal fun write(stored: Stored) {
+        val bytes = KettuJson.encodeToString(Stored.serializer(), stored).toByteArray(Charsets.UTF_8)
+        store.write(bytes, ITEM_KEY)
+    }
+
+    internal fun remove() {
+        store.delete(ITEM_KEY)
+    }
+
+    /** A browser sign-in waiting for its callback: its PKCE verifier and state. */
+    @Serializable
+    internal data class PendingSignIn(
+        val verifier: String,
+        val state: String,
+    )
+
+    internal fun readPending(): PendingSignIn? {
+        val raw = store.read(PENDING_KEY) ?: return null
+        return KettuJson.decodeFromString(PendingSignIn.serializer(), raw.toString(Charsets.UTF_8))
+    }
+
+    internal fun writePending(pending: PendingSignIn) {
+        val bytes = KettuJson.encodeToString(PendingSignIn.serializer(), pending).toByteArray(Charsets.UTF_8)
+        store.write(bytes, PENDING_KEY)
+    }
+
+    internal fun removePending() {
+        store.delete(PENDING_KEY)
+    }
+
+    companion object {
+        const val ITEM_KEY: String = "kettu-account"
+        const val PENDING_KEY: String = "kettu-account-sign-in"
+    }
+}
+
+/**
+ * Kettu 账号状态管理器（对照 iOS `Account/KettuAccount.swift`）：
+ * - 通过 PKCE 拉起浏览器登录并在回调后校验 `state`、换取令牌并拉取 `/api/v1/me`；
+ * - 并发安全的单飞（single-flight）刷新机制，防止旧刷新令牌被重复使用触发家族吊销；
+ * - 通过 [status] `StateFlow` 实时向 UI 与中继服务广播登录状态变更。
+ */
+class KettuAccount(
+    private val service: AccountService,
+    private val store: AccountStore,
+    private val client: AccountClientInfo,
+    private val language: () -> String = { "en" },
+    private val nowMs: () -> Long = System::currentTimeMillis,
+) {
+    private data class CachedAccess(val token: String, val expiresAtMs: Long)
+    private class SignedOutMidflightException : Exception()
+
+    private val mutex = Mutex()
+    private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private var stored: AccountStore.Stored?
+    private var access: CachedAccess? = null
+    private var refreshing: CompletableDeferred<String>? = null
+    /** 标记内存中已有较新的 refreshToken/档案但磁盘写盘曾经失败，需在后续操作中补写。 */
+    private var dirtyStored: Boolean = false
+
+    /** 每次切换账号、取消或登出递增，用于丢弃过期并发请求的返回结果。 */
+    private var generation: Long = 0L
+
+    private val _status: MutableStateFlow<AccountStatus>
+
+    /** 当前账号状态流。 */
+    val status: StateFlow<AccountStatus>
+        get() = _status.asStateFlow()
+
+    /** 兼容 iOS `statuses()` 语义的状态流。 */
+    fun statuses(): Flow<AccountStatus> = status
+
+    init {
+        stored = try {
+            store.read()
+        } catch (_: Exception) {
+            null
+        }
+        val initial = stored?.let { AccountStatus.SignedIn(it.account) } ?: AccountStatus.PlainSignedOut
+        _status = MutableStateFlow(initial)
+    }
+
+    /** 构造指定语言下的官网路径（如 `/account/`、`/account/devices/`）。 */
+    fun page(path: String): String = service.page(path, language())
+
+    /**
+     * 执行完整网页 OAuth 2.0 PKCE 登录流程：
+     * [openWeb] 负责拉起系统浏览器/Custom Tabs 并返回最终重定向回来的回调 URI 字符串；
+     * 用户主动取消请抛出 [SignInCancelledException]。
+     */
+    suspend fun signIn(openWeb: suspend (url: String) -> String): AccountStatus {
+        val (signingGen, pkce, state, signInUrl) = mutex.withLock {
+            if (_status.value !is AccountStatus.SignedOut) return _status.value
+            val p = PKCE.generate()
+            val s = randomToken(24)
+            generation += 1L
+            val gen = generation
+            setStatusLocked(AccountStatus.SigningIn)
+            val url = service.signInUrl(challenge = p.challenge, state = s, client = client, language = language())
+            Quadruple(gen, p, s, url)
+        }
+        // Kept until its callback is read, so one that comes after Android ended the app still signs in.
+        keepPending(AccountStore.PendingSignIn(verifier = pkce.verifier, state = state))
+
+        val callbackUrl = try {
+            openWeb(signInUrl)
+        } catch (e: Throwable) {
+            // A caller that went away, as a page closed with its activity, leaves the callback to completeSignIn.
+            if (e !is CancellationException) dropPending()
+            return mutex.withLock {
+                if (generation != signingGen) return@withLock _status.value
+                if (e is SignInCancelledException || e is CancellationException) {
+                    setStatusLocked(AccountStatus.PlainSignedOut)
+                } else {
+                    setStatusLocked(AccountStatus.SignedOut(reason = null, failure = SignInFailure.LOCAL))
+                }
+            }
+        }
+        dropPending()
+        return finishSignIn(signingGen, pkce.verifier, state, callbackUrl)
+    }
+
+    /**
+     * Completes a sign-in whose callback came with no sign-in waiting for it, as after Android
+     * ended the app while the browser was open, with the verifier and state kept when it started;
+     * null when no such sign-in was started, or another one is under way.
+     */
+    suspend fun completeSignIn(callbackUrl: String): AccountStatus? {
+        val pending = withContext(Dispatchers.IO) { runCatching { store.readPending() }.getOrNull() } ?: return null
+        dropPending()
+        val signingGen = mutex.withLock {
+            if (_status.value !is AccountStatus.SignedOut) return null
+            generation += 1L
+            setStatusLocked(AccountStatus.SigningIn)
+            generation
+        }
+        return finishSignIn(signingGen, pending.verifier, pending.state, callbackUrl)
+    }
+
+    private suspend fun keepPending(pending: AccountStore.PendingSignIn) {
+        withContext(NonCancellable + Dispatchers.IO) { runCatching { store.writePending(pending) } }
+    }
+
+    private suspend fun dropPending() {
+        withContext(NonCancellable + Dispatchers.IO) { runCatching { store.removePending() } }
+    }
+
+    private suspend fun finishSignIn(signingGen: Long, verifier: String, state: String, callbackUrl: String): AccountStatus {
+        val query = parseQueryParams(callbackUrl)
+        val callbackError = mutex.withLock<AccountStatus?> {
+            if (generation != signingGen) return@withLock _status.value
+            if (query["state"] != state) {
+                return@withLock setStatusLocked(AccountStatus.SignedOut(reason = null, failure = SignInFailure.SERVICE))
+            }
+            when (query["error"]) {
+                null -> null
+                "access_denied" -> setStatusLocked(AccountStatus.PlainSignedOut)
+                "device_limit" -> setStatusLocked(AccountStatus.SignedOut(reason = null, failure = SignInFailure.DEVICE_LIMIT))
+                else -> setStatusLocked(AccountStatus.SignedOut(reason = null, failure = SignInFailure.SERVICE))
+            }
+        }
+        if (callbackError != null) return callbackError
+
+        val code = query["code"]?.takeIf { it.isNotEmpty() }
+            ?: return mutex.withLock {
+                if (generation != signingGen) _status.value
+                else setStatusLocked(AccountStatus.SignedOut(reason = null, failure = SignInFailure.SERVICE))
+            }
+
+        var exchanged: TokenSet? = null
+        return try {
+            val tokens = service.exchangeCode(code, verifier)
+            exchanged = tokens
+            val reading = service.me(tokens.accessToken, language())
+            mutex.withLock {
+                if (generation != signingGen) throw SignedOutMidflightException()
+                keepLocked(tokens, reading.account)
+                _status.value
+            }
+        } catch (e: Throwable) {
+            val refreshToRevoke = exchanged?.refreshToken
+            if (refreshToRevoke != null) {
+                backgroundScope.launch { runCatching { service.revoke(refreshToRevoke) } }
+            }
+            mutex.withLock {
+                if (generation != signingGen) return@withLock _status.value
+                if (e is SignedOutMidflightException || e is CancellationException) {
+                    setStatusLocked(AccountStatus.PlainSignedOut)
+                } else {
+                    setStatusLocked(AccountStatus.SignedOut(reason = null, failure = SignInFailure.fromError(e)))
+                }
+            }
+        }
+    }
+
+    /** 放弃进行中的登录流程，丢弃之后才到达的回调。 */
+    suspend fun cancelSignIn() {
+        mutex.withLock {
+            if (_status.value !is AccountStatus.SigningIn) return
+            generation += 1L
+            setStatusLocked(AccountStatus.PlainSignedOut)
+        }
+        dropPending()
+    }
+
+    /** 登出当前账号：立即原子清空本地登录态并递增 generation，避免与并发刷新竞态导致登出失效；旧令牌与在途新令牌均异步吊销。 */
+    suspend fun signOut() {
+        val tokenToRevoke = mutex.withLock {
+            if (_status.value is AccountStatus.SigningIn) {
+                generation += 1L
+                setStatusLocked(AccountStatus.PlainSignedOut)
+                return
+            }
+            val currentToken = stored?.refreshToken
+            // 立即递增 generation 并清空本地登录态：
+            // 若此时有在途 refresh，它返回后检测到 refreshGen != generation 会自动 revoke 刚换出的新令牌，绝不覆盖登出态。
+            generation += 1L
+            stored = null
+            access = null
+            dirtyStored = false
+            setStatusLocked(AccountStatus.PlainSignedOut)
+            currentToken
+        }
+        withContext(Dispatchers.IO) {
+            runCatching { store.remove() }
+        }
+        if (tokenToRevoke != null) {
+            runCatching { service.revoke(tokenToRevoke) }
+        }
+    }
+
+    /** 刷新并同步最新账号档案（`/api/v1/me`）；若登录态已被服务端结束则更新为对应的 `SignedOutReason`。 */
+    suspend fun check(): AccountStatus {
+        val checkingGen = mutex.withLock {
+            if (stored == null || _status.value !is AccountStatus.SignedIn) return _status.value
+            generation
+        }
+        return try {
+            var token = accessTokenOrThrow(refused = null)
+            val reading = try {
+                service.me(token, language())
+            } catch (e: AccountServiceException) {
+                if (e.code == "invalid_token") {
+                    token = accessTokenOrThrow(refused = token)
+                    service.me(token, language())
+                } else {
+                    throw e
+                }
+            }
+            val toPersist = mutex.withLock {
+                val kept = stored
+                if (checkingGen != generation || kept == null) return@withLock null
+                if (kept.account != reading.account) {
+                    val updated = kept.copy(account = reading.account)
+                    stored = updated
+                    setStatusLocked(AccountStatus.SignedIn(reading.account))
+                    updated
+                } else if (dirtyStored) {
+                    kept
+                } else {
+                    null
+                }
+            }
+            if (toPersist != null) {
+                val written = writeStoredWithRetry(toPersist)
+                mutex.withLock {
+                    if (checkingGen == generation && stored == toPersist) {
+                        dirtyStored = !written
+                    }
+                }
+            }
+            _status.value
+        } catch (e: Throwable) {
+            handleError(e, expectedGen = checkingGen)
+            _status.value
+        }
+    }
+
+    /** 获取账号下已登录客户端列表。 */
+    suspend fun clients(): List<AccountClient> = authorized { token ->
+        service.clients(token)
+    }
+
+    /** 下线账号下的某个客户端。 */
+    suspend fun signOutClient(id: String) = authorized { token ->
+        service.signOutClient(id, token)
+    }
+
+    /** 获取短期中继令牌。 */
+    suspend fun relayToken(): RelayToken = authorized { token ->
+        service.relayToken(token)
+    }
+
+    /** 提交问题诊断报告并返回报告编号（如 `KR-XXXXXX`）。 */
+    suspend fun submitReport(
+        bundle: ByteArray,
+        description: String,
+        version: String,
+        platform: String,
+    ): String = authorized { token ->
+        service.submitReport(token, bundle, description, version, platform)
+    }
+
+    /**
+     * 获取当前有效的访问令牌；若已过期或与 [refused] 相同则串行刷新。
+     * 未登录或网络失败返回 null；若服务端吊销了登录态则自动登出。
+     */
+    suspend fun accessToken(refused: String? = null): String? {
+        val startGen = mutex.withLock {
+            if (stored == null || _status.value !is AccountStatus.SignedIn) return null
+            generation
+        }
+        return try {
+            accessTokenOrThrow(refused)
+        } catch (e: Throwable) {
+            handleError(e, expectedGen = startGen)
+            null
+        }
+    }
+
+    private suspend fun <T> authorized(block: suspend (accessToken: String) -> T): T {
+        val startGen = mutex.withLock {
+            if (stored == null || _status.value !is AccountStatus.SignedIn) throw AccountNotSignedInException()
+            generation
+        }
+        return try {
+            val token = accessTokenOrThrow(refused = null)
+            try {
+                block(token)
+            } catch (e: AccountServiceException) {
+                // `/api/v1/me` rejects expired bearer tokens with `invalid_token`, while
+                // `/api/v1/reports` (via `requireBearer`) rejects them with `unauthorized`.
+                if (e.code == "invalid_token" || e.code == "unauthorized") {
+                    block(accessTokenOrThrow(refused = token))
+                } else {
+                    throw e
+                }
+            }
+        } catch (_: SignedOutMidflightException) {
+            throw AccountNotSignedInException()
+        } catch (e: Throwable) {
+            handleError(e, expectedGen = startGen)
+            throw e
+        }
+    }
+
+    private suspend fun accessTokenOrThrow(refused: String?): String {
+        val deferred: CompletableDeferred<String> = mutex.withLock {
+            val current = access
+            if (current != null && current.token != refused && current.expiresAtMs > nowMs()) {
+                return current.token
+            }
+            val inFlight = refreshing
+            if (inFlight != null) {
+                inFlight
+            } else {
+                val rt = stored?.refreshToken ?: throw SignedOutMidflightException()
+                val refreshGen = generation
+                val created = CompletableDeferred<String>()
+                refreshing = created
+                // 必须在独立的 backgroundScope 中执行 Refresh Token 轮转：
+                // OAuth 刷新令牌为单次使用，若直接跑在调用方协程（如 UI LaunchedEffect 或重连任务），
+                // 用户按返回键/切后台取消调用方协程会导致新 refreshToken 未落盘而旧 token 已在服务端作废，
+                // 下次打开立刻触发 refresh_token_reused 吊销整个登录态。
+                backgroundScope.launch {
+                    try {
+                        val tokens = service.refresh(rt)
+                        val newAccess = withContext(NonCancellable) {
+                            mutex.withLock {
+                                val kept = stored
+                                if (refreshGen != generation || kept == null) {
+                                    backgroundScope.launch { runCatching { service.revoke(tokens.refreshToken) } }
+                                    throw SignedOutMidflightException()
+                                }
+                                val updated = kept.copy(refreshToken = tokens.refreshToken)
+                                stored = updated
+                                access = CachedAccess(tokens.accessToken, tokens.accessExpiresAtMs)
+                                val written = writeStoredWithRetry(updated)
+                                dirtyStored = !written
+                                tokens.accessToken
+                            }
+                        }
+                        created.complete(newAccess)
+                    } catch (e: Throwable) {
+                        created.completeExceptionally(e)
+                    } finally {
+                        withContext(NonCancellable) {
+                            mutex.withLock {
+                                if (refreshing === created) refreshing = null
+                            }
+                        }
+                    }
+                }
+                created
+            }
+        }
+        return deferred.await()
+    }
+
+    /** 在 IO 线程持久化账号刷新令牌，遇到底层密钥库瞬态抖动时短重试最多 3 次，返回是否成功落盘。 */
+    private suspend fun writeStoredWithRetry(updated: AccountStore.Stored): Boolean =
+        withContext(Dispatchers.IO) {
+            for (attempt in 0 until 3) {
+                try {
+                    store.write(updated)
+                    return@withContext true
+                } catch (_: Throwable) {
+                    if (attempt < 2) delay(50L * (attempt + 1))
+                }
+            }
+            false
+        }
+
+    private fun keepLocked(tokens: TokenSet, account: SignedInAccount) {
+        val kept = AccountStore.Stored(refreshToken = tokens.refreshToken, account = account)
+        store.write(kept)
+        generation += 1L
+        stored = kept
+        dirtyStored = false
+        access = CachedAccess(tokens.accessToken, tokens.accessExpiresAtMs)
+        setStatusLocked(AccountStatus.SignedIn(account))
+    }
+
+    /** 仅在错误对应当前 generation 时执行登出，防止旧请求迟到错误误踢刚登录的新账号。 */
+    private suspend fun handleError(error: Throwable, expectedGen: Long) {
+        val serviceErr = error as? AccountServiceException ?: return
+        val shouldRemove = mutex.withLock {
+            if (expectedGen != generation) return@withLock false
+            when (serviceErr.code) {
+                "invalid_grant" -> {
+                    forgetStateLocked(SignedOutReason.fromServiceReason(serviceErr.reason))
+                    true
+                }
+                "account_disabled" -> {
+                    forgetStateLocked(SignedOutReason.DISABLED)
+                    true
+                }
+                "invalid_token" -> {
+                    forgetStateLocked(SignedOutReason.INVALID)
+                    true
+                }
+                else -> false
+            }
+        }
+        if (shouldRemove) {
+            withContext(Dispatchers.IO) {
+                runCatching { store.remove() }
+            }
+        }
+    }
+
+    private fun forgetStateLocked(reason: SignedOutReason?) {
+        generation += 1L
+        stored = null
+        access = null
+        dirtyStored = false
+        setStatusLocked(AccountStatus.SignedOut(reason = reason, failure = null))
+    }
+
+    private fun setStatusLocked(next: AccountStatus): AccountStatus {
+        if (_status.value != next) {
+            _status.value = next
+        }
+        return _status.value
+    }
+
+    private data class Quadruple<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
+
+    companion object {
+        internal fun parseQueryParams(url: String): Map<String, String> {
+            val rawQuery = try {
+                URI(url).rawQuery
+            } catch (_: Exception) {
+                url.substringAfter('?', "").substringBefore('#').takeIf { it.isNotEmpty() }
+            } ?: return emptyMap()
+            val out = LinkedHashMap<String, String>()
+            for (part in rawQuery.split('&')) {
+                if (part.isEmpty()) continue
+                val eq = part.indexOf('=')
+                val rawKey = if (eq >= 0) part.substring(0, eq) else part
+                val rawVal = if (eq >= 0) part.substring(eq + 1) else ""
+                val key = runCatching { URLDecoder.decode(rawKey.replace("+", "%20"), Charsets.UTF_8.name()) }.getOrNull() ?: continue
+                val value = runCatching { URLDecoder.decode(rawVal.replace("+", "%20"), Charsets.UTF_8.name()) }.getOrNull() ?: ""
+                if (key !in out) {
+                    out[key] = value
+                }
+            }
+            return out
+        }
+    }
+}

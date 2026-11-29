@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Kettu</string>
+    <string name="share_to_kettu">Kettu</string>
+    <string name="widget_plan_limits">Plan Limits</string>
+    <string name="widget_plan_limits_desc">Tightest rate-limit windows across your coding agents</string>
+    <string name="widget_sessions">Sessions</string>
+    <string name="widget_sessions_desc">Requests waiting for you and running agent sessions</string>
+    <string name="genui_interactive_ui">Interactive UI</string>
+    <string name="genui_waiting">Waiting</string>
+    <string name="genui_submitted">Submitted</string>
+    <string name="genui_dismissed">Dismissed</string>
+    <string name="genui_dismiss">Dismiss</string>
+    <string name="genui_expand">Expand</string>
+    <string name="genui_collapse">Collapse</string>
+    <string name="genui_view_params">View params</string>
+    <string name="genui_hide_params">Hide params</string>
+    <string name="genui_save_as_artifact">Save as Artifact</string>
+    <string name="genui_open_artifact">Open Artifact</string>
+    <string name="genui_filter_rows">Filter rows…</string>
+    <string name="genui_no_matching_rows">No matching rows</string>
+    <string name="genui_select_date">Select date</string>
+    <string name="genui_jump_to_card">Jump to card</string>
+    <string name="pairing_verification_code">Verification code</string>
+    <string name="pairing_confirm_on_computer">Confirm on your computer</string>
+    <string name="pairing_verify_code_hint">Check that your computer shows this same 6-digit code before approving.</string>
+    <string name="remote_readonly_note">Remote access settings, device pairing, and device management can only be changed on %1$s.</string>
+    <string name="remote_readonly_note_daemon">Remote access settings, device pairing, and device management can only be changed on %1$s (for example with kettu pair).</string>
+    <string name="remote_readonly_devices_note">To add or remove other devices, open Settings › Remote access on %1$s.</string>
+    <string name="remote_readonly_devices_note_daemon">To add or remove other devices, run kettu pair or manage devices on %1$s.</string>
+    <string name="remote_readonly_remove_other">Other devices can only be removed on %1$s.</string>
+    <string name="remote_readonly_remove_other_daemon">Manage or remove other devices on %1$s using the kettu CLI.</string>
+    <string name="remote_direct_web_title">LAN HTTP web client</string>
+    <string name="remote_direct_web_desc">Serve the web client over cleartext HTTP on the direct port. Only enable on a trusted private network or VPN.</string>
+    <string name="remote_direct_port">Port</string>
+    <string name="remote_direct_port_auto">Automatic</string>
+    <string name="remote_direct_addresses_none">None configured.</string>
+</resources>

@@ -1,0 +1,716 @@
+package sh.kettu.kit.model
+
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import sh.kettu.kit.client.FixtureChannel
+import sh.kettu.kit.client.HostClient
+import sh.kettu.kit.client.answerBotChange
+import sh.kettu.kit.client.archiveDoneBotRequests
+import sh.kettu.kit.client.bindBotChannel
+import sh.kettu.kit.client.botChannelsList
+import sh.kettu.kit.client.bots
+import sh.kettu.kit.client.cancelBotRequest
+import sh.kettu.kit.client.configureBotChannel
+import sh.kettu.kit.client.detachBotSession
+import sh.kettu.kit.client.readBotAvatar
+import sh.kettu.kit.client.retryPendingBotRequest
+import sh.kettu.kit.client.sendBotMain
+import sh.kettu.kit.client.setBotPaused
+import sh.kettu.kit.client.startBotChannelPairing
+import sh.kettu.kit.client.testBotChannel
+import sh.kettu.kit.core.KettuJson
+import sh.kettu.kit.core.bool
+import sh.kettu.kit.core.str
+import java.io.File
+
+/**
+ * Verifies Bot domain model serialization, pure plugin-based channel contracts, thread entries,
+ * host events, RPC helpers, backward-compatible fallbacks, and D9 session visibility rules.
+ */
+class BotTypesTest {
+
+    private fun parseObj(raw: String): JsonObject =
+        KettuJson.parseToJsonElement(raw) as JsonObject
+
+    @Test
+    fun `decodes and encodes all BotAvatar variants and preset animal mappings`() {
+        val expectedAnimals = mapOf(
+            BotAvatarPreset.Architect to "fox",
+            BotAvatarPreset.Owl to "owl",
+            BotAvatarPreset.Sentinel to "penguin",
+            BotAvatarPreset.Scribe to "bear",
+            BotAvatarPreset.Courier to "rabbit",
+            BotAvatarPreset.Compass to "shiba",
+            BotAvatarPreset.Anvil to "cat",
+            BotAvatarPreset.Spark to "koala",
+            BotAvatarPreset.Other("future_preset") to "fox",
+        )
+        for ((preset, animal) in expectedAnimals) {
+            assertEquals(animal, preset.animalName)
+        }
+
+        val preset = ModelJson.decodeFromString<BotAvatar>(
+            """{"kind":"preset","preset":"owl","palette":"indigo"}""",
+        )
+        assertEquals(BotAvatar.Preset(BotAvatarPreset.Owl, BotAvatarPalette.INDIGO), preset)
+
+        val monogram = ModelJson.decodeFromString<BotAvatar>(
+            """{"kind":"monogram","text":"DM","palette":"sage"}""",
+        )
+        assertEquals(BotAvatar.Monogram("DM", BotAvatarPalette.SAGE), monogram)
+
+        val image = ModelJson.decodeFromString<BotAvatar>(
+            """{"kind":"image","file":"avatar.webp","crop":{"x":0.1,"y":-0.2,"scale":1.5}}""",
+        )
+        assertEquals(
+            BotAvatar.Image("avatar.webp", BotAvatar.Crop(0.1, -0.2, 1.5)),
+            image,
+        )
+
+        val roundTripped = ModelJson.decodeFromString<BotAvatar>(ModelJson.encodeToString(image))
+        assertEquals(image, roundTripped)
+
+        // Unknown preset and palette values decode gracefully without throwing.
+        val unknown = ModelJson.decodeFromString<BotAvatar>(
+            """{"kind":"preset","preset":"phoenix","palette":"neon"}""",
+        )
+        assertEquals(
+            BotAvatar.Preset(BotAvatarPreset.Other("phoenix"), BotAvatarPalette.FOX),
+            unknown,
+        )
+    }
+
+    @Test
+    fun `decodes plugin-based BotList payload, channel views, and orders bots by Home priority`() {
+        val raw = """
+            {
+              "bots": [
+                {
+                  "id": "bot-idle",
+                  "name": "CI On-Call",
+                  "handle": "oncall",
+                  "description": "Monitors builds",
+                  "avatar": {"kind":"preset","preset":"sentinel","palette":"amber"},
+                  "agentId": "claude-code",
+                  "model": "claude-sonnet-4-6",
+                  "effort": "medium",
+                  "targets": [{"hostId": null, "projectPath": "/work/kettu", "projectName": "kettu"}],
+                  "scope": {"level": "commands", "web": true},
+                  "limits": {"maxConcurrent": 2, "maxDaily": 30, "timeLimitMinutes": 30, "maxUnattendedRounds": 8},
+                  "channels": {
+                    "plugin:bridge-chat:dm": {"enabled": true, "replyMode": "summary"},
+                    "plugin:repo-hook:issues": {"enabled": true, "replyMode": "review_first", "scope": ["KettuAI/Kettu"]},
+                    "legacyKeyIgnored": {"enabled": true}
+                  },
+                  "paused": false,
+                  "mainSessionId": "sess-main-ci",
+                  "createdAt": 1000,
+                  "updatedAt": 5000,
+                  "roleMarkdown": "# On-Call",
+                  "status": "idle",
+                  "activeCount": 0,
+                  "needsYouCount": 0,
+                  "pendingHostCount": 0,
+                  "todayCount": 4,
+                  "memoryCount": 2,
+                  "lastActivityAt": 5500
+                },
+                {
+                  "id": "bot-needs",
+                  "name": "Dev Manager",
+                  "handle": "dev",
+                  "description": "Coordinates repos",
+                  "avatar": {"kind":"preset","preset":"architect","palette":"fox"},
+                  "agentId": "codex",
+                  "paused": false,
+                  "mainSessionId": "sess-main-dev",
+                  "status": "needs_you",
+                  "activeCount": 2,
+                  "needsYouCount": 1,
+                  "todayCount": 8,
+                  "lastActivityAt": 4000
+                },
+                {
+                  "id": "bot-running",
+                  "name": "PR Reviewer",
+                  "handle": "reviewer",
+                  "avatar": {"kind":"preset","preset":"owl","palette":"indigo"},
+                  "paused": false,
+                  "status": "running",
+                  "activeCount": 1,
+                  "needsYouCount": 0,
+                  "lastActivityAt": 9000
+                },
+                {
+                  "id": "bot-paused",
+                  "name": "Paused Bot",
+                  "handle": "paused",
+                  "paused": true,
+                  "status": "paused",
+                  "lastActivityAt": 9999
+                }
+              ],
+              "requests": [
+                {
+                  "id": "req-1",
+                  "botId": "bot-needs",
+                  "title": "Fix relay reconnect race",
+                  "prompt": "Investigate reconnect race",
+                  "source": {
+                    "kind": "channel",
+                    "channelKey": "plugin:bridge-chat:dm",
+                    "channelTitle": "Chat Bridge",
+                    "channelShortLabel": "CB",
+                    "deliveryId": "dlv-42",
+                    "chatId": "999",
+                    "senderLabel": "DM",
+                    "repliedAt": 4500
+                  },
+                  "targetHostId": "host-linux",
+                  "targetHostName": "Linux DevBox",
+                  "targetPlatform": "linux",
+                  "projectPath": "/srv/relay",
+                  "projectName": "relay",
+                  "agentId": "codex",
+                  "scope": {"level": "commands", "web": false},
+                  "worktree": true,
+                  "branch": "fix/reconnect",
+                  "sessionId": "sess-work-1",
+                  "status": "waiting_user",
+                  "summary": "Needs approval for go test -race",
+                  "createdAt": 3000,
+                  "updatedAt": 4000
+                }
+              ],
+              "channels": [
+                {
+                  "channelKey": "plugin:bridge-chat:dm",
+                  "pluginId": "bridge-chat",
+                  "pluginName": "bridge-chat",
+                  "pluginTitle": "Chat Bridge",
+                  "pluginIcon": null,
+                  "channelId": "dm",
+                  "title": {"en": "Chat Bridge", "zh-CN": "聊天桥接"},
+                  "description": {"en": "Connect external DMs", "zh-CN": "连接外部私聊"},
+                  "shortLabel": "CB",
+                  "capabilities": {
+                    "direct": true,
+                    "group": true,
+                    "pairing": true,
+                    "replyModes": ["summary", "full", "kettu_only"],
+                    "scopes": false
+                  },
+                  "howToAsk": "@{{handle}} <task>",
+                  "missingRequiredSettings": [],
+                  "config": {
+                    "enabled": true,
+                    "defaultBotId": "bot-idle",
+                    "ownerIds": ["owner-1"],
+                    "allowGroupMention": true,
+                    "allowedChatIds": ["grp-1"]
+                  },
+                  "state": "connected",
+                  "detail": null,
+                  "connectedAt": 2000,
+                  "pairingCode": {"code": "482910", "expiresAt": 999999}
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val list = ModelJson.decodeFromString<BotList>(raw)
+        assertEquals(4, list.bots.size)
+        assertEquals(1, list.requests.size)
+        assertEquals(1, list.channels.size)
+
+        val ciBot = list.bots.first { it.id == "bot-idle" }
+        assertEquals(
+            setOf("plugin:bridge-chat:dm", "plugin:repo-hook:issues"),
+            ciBot.enabledChannelKeys,
+        )
+        assertEquals(listOf("KettuAI/Kettu"), ciBot.channels?.get("plugin:repo-hook:issues")?.scope)
+        assertEquals(PermissionScope.Level.COMMANDS, ciBot.scope.level)
+
+        val ch = list.channels.single()
+        assertEquals("plugin:bridge-chat:dm", ch.channelKey)
+        assertEquals("CB", ch.displayShortLabel)
+        assertEquals("Chat Bridge", ch.localizedTitle("en"))
+        assertEquals("聊天桥接", ch.localizedTitle("zh-CN"))
+        assertEquals("@oncall <task>", ch.formatHowToAsk("oncall"))
+        assertEquals(BotChannelConnectionState.CONNECTED, ch.state)
+        assertEquals("482910", ch.pairingCode?.code)
+        assertEquals("bot-idle", ch.config.defaultBotId)
+
+        val req = list.requests.single()
+        assertEquals(BotRequestStatus.WaitingUser, req.status)
+        assertTrue(req.status.isWorking)
+        assertFalse(req.status.isTerminal)
+        assertEquals(BotRequestSourceKind.Channel, req.source.kind)
+        assertTrue(req.source.kind.isExternal)
+        assertEquals("CB", req.source.badgeLabel)
+        assertEquals("dlv-42", req.source.deliveryId)
+        assertEquals(4500.0, req.source.repliedAt)
+
+        val orderedIds = BotView.homeOrdered(list.bots).map { it.id }
+        assertEquals(listOf("bot-needs", "bot-running", "bot-idle", "bot-paused"), orderedIds)
+    }
+
+    @Test
+    fun `decodes SessionSummary bot metadata and remains backward compatible with older hosts`() {
+        val legacyJson = """
+            {
+              "id": "sess-old",
+              "agentId": "claude-code",
+              "projectPath": "/work/app",
+              "status": "ready",
+              "origin": "user"
+            }
+        """.trimIndent()
+        val legacy = ModelJson.decodeFromString<SessionSummary>(legacyJson)
+        assertEquals(SessionOrigin.USER, legacy.origin)
+        assertNull(legacy.bot)
+        assertFalse(legacy.isBotMain)
+        assertFalse(legacy.isBotWork)
+
+        val botWorkJson = """
+            {
+              "id": "sess-bw",
+              "agentId": "codex",
+              "projectPath": "/work/relay",
+              "status": "awaiting_permission",
+              "permissionCount": 1,
+              "origin": "bot_work",
+              "bot": {
+                "botId": "bot-1",
+                "role": "work",
+                "requestId": "req-1",
+                "homeHostId": "host-home",
+                "botName": "Dev Manager",
+                "botHandle": "dev",
+                "sourceKind": "channel",
+                "channelShortLabel": "API"
+              }
+            }
+        """.trimIndent()
+        val botWork = ModelJson.decodeFromString<SessionSummary>(botWorkJson)
+        assertEquals(SessionOrigin.BOT_WORK, botWork.origin)
+        assertTrue(botWork.origin.isBot)
+        assertTrue(botWork.isBotWork)
+        assertFalse(botWork.isBotMain)
+        assertTrue(botWork.isHiddenFromNormalProjectList)
+        assertEquals("bot-1", botWork.bot?.botId)
+        assertEquals(BotSessionRef.Role.WORK, botWork.bot?.role)
+        assertEquals(BotRequestSourceKind.Channel, botWork.bot?.sourceKind)
+        assertEquals("API", botWork.bot?.badgeLabel)
+
+        val botMainJson = """
+            {
+              "id": "sess-bm",
+              "agentId": "claude-code",
+              "projectPath": "",
+              "status": "ready",
+              "origin": "bot_main",
+              "bot": { "botId": "bot-1", "role": "main" }
+            }
+        """.trimIndent()
+        val botMain = ModelJson.decodeFromString<SessionSummary>(botMainJson)
+        assertEquals(SessionOrigin.BOT_MAIN, botMain.origin)
+        assertTrue(botMain.isBotMain)
+        assertTrue(botMain.isHiddenFromNormalProjectList)
+    }
+
+    @Test
+    fun `decodes bot_dispatch, bot_handoff, and bot_change thread entries`() {
+        val dispatchEntry = ThreadEntry.fromJson(
+            parseObj(
+                """
+                {
+                  "kind": "bot_dispatch",
+                  "id": "e-disp-1",
+                  "requestId": "req-1",
+                  "botId": "bot-1",
+                  "title": "Sync relay docs",
+                  "targetHostId": "host-2",
+                  "targetHostName": "MacBook Pro",
+                  "targetPlatform": "darwin",
+                  "projectPath": "/work/website",
+                  "projectName": "website",
+                  "agentId": "claude-code",
+                  "model": "claude-sonnet-4-6",
+                  "branch": "docs/relay",
+                  "scope": {"level": "edit", "web": false},
+                  "sessionId": "sess-work-2",
+                  "status": "delivered",
+                  "sourceKind": "channel",
+                  "sourceLabel": "Ops",
+                  "repliedAt": 9900,
+                  "summary": "Updated relay guide",
+                  "error": null,
+                  "after": "e-msg-1"
+                }
+                """.trimIndent(),
+            ),
+        )
+        assertTrue(dispatchEntry is ThreadEntry.BotDispatch)
+        val disp = (dispatchEntry as ThreadEntry.BotDispatch).entry
+        assertEquals("req-1", disp.requestId)
+        assertEquals(BotRequestStatus.Delivered, disp.status)
+        assertEquals(BotRequestSourceKind.Channel, disp.sourceKind)
+        assertEquals("Ops", disp.sourceLabel)
+        assertEquals(9900.0, disp.repliedAt)
+        assertEquals("sess-work-2", disp.sessionId)
+
+        val handoffEntry = ThreadEntry.fromJson(
+            parseObj(
+                """
+                {
+                  "kind": "bot_handoff",
+                  "id": "e-ho-1",
+                  "botId": "bot-1",
+                  "botName": "Dev Manager",
+                  "botHandle": "dev",
+                  "botSessionId": "sess-main-1",
+                  "prompt": "Check CI status on Linux box",
+                  "status": "completed",
+                  "summary": "All green",
+                  "after": null
+                }
+                """.trimIndent(),
+            ),
+        )
+        assertTrue(handoffEntry is ThreadEntry.BotHandoff)
+        val ho = (handoffEntry as ThreadEntry.BotHandoff).entry
+        assertEquals(BotHandoffEntry.Status.COMPLETED, ho.status)
+        assertEquals("dev", ho.botHandle)
+
+        val pendingChange = ThreadEntry.fromJson(
+            parseObj(
+                """
+                {
+                  "kind": "bot_change",
+                  "id": "e-chg-1",
+                  "action": "create",
+                  "botId": null,
+                  "bot": {
+                    "name": "Release Helper",
+                    "handle": "release",
+                    "description": "Manages release checklists",
+                    "avatar": {"kind": "preset", "preset": "courier", "palette": "cyan"},
+                    "agentId": "claude-code",
+                    "targets": [],
+                    "scope": {"level": "read", "web": false},
+                    "limits": {"maxConcurrent": 2, "maxDaily": 20, "timeLimitMinutes": 30, "maxUnattendedRounds": 5}
+                  },
+                  "before": null,
+                  "sessions": null,
+                  "expiresAt": 123456,
+                  "outcome": null,
+                  "after": null
+                }
+                """.trimIndent(),
+            ),
+        )
+        assertTrue(pendingChange is ThreadEntry.BotChange)
+        val pendingReq = pendingChange.toPendingRequest()
+        assertTrue(pendingReq is ThreadRequest.BotChange)
+
+        val doneChange = ThreadEntry.fromJson(
+            parseObj(
+                """
+                {
+                  "kind": "bot_change",
+                  "id": "e-chg-2",
+                  "action": "delete",
+                  "botId": "bot-old",
+                  "bot": {"name": "Old Bot", "handle": "old"},
+                  "before": null,
+                  "sessions": 3,
+                  "expiresAt": 123456,
+                  "outcome": {"kind": "done", "botId": "bot-old"},
+                  "after": null
+                }
+                """.trimIndent(),
+            ),
+        ) as ThreadEntry.BotChange
+        assertEquals(BotChangeEntry.Action.DELETE, doneChange.entry.action)
+        assertEquals(BotChangeEntry.Outcome.Done("bot-old"), doneChange.entry.outcome)
+        assertNull(doneChange.toPendingRequest())
+    }
+
+    @Test
+    fun `HostClient bot and plugin-channel RPC helpers send expected payloads and degrade gracefully`() = runTest {
+        val oldChannel = FixtureChannel()
+            .fail("bots.list", "method_not_found", "Unknown method")
+            .fail("bots.channelsList", "unknown_method", "Unknown method")
+            .fail("bots.readAvatar", "method_not_found", "Unknown method")
+        val oldClient = HostClient(oldChannel)
+
+        assertEquals(BotList.EMPTY, oldClient.bots())
+        assertEquals(emptyList<BotChannelView>(), oldClient.botChannelsList())
+        assertNull(oldClient.readBotAvatar("bot-1"))
+
+        val sampleChannelJson = """
+            {
+              "channelKey": "plugin:sample-bridge:main",
+              "pluginId": "sample-bridge",
+              "pluginName": "sample-bridge",
+              "pluginTitle": "Sample Bridge",
+              "channelId": "main",
+              "title": {"en": "Sample Bridge"},
+              "shortLabel": "SB",
+              "capabilities": {"direct": true, "pairing": true, "scopes": true, "replyModes": ["summary", "full"]},
+              "howToAsk": "@{{handle}} <task>",
+              "missingRequiredSettings": [],
+              "config": {"enabled": true, "defaultBotId": "bot-1", "ownerIds": [], "allowGroupMention": false, "allowedChatIds": []},
+              "state": "connected"
+            }
+        """.trimIndent()
+
+        val channel = FixtureChannel()
+            .respondJson(
+                "bots.sendMain",
+                """{"sessionId":"sess-main-1","bot":{"id":"bot-1","name":"Dev","handle":"dev","mainSessionId":"sess-main-1"}}""",
+            )
+            .respondJson(
+                "bots.setPaused",
+                """{"id":"bot-1","name":"Dev","handle":"dev","paused":true,"status":"paused"}""",
+            )
+            .respondJson("bots.detachSession", """{"ok":true}""")
+            .respondJson(
+                "bots.retryPending",
+                """{"id":"req-1","botId":"bot-1","title":"Retry me","status":"queued"}""",
+            )
+            .respondJson(
+                "bots.cancelRequest",
+                """{"id":"req-1","botId":"bot-1","title":"Cancel me","status":"cancelled"}""",
+            )
+            .respondJson("bots.archiveDone", """{"archived":3}""")
+            .respondOk("bots.answerChange")
+            .respondJson("bots.channelsList", "[$sampleChannelJson]")
+            .respondJson("bots.channelConfigure", sampleChannelJson)
+            .respondJson(
+                "bots.channelBind",
+                """{"id":"bot-1","name":"Dev","handle":"dev","channels":{"plugin:sample-bridge:main":{"enabled":true,"replyMode":"summary","scope":["org/repo"]}}}""",
+            )
+            .respondJson("bots.channelTest", """{"ok":true,"label":"Connected as @demo"}""")
+            .respondJson("bots.channelPairStart", """{"code":"123456","expiresAt":999999}""")
+            .respondJson(
+                "bots.readAvatar",
+                """{"dataUrl":"data:image/webp;base64,AAAA"}""",
+            )
+
+        val client = HostClient(channel)
+
+        val sent = client.sendBotMain(botId = "bot-1", text = "Run checks")
+        assertEquals("sess-main-1", sent.sessionId)
+        assertEquals("bot-1", channel.lastRequest?.params?.str("botId"))
+        assertEquals("Run checks", channel.lastRequest?.params?.str("text"))
+
+        val paused = client.setBotPaused("bot-1", paused = true)
+        assertTrue(paused.paused)
+        assertEquals(true, channel.lastRequest?.params?.bool("paused"))
+
+        assertTrue(client.detachBotSession("sess-work-1"))
+        assertEquals("sess-work-1", channel.lastRequest?.params?.str("sessionId"))
+
+        val retried = client.retryPendingBotRequest("req-1")
+        assertEquals(BotRequestStatus.Queued, retried.status)
+
+        val cancelled = client.cancelBotRequest("req-1")
+        assertEquals(BotRequestStatus.Cancelled, cancelled.status)
+
+        assertEquals(3, client.archiveDoneBotRequests("bot-1"))
+
+        client.answerBotChange(
+            sessionId = "sess-1",
+            entryId = "chg-1",
+            decision = BotChangeEntry.Decision.CONFIRM,
+            keepSessions = true,
+        )
+        assertEquals("confirm", channel.lastRequest?.params?.str("decision"))
+        assertEquals(true, channel.lastRequest?.params?.bool("keepSessions"))
+
+        val channels = client.botChannelsList()
+        assertEquals(1, channels.size)
+        assertEquals("SB", channels.single().displayShortLabel)
+
+        val configured = client.configureBotChannel(
+            channelKey = "plugin:sample-bridge:main",
+            enabled = true,
+            defaultBotId = "bot-1",
+        )
+        assertEquals("plugin:sample-bridge:main", configured.channelKey)
+        assertEquals("plugin:sample-bridge:main", channel.lastRequest?.params?.str("channelKey"))
+
+        val bound = client.bindBotChannel(
+            botId = "bot-1",
+            channelKey = "plugin:sample-bridge:main",
+            binding = BotChannelBinding(enabled = true, replyMode = "summary", scope = listOf("org/repo")),
+        )
+        assertTrue("plugin:sample-bridge:main" in bound.enabledChannelKeys)
+
+        val testResult = client.testBotChannel("plugin:sample-bridge:main")
+        assertTrue(testResult.ok)
+        assertEquals("Connected as @demo", testResult.label)
+
+        val pairing = client.startBotChannelPairing("plugin:sample-bridge:main")
+        assertEquals("123456", pairing.code)
+        assertEquals(999999L, pairing.expiresAt)
+
+        assertEquals("data:image/webp;base64,AAAA", client.readBotAvatar("bot-1"))
+
+        channel.respond("bots.readAvatar", JsonNull)
+        assertNull(client.readBotAvatar("bot-1"))
+    }
+
+    @Test
+    fun `HostCache enforces D9 visibility, handles bot channelsChanged event, and persists reload`(@TempDir tempDir: File) {
+        val cache = HostCache()
+        cache.load(
+            sessions = listOf(
+                SessionSummary(
+                    id = "s-user",
+                    agentId = "claude-code",
+                    projectPath = "/work/app",
+                    status = SessionStatus.READY,
+                    origin = SessionOrigin.USER,
+                ),
+                SessionSummary(
+                    id = "s-bot-main",
+                    agentId = "claude-code",
+                    projectPath = "",
+                    status = SessionStatus.READY,
+                    origin = SessionOrigin.BOT_MAIN,
+                    bot = BotSessionRef(botId = "bot-1", role = BotSessionRef.Role.MAIN),
+                ),
+                SessionSummary(
+                    id = "s-bot-main-archived",
+                    agentId = "claude-code",
+                    projectPath = "",
+                    status = SessionStatus.READY,
+                    origin = SessionOrigin.BOT_MAIN,
+                    archivedAt = 5000.0,
+                    bot = BotSessionRef(botId = "bot-1", role = BotSessionRef.Role.MAIN),
+                ),
+                SessionSummary(
+                    id = "s-bot-work-active",
+                    agentId = "codex",
+                    projectPath = "/work/app",
+                    status = SessionStatus.RUNNING,
+                    origin = SessionOrigin.BOT_WORK,
+                    bot = BotSessionRef(botId = "bot-1", role = BotSessionRef.Role.WORK, botHandle = "dev"),
+                ),
+                SessionSummary(
+                    id = "s-bot-work-archived",
+                    agentId = "codex",
+                    projectPath = "/work/app",
+                    status = SessionStatus.READY,
+                    origin = SessionOrigin.BOT_WORK,
+                    archivedAt = 7000.0,
+                    bot = BotSessionRef(botId = "bot-1", role = BotSessionRef.Role.WORK, botHandle = "dev"),
+                ),
+            ),
+            projects = listOf(Project("/work/app", "app")),
+            agents = emptyList(),
+            agentOptions = emptyList(),
+        )
+
+        // D9: normal active lists contain only user sessions (no bot_main or active bot_work).
+        assertEquals(listOf("s-user"), cache.visibleSessions().map { it.id })
+        assertEquals(listOf("s-user"), cache.activeUserSessions().map { it.id })
+        // D9: archived list includes archived bot_work sessions and hides archived bot_main.
+        assertEquals(listOf("s-bot-work-archived"), cache.archivedSessions().map { it.id })
+
+        // Live bot events update HostCache in place.
+        val botChanged = HostEventMessage.fromJson(
+            parseObj(
+                """
+                {
+                  "type": "bot.changed",
+                  "bot": { "id": "bot-1", "name": "Dev Manager", "handle": "dev", "status": "running", "activeCount": 1 }
+                }
+                """.trimIndent(),
+            ),
+        )
+        val reqUpdated = HostEventMessage.fromJson(
+            parseObj(
+                """
+                {
+                  "type": "bot.request",
+                  "request": {
+                    "id": "req-1",
+                    "botId": "bot-1",
+                    "title": "Fix CI",
+                    "status": "waiting_user",
+                    "source": {"kind": "channel", "channelKey": "plugin:demo:chat", "channelShortLabel": "DM"}
+                  }
+                }
+                """.trimIndent(),
+            ),
+        )
+        val channelsChanged = HostEventMessage.fromJson(
+            parseObj(
+                """
+                {
+                  "type": "bot.channelsChanged",
+                  "channels": [
+                    {
+                      "channelKey": "plugin:demo:chat",
+                      "pluginId": "demo",
+                      "pluginName": "demo",
+                      "pluginTitle": "Demo Chat",
+                      "channelId": "chat",
+                      "title": {"en": "Demo Chat"},
+                      "shortLabel": "DM",
+                      "state": "connected"
+                    }
+                  ]
+                }
+                """.trimIndent(),
+            ),
+        )
+        cache.apply(botChanged)
+        cache.apply(reqUpdated)
+        cache.apply(channelsChanged)
+
+        assertEquals(1, cache.bots.size)
+        assertEquals(1, cache.botRequests.size)
+        assertEquals(1, cache.botChannels.size)
+        assertEquals(BotChannelConnectionState.CONNECTED, cache.botChannels.single().state)
+
+        // Persists and reloads cleanly through DeviceCache.
+        val deviceCache = DeviceCache(folder = tempDir, delayMillis = 10L)
+        try {
+            deviceCache.save(cache.cached(1000L), "host-1")
+            deviceCache.flushNow()
+
+            val restored = HostCache()
+            val saved = deviceCache.lists("host-1")
+            assertNotNull(saved)
+            restored.loadCached(saved!!)
+            assertEquals(listOf("bot-1"), restored.bots.keys.toList())
+            assertEquals(listOf("req-1"), restored.botRequests.keys.toList())
+            assertEquals(listOf("plugin:demo:chat"), restored.botChannels.map { it.channelKey })
+        } finally {
+            deviceCache.close()
+        }
+
+        // bot.removed removes the bot and its requests while keeping host-level plugin channels intact.
+        val botRemoved = HostEventMessage.fromJson(
+            parseObj("""{"type":"bot.removed","botId":"bot-1"}"""),
+        )
+        cache.apply(botRemoved)
+        assertTrue(cache.bots.isEmpty())
+        assertTrue(cache.botRequests.isEmpty())
+        assertEquals(1, cache.botChannels.size)
+    }
+}

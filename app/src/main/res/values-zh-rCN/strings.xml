@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Kettu</string>
+    <string name="share_to_kettu">Kettu</string>
+    <string name="widget_plan_limits">套餐限额</string>
+    <string name="widget_plan_limits_desc">各账号当前最紧的套餐限额窗口</string>
+    <string name="widget_sessions">会话</string>
+    <string name="widget_sessions_desc">等待你处理的请求与正在运行的会话</string>
+    <string name="genui_interactive_ui">交互界面</string>
+    <string name="genui_waiting">等待中</string>
+    <string name="genui_submitted">已提交</string>
+    <string name="genui_dismissed">已关闭</string>
+    <string name="genui_dismiss">关闭</string>
+    <string name="genui_expand">展开</string>
+    <string name="genui_collapse">收起</string>
+    <string name="genui_view_params">查看参数</string>
+    <string name="genui_hide_params">隐藏参数</string>
+    <string name="genui_save_as_artifact">存为产物</string>
+    <string name="genui_open_artifact">打开产物</string>
+    <string name="genui_filter_rows">筛选行…</string>
+    <string name="genui_no_matching_rows">没有匹配的行</string>
+    <string name="genui_select_date">选择日期</string>
+    <string name="genui_jump_to_card">定位到卡片</string>
+    <string name="pairing_verification_code">验证码</string>
+    <string name="pairing_confirm_on_computer">在电脑上确认</string>
+    <string name="pairing_verify_code_hint">批准前，请确认电脑上显示相同的 6 位验证码。</string>
+    <string name="remote_readonly_note">远程访问设置、设备配对和设备管理只能在 %1$s 上更改。</string>
+    <string name="remote_readonly_note_daemon">远程访问设置、设备配对和设备管理只能在 %1$s 上操作（例如运行 kettu pair）。</string>
+    <string name="remote_readonly_devices_note">要添加或移除其他设备，请在 %1$s 上打开 设置 › 远程访问。</string>
+    <string name="remote_readonly_devices_note_daemon">要添加或移除其他设备，请在 %1$s 上运行 kettu pair 或直接管理设备。</string>
+    <string name="remote_readonly_remove_other">只能在 %1$s 上移除其他设备。</string>
+    <string name="remote_readonly_remove_other_daemon">请在 %1$s 上使用 kettu 命令行管理或移除其他设备。</string>
+    <string name="remote_direct_web_title">局域网 HTTP 网页端</string>
+    <string name="remote_direct_web_desc">在直连端口上通过明文 HTTP 提供网页客户端。仅在可信的私有局域网或 VPN 中开启。</string>
+    <string name="remote_direct_port">端口</string>
+    <string name="remote_direct_port_auto">自动</string>
+    <string name="remote_direct_addresses_none">未配置。</string>
+</resources>

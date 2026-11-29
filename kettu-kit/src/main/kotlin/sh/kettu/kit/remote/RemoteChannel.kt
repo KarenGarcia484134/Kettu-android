@@ -1,0 +1,3296 @@
+package sh.kettu.kit.remote
+
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.coroutineContext
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.longOrNull
+import sh.kettu.kit.core.HostChannel
+import sh.kettu.kit.core.HostEvent
+import sh.kettu.kit.core.HostRpcException
+import sh.kettu.kit.core.KettuJson
+import sh.kettu.kit.core.arr
+import sh.kettu.kit.core.binaryUploadRef
+import sh.kettu.kit.core.binaryUploadRefKey
+import sh.kettu.kit.core.bool
+import sh.kettu.kit.core.int
+import sh.kettu.kit.core.jsonObj
+import sh.kettu.kit.core.obj
+import sh.kettu.kit.core.primOrNull
+import sh.kettu.kit.core.str
+import sh.kettu.kit.core.strVal
+import sh.kettu.kit.push.NotificationsState
+import sh.kettu.kit.push.NotificationsUpdate
+import sh.kettu.kit.push.PushException
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.charset.CodingErrorAction
+
+/**
+ * Structured diagnostic reason for a failed connection or reconnection attempt.
+ */
+enum class ConnectionFailure(val rawValue: String) {
+    /** Relay server could not be reached over the network (DNS, TCP, TLS, timeout, or drop). */
+    RELAY_UNREACHABLE("relay_unreachable"),
+
+    /** Signed in, but refreshing or exchanging the auth/relay token failed (usually a network issue). */
+    TOKEN_REFRESH_FAILED("token_refresh_failed"),
+
+    /** Kettu relay is turned off or Local mode is enabled on this device, and direct addresses could not be reached. */
+    RELAY_DISABLED("relay_disabled"),
+
+    /** Relay refused the connection due to too many active connections or rate limiting (4429). */
+    RELAY_TOO_MANY("relay_too_many"),
+
+    /** Relay timed out waiting for the connection handshake (4408). */
+    RELAY_TIMEOUT("relay_timeout"),
+
+    /** Self-hosted relay TLS certificate pin did not match the server certificate fingerprint. */
+    TLS_PIN_MISMATCH("tls_pin_mismatch"),
+
+    /** Host closed the connection during the encrypted handshake (e.g. key mismatch or invalid pairing code). */
+    HANDSHAKE_REFUSED("handshake_refused"),
+
+    /** Encrypted handshake completed, but the connection dropped or timed out before welcome arrived. */
+    WELCOME_TIMEOUT("welcome_timeout"),
+
+    /** Direct LAN/VPN addresses could not be reached and no relay route is configured for this computer. */
+    DIRECT_UNREACHABLE("direct_unreachable"),
+
+    /** No direct addresses or relay routes are available for this computer. */
+    NO_ROUTES("no_routes"),
+}
+
+/**
+ * The five connection states exposed by [RemoteChannel].
+ */
+sealed class ConnectionState {
+    /** Handshake completed and welcome received; channel is online. */
+    data object Online : ConnectionState()
+
+    /** Establishing initial connection. */
+    data object Connecting : ConnectionState()
+
+    /** Connection dropped; actively retrying with backoff while keeping existing UI state. */
+    data object Reconnecting : ConnectionState()
+
+    /** Connection failed or terminated with an explicit diagnostic reason. */
+    data class Failed(
+        val reason: ClosingReason? = null,
+        val problem: RelayProblem? = null,
+        val failure: ConnectionFailure? = null,
+    ) : ConnectionState()
+
+    /** Relay confirmed the target computer is currently offline. */
+    data class Offline(val sinceMs: Long? = null) : ConnectionState()
+}
+
+/**
+ * 远程通道向外发出的完整事件流（对照 iOS `ChannelMessage`）。
+ */
+sealed class ChannelMessage {
+    data class State(val state: ConnectionState) : ChannelMessage()
+    data class Event(val payload: JsonElement) : ChannelMessage()
+    data class DeviceName(val name: String) : ChannelMessage()
+    data class Host(val host: KnownHost) : ChannelMessage()
+    data class Features(val features: Set<String>) : ChannelMessage()
+    data class Terminal(val allowed: Boolean) : ChannelMessage()
+    data class TerminalsRestarted(val ids: List<String>) : ChannelMessage()
+    data class Reach(val reach: HostReach) : ChannelMessage()
+    data class Waiting(val attempt: Int, val untilEpochMs: Long) : ChannelMessage()
+    data class Closing(val reason: ClosingReason) : ChannelMessage()
+    data object Resumed : ChannelMessage()
+    data object Resync : ChannelMessage()
+}
+
+/**
+ * Kettu 客户端与单台远程主机的加密通信通道，实现 [HostChannel]（对照 iOS `Remote/RemoteChannel.swift`）。
+ *
+ * 核心能力：
+ * - 直连地址与中继并发拨号竞争，先完成 Noise 握手者胜出；
+ * - 智能选路与无感换路：直连优先（1.2x）、明显更快（<= 0.7x）切换、standby 备用中继零握手瞬切与回退重领；
+ * - 指数退避断线重连（1s -> 30s），协议 v2+ 会话恢复（前台 60s / 后台 5 分钟），批量 ack 与 pace 节流；
+ * - 协议 v3+ 双向保活：空闲 10 秒发 ping（等 5 秒），在途请求 2 秒提前 ping（等 3 秒），后台超 20 秒立即重连；
+ * - 断线期间请求自动排队与恢复重发，支持五种连接状态枚举及扫码配对首连。
+ */
+class RemoteChannel private constructor(
+    initialHost: KnownHost,
+    initialPairing: PairingState?,
+    private val client: ClientInfo,
+    private val deviceKey: () -> NoiseKeyPair,
+    private val store: KnownHostStore?,
+    private val relay: RelayAccess?,
+    private val timing: Timing,
+    private val nowMonotonicMs: () -> Long,
+    private val nowWallMs: () -> Long,
+    private val connect: suspend (DirectAddress) -> Transport,
+) : HostChannel {
+
+    /** Relay access dependencies injected by the application layer. */
+    data class RelayAccess(
+        val main: String = Relay.MAIN,
+        val token: suspend (refused: String?) -> String?,
+        val regions: RelayRegionService? = null,
+        val staggerMs: Long = Relay.STAGGER_MS,
+        val allowed: () -> Boolean = { true },
+        val isSignedIn: () -> Boolean = { true },
+        val open: (url: String, pin: String?) -> RelaySocket = { url, pin -> OkHttpRelaySocket(url, pin) },
+    )
+
+    /** 通道超时、心跳与重连退避时间配置（毫秒）。 */
+    data class Timing(
+        /** 单轮拨号握手到 welcome 的超时（10 秒）。 */
+        val attemptMs: Long = 10_000L,
+        /** 配对模式总尝试期限（15 秒）。 */
+        val pairingMs: Long = 15_000L,
+        /** 断线后展示 Reconnecting 多久转为 Failed/Offline（5 秒）。 */
+        val reconnectingMs: Long = 5_000L,
+        /** 首次失败后的初始退避时间（1 秒）。 */
+        val backoffMs: Long = 1_000L,
+        /** 退避上限（30 秒）。 */
+        val maxBackoffMs: Long = 30_000L,
+        /** 前台断线后主机保留会话时长（60 秒）。 */
+        val resumeMs: Long = 60_000L,
+        /** 后台断线后主机保留会话时长（5 分钟 = 300 秒）。 */
+        val backgroundResumeMs: Long = 300_000L,
+        /** ack 聚合等待时间（20 毫秒）。 */
+        val ackMs: Long = 20L,
+        /** 空闲状态心跳静默间隔（10 秒）。 */
+        val quietMs: Long = 10_000L,
+        /** 空闲状态 ping 等待响应超时（5 秒）。 */
+        val answerMs: Long = 5_000L,
+        /** 有在途请求时的提前 ping 间隔（2 秒）。 */
+        val waitingQuietMs: Long = 2_000L,
+        /** 有在途请求时 ping 等待响应超时（3 秒）。 */
+        val waitingAnswerMs: Long = 3_000L,
+        /** 主机容忍本端无声的上限（20 秒）；回前台超过该时长立即重连。 */
+        val hostSilenceMs: Long = 20_000L,
+        /** 在中继建连或收到新地址/区域后触发选路测速的延迟（3 秒）。 */
+        val compareAfterMs: Long = 3_000L,
+        /** 候选路径探测握手超时（4 秒）。 */
+        val probeMs: Long = 4_000L,
+        /** standby 提权等待 welcome 超时（5 秒）。 */
+        val promoteMs: Long = 5_000L,
+        /** standby 断开后重新建立 standby 的延迟（10 秒）。 */
+        val rejoinMs: Long = 10_000L,
+        /** 后台断线或刚回前台时的静默恢复窗口（2 秒）。 */
+        val returningMs: Long = 2_000L,
+        /** 单次保活 ping 变慢触发路径对比的最小冷却间隔（2 分钟）。 */
+        val slowCompareGapMs: Long = PathTimes.SLOW_COMPARE_GAP_MS,
+    )
+
+    private data class ActiveSession(
+        val transport: Transport,
+        val channel: NoiseChannel,
+        val reach: HostReach,
+        var version: Int = 1,
+        var features: Set<String> = emptySet(),
+        val handshakeMs: Long? = null,
+    ) {
+        val directAddress: DirectAddress?
+            get() = (reach as? HostReach.Direct)?.address
+    }
+
+    private sealed class Ending {
+        data object Dropped : Ending()
+        data class Closing(val reason: ClosingReason?) : Ending()
+        data class Moved(val heldFrame: ByteArray?) : Ending()
+        data class Reclaimed(val welcome: Welcome) : Ending()
+    }
+
+    private sealed class AttemptResult {
+        data class Welcomed(val session: ActiveSession, val welcome: Welcome) : AttemptResult()
+        data class Closing(val reason: ClosingReason) : AttemptResult()
+        data class Failed(val relay: RelayProblem?, val failure: ConnectionFailure? = null) : AttemptResult()
+        data object Refused : AttemptResult()
+        data object Lost : AttemptResult()
+        data object Interrupted : AttemptResult()
+    }
+
+    private class PairingState(
+        val secret: ByteArray,
+        val device: PairingDevice,
+        val addresses: List<DirectAddress>,
+        val relay: HostRelay?,
+        var deadlineMs: Long? = null,
+        var waiter: CompletableDeferred<KnownHost>? = null,
+        var confirming: ((String) -> Unit)? = null,
+    )
+
+    private data class PendingMove(
+        val session: ActiveSession,
+        val welcome: Welcome,
+        val resume: ResumeRequest?,
+    )
+
+    private class OpenedRoute(
+        val transport: Transport,
+        val ciphers: NoiseTransportCiphers,
+        val reach: HostReach,
+        val rttMs: Long,
+        val handshakeHash: ByteArray,
+    )
+
+    private data class Candidate(
+        val key: String?,
+        val open: suspend () -> Pair<Transport, HostReach>,
+    )
+
+    private class RefusedException : Exception()
+    private class MissedException(
+        val relay: RelayProblem?,
+        val failure: ConnectionFailure? = null,
+    ) : Exception()
+
+    private class PendingCall(
+        val id: Int,
+        val method: String,
+        val params: JsonElement,
+        val deferred: CompletableDeferred<JsonElement?>,
+        val binaryUploads: Map<String, ByteArray> = emptyMap(),
+        var connectionId: Int? = null,
+        var posted: Boolean = false,
+        var wireId: Int? = null,
+        var cancelled: Boolean = false,
+        val uploadStreams: MutableList<UInt> = mutableListOf(),
+        var pendingResult: JsonElement? = null,
+        val waitingStreams: MutableSet<UInt> = HashSet(),
+        val receivedStreams: MutableMap<UInt, ByteArray> = HashMap(),
+    )
+
+    /** 接收中的字节流类型：常规回答内的二进制字段流，或整条流式大 JSON 回答（`response.stream`）。 */
+    private sealed interface DownloadKind {
+        data object Field : DownloadKind
+        data class Response(val deflated: Boolean) : DownloadKind
+    }
+
+    private class ActiveDownload(
+        val callId: Int,
+        val expectedSize: Int,
+        val kind: DownloadKind = DownloadKind.Field,
+        val buffer: ByteArrayOutputStream = ByteArrayOutputStream(),
+    )
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val lock = Any()
+
+    private var _host: KnownHost = initialHost
+    private var pairing: PairingState? = initialPairing
+    private var pairedResult: Result<KnownHost>? = null
+
+    private val _connectionState = MutableStateFlow<ConnectionState>(ConnectionState.Connecting)
+    private val _hostState = MutableStateFlow(initialHost)
+    private val _reachState = MutableStateFlow<HostReach?>(null)
+    // 桌面端 outbox 允许最多 1024 条排队 + 256 条在途回放；扩大缓冲避免突发流式补丁或重连回放时静默丢弃列表/状态消息
+    private val _messages = MutableSharedFlow<ChannelMessage>(replay = 0, extraBufferCapacity = 4096)
+    private val _events = MutableSharedFlow<HostEvent>(replay = 0, extraBufferCapacity = 4096)
+
+    /** 实时连接状态流（五种状态：Online / Connecting / Reconnecting / Failed / Offline）。 */
+    val connectionState: StateFlow<ConnectionState>
+        get() = _connectionState.asStateFlow()
+
+    /** 最新主机信息流（随 welcome、改名、地址与中继更新实时刷新）。 */
+    val hostState: StateFlow<KnownHost>
+        get() = _hostState.asStateFlow()
+
+    /** 当前连接路由方式流（直连 / 中继 / 未连通）。 */
+    val reachState: StateFlow<HostReach?>
+        get() = _reachState.asStateFlow()
+
+    /** 完整通道消息流（状态、事件、特性、设备名、终端权限、重同步等）。 */
+    val messages: Flow<ChannelMessage>
+        get() = _messages.asSharedFlow()
+
+    override val events: Flow<HostEvent>
+        get() = _events.asSharedFlow()
+
+    /** 当前最新已知主机信息快照。 */
+    val host: KnownHost
+        get() = synchronized(lock) { _host }
+
+    /** 当前是否已存在就绪的 standby 备用中继连接。 */
+    val hasStandby: Boolean
+        get() = synchronized(lock) { standby?.isStanding == true }
+
+    /** 本设备在主机侧的稳定设备标识（由设备静态公钥派生，成功读取后缓存）。 */
+    val ownDeviceId: String?
+        get() = synchronized(lock) {
+            cachedOwnDeviceId ?: runCatching { KnownHost.deviceId(deviceKey().publicKey) }.getOrNull()
+                ?.also { cachedOwnDeviceId = it }
+        }
+
+    // 状态机内部字段（全部由 `lock` 保护，绝不在持锁期间执行网络挂起）
+    private var cachedOwnDeviceId: String? = null
+    private var cellularOnly: Boolean = false
+    private var fastProbeActive: Boolean = false
+    private var runnerJob: Job? = null
+    private var regionWatchJob: Job? = null
+    private var foreground: Boolean = true
+    private var stopped: Boolean = false
+    private var ended: Boolean = false
+    private var failures: Int = 0
+    private var session: ActiveSession? = null
+    private var connectionId: Int = 0
+    private var nextWireId: Int = 1
+    private var nextStreamId: UInt = 1U
+
+    private var resumeToken: String? = null
+    private var receivedCount: Int = 0
+    private var unackedCount: Int = 0
+    private var unackedBytes: Int = 0
+    private var ackTimerJob: Job? = null
+    private var keptUntilMs: Long? = null
+    private var keptTimerJob: Job? = null
+    private var attempting: Boolean = false
+
+    private var heardAtMs: Long = nowMonotonicMs()
+    private var sentAtMs: Long = nowMonotonicMs()
+    private var cameForwardAtMs: Long? = null
+    private var quiet: Boolean = false
+    private var quietTimerJob: Job? = null
+    private var keepAliveJob: Job? = null
+    private var aliveDueMs: Long? = null
+    private var pingedAtMs: Long? = null
+    private var pingSentAtMs: Long? = null
+
+    private val calls = HashMap<Int, PendingCall>()
+    private var nextCallId: Int = 1
+    private val queuedCallIds = ArrayList<Int>()
+    private val inFlightByWire = HashMap<Int, Int>()
+    private val uploadsByStream = HashMap<UInt, Int>()
+    private val downloadsByStream = HashMap<UInt, ActiveDownload>()
+
+    private var wakeSignal: CompletableDeferred<Unit>? = null
+    // Monotonic counter incremented under `lock` by every wakeLocked() call to eliminate lost
+    // wakeups between checking foreground/backoff state and suspending in sleepInterruptible().
+    private var wakeGeneration: Long = 0L
+    private var currentAttemptJob: Job? = null
+    private var currentAttemptHandshaken: java.util.concurrent.atomic.AtomicBoolean? = null
+    private var attemptInterrupted: Boolean = false
+    private var manualRetryPending: Boolean = false
+    private var reconnectingTimerJob: Job? = null
+    private var missedProblem: RelayProblem? = null
+    private var missedFailure: ConnectionFailure? = null
+    private var lastClosingReason: ClosingReason? = null
+    private var lastOnlineWallMs: Long? = null
+
+    // 换路与 standby 状态
+    private var moving: Boolean = false
+    private var moveGate: CompletableDeferred<Unit>? = null
+    private var movedTarget: PendingMove? = null
+    private var keepAside: Boolean = false
+    private var reclaiming: Boolean = false
+    private var reclaimedResume: ResumeRequest? = null
+    private var promoting: Boolean = false
+
+    private val times = PathTimes(nowMs = nowMonotonicMs)
+    private var comparing: Boolean = false
+    private var compareTimerJob: Job? = null
+    private var compareAtMs: Long? = null
+    /** 最近一次正式启动候选路径对比的单调时间戳（毫秒），用于慢 ping 触发对比的 2 分钟冷却。 */
+    private var lastCompareAtMs: Long? = null
+    private var aside: AsideConnection? = null
+    private var standby: AsideConnection? = null
+    private var joiningStandby: Boolean = false
+    private var joinTimerJob: Job? = null
+    private var sentPrefer: JsonObject? = null
+
+    /** 连接已知主机的构造函数。 */
+    constructor(
+        host: KnownHost,
+        client: ClientInfo,
+        deviceKey: () -> NoiseKeyPair,
+        store: KnownHostStore? = null,
+        relay: RelayAccess? = null,
+        timing: Timing = Timing(),
+        nowMonotonicMs: () -> Long = { System.nanoTime() / 1_000_000L },
+        nowWallMs: () -> Long = System::currentTimeMillis,
+        connect: suspend (DirectAddress) -> Transport = { TcpTransport.connect(it) },
+    ) : this(
+        initialHost = host,
+        initialPairing = null,
+        client = client,
+        deviceKey = deviceKey,
+        store = store,
+        relay = relay,
+        timing = timing,
+        nowMonotonicMs = nowMonotonicMs,
+        nowWallMs = nowWallMs,
+        connect = connect,
+    )
+
+    /** 扫码配对专用构造函数：首连采用 IKpsk1，配对成功后自动平滑过渡为常规连接。 */
+    constructor(
+        pairingCode: PairingCode,
+        device: PairingDevice,
+        client: ClientInfo,
+        deviceKey: () -> NoiseKeyPair,
+        store: KnownHostStore? = null,
+        relay: RelayAccess? = null,
+        timing: Timing = Timing(),
+        nowMonotonicMs: () -> Long = { System.nanoTime() / 1_000_000L },
+        nowWallMs: () -> Long = System::currentTimeMillis,
+        connect: suspend (DirectAddress) -> Transport = { TcpTransport.connect(it) },
+    ) : this(
+        initialHost = KnownHost(
+            name = "",
+            publicKey = pairingCode.hostKey,
+            addresses = pairingCode.addresses,
+            relay = pairingCode.relay,
+        ),
+        initialPairing = PairingState(
+            secret = pairingCode.secret,
+            device = device,
+            addresses = pairingCode.addresses,
+            relay = pairingCode.relay,
+        ),
+        client = client,
+        deviceKey = deviceKey,
+        store = store,
+        relay = relay,
+        timing = timing,
+        nowMonotonicMs = nowMonotonicMs,
+        nowWallMs = nowWallMs,
+        connect = connect,
+    )
+
+    /** 启动通道连接循环（可重复安全调用）。 */
+    fun start() {
+        val shouldStart = synchronized(lock) {
+            if (runnerJob != null || stopped) false else {
+                if (pairing != null) {
+                    pairing?.deadlineMs = nowMonotonicMs() + timing.pairingMs
+                }
+                emitMessage(ChannelMessage.State(ConnectionState.Connecting))
+                runnerJob = scope.launch { runLoop() }
+                true
+            }
+        }
+        if (shouldStart) {
+            val regions = relay?.regions
+            if (regions != null) {
+                regionWatchJob = scope.launch {
+                    var lastPreference = regions.currentPreference()
+                    regions.changes().collect {
+                        val nextPreference = regions.currentPreference()
+                        sendPreference()
+                        if (nextPreference != lastPreference) {
+                            lastPreference = nextPreference
+                            onPreferenceChanged()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    override fun hasFeature(feature: String): Boolean = synchronized(lock) {
+        session?.features?.contains(feature) == true
+    }
+
+    override suspend fun request(method: String, params: JsonObject): JsonElement? =
+        requestValue(method, params)
+
+    override suspend fun request(
+        method: String,
+        params: JsonObject,
+        binaryUploads: Map<String, ByteArray>,
+    ): JsonElement? = requestValue(method, params, binaryUploads)
+
+    /** 发送允许任意 [JsonElement] 参数（含 `JsonNull`）的 RPC 请求。 */
+    suspend fun requestValue(
+        method: String,
+        params: JsonElement = JsonNull,
+        binaryUploads: Map<String, ByteArray> = emptyMap(),
+    ): JsonElement? {
+        start()
+        val deferred = CompletableDeferred<JsonElement?>()
+        val callId: Int
+        synchronized(lock) {
+            val canAccept = !stopped && !ended && (
+                _connectionState.value is ConnectionState.Connecting ||
+                    _connectionState.value is ConnectionState.Reconnecting ||
+                    session != null ||
+                    quiet ||
+                    promoting
+                )
+            if (!canAccept) {
+                throw offlineError()
+            }
+            callId = nextCallId++
+            calls[callId] = PendingCall(
+                id = callId,
+                method = method,
+                params = params,
+                deferred = deferred,
+                binaryUploads = binaryUploads,
+            )
+            if (session != null && !holdsRequestsLocked()) {
+                sendCallLocked(callId)
+            } else {
+                queuedCallIds.add(callId)
+            }
+        }
+        return try {
+            deferred.await()
+        } catch (e: CancellationException) {
+            cancelCall(callId)
+            throw e
+        }
+    }
+
+    /** 批量有序发起多个 RPC 请求并按相同顺序返回各自结果。 */
+    suspend fun requests(callsList: List<Pair<String, JsonElement>>): List<Result<JsonElement?>> {
+        if (callsList.isEmpty()) return emptyList()
+        start()
+        val entries = synchronized(lock) {
+            val canAccept = !stopped && !ended && (
+                _connectionState.value is ConnectionState.Connecting ||
+                    _connectionState.value is ConnectionState.Reconnecting ||
+                    session != null ||
+                    quiet ||
+                    promoting
+                )
+            if (!canAccept) {
+                return callsList.map { Result.failure(offlineError()) }
+            }
+            val created = callsList.map { (method, params) ->
+                val id = nextCallId++
+                val deferred = CompletableDeferred<JsonElement?>()
+                val call = PendingCall(id = id, method = method, params = params, deferred = deferred)
+                calls[id] = call
+                call
+            }
+            for (call in created) {
+                if (session != null && !holdsRequestsLocked()) {
+                    sendCallLocked(call.id)
+                } else {
+                    queuedCallIds.add(call.id)
+                }
+            }
+            created
+        }
+        return coroutineScope {
+            entries.map { call ->
+                async {
+                    try {
+                        Result.success(call.deferred.await())
+                    } catch (e: CancellationException) {
+                        cancelCall(call.id)
+                        Result.failure(e)
+                    } catch (e: Throwable) {
+                        Result.failure(e)
+                    }
+                }
+            }.awaitAll()
+        }
+    }
+
+    override suspend fun sendBinary(streamId: String, data: ByteArray): JsonElement? {
+        if (data.size > MAX_UPLOAD_BYTES) {
+            throw HostRpcException("invalid_params", "Attachment exceeds the 20 MB limit.")
+        }
+        return requestValue(
+            method = "attachments.upload",
+            params = jsonObj("streamId" to streamId, "size" to data.size, "data" to binaryUploadRef(streamId)),
+            binaryUploads = mapOf(streamId to data),
+        )
+    }
+
+    /**
+     * Runs link/QR pairing and waits for the host welcome message.
+     * [confirming] is invoked once the Noise IKpsk1 handshake finishes and the host is waiting
+     * for confirmation, receiving the deterministic 6-digit verification code derived from the
+     * handshake hash. On approval, the host is saved to [KnownHostStore] and this channel
+     * transitions smoothly into normal session traffic.
+     */
+    suspend fun pair(confirming: (verificationCode: String) -> Unit = {}): KnownHost {
+        val deferred: CompletableDeferred<KnownHost>
+        synchronized(lock) {
+            pairedResult?.let { return it.getOrThrow() }
+            val state = pairing ?: return _host
+            if (stopped) throw CancellationException("通道已停止")
+            deferred = state.waiter ?: CompletableDeferred<KnownHost>().also { state.waiter = it }
+            state.confirming = confirming
+        }
+        start()
+        return try {
+            deferred.await()
+        } catch (e: CancellationException) {
+            stop()
+            throw e
+        }
+    }
+
+    /** Notifies the channel of foreground/background transitions (pace, resume TTL, fast probe, and wakeup). */
+    fun setForeground(isForeground: Boolean) {
+        var shouldJoinStandby = false
+        synchronized(lock) {
+            if (foreground == isForeground) return
+            foreground = isForeground
+            if (!isForeground) {
+                sendPaceLocked()
+                return
+            }
+            val now = nowMonotonicMs()
+            cameForwardAtMs = now
+            failures = 0
+            val current = session
+            if (current != null && current.version >= KEEPALIVE_VERSION &&
+                ((now - sentAtMs) >= timing.hostSilenceMs || (now - heardAtMs) >= timing.hostSilenceMs)
+            ) {
+                // Away longer than the host silence threshold (including Doze sleep when backed
+                // by SystemClock.elapsedRealtime): close the stale socket immediately to resume.
+                current.transport.close()
+            } else {
+                sendPaceLocked()
+                if (current != null && current.version >= KEEPALIVE_VERSION &&
+                    (now - heardAtMs) >= timing.waitingQuietMs
+                ) {
+                    // Probe immediately so half-open sockets after brief backgrounding fail fast.
+                    pingNowLocked()
+                }
+                compareSoonLocked(0L)
+                shouldJoinStandby = true
+            }
+            if (quiet) showQuietDropLocked()
+            wakeLocked()
+        }
+        if (shouldJoinStandby) {
+            scope.launch { joinStandby() }
+        }
+    }
+
+    /** 更新当前网络是否仅使用蜂窝移动网络（无 Wi-Fi / 以太网 / VPN）；仅更新状态，不触发切网探测。 */
+    fun setCellularOnly(cellularOnly: Boolean) {
+        synchronized(lock) {
+            this.cellularOnly = cellularOnly
+        }
+    }
+
+    /**
+     * 系统网络切换时调用：
+     * - 用短保活（2 秒发 ping + 3 秒无回放下）验证现有连接及待命 standby 连接；
+     * - 不等待保活结果，同时并行重拨或立即对比候选路径；
+     * - 当 [cellularOnly] 为 true 时跳过私网/局域网直连地址，避免无效 TCP 建连阻塞。
+     */
+    fun networkChanged(cellularOnly: Boolean? = null) {
+        val asidesToVerify: List<AsideConnection> = synchronized(lock) {
+            if (cellularOnly != null) {
+                this.cellularOnly = cellularOnly
+            }
+            if (stopped || ended) return
+            val kept = listOfNotNull(aside, standby)
+            val current = session
+            if (current == null) {
+                failures = 0
+                interruptAttemptLocked()
+                wakeLocked()
+                return
+            }
+            if (current.version >= KEEPALIVE_VERSION) pingNowLocked(fast = true)
+            compareSoonLocked(0L)
+            kept
+        }
+        // 在锁外并行触发待命连接短保活验证（2s ping + 3s 无回放下）
+        for (kept in asidesToVerify) {
+            kept.verifyFast(timing.waitingQuietMs, timing.waitingAnswerMs)
+        }
+    }
+
+    /** 立即探测全部候选路径，若发现明显更快路径则无感切换。 */
+    suspend fun comparePaths() {
+        compareNow(failing = false)
+    }
+
+    /** Handles local relay toggle changes; owner-hosted connections are left untouched. */
+    fun relayChanged() {
+        var closeAsideConn: AsideConnection? = null
+        var closeStandbyConn: AsideConnection? = null
+        var closeSessionTransport: Transport? = null
+        var rejoinStandby = false
+        synchronized(lock) {
+            if (stopped || ended) return
+            if (relay?.allowed() != false) {
+                // Re-enabling the relay mirrors a network transition: probe active or redial.
+                if (session == null) {
+                    failures = 0
+                    wakeLocked()
+                } else {
+                    if (session!!.version >= KEEPALIVE_VERSION) pingNowLocked()
+                    compareSoonLocked(0L)
+                }
+                return
+            }
+            if (onKettuRelay(aside?.reach)) {
+                closeAsideConn = aside
+                aside = null
+            }
+            if (onKettuRelay(standby?.reach)) {
+                closeStandbyConn = standby
+                standby = null
+            }
+            if (onKettuRelay(session?.reach)) {
+                closeSessionTransport = session?.transport
+            } else if (standby == null && session?.reach?.isRelay == false) {
+                rejoinStandby = true
+            }
+        }
+        closeAsideConn?.close()
+        closeStandbyConn?.close()
+        closeSessionTransport?.close()
+        if (rejoinStandby) {
+            scope.launch { joinStandby() }
+        }
+    }
+
+    /**
+     * Immediately wakes backoff or interrupts a stalled pre-handshake attempt to redial now.
+     * Also restarts the loop after recoverable non-forgetting closures (e.g. UPDATE_HOST,
+     * OTHER_ACCOUNT, INVALID) when the user explicitly taps Retry.
+     */
+    fun retry() {
+        synchronized(lock) {
+            if (stopped || session != null) return
+            if (ended) {
+                if (pairing != null || _host.wasRemoved || lastClosingReason?.forgetsDevice == true) {
+                    return
+                }
+                ended = false
+                lastClosingReason = null
+                missedProblem = null
+                missedFailure = null
+                failures = 0
+                manualRetryPending = true
+                setStateLocked(ConnectionState.Connecting)
+                if (runnerJob?.isActive != true) {
+                    runnerJob = scope.launch { runLoop() }
+                }
+                wakeLocked()
+                return
+            }
+            failures = 0
+            missedFailure = null
+            manualRetryPending = true
+            if (_connectionState.value is ConnectionState.Failed || _connectionState.value is ConnectionState.Offline) {
+                setStateLocked(ConnectionState.Reconnecting)
+            }
+            interruptAttemptLocked()
+            wakeLocked()
+        }
+    }
+
+    private fun interruptAttemptLocked() {
+        val job = currentAttemptJob ?: return
+        if (currentAttemptHandshaken?.get() == true) return
+        attemptInterrupted = true
+        job.cancel()
+    }
+
+    /** 请求主机将本设备重命名为 [name]（先按主机规则规范化，空白名称抛 `invalid_params`）。 */
+    fun rename(name: String) {
+        val clean = normalizedDeviceName(name)
+            ?: throw HostRpcException("invalid_params", "设备名称为空")
+        synchronized(lock) {
+            val current = session ?: throw offlineError()
+            try {
+                for (frame in current.channel.seal(NoiseChannel.Message.Json(renameMessage(clean)))) {
+                    current.transport.send(frame)
+                }
+                sentAtMs = nowMonotonicMs()
+            } catch (_: Throwable) {
+                current.transport.close()
+                throw droppedError()
+            }
+        }
+    }
+
+    /** 读取本设备在主机上的推送通知设置，并同步缓存主机 Ed25519 签名公钥。 */
+    suspend fun notifications(): NotificationsState =
+        notificationsRequest("notifications.get", JsonNull)
+
+    /** 更新本设备在主机上的推送目标与通知偏好设置。 */
+    suspend fun setNotifications(update: NotificationsUpdate): NotificationsState =
+        notificationsRequest("notifications.set", update.toJson())
+
+    private suspend fun notificationsRequest(method: String, params: JsonElement): NotificationsState {
+        val result = try {
+            requestValue(method, params)
+        } catch (e: HostRpcException) {
+            if (e.code == "unavailable") throw PushException(PushException.Reason.UNSUPPORTED, "主机不支持推送通知")
+            throw e
+        }
+        val state = NotificationsState.fromJson(result)
+            ?: throw PushException(PushException.Reason.INVALID_STATE, "主机返回的通知状态无效")
+        val relayId = synchronized(lock) { _host.relay?.id }
+        if (relayId != null && relayId != state.hostId) {
+            throw PushException(PushException.Reason.INVALID_STATE, "主机签名公钥与中继 ID 不一致")
+        }
+        synchronized(lock) {
+            if (_host.signingKey == null || !_host.signingKey!!.contentEquals(state.hostKey)) {
+                _host = _host.copy(signingKey = state.hostKey)
+                _hostState.value = _host
+                keepLocked()
+            }
+        }
+        return state
+    }
+
+    /** 永久停止通道，释放连接、定时器与所有等待中的请求。 */
+    fun stop() {
+        val pairingWaiter: CompletableDeferred<KnownHost>?
+        val movedTransport: Transport?
+        val asides: List<AsideConnection>
+        synchronized(lock) {
+            if (stopped) return
+            stopped = true
+            pairingWaiter = pairing?.waiter
+            if (pairingWaiter != null) {
+                pairedResult = Result.failure(CancellationException("通道已停止"))
+                pairing = null
+            }
+            runnerJob?.cancel()
+            runnerJob = null
+            currentAttemptJob?.cancel()
+            currentAttemptJob = null
+            currentAttemptHandshaken = null
+            regionWatchJob?.cancel()
+            regionWatchJob = null
+            compareTimerJob?.cancel()
+            compareTimerJob = null
+            movedTransport = movedTarget?.session?.transport
+            movedTarget = null
+            asides = clearAsidesLocked()
+            reconnectingTimerJob?.cancel()
+            reconnectingTimerJob = null
+            quietTimerJob?.cancel()
+            quietTimerJob = null
+            dropLocked(keepingSession = false)
+            failQueuedLocked()
+            wakeLocked()
+        }
+        pairingWaiter?.completeExceptionally(CancellationException("通道已停止"))
+        movedTransport?.close()
+        for (a in asides) a.close()
+        scope.cancel()
+    }
+
+    // ==================== 连接主循环 ====================
+
+    private suspend fun runLoop() {
+        val removed = synchronized(lock) { _host.wasRemoved }
+        if (removed) {
+            emitMessage(ChannelMessage.Closing(ClosingReason.REMOVED))
+            endChannel(ClosingReason.REMOVED, null)
+            return
+        }
+
+        while (true) {
+            val check = synchronized(lock) {
+                if (stopped) return
+                val move = movedTarget
+                movedTarget = null
+                LoopCheck(foreground, move, pairing, wakeGeneration)
+            }
+            val isForeground = check.foreground
+            val move = check.move
+            val currentPairing = check.pairing
+            if (!isForeground && move == null) {
+                sleepInterruptible(
+                    durationMs = null,
+                    expectedWakeGen = check.wakeGen,
+                    requireBackground = true,
+                )
+                continue
+            }
+            if (currentPairing != null) {
+                val noRouteOrExpired = synchronized(lock) {
+                    pairingTimeLeftLocked() <= 0L || (_host.addresses.isEmpty() && _host.relay == null)
+                }
+                if (noRouteOrExpired) {
+                    val problem = synchronized(lock) { missedProblem }
+                    failPairing(pairingFailureFromRelay(problem) ?: PairingException.Unreachable())
+                    return
+                }
+            }
+
+            val resumeReq = if (move != null) {
+                move.resume
+            } else {
+                synchronized(lock) { resumeToken?.let { ResumeRequest(it, receivedCount) } }
+            }
+
+            val result: AttemptResult = if (move != null) {
+                AttemptResult.Welcomed(move.session, move.welcome)
+            } else {
+                synchronized(lock) { attempting = true }
+                try {
+                    attemptRound(resumeReq)
+                } finally {
+                    synchronized(lock) { attempting = false }
+                }
+            }
+
+            if (synchronized(lock) { pairing != null && !stopped }) {
+                val failure = pairingFailureFromAttempt(result)
+                if (failure != null) {
+                    failPairing(failure)
+                    return
+                }
+            }
+
+            when (result) {
+                is AttemptResult.Welcomed -> {
+                    val active = result.session
+                    val welcome = result.welcome
+                    var shouldJoinStandby = false
+                    var asidesToClose: List<AsideConnection> = emptyList()
+                    val stoppedNow = synchronized(lock) {
+                        if (stopped) return@synchronized true
+                        failures = 0
+                        active.version = welcome.version
+                        active.features = welcome.features
+                        val resumed = resumeReq != null && welcome.resumed != null
+                        val wasQuiet = quiet
+                        endQuietLocked(showing = false)
+                        if (!resumed) {
+                            endSessionLocked()
+                            if (move != null || wasQuiet) {
+                                setStateLocked(ConnectionState.Reconnecting)
+                            }
+                            asidesToClose = clearAsidesLocked()
+                        }
+                        keptTimerJob?.cancel()
+                        keptTimerJob = null
+                        keptUntilMs = null
+                        resumeToken = welcome.resume
+                        if (active.handshakeMs != null) {
+                            times.sample(active.reach.pathKey, active.handshakeMs.toDouble())
+                        }
+                        session = active
+                        connectionId += 1
+                        sentAtMs = nowMonotonicMs()
+                        missedProblem = null
+                        missedFailure = null
+                        lastClosingReason = null
+                        manualRetryPending = false
+                        rememberWelcomeLocked(welcome, active.reach)
+                        emitMessage(ChannelMessage.Host(_host))
+                        emitMessage(ChannelMessage.Features(welcome.features))
+                        emitMessage(ChannelMessage.Terminal(welcome.terminal))
+                        sendPaceLocked()
+                        sentPrefer = null
+                        if (welcome.version >= KEEPALIVE_VERSION) {
+                            startKeepAliveLocked(connectionId)
+                        }
+                        if (resumed && move == null && !wasQuiet) {
+                            emitMessage(ChannelMessage.Resumed)
+                        }
+                        sayReachLocked(active.reach, always = true)
+                        setStateLocked(ConnectionState.Online)
+                        finishPairingLocked()
+                        val again = if (resumed) resendingCallsLocked(welcome.resumed ?: 0) else emptyList()
+                        val waiting = (again + queuedCallIds).sorted()
+                        queuedCallIds.clear()
+                        for (id in waiting) sendCallLocked(id)
+                        expectAnswerLocked()
+                        if (active.reach.isRelay) {
+                            compareSoonLocked(timing.compareAfterMs)
+                        } else {
+                            shouldJoinStandby = true
+                        }
+                        false
+                    }
+                    for (a in asidesToClose) a.close()
+                    if (stoppedNow) {
+                        active.transport.close()
+                        return
+                    }
+                    scope.launch { sendPreference() }
+                    if (shouldJoinStandby) {
+                        scope.launch { joinStandby() }
+                    }
+
+                    val ending = serveLoop()
+                    when (ending) {
+                        is Ending.Moved -> {
+                            var oldAsideToClose: AsideConnection? = null
+                            synchronized(lock) {
+                                val old = session
+                                val keep = keepAside
+                                keepAside = false
+                                if (keep && old != null && old.transport is HandoffTransport) {
+                                    if (ending.heldFrame != null) old.transport.putBack(ending.heldFrame)
+                                    oldAsideToClose = aside
+                                    aside = makeAsideLocked(old.transport, old.channel, old.reach)
+                                }
+                                closeConnectionLocked(closingTransport = !keep)
+                            }
+                            oldAsideToClose?.close()
+                            continue
+                        }
+                        is Ending.Reclaimed -> {
+                            synchronized(lock) {
+                                val current = session
+                                if (current != null) {
+                                    movedTarget = PendingMove(current, ending.welcome, reclaimedResume)
+                                }
+                                reclaimedResume = null
+                                closeConnectionLocked(closingTransport = false)
+                            }
+                            continue
+                        }
+                        is Ending.Dropped, is Ending.Closing -> Unit
+                    }
+
+                    // 连接断开：如果存在备用 standby 连接且可恢复会话，立即零握手提权接管！
+                    val keptAside: AsideConnection? = synchronized(lock) {
+                        if (ending is Ending.Dropped) {
+                            session?.reach?.let { times.failed(it.pathKey) }
+                        }
+                        if (ending is Ending.Dropped && resumeToken != null) {
+                            val candidate = takeAsideLocked()
+                            if (candidate != null) {
+                                lastOnlineWallMs = nowWallMs()
+                                closeConnectionLocked(closingTransport = true)
+                                promoting = true
+                            }
+                            candidate
+                        } else {
+                            null
+                        }
+                    }
+                    if (keptAside != null) {
+                        val promotedMove = try {
+                            promoteAside(keptAside)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Throwable) {
+                            null
+                        } finally {
+                            synchronized(lock) { promoting = false }
+                        }
+                        val shouldContinue = synchronized(lock) {
+                            if (stopped) return
+                            if (promotedMove != null) {
+                                movedTarget = promotedMove
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        if (shouldContinue) continue
+                    }
+
+                    val closingReason = (ending as? Ending.Closing)?.reason
+                    val (wasStopped, terminalStop) = synchronized(lock) {
+                        val keepSession = resumeToken != null && ending !is Ending.Closing
+                        dropLocked(keepingSession = keepSession)
+                        if (stopped) return@synchronized true to true
+                        if (closingReason != null) {
+                            hostClosedLocked(closingReason)
+                            if (!closingReason.reconnects) {
+                                return@synchronized false to true
+                            }
+                        }
+                        if (closingReason == null && keptUntilMs != null && (!foreground || isReturningLocked())) {
+                            quiet = true
+                            if (foreground) showQuietDropLocked()
+                        } else {
+                            setStateLocked(ConnectionState.Reconnecting)
+                        }
+                        false to false
+                    }
+                    if (wasStopped) return
+                    if (terminalStop) {
+                        endChannel(closingReason, null)
+                        return
+                    }
+                    continue
+                }
+                is AttemptResult.Closing -> {
+                    val stopAfter = synchronized(lock) {
+                        endSessionLocked()
+                        missedFailure = null
+                        manualRetryPending = false
+                        hostClosedLocked(result.reason)
+                        !result.reason.reconnects
+                    }
+                    if (stopAfter) {
+                        endChannel(result.reason, null)
+                        return
+                    }
+                }
+                is AttemptResult.Failed -> {
+                    synchronized(lock) {
+                        expireKeptLocked()
+                        missedProblem = result.relay
+                        missedFailure = result.failure
+                        sayReachLocked(HostReach.Missed(result.relay))
+                    }
+                }
+                AttemptResult.Refused -> {
+                    synchronized(lock) {
+                        expireKeptLocked()
+                        missedProblem = null
+                        missedFailure = ConnectionFailure.HANDSHAKE_REFUSED
+                        sayReachLocked(HostReach.Missed(null))
+                    }
+                }
+                AttemptResult.Lost -> {
+                    synchronized(lock) {
+                        expireKeptLocked()
+                        missedProblem = null
+                        missedFailure = ConnectionFailure.WELCOME_TIMEOUT
+                        sayReachLocked(HostReach.Missed(null))
+                    }
+                }
+                AttemptResult.Interrupted -> {
+                    // Interrupted by manual retry() or networkChanged(); redial immediately without backoff.
+                    continue
+                }
+            }
+
+            val waitCheck = synchronized(lock) {
+                if (stopped) return
+                failures += 1
+                if (pairing != null) {
+                    minOf(backoffMsLocked(), maxOf(pairingTimeLeftLocked(), 0L)) to wakeGeneration
+                } else {
+                    endQuietLocked(showing = true)
+                    val showImmediately = manualRetryPending
+                    manualRetryPending = false
+                    if (showImmediately || _connectionState.value !is ConnectionState.Reconnecting) {
+                        setStateLocked(missedStateLocked())
+                    }
+                    val wait = backoffMsLocked()
+                    emitMessage(ChannelMessage.Waiting(attempt = failures + 1, untilEpochMs = nowWallMs() + wait))
+                    wait to wakeGeneration
+                }
+            }
+            sleepInterruptible(durationMs = waitCheck.first, expectedWakeGen = waitCheck.second)
+        }
+    }
+
+    private data class LoopCheck(
+        val foreground: Boolean,
+        val move: PendingMove?,
+        val pairing: PairingState?,
+        val wakeGen: Long,
+    )
+
+    // ==================== 并发拨号与握手 ====================
+
+    private fun defaultMissFailure(hasRelayRoute: Boolean, relayDisabled: Boolean): ConnectionFailure = when {
+        hasRelayRoute -> ConnectionFailure.RELAY_UNREACHABLE
+        relayDisabled -> ConnectionFailure.RELAY_DISABLED
+        else -> ConnectionFailure.DIRECT_UNREACHABLE
+    }
+
+    private suspend fun attemptRound(resume: ResumeRequest?): AttemptResult {
+        val ctx = synchronized(lock) {
+            val p = pairing
+            val limit = if (p == null) timing.attemptMs else minOf(timing.attemptMs, maxOf(1L, pairingTimeLeftLocked()))
+            val hostRelay = _host.relay
+            val relayAccess = relay
+            val relayDisabled = hostRelay != null && relayAccess != null &&
+                !hostRelay.isOwn(relayAccess.main) && !relayAccess.allowed()
+            attemptInterrupted = false
+            AttemptContext(
+                host = _host,
+                secret = p?.secret,
+                device = p?.device,
+                limitMs = limit,
+                relayRoute = buildRelayRouteLocked(excluding = null),
+                regions = relayAccess?.regions != null,
+                relayDisabled = relayDisabled,
+                cellularOnly = cellularOnly,
+            )
+        }
+        val hostSnapshot = ctx.host
+        val pairingSecret = ctx.secret
+        val pairingDev = ctx.device
+        val limitMs = ctx.limitMs
+        val relayRoute = ctx.relayRoute
+        val hasRegions = ctx.regions
+        val relayDisabled = ctx.relayDisabled
+        val directAddresses = filterDirectAddresses(hostSnapshot.addresses, ctx.cellularOnly)
+        if (directAddresses.isEmpty() && relayRoute == null) {
+            return AttemptResult.Failed(
+                relay = null,
+                failure = when {
+                    relayDisabled -> ConnectionFailure.RELAY_DISABLED
+                    hostSnapshot.addresses.isNotEmpty() -> ConnectionFailure.DIRECT_UNREACHABLE
+                    else -> ConnectionFailure.NO_ROUTES
+                },
+            )
+        }
+
+        val handshakenFlag = java.util.concurrent.atomic.AtomicBoolean(false)
+        val settledRelay = java.util.concurrent.atomic.AtomicReference<Pair<RelayProblem?, ConnectionFailure?>?>(null)
+        val sawRefused = java.util.concurrent.atomic.AtomicBoolean(false)
+        return try {
+            coroutineScope {
+                val work = async {
+                    val key = deviceKey()
+                    val opened = raceHandshakes(
+                        addresses = directAddresses,
+                        relayRoute = relayRoute,
+                        hostKey = hostSnapshot.publicKey,
+                        key = key,
+                        psk = pairingSecret,
+                        relayDisabled = relayDisabled,
+                        onMissed = { problem, failure ->
+                            settledRelay.set(problem to failure)
+                            synchronized(lock) {
+                                missedProblem = problem
+                                missedFailure = failure
+                            }
+                        },
+                        onRefused = {
+                            sawRefused.set(true)
+                        },
+                    )
+                    handshakenFlag.set(true)
+                    try {
+                        val channel = NoiseChannel(opened.ciphers)
+                        val hello = helloMessage(
+                            client = client,
+                            pairing = pairingDev,
+                            resume = resume,
+                            regions = hasRegions,
+                            toolOutputAppend = true,
+                            responseStream = true,
+                        )
+                        for (frame in channel.seal(NoiseChannel.Message.Json(hello))) {
+                            opened.transport.send(frame)
+                        }
+                        if (pairingSecret != null) {
+                            val verificationCode = PairingCode.verificationCode(opened.handshakeHash)
+                            synchronized(lock) { pairing?.confirming }?.invoke(verificationCode)
+                        }
+                        while (true) {
+                            val frame = opened.transport.receive()
+                            val msg = channel.open(frame) as? NoiseChannel.Message.Json ?: continue
+                            val welcome = Welcome.fromJson(msg.value)
+                            if (welcome != null) {
+                                return@async AttemptResult.Welcomed(
+                                    ActiveSession(
+                                        transport = opened.transport,
+                                        channel = channel,
+                                        reach = opened.reach,
+                                        handshakeMs = opened.rttMs,
+                                    ),
+                                    welcome,
+                                )
+                            }
+                            opened.transport.close()
+                            if (msg.value.str("type") == "closing") {
+                                val reason = ClosingReason.fromRawValue(msg.value.str("reason"))
+                                if (reason != null) return@async AttemptResult.Closing(reason)
+                            }
+                            return@async AttemptResult.Lost
+                        }
+                        @Suppress("UNREACHABLE_CODE")
+                        AttemptResult.Lost
+                    } catch (e: Throwable) {
+                        opened.transport.close()
+                        throw e
+                    }
+                }
+                synchronized(lock) {
+                    currentAttemptJob = work
+                    currentAttemptHandshaken = handshakenFlag
+                }
+                val timeoutJob = launch {
+                    delay(limitMs)
+                    // After the pairing handshake succeeds, let the host owner confirm at their own pace.
+                    if (pairingSecret != null && handshakenFlag.get()) return@launch
+                    work.cancel()
+                }
+                try {
+                    work.await()
+                } finally {
+                    timeoutJob.cancel()
+                    synchronized(lock) {
+                        if (currentAttemptJob === work) {
+                            currentAttemptJob = null
+                            currentAttemptHandshaken = null
+                        }
+                    }
+                }
+            }
+        } catch (_: RefusedException) {
+            AttemptResult.Refused
+        } catch (e: CancellationException) {
+            val (wasStopped, wasInterrupted) = synchronized(lock) {
+                val interrupted = attemptInterrupted
+                attemptInterrupted = false
+                stopped to interrupted
+            }
+            if (wasStopped) throw e
+            if (wasInterrupted) return AttemptResult.Interrupted
+            if (handshakenFlag.get()) {
+                AttemptResult.Lost
+            } else {
+                val settled = settledRelay.get()
+                when {
+                    settled != null -> AttemptResult.Failed(settled.first, settled.second)
+                    sawRefused.get() -> AttemptResult.Refused
+                    else -> AttemptResult.Failed(
+                        relay = if (relayRoute == null) null else RelayProblem.UNREACHABLE,
+                        failure = defaultMissFailure(relayRoute != null, relayDisabled),
+                    )
+                }
+            }
+        } catch (e: MissedException) {
+            AttemptResult.Failed(e.relay, e.failure)
+        } catch (_: Throwable) {
+            if (handshakenFlag.get()) {
+                AttemptResult.Lost
+            } else {
+                val settled = settledRelay.get()
+                if (settled != null) {
+                    AttemptResult.Failed(settled.first, settled.second)
+                } else {
+                    AttemptResult.Failed(
+                        relay = if (relayRoute == null) null else RelayProblem.UNREACHABLE,
+                        failure = defaultMissFailure(relayRoute != null, relayDisabled),
+                    )
+                }
+            }
+        }
+    }
+
+    private data class AttemptContext(
+        val host: KnownHost,
+        val secret: ByteArray?,
+        val device: PairingDevice?,
+        val limitMs: Long,
+        val relayRoute: (suspend () -> Pair<Transport, HostReach>)?,
+        val regions: Boolean,
+        val relayDisabled: Boolean,
+        val cellularOnly: Boolean,
+    )
+
+    private suspend fun raceHandshakes(
+        addresses: List<DirectAddress>,
+        relayRoute: (suspend () -> Pair<Transport, HostReach>)?,
+        hostKey: ByteArray,
+        key: NoiseKeyPair,
+        psk: ByteArray?,
+        relayDisabled: Boolean = false,
+        onMissed: (RelayProblem?, ConnectionFailure?) -> Unit = { _, _ -> },
+        onRefused: () -> Unit = {},
+    ): OpenedRoute {
+        val total = addresses.size + if (relayRoute != null) 1 else 0
+        val results = Channel<Result<OpenedRoute>>(Channel.UNLIMITED) { undelivered ->
+            undelivered.getOrNull()?.transport?.close()
+        }
+        // Detach child races onto a channel-owned SupervisorJob so the first handshake winner
+        // returns immediately without waiting for slow direct-IP sockets to unwind.
+        val raceJob = SupervisorJob(scope.coroutineContext[Job])
+        val raceScope = CoroutineScope(raceJob + Dispatchers.Default)
+
+        fun launchAttempt(openRoute: suspend () -> Pair<Transport, HostReach>) {
+            raceScope.launch {
+                var openedTransport: Transport? = null
+                val res = runCatching {
+                    val (tr, reach) = openRoute()
+                    openedTransport = tr
+                    if (!raceJob.isActive) {
+                        tr.close()
+                        throw CancellationException("Handshake race already finished")
+                    }
+                    val route = shake(tr, reach, hostKey, key, psk)
+                    openedTransport = null
+                    route
+                }
+                if (res.isFailure) {
+                    openedTransport?.close()
+                }
+                val route = res.getOrNull()
+                if (route != null && !raceJob.isActive) {
+                    route.transport.close()
+                    return@launch
+                }
+                if (!results.trySend(res).isSuccess) {
+                    route?.transport?.close()
+                }
+            }
+        }
+
+        for (address in addresses) {
+            launchAttempt { connect(address) to HostReach.Direct(address) }
+        }
+        if (relayRoute != null) {
+            launchAttempt { relayRoute() }
+        }
+
+        var remaining = total
+        var problem: RelayProblem? = null
+        var failure: ConnectionFailure? = null
+        var refused = false
+        var winner: OpenedRoute? = null
+        var handedOff = false
+        try {
+            while (remaining > 0 && winner == null) {
+                val res = results.receive()
+                remaining -= 1
+                if (res.isSuccess) {
+                    winner = res.getOrThrow()
+                } else {
+                    val err = res.exceptionOrNull()
+                    if (err is RefusedException) {
+                        refused = true
+                        onRefused()
+                    }
+                    if (err is MissedException) {
+                        problem = err.relay
+                        failure = err.failure
+                        onMissed(err.relay, err.failure)
+                    }
+                }
+            }
+            val chosen = winner
+            if (chosen != null) {
+                coroutineContext.ensureActive()
+                handedOff = true
+                return chosen
+            }
+            if (refused && (psk != null || problem == null || problem == RelayProblem.UNREACHABLE)) {
+                throw RefusedException()
+            }
+            throw MissedException(
+                relay = problem ?: if (relayRoute == null) null else RelayProblem.UNREACHABLE,
+                failure = failure ?: if (problem == RelayProblem.HOST_OFFLINE ||
+                    problem == RelayProblem.WRONG_ACCOUNT ||
+                    problem == RelayProblem.SIGNED_OUT
+                ) {
+                    null
+                } else {
+                    defaultMissFailure(relayRoute != null, relayDisabled)
+                },
+            )
+        } finally {
+            raceJob.cancel()
+            results.close()
+            while (true) {
+                val late = results.tryReceive().getOrNull() ?: break
+                late.getOrNull()?.transport?.close()
+            }
+            if (!handedOff) {
+                winner?.transport?.close()
+            }
+        }
+    }
+
+    private suspend fun shake(
+        transport: Transport,
+        reach: HostReach,
+        hostKey: ByteArray,
+        key: NoiseKeyPair,
+        psk: ByteArray?,
+    ): OpenedRoute {
+        return try {
+            val handshake = NoiseHandshake(
+                pattern = if (psk == null) NoisePattern.IK else NoisePattern.IKpsk1,
+                role = NoiseHandshake.Role.Initiator(hostKey),
+                staticKey = key,
+                psk = psk,
+            )
+            val started = nowMonotonicMs()
+            transport.send(handshake.writeMessage())
+            val reply = try {
+                transport.receive()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                throw RefusedException()
+            }
+            val rtt = maxOf(0L, nowMonotonicMs() - started)
+            handshake.readMessage(reply)
+            val handshakeHash = handshake.handshakeHash()
+            OpenedRoute(
+                transport = transport,
+                ciphers = handshake.split(),
+                reach = reach,
+                rttMs = rtt,
+                handshakeHash = handshakeHash,
+            )
+        } catch (e: Throwable) {
+            transport.close()
+            throw e
+        }
+    }
+
+    /** Builds the dial route combining allowed official relays and owner-hosted relays cleanly. */
+    private fun buildRelayRouteLocked(excluding: String?): (suspend () -> Pair<Transport, HostReach>)? {
+        val hostRelay = _host.relay ?: return null
+        val access = relay ?: return null
+        val own = hostRelay.ownEndpoint(access.main)
+        val hasOfficial = !hostRelay.isOwn(access.main) && access.allowed()
+        if (!hasOfficial && (own == null || own.url == excluding)) return null
+
+        val hostId = _host.id
+        val timeoutMs = timing.attemptMs
+        val regions = access.regions
+        val officialNamed = if (hasOfficial) {
+            Relay.relays(hostRelay, access.main, _host.lastRelay).filter { it != excluding }
+        } else {
+            emptyList()
+        }
+        val officialSet = hostRelay.officialUrls(access.main).toSet()
+
+        return {
+            val token: String? = if (hasOfficial) access.token(null) else null
+            val allowOfficialWithToken = hasOfficial && token != null
+
+            if (hasOfficial && token == null && (own == null || own.url == excluding)) {
+                if (access.isSignedIn()) {
+                    throw MissedException(RelayProblem.UNREACHABLE, ConnectionFailure.TOKEN_REFRESH_FAILED)
+                }
+                throw MissedException(RelayProblem.SIGNED_OUT, null)
+            }
+
+            suspend fun resolveEndpoints(): List<RelayEndpoint> {
+                if (regions != null) {
+                    val combined = regions.rankedEndpoints(
+                        hostId = hostId,
+                        hostRelay = hostRelay,
+                        includeOfficial = allowOfficialWithToken,
+                        excluding = excluding,
+                    )
+                    if (combined.isNotEmpty()) return combined
+                }
+                val fallback = ArrayList<RelayEndpoint>()
+                if (allowOfficialWithToken) {
+                    for (origin in officialNamed) fallback.add(RelayEndpoint(origin = origin))
+                }
+                if (own != null && own.url != excluding && fallback.none { it.origin == own.url }) {
+                    fallback.add(RelayEndpoint(origin = own.url, pin = own.pin, sendsToken = false))
+                }
+                return fallback
+            }
+
+            var endpoints = resolveEndpoints()
+            if (endpoints.isEmpty()) {
+                throw MissedException(RelayProblem.UNREACHABLE, ConnectionFailure.RELAY_UNREACHABLE)
+            }
+
+            suspend fun dial(relays: List<RelayEndpoint>, tok: String?): RelayDialResult = RelayDial.dial(
+                relays = relays,
+                id = hostRelay.id,
+                token = tok,
+                timeoutMs = timeoutMs,
+                staggerMs = access.staggerMs,
+                open = access.open,
+                attempted = { origin, attempt ->
+                    if (regions != null && !Relay.isOwn(origin, access.main)) {
+                        scope.launch { regions.dialed(origin, attempt) }
+                    }
+                },
+            )
+
+            var result = dial(endpoints, token)
+            if (endpoints.any { it.sendsToken } &&
+                token != null &&
+                (result is RelayDialResult.Forbidden ||
+                    (result is RelayDialResult.Refused && result.refusal == RelayRefusal.UNAUTHORIZED))
+            ) {
+                val fresh = access.token(token)
+                if (fresh != null && fresh != token) {
+                    endpoints = resolveEndpoints()
+                    result = dial(endpoints, fresh)
+                }
+            }
+            when (result) {
+                is RelayDialResult.Joined -> {
+                    val isOwnJoined =
+                        own?.url == result.relay &&
+                            result.relay !in officialSet &&
+                            Relay.isOwn(result.relay, access.main)
+                    val regionName = if (isOwnJoined) {
+                        null
+                    } else {
+                        regions?.name(result.relay) ?: Relay.region(result.relay, access.main)
+                    }
+                    val handoff = HandoffTransport(
+                        RelayTransport(result.socket) {
+                            scope.launch { onRegionDrained(result.relay) }
+                        },
+                    )
+                    handoff to HostReach.Relay(origin = result.relay, region = regionName)
+                }
+                RelayDialResult.Offline -> throw MissedException(RelayProblem.HOST_OFFLINE, null)
+                RelayDialResult.Forbidden ->
+                    if (endpoints.any { it.sendsToken }) {
+                        throw MissedException(RelayProblem.WRONG_ACCOUNT, null)
+                    } else {
+                        throw MissedException(RelayProblem.UNREACHABLE, ConnectionFailure.RELAY_UNREACHABLE)
+                    }
+                RelayDialResult.PinMismatch ->
+                    throw MissedException(RelayProblem.UNREACHABLE, ConnectionFailure.TLS_PIN_MISMATCH)
+                is RelayDialResult.Refused -> when (result.refusal) {
+                    RelayRefusal.UNAUTHORIZED ->
+                        if (endpoints.any { it.sendsToken }) {
+                            throw MissedException(RelayProblem.WRONG_ACCOUNT, null)
+                        } else {
+                            throw MissedException(RelayProblem.UNREACHABLE, ConnectionFailure.RELAY_UNREACHABLE)
+                        }
+                    RelayRefusal.TOO_MANY ->
+                        throw MissedException(RelayProblem.UNREACHABLE, ConnectionFailure.RELAY_TOO_MANY)
+                    RelayRefusal.TIMEOUT ->
+                        throw MissedException(RelayProblem.UNREACHABLE, ConnectionFailure.RELAY_TIMEOUT)
+                    else -> throw MissedException(RelayProblem.UNREACHABLE, ConnectionFailure.RELAY_UNREACHABLE)
+                }
+                RelayDialResult.Unreachable ->
+                    throw MissedException(RelayProblem.UNREACHABLE, ConnectionFailure.RELAY_UNREACHABLE)
+            }
+        }
+    }
+
+    private fun onKettuRelay(reach: HostReach?): Boolean {
+        if (reach !is HostReach.Relay) return false
+        val main = relay?.main ?: Relay.MAIN
+        return _host.relay?.isOwn(main) != true
+    }
+
+    // ==================== 智能选路、换路与 Standby ====================
+
+    private fun compareSoonLocked(delayMs: Long) {
+        if (stopped || ended) return
+        val at = nowMonotonicMs() + delayMs
+        val currentAt = compareAtMs
+        if (compareTimerJob?.isActive == true && currentAt != null && currentAt <= at) return
+        compareTimerJob?.cancel()
+        compareAtMs = at
+        compareTimerJob = scope.launch {
+            if (delayMs > 0L) delay(delayMs)
+            compareNow(failing = false)
+        }
+    }
+
+    /** 单次保活 ping 变慢触发的路径对比：距上次对比至少冷却 `slowCompareGapMs`（2 分钟）。 */
+    private fun compareAfterSlowPingLocked() {
+        val delayMs = PathTimes.slowCompareDelayMs(
+            lastCompareAtMs = lastCompareAtMs,
+            nowMs = nowMonotonicMs(),
+            gapMs = timing.slowCompareGapMs,
+        )
+        compareSoonLocked(delayMs)
+    }
+
+    private suspend fun compareNow(failing: Boolean): Boolean {
+        val snapshot = synchronized(lock) {
+            val active = session
+            if (stopped || ended || (!foreground && !failing) || comparing || holdsRequestsLocked() ||
+                active == null || resumeToken == null || active.version < RESUME_VERSION
+            ) {
+                compareTimerJob = null
+                compareAtMs = null
+                return false
+            }
+            Triple(active.reach, _host.relay, relay?.regions)
+        }
+        val (reachSnap, hostRelaySnap, svcSnap) = snapshot
+        val prefSnap = svcSnap?.currentPreference() ?: RelayPreference.Automatic
+        val lockedOnPreferred = !failing && reachSnap.isRelay && svcSnap != null &&
+            svcSnap.matchesPreference(reachSnap, hostRelaySnap)
+
+        val prep = synchronized(lock) {
+            compareTimerJob = null
+            compareAtMs = null
+            val active = session
+            if (stopped || ended || (!foreground && !failing) || comparing || holdsRequestsLocked() ||
+                active == null || resumeToken == null || active.version < RESUME_VERSION
+            ) {
+                return false
+            }
+            val fromConn = connectionId
+            val currentReach = active.reach
+            val candidates = ArrayList<Candidate>()
+            for (addr in filterDirectAddresses(_host.addresses, cellularOnly)) {
+                if (addr.key != active.directAddress?.key) {
+                    candidates.add(Candidate(key = HostReach.Direct(addr).pathKey) { connect(addr) to HostReach.Direct(addr) })
+                }
+            }
+            if (currentReach is HostReach.Relay) {
+                if (!lockedOnPreferred) {
+                    val alt = buildRelayRouteLocked(excluding = currentReach.origin)
+                    if (alt != null) candidates.add(Candidate(key = null, open = alt))
+                }
+            } else if (standby == null) {
+                val alt = buildRelayRouteLocked(excluding = null)
+                if (alt != null) {
+                    val last = _host.lastRelay ?: relay?.main ?: ""
+                    candidates.add(Candidate(key = "relay $last", open = alt))
+                }
+            }
+            val keptStandby = standby?.takeIf { it.isStanding }
+            if (candidates.isEmpty() && keptStandby == null) return false
+            val key = try { deviceKey() } catch (_: Throwable) { return false }
+            comparing = true
+            lastCompareAtMs = nowMonotonicMs()
+            ComparePrep(fromConn, currentReach, candidates, keptStandby, _host.publicKey, key)
+        }
+
+        var chosenOpened: OpenedRoute? = null
+        var promoteStandby: AsideConnection? = null
+        val toClose = ArrayList<Transport>()
+        try {
+            val probed = probeCandidates(prep.candidates, prep.hostKey, prep.deviceKey, timing.probeMs)
+            val preferredOpenedIndices = if (!failing && !lockedOnPreferred && prep.currentReach.isRelay && svcSnap != null) {
+                // Check which probed relay candidates satisfy the user's explicit node selection.
+                probed.mapIndexed { i, res ->
+                    if (res != null && svcSnap.matchesPreference(res.reach, hostRelaySnap)) i else -1
+                }.filter { it >= 0 }
+            } else {
+                emptyList()
+            }
+            val preferredIndexSet = preferredOpenedIndices.toSet()
+
+            synchronized(lock) {
+                comparing = false
+                val opened = ArrayList<OpenedRoute>()
+                val openedPreferredIdx = ArrayList<Int>()
+                for (i in prep.candidates.indices) {
+                    val res = probed[i]
+                    if (res != null) {
+                        times.sample(res.reach.pathKey, res.rttMs.toDouble())
+                        val outIdx = opened.size
+                        opened.add(res)
+                        if (i in preferredIndexSet) openedPreferredIdx.add(outIdx)
+                    } else {
+                        prep.candidates[i].key?.let { times.failed(it) }
+                    }
+                }
+                if (stopped || connectionId != prep.fromConn || session == null || holdsRequestsLocked()) {
+                    for (o in opened) toClose.add(o.transport)
+                    return@synchronized
+                }
+                val currentPath = PathRef(prep.currentReach)
+                val keptPath = prep.keptStandby?.let { PathRef(it.reach) }
+                val paths = ArrayList<PathRef>()
+                paths.add(currentPath)
+                if (keptPath != null) paths.add(keptPath)
+                for (o in opened) paths.add(PathRef(o.reach))
+
+                val ranked = times.rank(paths)
+                val best = if (failing) ranked.firstOrNull { it != currentPath } else ranked.firstOrNull()
+                val target = best?.takeIf { times.shouldMove(from = currentPath, to = it, failing = failing) }
+                val chosenIdx: Int = when {
+                    openedPreferredIdx.isNotEmpty() -> openedPreferredIdx.first()
+                    !failing && prefSnap != RelayPreference.Automatic && prep.currentReach.isRelay ->
+                        target?.let { t -> opened.indexOfFirst { PathRef(it.reach) == t && !it.reach.isRelay } } ?: -1
+                    else ->
+                        target?.let { t -> opened.indexOfFirst { PathRef(it.reach) == t } } ?: -1
+                }
+                for (i in opened.indices) {
+                    if (i == chosenIdx) chosenOpened = opened[i] else toClose.add(opened[i].transport)
+                }
+                if (chosenOpened == null && target != null && target == keptPath) {
+                    promoteStandby = prep.keptStandby
+                }
+            }
+        } finally {
+            synchronized(lock) { comparing = false }
+            for (tr in toClose) tr.close()
+        }
+
+        val targetRoute = chosenOpened
+        if (targetRoute != null) return moveToRoute(targetRoute, prep.fromConn)
+        val kept = promoteStandby
+        if (kept != null) return takeOverStandby(kept, prep.fromConn)
+        return false
+    }
+
+    private data class ComparePrep(
+        val fromConn: Int,
+        val currentReach: HostReach,
+        val candidates: List<Candidate>,
+        val keptStandby: AsideConnection?,
+        val hostKey: ByteArray,
+        val deviceKey: NoiseKeyPair,
+    )
+
+    private suspend fun probeCandidates(
+        candidates: List<Candidate>,
+        hostKey: ByteArray,
+        key: NoiseKeyPair,
+        limitMs: Long,
+    ): List<OpenedRoute?> = coroutineScope {
+        val out = arrayOfNulls<OpenedRoute>(candidates.size)
+        val jobs = candidates.mapIndexed { idx, candidate ->
+            launch {
+                val opened = withTimeoutOrNull(limitMs) {
+                    try {
+                        val (tr, reach) = candidate.open()
+                        shake(tr, reach, hostKey, key, null)
+                    } catch (_: Throwable) {
+                        null
+                    }
+                }
+                out[idx] = opened
+            }
+        }
+        for (j in jobs) j.join()
+        out.toList()
+    }
+
+    private suspend fun moveToRoute(target: OpenedRoute, fromConn: Int): Boolean {
+        val (resume, keep, standbys) = synchronized(lock) {
+            val current = session
+            val token = resumeToken
+            if (stopped || connectionId != fromConn || current == null || holdsRequestsLocked() || token == null) {
+                target.transport.close()
+                return false
+            }
+            val res = ResumeRequest(token, receivedCount)
+            val supportsStandby = STANDBY_FEATURE in current.features
+            val shouldKeep = supportsStandby && current.reach.isRelay && !target.reach.isRelay && current.transport is HandoffTransport
+            moving = true
+            moveGate = CompletableDeferred()
+            Triple(res, shouldKeep, supportsStandby)
+        }
+
+        var releaseTransport: Transport? = null
+        var closeOldTransport: Transport? = null
+        var targetHandedOff = false
+        return try {
+            val greeted = greet(
+                transport = target.transport,
+                ciphers = target.ciphers,
+                resume = resume,
+                regions = relay?.regions != null,
+                standby = if (keep) StandbyRequest.KEEP else null,
+                limitMs = timing.attemptMs,
+            )
+
+            synchronized(lock) {
+                if (greeted == null || stopped || connectionId != fromConn || session == null) {
+                    times.failed(target.reach.pathKey)
+                    if (!stopped && connectionId == fromConn && session != null && standbys) {
+                        reclaimLocked(resume)
+                    }
+                    endMovingLocked()
+                    false
+                } else {
+                    val (newChannel, welcome) = greeted
+                    movedTarget = PendingMove(
+                        session = ActiveSession(transport = target.transport, channel = newChannel, reach = target.reach),
+                        welcome = welcome,
+                        resume = resume,
+                    )
+                    targetHandedOff = true
+                    keepAside = keep
+                    val old = session!!.transport
+                    if (keep && old is HandoffTransport) {
+                        releaseTransport = old
+                    } else {
+                        closeOldTransport = old
+                    }
+                    endMovingLocked()
+                    true
+                }
+            }
+        } finally {
+            synchronized(lock) {
+                if (moving) endMovingLocked()
+            }
+            if (!targetHandedOff) {
+                target.transport.close()
+            }
+            (releaseTransport as? HandoffTransport)?.release()
+            closeOldTransport?.close()
+        }
+    }
+
+    private suspend fun takeOverStandby(kept: AsideConnection, fromConn: Int): Boolean {
+        synchronized(lock) {
+            if (stopped || connectionId != fromConn || session == null || holdsRequestsLocked() || kept !== standby) {
+                return false
+            }
+            standby = null
+            moving = true
+            moveGate = CompletableDeferred()
+        }
+        var oldTransport: Transport? = null
+        var moveHandedOff = false
+        var promotedMove: PendingMove? = null
+        return try {
+            val move = promoteAside(kept)
+            promotedMove = move
+            synchronized(lock) {
+                if (move == null || stopped || connectionId != fromConn || session == null) {
+                    endMovingLocked()
+                    false
+                } else {
+                    movedTarget = move
+                    moveHandedOff = true
+                    oldTransport = session?.transport
+                    endMovingLocked()
+                    true
+                }
+            }
+        } finally {
+            synchronized(lock) {
+                if (moving) endMovingLocked()
+            }
+            if (!moveHandedOff) {
+                promotedMove?.session?.transport?.close()
+            }
+            oldTransport?.close()
+        }
+    }
+
+    private fun endMovingLocked() {
+        moving = false
+        moveGate?.complete(Unit)
+        moveGate = null
+        if (movedTarget == null) {
+            flushQueuedLocked()
+        }
+    }
+
+    private fun holdsRequestsLocked(): Boolean = moving || reclaiming || promoting
+
+    private fun flushQueuedLocked() {
+        if (session == null || holdsRequestsLocked() || queuedCallIds.isEmpty()) return
+        val waiting = queuedCallIds.toList()
+        queuedCallIds.clear()
+        for (id in waiting) sendCallLocked(id)
+    }
+
+    private fun reclaimLocked(resume: ResumeRequest) {
+        reclaimedResume = resume
+        reclaiming = true
+        if (!sendJsonLocked(standbyPromoteMessage(resume.received))) return
+        val currentConn = connectionId
+        scope.launch {
+            delay(timing.promoteMs)
+            synchronized(lock) {
+                if (reclaiming && connectionId == currentConn) {
+                    session?.transport?.close()
+                }
+            }
+        }
+    }
+
+    private suspend fun promoteAside(kept: AsideConnection): PendingMove? {
+        val (token, recv) = synchronized(lock) {
+            val t = resumeToken ?: return run {
+                kept.close()
+                null
+            }
+            t to receivedCount
+        }
+        val resume = ResumeRequest(token, recv)
+        val (transport, channel) = kept.promote(recv) ?: return null
+        val welcomed = awaitWelcome(transport, channel, timing.promoteMs)
+        if (welcomed == null) {
+            transport.close()
+            return null
+        }
+        return PendingMove(
+            session = ActiveSession(transport = transport, channel = welcomed.first, reach = kept.reach),
+            welcome = welcomed.second,
+            resume = resume,
+        )
+    }
+
+    private fun takeAsideLocked(): AsideConnection? {
+        val a = aside
+        if (a != null && a.isOpen) {
+            aside = null
+            return a
+        }
+        val s = standby
+        if (s != null && s.isStanding) {
+            standby = null
+            return s
+        }
+        return null
+    }
+
+    private suspend fun joinStandby() {
+        val prep = synchronized(lock) {
+            val active = session
+            if (stopped || ended || !foreground || joiningStandby || standby != null || aside != null ||
+                holdsRequestsLocked() || active == null || active.reach.isRelay ||
+                STANDBY_FEATURE !in active.features || resumeToken == null
+            ) {
+                return
+            }
+            val route = buildRelayRouteLocked(excluding = null) ?: return
+            val key = try { deviceKey() } catch (_: Throwable) { return }
+            joiningStandby = true
+            Triple(connectionId, route, _host.publicKey to key)
+        }
+        val (fromConn, route, keyPair) = prep
+        try {
+            val opened = withTimeoutOrNull(timing.attemptMs) {
+                try {
+                    val (tr, reach) = route()
+                    shake(tr, reach, keyPair.first, keyPair.second, null)
+                } catch (_: Throwable) {
+                    null
+                }
+            } ?: return
+
+            var closeUnused = false
+            synchronized(lock) {
+                val handoff = opened.transport as? HandoffTransport
+                val token = resumeToken
+                if (stopped || connectionId != fromConn || session == null || standby != null || aside != null ||
+                    handoff == null || token == null
+                ) {
+                    closeUnused = true
+                    return@synchronized
+                }
+                val ch = NoiseChannel(opened.ciphers)
+                val hello = helloMessage(
+                    client = client,
+                    resume = ResumeRequest(token, receivedCount),
+                    regions = relay?.regions != null,
+                    standby = StandbyRequest.JOIN,
+                    toolOutputAppend = true,
+                    responseStream = true,
+                )
+                try {
+                    for (frame in ch.seal(NoiseChannel.Message.Json(hello))) {
+                        handoff.send(frame)
+                    }
+                    times.sample(opened.reach.pathKey, opened.rttMs.toDouble())
+                    standby = makeAsideLocked(handoff, ch, opened.reach)
+                } catch (_: Throwable) {
+                    closeUnused = true
+                }
+            }
+            if (closeUnused) opened.transport.close()
+        } finally {
+            synchronized(lock) { joiningStandby = false }
+        }
+    }
+
+    private fun joinSoonLocked() {
+        if (stopped || joinTimerJob?.isActive == true) return
+        joinTimerJob = scope.launch {
+            delay(timing.rejoinMs)
+            synchronized(lock) { joinTimerJob = null }
+            joinStandby()
+        }
+    }
+
+    private fun makeAsideLocked(transport: HandoffTransport, channel: NoiseChannel, reach: HostReach): AsideConnection =
+        AsideConnection(
+            transport = transport,
+            channel = channel,
+            reach = reach,
+            quietMs = timing.quietMs,
+            answerMs = timing.answerMs,
+            nowMs = nowMonotonicMs,
+        ) { kept, event ->
+            onAsideEvent(kept, event)
+        }
+
+    private fun onAsideEvent(kept: AsideConnection, event: AsideConnection.Event) {
+        var oldToClose: AsideConnection? = null
+        synchronized(lock) {
+            when (event) {
+                is AsideConnection.Event.Rtt -> times.sample(kept.reach.pathKey, event.rttMs.toDouble())
+                AsideConnection.Event.StandingBy -> {
+                    if (kept === aside && kept.isOpen) {
+                        aside = null
+                        val previous = standby
+                        standby = kept
+                        if (previous != null && previous !== kept) oldToClose = previous
+                    }
+                }
+                AsideConnection.Event.Ended -> {
+                    if (kept !== aside && kept !== standby) return
+                    if (kept === aside) aside = null
+                    if (kept === standby) standby = null
+                    joinSoonLocked()
+                }
+            }
+        }
+        oldToClose?.close()
+    }
+
+    private fun clearAsidesLocked(): List<AsideConnection> {
+        val list = listOfNotNull(aside, standby)
+        aside = null
+        standby = null
+        joinTimerJob?.cancel()
+        joinTimerJob = null
+        return list
+    }
+
+    private suspend fun greet(
+        transport: Transport,
+        ciphers: NoiseTransportCiphers,
+        resume: ResumeRequest?,
+        regions: Boolean,
+        standby: StandbyRequest?,
+        limitMs: Long,
+    ): Pair<NoiseChannel, Welcome>? {
+        val channel = NoiseChannel(ciphers)
+        try {
+            val hello = helloMessage(
+                client = client,
+                resume = resume,
+                regions = regions,
+                standby = standby,
+                toolOutputAppend = true,
+                responseStream = true,
+            )
+            for (frame in channel.seal(NoiseChannel.Message.Json(hello))) {
+                transport.send(frame)
+            }
+        } catch (_: Throwable) {
+            return null
+        }
+        return awaitWelcome(transport, channel, limitMs)
+    }
+
+    private suspend fun awaitWelcome(
+        transport: Transport,
+        channel: NoiseChannel,
+        limitMs: Long,
+    ): Pair<NoiseChannel, Welcome>? = withTimeoutOrNull(limitMs) {
+        try {
+            while (true) {
+                val frame = transport.receive()
+                val msg = channel.open(frame) as? NoiseChannel.Message.Json ?: continue
+                val welcome = Welcome.fromJson(msg.value)
+                if (welcome != null) return@withTimeoutOrNull channel to welcome
+                when (msg.value.str("type")) {
+                    "ping", "pong", "standby" -> continue
+                    else -> return@withTimeoutOrNull null
+                }
+            }
+            @Suppress("UNREACHABLE_CODE")
+            null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    // ==================== 在线消息接收循环 ====================
+
+    private suspend fun serveLoop(): Ending {
+        while (true) {
+            val transport = synchronized(lock) { session?.transport } ?: return Ending.Dropped
+            val frame = try {
+                transport.receive()
+            } catch (_: HandoffTransport.ReleasedException) {
+                null
+            } catch (_: Throwable) {
+                null
+            }
+
+            val gate = synchronized(lock) { if (moving) moveGate else null }
+            gate?.await()
+
+            var regionsToForward: Pair<RelayRegionService, Pair<String, JsonElement>>? = null
+            var ownRelayToForward: Pair<RelayRegionService, Pair<String, RelayOwnMessage>>? = null
+            var asidesToCloseOnRelayMove: List<AsideConnection> = emptyList()
+            var rejoinStandbyOnRelayMove = false
+            val outcome: Ending? = synchronized(lock) {
+                if (movedTarget != null) return@synchronized Ending.Moved(frame)
+                val active = session
+                if (frame == null || active == null) return@synchronized Ending.Dropped
+                heardAtMs = nowMonotonicMs()
+                fastProbeActive = false
+                val message = try {
+                    active.channel.open(frame)
+                } catch (_: Throwable) {
+                    return@synchronized Ending.Dropped
+                }
+                if (reclaiming) {
+                    val json = (message as? NoiseChannel.Message.Json)?.value ?: return@synchronized null
+                    return@synchronized when (json.str("type")) {
+                        "welcome" -> {
+                            val w = Welcome.fromJson(json) ?: return@synchronized Ending.Dropped
+                            reclaiming = false
+                            Ending.Reclaimed(w)
+                        }
+                        "ping" -> {
+                            sendJsonLocked(pongMessage())
+                            null
+                        }
+                        "closing" -> Ending.Closing(ClosingReason.fromRawValue(json.str("reason")))
+                        else -> null
+                    }
+                }
+                when (message) {
+                    null -> return@synchronized null
+                    is NoiseChannel.Message.Bytes -> {
+                        onStreamBytesLocked(message.stream, message.data)
+                        countedLocked(message.data.size)
+                        return@synchronized null
+                    }
+                    is NoiseChannel.Message.Json -> {
+                        val value = message.value
+                        val type = value.str("type")
+                        if (type != "closing" && type != "ping" && type != "pong") {
+                            countedLocked(0)
+                        }
+                        when (type) {
+                            "response" -> {
+                                val wire = value.int("id")
+                                val callId = wire?.let { inFlightByWire.remove(it) }
+                                if (callId != null) {
+                                    onResponseLocked((value as? JsonObject)?.get("result") ?: JsonNull, callId)
+                                }
+                            }
+                            "response.stream" -> {
+                                val wire = value.int("id")
+                                val callId = wire?.let { inFlightByWire.remove(it) }
+                                if (callId != null) {
+                                    onResponseStreamLocked(value, callId)
+                                }
+                            }
+                            "error" -> {
+                                val wire = value.int("id")
+                                val callId = wire?.let { inFlightByWire.remove(it) }
+                                if (callId != null) {
+                                    finishCallLocked(callId, Result.failure(parseHostError((value as? JsonObject)?.get("error"))))
+                                }
+                            }
+                            "stream.end" -> {
+                                parseStreamId((value as? JsonObject)?.get("stream"))?.let { onStreamEndLocked(it) }
+                            }
+                            "stream.cancel" -> {
+                                parseStreamId((value as? JsonObject)?.get("stream"))?.let {
+                                    onStreamCancelledLocked(it, (value as? JsonObject)?.get("error"))
+                                }
+                            }
+                            "terminal" -> {
+                                value.bool("allowed")?.let { emitMessage(ChannelMessage.Terminal(it)) }
+                            }
+                            "terminals.restarted" -> {
+                                val ids = value.arr("ids")?.mapNotNull { it.strVal() } ?: emptyList()
+                                emitMessage(ChannelMessage.TerminalsRestarted(ids))
+                            }
+                            "event" -> {
+                                val payload = (value as? JsonObject)?.get("event") ?: JsonNull
+                                emitMessage(ChannelMessage.Event(payload))
+                                val eventName = payload.str("type") ?: "event"
+                                _events.tryEmit(HostEvent(name = eventName, payload = payload))
+                            }
+                            "addresses" -> {
+                                rememberAddressesLocked(Welcome.parseAddresses((value as? JsonObject)?.get("addresses")), active.directAddress)
+                                if (active.reach.isRelay) compareSoonLocked(timing.compareAfterMs)
+                            }
+                            "renamed" -> {
+                                val name = value.str("name")
+                                if (name != null) {
+                                    _host = _host.copy(deviceName = name)
+                                    keepLocked()
+                                    _hostState.value = _host
+                                    emitMessage(ChannelMessage.DeviceName(name))
+                                }
+                            }
+                            "host.renamed" -> {
+                                val name = value.str("name")
+                                if (name != null && isHostName(name)) {
+                                    _host = _host.copy(name = name)
+                                    keepLocked()
+                                    _hostState.value = _host
+                                    emitMessage(ChannelMessage.Host(_host))
+                                }
+                            }
+                            "relay" -> {
+                                val movedElem = (value as? JsonObject)?.get("relay")
+                                if (movedElem != null) {
+                                    val updatedRelay = if (movedElem is JsonNull) {
+                                        null
+                                    } else {
+                                        HostRelay.fromJson(movedElem) ?: return@synchronized null
+                                    }
+                                    _host = _host.copy(relay = updatedRelay, lastRelay = null)
+                                    keepLocked()
+                                    _hostState.value = _host
+                                    // 主机切换中继时立即释放基于旧中继的备用连接；若当前走直连且仍有新中继则重新挂 standby
+                                    asidesToCloseOnRelayMove = clearAsidesLocked()
+                                    rejoinStandbyOnRelayMove = updatedRelay != null && !active.reach.isRelay
+                                    emitMessage(ChannelMessage.Host(_host))
+                                }
+                            }
+                            "resync" -> emitMessage(ChannelMessage.Resync)
+                            "relay.regions" -> {
+                                val svc = relay?.regions
+                                if (svc != null && RelayRegions.CHANNEL_FEATURE in active.features) {
+                                    regionsToForward = svc to (_host.id to value)
+                                    if (active.reach.isRelay) compareSoonLocked(timing.compareAfterMs)
+                                }
+                            }
+                            "relay.own" -> {
+                                val mainOrigin = relay?.main ?: Relay.MAIN
+                                val parsed = RelayOwnMessage.fromJson(value, mainOrigin)
+                                if (parsed != null) {
+                                    val curRelay = _host.relay
+                                    if (curRelay != null && curRelay.own != parsed.own) {
+                                        _host = _host.copy(relay = curRelay.copy(own = parsed.own))
+                                        keepLocked()
+                                        _hostState.value = _host
+                                        emitMessage(ChannelMessage.Host(_host))
+                                    }
+                                    val svc = relay?.regions
+                                    if (svc != null) {
+                                        ownRelayToForward = svc to (_host.id to parsed)
+                                    }
+                                    if (active.reach.isRelay) compareSoonLocked(timing.compareAfterMs)
+                                }
+                            }
+                            "ping" -> {
+                                if (active.version >= KEEPALIVE_VERSION) sendJsonLocked(pongMessage())
+                            }
+                            "pong" -> {
+                                val sent = pingSentAtMs
+                                if (sent != null) {
+                                    pingSentAtMs = null
+                                    if (times.sample(active.reach.pathKey, maxOf(0L, nowMonotonicMs() - sent).toDouble())) {
+                                        compareAfterSlowPingLocked()
+                                    }
+                                }
+                            }
+                            "closing" -> return@synchronized Ending.Closing(ClosingReason.fromRawValue(value.str("reason")))
+                            else -> Unit
+                        }
+                        null
+                    }
+                }
+            }
+            for (a in asidesToCloseOnRelayMove) a.close()
+            if (rejoinStandbyOnRelayMove) {
+                scope.launch { joinStandby() }
+            }
+            if (regionsToForward != null) {
+                val (svc, pair) = regionsToForward!!
+                scope.launch { svc.hostRegions(pair.first, pair.second) }
+            }
+            if (ownRelayToForward != null) {
+                val (svc, pair) = ownRelayToForward!!
+                scope.launch { svc.hostOwnRelay(pair.first, pair.second) }
+            }
+            if (outcome != null) return outcome
+        }
+    }
+
+    /** Re-evaluates active paths and standby links when user relay preference changes. */
+    private suspend fun onPreferenceChanged() {
+        val (svc, hostRelay) = synchronized(lock) {
+            if (stopped || ended) return
+            relay?.regions to _host.relay
+        }
+        val standbyToClose: AsideConnection? = synchronized(lock) { standby }
+        if (standbyToClose != null && svc != null && !svc.matchesPreference(standbyToClose.reach, hostRelay)) {
+            synchronized(lock) {
+                if (standby === standbyToClose) standby = null
+            }
+            standbyToClose.close()
+        }
+        var shouldRejoin = false
+        synchronized(lock) {
+            val active = session ?: return
+            if (active.reach.isRelay) {
+                compareSoonLocked(0L)
+            } else if (standby == null) {
+                shouldRejoin = true
+            }
+        }
+        if (shouldRejoin) {
+            scope.launch { joinStandby() }
+        }
+    }
+
+    private suspend fun sendPreference() {
+        val (regions, currentConn) = synchronized(lock) {
+            val svc = relay?.regions ?: return
+            val active = session ?: return
+            if (RelayRegions.CHANNEL_FEATURE !in active.features) return
+            svc to connectionId
+        }
+        val prefer = regions.preferMessage() ?: return
+        synchronized(lock) {
+            if (connectionId != currentConn || session == null || prefer == sentPrefer) return
+            sentPrefer = prefer
+            sendJsonLocked(prefer)
+        }
+    }
+
+    private suspend fun onRegionDrained(origin: String) {
+        relay?.regions?.drained(origin)
+        val toClose = ArrayList<AsideConnection>()
+        val isCurrentOnOrigin = synchronized(lock) {
+            times.failed(HostReach.Relay(origin, null).pathKey)
+            for (kept in listOfNotNull(aside, standby)) {
+                val r = kept.reach as? HostReach.Relay
+                if (r?.origin == origin) toClose.add(kept)
+            }
+            val cur = session?.reach as? HostReach.Relay
+            (cur?.origin == origin) to connectionId
+        }
+        for (a in toClose) a.close()
+        if (!isCurrentOnOrigin.first) return
+        if (compareNow(failing = true)) return
+        synchronized(lock) {
+            val cur = session?.reach as? HostReach.Relay
+            if (connectionId == isCurrentOnOrigin.second && cur?.origin == origin) {
+                session?.transport?.close()
+            }
+        }
+    }
+
+    // ==================== 会话保活、ACK 与恢复 ====================
+
+    private fun countedLocked(bytes: Int) {
+        val active = session ?: return
+        if (active.version < RESUME_VERSION) return
+        receivedCount += 1
+        unackedCount += 1
+        unackedBytes += bytes
+        if (unackedCount >= ACK_EVERY || unackedBytes >= ACK_BYTES) {
+            acknowledgeLocked()
+            return
+        }
+        if (ackTimerJob?.isActive == true) return
+        ackTimerJob = scope.launch {
+            delay(timing.ackMs)
+            synchronized(lock) { acknowledgeLocked() }
+        }
+    }
+
+    private fun acknowledgeLocked() {
+        ackTimerJob?.cancel()
+        ackTimerJob = null
+        if (unackedCount <= 0 || session == null) return
+        unackedCount = 0
+        unackedBytes = 0
+        sendJsonLocked(ackMessage(receivedCount))
+    }
+
+    private fun startKeepAliveLocked(connId: Int) {
+        heardAtMs = nowMonotonicMs()
+        pingedAtMs = null
+        scheduleAliveLocked(connId, heardAtMs + timing.quietMs)
+    }
+
+    private fun scheduleAliveLocked(connId: Int, dueMs: Long) {
+        keepAliveJob?.cancel()
+        aliveDueMs = dueMs
+        keepAliveJob = scope.launch {
+            var nextDue = dueMs
+            while (true) {
+                val wait = nextDue - nowMonotonicMs()
+                if (wait > 0L) delay(wait)
+                val now = nowMonotonicMs()
+                val late = (now - nextDue) > timing.answerMs
+                val computed = synchronized(lock) { checkAliveLocked(connId, now, late) } ?: return@launch
+                nextDue = computed
+            }
+        }
+    }
+
+    private fun checkAliveLocked(connId: Int, now: Long, late: Boolean): Long? {
+        val active = session
+        if (connectionId != connId || active == null) return null
+        val waiting = fastProbeActive || awaitsAnswerLocked()
+        val quietFor = if (waiting) timing.waitingQuietMs else timing.quietMs
+        val answerIn = if (waiting) timing.waitingAnswerMs else timing.answerMs
+        val pinged = pingedAtMs
+        val next: Long = when {
+            pinged != null && heardAtMs < pinged && !late -> {
+                if (now - pinged >= answerIn) {
+                    active.transport.close()
+                    aliveDueMs = null
+                    return null
+                }
+                pinged + answerIn
+            }
+            (now - heardAtMs) < quietFor && !late -> {
+                pingedAtMs = null
+                heardAtMs + quietFor
+            }
+            else -> {
+                pingedAtMs = now
+                pingSentAtMs = now
+                sendJsonLocked(pingMessage())
+                now + answerIn
+            }
+        }
+        aliveDueMs = next
+        return next
+    }
+
+    private fun pingNowLocked(fast: Boolean = false) {
+        val active = session ?: return
+        val now = nowMonotonicMs()
+        if (fast) fastProbeActive = true
+        val answerIn = if (fast || fastProbeActive || awaitsAnswerLocked()) timing.waitingAnswerMs else timing.answerMs
+        val existing = pingedAtMs
+        if (existing != null) {
+            if (heardAtMs < existing && (now - existing) >= answerIn) {
+                active.transport.close()
+                aliveDueMs = null
+                return
+            }
+            if (heardAtMs < existing) {
+                if (fast) {
+                    val tightenedDue = existing + answerIn
+                    val currentDue = aliveDueMs
+                    if (currentDue == null || tightenedDue < currentDue) {
+                        scheduleAliveLocked(connectionId, tightenedDue)
+                    }
+                }
+                return
+            }
+        }
+        pingedAtMs = now
+        pingSentAtMs = now
+        sendJsonLocked(pingMessage())
+        scheduleAliveLocked(connectionId, now + answerIn)
+    }
+
+    private fun awaitsAnswerLocked(): Boolean =
+        uploadsByStream.isEmpty() && inFlightByWire.values.any { it in calls }
+
+    private fun expectAnswerLocked() {
+        val active = session ?: return
+        if (active.version < KEEPALIVE_VERSION || pingedAtMs != null || !awaitsAnswerLocked()) return
+        val due = nowMonotonicMs() + timing.waitingQuietMs
+        val existing = aliveDueMs
+        if (existing != null && existing <= due) return
+        scheduleAliveLocked(connectionId, due)
+    }
+
+    private fun sendPaceLocked() {
+        val active = session ?: return
+        if (active.version < RESUME_VERSION) return
+        sendJsonLocked(paceMessage(if (foreground) 0 else BACKGROUND_PACE_MS))
+    }
+
+    private fun resendingCallsLocked(lastReadByHost: Int): List<Int> {
+        uploadsByStream.clear()
+        val again = ArrayList<Int>()
+        val iterator = calls.entries.toList()
+        for ((id, call) in iterator) {
+            if (call.connectionId == null) continue
+            val wire = call.wireId
+            if (wire != null && wire <= lastReadByHost) continue
+            if (wire != null) inFlightByWire.remove(wire)
+            call.wireId = null
+            call.posted = false
+            call.uploadStreams.clear()
+            if (call.cancelled) {
+                finishCallLocked(id, Result.failure(CancellationException("请求已取消")))
+                continue
+            }
+            again.add(id)
+        }
+        return again
+    }
+
+    private fun expireKeptLocked() {
+        val until = keptUntilMs ?: return
+        if (resumeToken != null && session == null && !attempting && nowMonotonicMs() >= until) {
+            endSessionLocked()
+        }
+    }
+
+    private fun endSessionLocked() {
+        resumeToken = null
+        keptUntilMs = null
+        keptTimerJob?.cancel()
+        keptTimerJob = null
+        receivedCount = 0
+        nextWireId = 1
+        nextStreamId = 1U
+        inFlightByWire.clear()
+        uploadsByStream.clear()
+        downloadsByStream.clear()
+        val lost = calls.values.filter { it.connectionId != null }.toList()
+        for (call in lost) {
+            calls.remove(call.id)
+            call.deferred.completeExceptionally(droppedError())
+        }
+    }
+
+    // ==================== 请求发送与字节流 ====================
+
+    private fun sendCallLocked(callId: Int) {
+        if (session == null) return
+        val call = calls[callId] ?: return
+        if (call.cancelled) {
+            finishCallLocked(callId, Result.failure(CancellationException("Request cancelled")))
+            return
+        }
+        if (call.binaryUploads.values.any { it.size > MAX_UPLOAD_BYTES }) {
+            finishCallLocked(callId, Result.failure(HostRpcException("invalid_params", "Attachment exceeds the 20 MB limit.")))
+            return
+        }
+        val streams = ArrayList<Pair<UInt, ByteArray>>()
+        val resolvedParams = if (call.binaryUploads.isEmpty()) {
+            call.params
+        } else {
+            placeBinaryStreamsLocked(call.params, call.binaryUploads, streams)
+        }
+        call.connectionId = connectionId
+        call.uploadStreams.clear()
+        call.uploadStreams.addAll(streams.map { it.first })
+        if (streams.isEmpty()) {
+            postCallLocked(callId, resolvedParams)
+            return
+        }
+        // Open upload streams in strictly ascending odd ID order before launching the streamer.
+        for ((streamId, data) in streams) {
+            uploadsByStream[streamId] = callId
+            if (!sendJsonLocked(streamOpenMessage(streamId, data.size))) return
+        }
+        val currentConn = connectionId
+        scope.launch { uploadStreams(callId, streams, resolvedParams, currentConn) }
+    }
+
+    private fun placeBinaryStreamsLocked(
+        element: JsonElement,
+        binaries: Map<String, ByteArray>,
+        streams: MutableList<Pair<UInt, ByteArray>>,
+        depth: Int = 0,
+    ): JsonElement {
+        if (depth >= MAX_UPLOAD_DEPTH) return element
+        return when (element) {
+            is JsonPrimitive -> {
+                if (element.isString && element.content.startsWith(BINARY_REF_PREFIX)) {
+                    val key = element.content.removePrefix(BINARY_REF_PREFIX)
+                    val bytes = binaries[key]
+                    if (bytes != null) {
+                        val sid = nextStreamId
+                        nextStreamId += 2U
+                        streams.add(sid to bytes)
+                        jsonObj("\$stream" to sid.toLong())
+                    } else {
+                        element
+                    }
+                } else {
+                    element
+                }
+            }
+            is JsonArray -> JsonArray(element.map { placeBinaryStreamsLocked(it, binaries, streams, depth + 1) })
+            is JsonObject -> {
+                val refKey = binaryUploadRefKey(element)
+                if (refKey != null) {
+                    val bytes = binaries[refKey]
+                    if (bytes != null) {
+                        val sid = nextStreamId
+                        nextStreamId += 2U
+                        streams.add(sid to bytes)
+                        return jsonObj("\$stream" to sid.toLong())
+                    }
+                }
+                val map = LinkedHashMap<String, JsonElement>(element.size)
+                for ((k, v) in element) {
+                    map[k] = placeBinaryStreamsLocked(v, binaries, streams, depth + 1)
+                }
+                JsonObject(map)
+            }
+        }
+    }
+
+    private suspend fun uploadStreams(
+        callId: Int,
+        streams: List<Pair<UInt, ByteArray>>,
+        params: JsonElement,
+        connId: Int,
+    ) {
+        for ((streamId, data) in streams) {
+            var offset = 0
+            while (offset < data.size) {
+                val end = minOf(offset + BYTES_PER_FRAME, data.size)
+                val chunk = data.copyOfRange(offset, end)
+                val transport = synchronized(lock) {
+                    if (connectionId != connId || callId !in calls) return
+                    if (!sendMessageLocked(NoiseChannel.Message.Bytes(streamId, chunk))) return
+                    session?.transport
+                } ?: return
+                offset = end
+                try {
+                    transport.drained(HIGH_WATER)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    return
+                }
+            }
+            synchronized(lock) {
+                if (connectionId != connId || callId !in calls || session == null) return
+                if (!sendJsonLocked(streamEndMessage(streamId))) return
+            }
+        }
+        synchronized(lock) {
+            if (connectionId != connId || callId !in calls || session == null) return
+            postCallLocked(callId, params)
+        }
+    }
+
+    private fun postCallLocked(callId: Int, params: JsonElement) {
+        val active = session ?: return
+        val call = calls[callId] ?: return
+        val wire = nextWireId++
+        val requestJson = jsonObj(
+            "type" to "request",
+            "id" to wire,
+            "method" to call.method,
+            "params" to params,
+        )
+        val frames = try {
+            active.channel.seal(NoiseChannel.Message.Json(requestJson))
+        } catch (e: NoiseChannel.Failure) {
+            when (e.reason) {
+                NoiseChannel.Failure.Reason.TOO_LONG -> {
+                    finishCallLocked(callId, Result.failure(HostRpcException("invalid_params", "请求体过大")))
+                    return
+                }
+                NoiseChannel.Failure.Reason.NOT_JSON -> {
+                    finishCallLocked(callId, Result.failure(HostRpcException("invalid_params", "请求格式无效")))
+                    return
+                }
+                else -> {
+                    active.transport.close()
+                    finishCallLocked(callId, Result.failure(droppedError()))
+                    return
+                }
+            }
+        } catch (_: Throwable) {
+            active.transport.close()
+            finishCallLocked(callId, Result.failure(droppedError()))
+            return
+        }
+        call.posted = true
+        call.wireId = wire
+        inFlightByWire[wire] = callId
+        try {
+            for (frame in frames) active.transport.send(frame)
+            sentAtMs = nowMonotonicMs()
+            expectAnswerLocked()
+        } catch (_: Throwable) {
+            active.transport.close()
+        }
+    }
+
+    private fun onResponseLocked(result: JsonElement, callId: Int) {
+        val refs = findStreamRefs(result)
+        val call = calls[callId] ?: return
+        if (call.cancelled && refs.isNotEmpty()) {
+            for ((sid, _) in refs) sendJsonLocked(streamCancelMessage(sid))
+            finishCallLocked(callId, Result.failure(CancellationException("请求已取消")))
+            return
+        }
+        if (refs.isEmpty()) {
+            finishCallLocked(callId, Result.success(result))
+            return
+        }
+        call.pendingResult = result
+        call.waitingStreams.clear()
+        for ((sid, size) in refs) {
+            call.waitingStreams.add(sid)
+            downloadsByStream[sid] = ActiveDownload(callId = callId, expectedSize = size)
+        }
+    }
+
+    /** 处理主机发来的流式大 JSON 回答头（`response.stream`），复用下载流管线分块收集并按需 raw deflate 解压。 */
+    private fun onResponseStreamLocked(message: JsonElement, callId: Int) {
+        val call = calls[callId] ?: return
+        val obj = message as? JsonObject
+        val sid = parseStreamId(obj?.get("stream"))
+        val size = message.int("size")
+        if (sid == null || size == null || size < 0 || size > NoiseChannel.MAX_MESSAGE || sid in downloadsByStream) {
+            if (sid != null) sendJsonLocked(streamCancelMessage(sid))
+            finishCallLocked(callId, Result.failure(brokenStreamError()))
+            return
+        }
+        val encoding = message.str("encoding")
+        val deflated = when (encoding) {
+            null -> false
+            "deflate" -> true
+            else -> {
+                sendJsonLocked(streamCancelMessage(sid))
+                finishCallLocked(callId, Result.failure(brokenStreamError()))
+                return
+            }
+        }
+        if (call.cancelled) {
+            sendJsonLocked(streamCancelMessage(sid))
+            finishCallLocked(callId, Result.failure(CancellationException("请求已取消")))
+            return
+        }
+        call.waitingStreams.clear()
+        call.waitingStreams.add(sid)
+        downloadsByStream[sid] = ActiveDownload(
+            callId = callId,
+            expectedSize = size,
+            kind = DownloadKind.Response(deflated = deflated),
+        )
+    }
+
+    private fun onStreamBytesLocked(stream: UInt, data: ByteArray) {
+        val download = downloadsByStream[stream] ?: return
+        download.buffer.write(data)
+        if (download.buffer.size() > download.expectedSize) {
+            downloadsByStream.remove(stream)
+            calls[download.callId]?.waitingStreams?.remove(stream)
+            sendJsonLocked(streamCancelMessage(stream))
+            finishCallLocked(download.callId, Result.failure(brokenStreamError()))
+        }
+    }
+
+    private fun onStreamEndLocked(stream: UInt) {
+        val download = downloadsByStream.remove(stream) ?: return
+        val call = calls[download.callId] ?: return
+        call.waitingStreams.remove(stream)
+        if (download.buffer.size() != download.expectedSize) {
+            finishCallLocked(download.callId, Result.failure(brokenStreamError()))
+            return
+        }
+        when (val kind = download.kind) {
+            DownloadKind.Field -> {
+                call.receivedStreams[stream] = download.buffer.toByteArray()
+                if (call.waitingStreams.isEmpty()) {
+                    val filled = fillStreamRefs(call.pendingResult ?: JsonNull, call.receivedStreams)
+                    finishCallLocked(download.callId, Result.success(filled))
+                }
+            }
+            is DownloadKind.Response -> {
+                val parsed = runCatching {
+                    val raw = download.buffer.toByteArray()
+                    val jsonBytes = if (kind.deflated) RawDeflate.inflate(raw, NoiseChannel.MAX_MESSAGE) else raw
+                    val text = Charsets.UTF_8.newDecoder()
+                        .onMalformedInput(CodingErrorAction.REPORT)
+                        .onUnmappableCharacter(CodingErrorAction.REPORT)
+                        .decode(ByteBuffer.wrap(jsonBytes))
+                        .toString()
+                    KettuJson.parseToJsonElement(text)
+                }.getOrNull()
+                if (parsed == null) {
+                    finishCallLocked(download.callId, Result.failure(brokenStreamError()))
+                } else {
+                    finishCallLocked(download.callId, Result.success(parsed))
+                }
+            }
+        }
+    }
+
+    private fun onStreamCancelledLocked(stream: UInt, error: JsonElement?) {
+        val uploadCallId = uploadsByStream[stream]
+        if (uploadCallId != null) {
+            finishCallLocked(uploadCallId, Result.failure(parseHostError(error)), gaveUpStream = stream)
+            return
+        }
+        val download = downloadsByStream.remove(stream) ?: return
+        calls[download.callId]?.waitingStreams?.remove(stream)
+        finishCallLocked(download.callId, Result.failure(parseHostError(error)))
+    }
+
+    private fun cancelCall(callId: Int) {
+        synchronized(lock) {
+            val call = calls[callId] ?: return
+            if ((call.uploadStreams.isNotEmpty() && !call.posted) || call.waitingStreams.isNotEmpty()) {
+                finishCallLocked(callId, Result.failure(CancellationException("请求已取消")))
+                return
+            }
+            call.cancelled = true
+        }
+    }
+
+    private fun finishCallLocked(
+        callId: Int,
+        result: Result<JsonElement?>,
+        gaveUpStream: UInt? = null,
+    ) {
+        val call = calls.remove(callId) ?: return
+        for (sid in call.waitingStreams) {
+            downloadsByStream.remove(sid)
+            sendJsonLocked(streamCancelMessage(sid))
+        }
+        for (sid in call.uploadStreams) {
+            uploadsByStream.remove(sid)
+            if (!call.posted && sid != gaveUpStream) {
+                sendJsonLocked(streamCancelMessage(sid))
+            }
+        }
+        if (result.isSuccess) {
+            call.deferred.complete(result.getOrNull())
+        } else {
+            call.deferred.completeExceptionally(result.exceptionOrNull() ?: droppedError())
+        }
+    }
+
+    private fun sendMessageLocked(message: NoiseChannel.Message): Boolean {
+        val active = session ?: return false
+        return try {
+            for (frame in active.channel.seal(message)) {
+                active.transport.send(frame)
+            }
+            sentAtMs = nowMonotonicMs()
+            true
+        } catch (_: Throwable) {
+            active.transport.close()
+            false
+        }
+    }
+
+    private fun sendJsonLocked(value: JsonObject): Boolean =
+        sendMessageLocked(NoiseChannel.Message.Json(value))
+
+    // ==================== 状态变更与清理 ====================
+
+    private fun dropLocked(keepingSession: Boolean) {
+        if (session != null) lastOnlineWallMs = nowWallMs()
+        closeConnectionLocked(closingTransport = true)
+        val asides = clearAsidesLocked()
+        for (a in asides) a.close()
+        if (!keepingSession) {
+            endSessionLocked()
+            return
+        }
+        val keepDuration = if (foreground) timing.resumeMs else timing.backgroundResumeMs
+        keptUntilMs = nowMonotonicMs() + keepDuration
+        keptTimerJob?.cancel()
+        keptTimerJob = scope.launch {
+            delay(keepDuration)
+            synchronized(lock) { expireKeptLocked() }
+        }
+    }
+
+    private fun closeConnectionLocked(closingTransport: Boolean) {
+        if (closingTransport) session?.transport?.close()
+        session = null
+        pingSentAtMs = null
+        fastProbeActive = false
+        reclaiming = false
+        keepAliveJob?.cancel()
+        keepAliveJob = null
+        aliveDueMs = null
+        pingedAtMs = null
+        ackTimerJob?.cancel()
+        ackTimerJob = null
+        unackedCount = 0
+        unackedBytes = 0
+    }
+
+    private fun endChannel(reason: ClosingReason?, problem: RelayProblem?, failure: ConnectionFailure? = null) {
+        synchronized(lock) {
+            ended = true
+            lastClosingReason = reason
+            endQuietLocked(showing = false)
+            setStateLocked(ConnectionState.Failed(reason = reason, problem = problem, failure = failure))
+        }
+    }
+
+    private fun hostClosedLocked(reason: ClosingReason) {
+        if (reason == ClosingReason.REMOVED && !_host.wasRemoved) {
+            _host = _host.copy(wasRemoved = true)
+            _hostState.value = _host
+            keepLocked()
+        }
+        emitMessage(ChannelMessage.Closing(reason))
+    }
+
+    private fun failQueuedLocked() {
+        val waiting = queuedCallIds.toList()
+        queuedCallIds.clear()
+        for (id in waiting) {
+            calls.remove(id)?.deferred?.completeExceptionally(offlineError())
+        }
+    }
+
+    private fun rememberWelcomeLocked(welcome: Welcome, reach: HostReach) {
+        val relayFromWelcome = welcome.relay ?: pairing?.relay
+        val lastRelay = if (reach is HostReach.Relay) reach.origin else _host.lastRelay
+        val addresses = if (welcome.addresses.isEmpty()) pairing?.addresses ?: emptyList() else welcome.addresses
+        val direct = (reach as? HostReach.Direct)?.address
+        val mergedAddresses = addresses.toMutableList()
+        if (direct != null && mergedAddresses.none { it.key == direct.key }) {
+            mergedAddresses.add(direct)
+        }
+        _host = _host.copy(
+            name = welcome.name,
+            platform = welcome.platform,
+            version = welcome.hostVersion,
+            deviceName = welcome.deviceName ?: _host.deviceName,
+            wasRemoved = false,
+            relay = relayFromWelcome,
+            lastRelay = lastRelay,
+            addresses = mergedAddresses,
+            // Protocol 4+ welcomes carry the host's active cloud account and omit it when signed out.
+            accountId = if (welcome.version >= PROTOCOL_VERSION) {
+                welcome.account
+            } else {
+                welcome.account ?: _host.accountId
+            },
+        )
+        _hostState.value = _host
+        if (welcome.deviceName != null) {
+            emitMessage(ChannelMessage.DeviceName(welcome.deviceName))
+        }
+        keepLocked()
+    }
+
+    private fun rememberAddressesLocked(addresses: List<DirectAddress>, currentDirect: DirectAddress?) {
+        val merged = addresses.toMutableList()
+        if (currentDirect != null && merged.none { it.key == currentDirect.key }) {
+            merged.add(currentDirect)
+        }
+        _host = _host.copy(addresses = merged)
+        _hostState.value = _host
+        keepLocked()
+    }
+
+    private fun keepLocked() {
+        runCatching { store?.save(_host) }
+    }
+
+    private fun missedStateLocked(): ConnectionState =
+        if (missedProblem == RelayProblem.HOST_OFFLINE) {
+            ConnectionState.Offline(sinceMs = lastOnlineWallMs)
+        } else {
+            ConnectionState.Failed(reason = null, problem = missedProblem, failure = missedFailure)
+        }
+
+    private fun sayReachLocked(next: HostReach, always: Boolean = false) {
+        if (!always && next == _reachState.value) return
+        _reachState.value = next
+        emitMessage(ChannelMessage.Reach(next))
+    }
+
+    private fun setStateLocked(next: ConnectionState) {
+        if (next == _connectionState.value) return
+        _connectionState.value = next
+        reconnectingTimerJob?.cancel()
+        reconnectingTimerJob = null
+        if (next is ConnectionState.Reconnecting) {
+            reconnectingTimerJob = scope.launch {
+                delay(timing.reconnectingMs)
+                synchronized(lock) {
+                    if (_connectionState.value is ConnectionState.Reconnecting) {
+                        setStateLocked(missedStateLocked())
+                    }
+                }
+            }
+        }
+        if (next is ConnectionState.Failed || next is ConnectionState.Offline) {
+            failQueuedLocked()
+        }
+        emitMessage(ChannelMessage.State(next))
+    }
+
+    private fun isReturningLocked(): Boolean {
+        val came = cameForwardAtMs ?: return false
+        return (nowMonotonicMs() - came) < timing.returningMs
+    }
+
+    private fun showQuietDropLocked() {
+        quietTimerJob?.cancel()
+        quietTimerJob = scope.launch {
+            delay(timing.returningMs)
+            synchronized(lock) { endQuietLocked(showing = true) }
+        }
+    }
+
+    private fun endQuietLocked(showing: Boolean) {
+        quietTimerJob?.cancel()
+        quietTimerJob = null
+        if (!quiet) return
+        quiet = false
+        if (showing && session == null) {
+            setStateLocked(ConnectionState.Reconnecting)
+        }
+    }
+
+    private suspend fun sleepInterruptible(
+        durationMs: Long?,
+        expectedWakeGen: Long,
+        requireBackground: Boolean = false,
+    ) {
+        val signal = CompletableDeferred<Unit>()
+        val skip = synchronized(lock) {
+            if (stopped) return
+            if (wakeGeneration != expectedWakeGen) return@synchronized true
+            if (requireBackground && (foreground || movedTarget != null)) return@synchronized true
+            wakeSignal = signal
+            false
+        }
+        if (skip) return
+        if (durationMs == null) {
+            try {
+                signal.await()
+            } catch (_: CancellationException) {
+            }
+        } else if (durationMs > 0L) {
+            withTimeoutOrNull(durationMs) {
+                signal.await()
+            }
+        }
+        synchronized(lock) {
+            if (wakeSignal === signal) wakeSignal = null
+        }
+    }
+
+    private fun wakeLocked() {
+        wakeGeneration += 1L
+        wakeSignal?.complete(Unit)
+        wakeSignal = null
+    }
+
+    private fun backoffMsLocked(): Long {
+        val shift = minOf(maxOf(0, failures - 1), 16)
+        val doubled = timing.backoffMs * (1L shl shift)
+        return minOf(doubled, timing.maxBackoffMs)
+    }
+
+    // ==================== 配对生命周期辅助 ====================
+
+    private fun pairingTimeLeftLocked(): Long {
+        val deadline = pairing?.deadlineMs ?: return timing.pairingMs
+        return deadline - nowMonotonicMs()
+    }
+
+    private fun pairingFailureFromAttempt(result: AttemptResult): PairingException? = when (result) {
+        is AttemptResult.Welcomed -> null
+        is AttemptResult.Failed -> if (synchronized(lock) { _host.addresses.isEmpty() }) pairingFailureFromRelay(result.relay) else null
+        is AttemptResult.Closing -> PairingException.Closing(result.reason)
+        AttemptResult.Refused -> PairingException.CodeNotValid()
+        AttemptResult.Lost -> PairingException.Dropped()
+        AttemptResult.Interrupted -> null
+    }
+
+    private fun pairingFailureFromRelay(problem: RelayProblem?): PairingException? = when (problem) {
+        RelayProblem.SIGNED_OUT -> PairingException.SignedOut()
+        RelayProblem.WRONG_ACCOUNT -> PairingException.WrongAccount()
+        RelayProblem.HOST_OFFLINE, RelayProblem.UNREACHABLE, null -> null
+    }
+
+    private fun finishPairingLocked() {
+        val waiter = pairing?.waiter
+        pairing = null
+        if (waiter != null) {
+            pairedResult = Result.success(_host)
+            waiter.complete(_host)
+        }
+    }
+
+    private fun failPairing(failure: PairingException) {
+        val waiter: CompletableDeferred<KnownHost>?
+        synchronized(lock) {
+            pairedResult = Result.failure(failure)
+            waiter = pairing?.waiter
+            pairing = null
+            ended = true
+            setStateLocked(ConnectionState.Failed())
+        }
+        waiter?.completeExceptionally(failure)
+        stop()
+    }
+
+    private fun emitMessage(message: ChannelMessage) {
+        _messages.tryEmit(message)
+    }
+
+    companion object {
+        /** 单帧二进制流最大载荷字节数（总载荷减 4 字节流 ID）。 */
+        const val BYTES_PER_FRAME: Int = NoiseChannel.MAX_PAYLOAD - 4
+
+        /** 流式上传高水位背压阈值（256 KiB）。 */
+        const val HIGH_WATER: Int = 256 * 1024
+
+        /** 触发立即发送 ack 的累计消息数阈值。 */
+        const val ACK_EVERY: Int = 32
+
+        /** 触发立即发送 ack 的累计流字节数阈值（256 KiB）。 */
+        const val ACK_BYTES: Int = 256 * 1024
+
+        /** Maximum recursion depth when scanning request params for binary upload refs. */
+        private const val MAX_UPLOAD_DEPTH: Int = 64
+
+        private const val BINARY_REF_PREFIX = "\$kettu_binary:"
+
+        private fun offlineError(): HostRpcException = HostRpcException("offline", "主机当前离线")
+        private fun droppedError(): HostRpcException = HostRpcException("host_restarted", "与主机的连接已断开")
+        private fun brokenStreamError(): HostRpcException = HostRpcException("internal", "主机返回的二进制流长度不匹配")
+
+        internal fun parseHostError(error: JsonElement?): HostRpcException {
+            val code = error.str("code")
+            val message = error.str("message")
+            return if (code != null && message != null) {
+                HostRpcException(code, message, reason = error.obj("data").str("reason"))
+            } else {
+                HostRpcException("internal", "主机返回了格式无效的错误")
+            }
+        }
+
+        private fun parseStreamId(elem: JsonElement?): UInt? {
+            val value = elem.primOrNull()?.takeIf { !it.isString }?.longOrNull ?: return null
+            if (value < 0L || value > UInt.MAX_VALUE.toLong()) return null
+            return value.toUInt()
+        }
+
+        private fun parseStreamRef(obj: JsonObject): Pair<UInt, Int>? {
+            if (obj.size != 2) return null
+            val stream = parseStreamId(obj["\$stream"]) ?: return null
+            val size = obj["size"]?.primOrNull()?.takeIf { !it.isString }?.intOrNull ?: return null
+            if (size < 0) return null
+            return stream to size
+        }
+
+        private fun findStreamRefs(element: JsonElement): List<Pair<UInt, Int>> = when (element) {
+            is JsonObject -> {
+                val ref = parseStreamRef(element)
+                if (ref != null) listOf(ref) else element.values.flatMap { findStreamRefs(it) }
+            }
+            is JsonArray -> element.flatMap { findStreamRefs(it) }
+            else -> emptyList()
+        }
+
+        private fun fillStreamRefs(element: JsonElement, streams: Map<UInt, ByteArray>): JsonElement = when (element) {
+            is JsonObject -> {
+                val ref = parseStreamRef(element)
+                if (ref != null) {
+                    val data = streams[ref.first] ?: ByteArray(0)
+                    jsonObj("\$bytes" to Base64Url.encode(data), "size" to data.size)
+                } else {
+                    val map = LinkedHashMap<String, JsonElement>(element.size)
+                    for ((k, v) in element) map[k] = fillStreamRefs(v, streams)
+                    JsonObject(map)
+                }
+            }
+            is JsonArray -> JsonArray(element.map { fillStreamRefs(it, streams) })
+            else -> element
+        }
+    }
+}

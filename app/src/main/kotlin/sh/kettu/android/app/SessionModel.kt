@@ -1,0 +1,1025 @@
+package sh.kettu.android.app
+
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import sh.kettu.android.system.Traces
+import sh.kettu.android.ui.session.createImageThumbnailDataUrl
+import sh.kettu.kit.client.addAttachment
+import sh.kettu.kit.client.context
+import sh.kettu.kit.client.heldAttachments
+import sh.kettu.kit.client.removeAttachment
+import sh.kettu.kit.client.runCommand
+import sh.kettu.kit.client.sideAsk
+import sh.kettu.kit.client.sideClear
+import sh.kettu.kit.client.sideStop
+import sh.kettu.kit.client.workflowSuggestions
+import sh.kettu.kit.core.HostRpcException
+import sh.kettu.kit.model.Attachment
+import sh.kettu.kit.model.ConfigOption
+import sh.kettu.kit.model.ConfigValue
+import sh.kettu.kit.model.ContentRef
+import sh.kettu.kit.model.ContextBreakdown
+import sh.kettu.kit.model.HostEventMessage
+import sh.kettu.kit.model.OptimisticSendTracker
+import sh.kettu.kit.model.OutputSpeed
+import sh.kettu.kit.model.PatchBatch
+import sh.kettu.kit.model.PastedText
+import sh.kettu.kit.model.PlanEntry
+import sh.kettu.kit.model.QueuedPrompt
+import sh.kettu.kit.model.ReplyAnnotation
+import sh.kettu.kit.model.SessionDraft
+import sh.kettu.kit.model.SessionSummary
+import sh.kettu.kit.model.SessionUsage
+import sh.kettu.kit.model.SessionView
+import sh.kettu.kit.model.SideChatView
+import sh.kettu.kit.model.ThreadEntry
+import sh.kettu.kit.model.ThreadRequest
+import sh.kettu.kit.model.ThreadState
+import sh.kettu.kit.model.ToolTimes
+import sh.kettu.kit.model.UnsentMessage
+import sh.kettu.kit.model.UserContent
+import sh.kettu.kit.model.WorkflowSuggestion
+import sh.kettu.kit.model.showing
+
+/** 单个会话页完整可观察状态快照。 */
+data class SessionUiState(
+    val ref: SessionRef,
+    val summary: SessionSummary? = null,
+    val thread: ThreadState? = null,
+    /** 每次对话线程状态发生变化递增的修订号，用于原地更新补丁时驱动状态流发射。 */
+    val threadRevision: Long = thread?.revision ?: 0L,
+    /** 当前帧凝固的不可变对话条目快照。 */
+    val entries: List<ThreadEntry> = thread?.entries ?: emptyList(),
+    /** 当前帧凝固的主机完整会话视图。 */
+    val sessionView: SessionView? = thread?.session,
+    /** 当前帧凝固的历史分页游标。 */
+    val olderCursor: Int? = thread?.older,
+    /** 当前帧凝固的快照头自带 Plan 条目。 */
+    val snapshotPlanEntry: PlanEntry? = thread?.planEntry,
+    val suggestions: List<WorkflowSuggestion> = emptyList(),
+    val loading: Boolean = false,
+    val loadingOlder: Boolean = false,
+    /** Why the session could not be opened, as its page says it. */
+    val error: String? = null,
+    val draft: String = "",
+    val pasted: List<PastedText> = emptyList(),
+    val attachments: List<Attachment> = emptyList(),
+    /** Pictures and files being read and added on the host for the draft. */
+    val uploading: Int = 0,
+    val pendingFiles: List<String> = emptyList(),
+    val annotations: List<ReplyAnnotation> = emptyList(),
+    val unsent: List<UnsentMessage> = emptyList(),
+    val sentHistory: List<String> = emptyList(),
+    val contextBreakdown: ContextBreakdown? = null,
+    val activeRequestIndex: Int = 0,
+    val replyInsteadMode: Boolean = false,
+    val findQuery: String = "",
+    val findOpen: Boolean = false,
+    val pendingSwitchAgentId: String? = null,
+    val summarizeBeforeSwitch: Boolean = true,
+    val openedElsewhere: List<String> = emptyList(),
+    /** Optimistic config-option picks applied immediately while `sessions.setConfigOption` settles. */
+    val pendingConfigPicks: Map<String, ConfigValue> = emptyMap(),
+    val answers: SessionAnswers = SessionAnswers(),
+) {
+    /** The composer holds something to send. */
+    val hasDraftPayload: Boolean
+        get() = draft.isNotBlank() || pasted.isNotEmpty() || attachments.isNotEmpty() ||
+            pendingFiles.isNotEmpty() || annotations.isNotEmpty()
+
+    /** Session config options overlaid with any in-flight optimistic selections. */
+    val configOptions: List<ConfigOption>
+        get() {
+            val base = sessionView?.config ?: emptyList()
+            return if (pendingConfigPicks.isEmpty()) base else base.showing(pendingConfigPicks)
+        }
+
+    /** 当前会话中待发送排队消息列表。 */
+    val queuedPrompts: List<QueuedPrompt>
+        get() = sessionView?.queue ?: emptyList()
+
+    /** 当前会话上下文使用量。 */
+    val sessionUsage: SessionUsage?
+        get() = sessionView?.usage
+
+    /** 当前输出速率统计。 */
+    val outputSpeed: OutputSpeed?
+        get() = sessionView?.speed
+
+    /** 侧聊视图。 */
+    val sideChat: SideChatView?
+        get() = sessionView?.sideChat
+
+    /** 最新 Plan 进度条目（优先对话流末尾 Plan，否则快照头自带 planEntry）。 */
+    val plan: PlanEntry?
+        get() = entries.asReversed().firstNotNullOfOrNull { (it as? ThreadEntry.Plan)?.entry }
+            ?: snapshotPlanEntry
+
+    /** 是否还可以向上加载更早历史页。 */
+    val hasOlder: Boolean
+        get() = olderCursor != null
+
+    /** 返回同步了最新线程修订号与不可变条目快照的新 UI 状态。 */
+    internal fun withThread(next: ThreadState?): SessionUiState = copy(
+        thread = next,
+        threadRevision = next?.revision ?: 0L,
+        entries = next?.entries ?: emptyList(),
+        sessionView = next?.session,
+        olderCursor = next?.older,
+        snapshotPlanEntry = next?.planEntry,
+    )
+
+    /** Every request in the session that waits for an answer, workflow suggestions included. */
+    val waitingRequests: List<ThreadRequest>
+        get() {
+            val fromEntries = entries.mapNotNull { it.toPendingRequest() }
+            val fromSuggestions = suggestions
+                .filter { it.answer is WorkflowSuggestion.Answer.Waiting }
+                .map { ThreadRequest.WorkflowProposal(it) }
+            return fromEntries + fromSuggestions
+        }
+
+    /** The waiting requests to show, leaving out those answered on this device. */
+    val pendingRequests: List<ThreadRequest>
+        get() = answers.showing(waitingRequests)
+
+    /** 当前是否正在运行一个回合。 */
+    val isRunning: Boolean
+        get() = sessionView?.status?.isRunning == true ||
+            summary?.status?.isRunning == true ||
+            summary?.turnStartedAt != null
+}
+
+/**
+ * 单个会话页的状态控制器（1:1 复刻 iOS SessionModel.swift）：
+ * - 点开即拉取最新一屏半并立刻展示离线缓存，不阻塞首帧
+ * - 实时应用流式补丁批处理，不触发无意义全量重建
+ * - 支持离线队列、排队/立即插话、全量 15 种请求回答、模型/模式切换、换 Agent、侧聊与上翻加载更早历史
+ */
+class SessionModel(
+    val ref: SessionRef,
+    private val host: HostModel,
+    /** 流式补丁按帧合批窗口（毫秒），默认为 16 ms（约 60 fps 一帧）。 */
+    private val patchCoalesceMs: Long = DEFAULT_PATCH_COALESCE_MS,
+    private val nowMs: () -> Long = { System.currentTimeMillis() },
+) {
+    companion object {
+        internal const val DEFAULT_PATCH_COALESCE_MS = 16L
+        /** 用户开始打字时预热空闲 Agent 的节流间隔（毫秒，对齐桌面端 60 s）。 */
+        internal const val ATTACH_EARLY_THROTTLE_MS = 60_000L
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + host.dispatcher)
+
+    private val saved: SessionDraft? = host.readDraft(ref.sessionId)
+
+    private val _state = MutableStateFlow(
+        SessionUiState(
+            ref = ref,
+            summary = host.sessionSummary(ref.sessionId),
+            answers = host.answers.of(ref.sessionId),
+        ).restoring(saved),
+    )
+    val state: StateFlow<SessionUiState> = _state.asStateFlow()
+
+    var lastClosedAtMs: Long = 0L
+        private set
+
+    /** A watch went to the host and no unwatch since, so leaving unwatches even while it opens. */
+    private var watchSent = false
+    private var watching = false
+    private var openOnScreen = false
+    /** Messages on their way to the host, here or from the unsent list. */
+    private var sending = 0
+    private var flushing = false
+    /** Attachments restored with the draft are checked with the host once, as it keeps them. */
+    private var attachmentsChecked = saved?.attachments.isNullOrEmpty()
+    /** 当前帧窗口内待合并应用的补丁批次队列。 */
+    private val pendingPatches = ArrayList<PatchBatch>()
+    private var patchFlushJob: Job? = null
+    private var lastPatchFlushMs: Long = 0L
+    private var lastAttachEarlyMs: Long = 0L
+    /** 本地乐观发送气泡状态追踪器，等待主机真实回声原位无感替换。 */
+    private val optimistic = OptimisticSendTracker()
+    /** 客户端观测的工具调用执行起止时间追踪器，用于运行中卡片实时耗时展示。 */
+    private val toolTimes = ToolTimes()
+
+    /** 查询指定工具调用的客户端观测启动时间戳（毫秒，未观测到或已结束时返回 null）。 */
+    fun toolStartMillis(entryId: String): Long? = toolTimes.startMillis(entryId)
+
+    /** 查询指定工具调用的客户端观测执行耗时（毫秒，尚未结束或未完整观测时返回 null）。 */
+    fun toolDurationMillis(entryId: String): Long? = toolTimes.durationMillis(entryId)
+
+    /** Whether the session's page is open. */
+    val isOnScreen: Boolean
+        get() = openOnScreen
+
+    /** Messages not sent yet or still on their way, which a recycled model would drop. */
+    val holdsUnsentWork: Boolean
+        get() = _state.value.unsent.isNotEmpty() || _state.value.uploading > 0 || sending > 0 || flushing || optimistic.hasPending
+
+    /** 在非 Unconfined 调度器下把耗时 I/O 或 JSON 解析切离主线程，单元测试保持同步确定性。 */
+    private suspend fun <T> runOffMain(dispatcher: CoroutineDispatcher, block: () -> T): T =
+        if (host.dispatcher == Dispatchers.Unconfined) {
+            block()
+        } else {
+            withContext(dispatcher) { block() }
+        }
+
+    /** 释放非在屏闲置会话的内存线程对象（保留草稿与摘要，再次打开时由本地缓存与快照恢复）。 */
+    internal fun releaseThreadIfIdle(): Boolean {
+        if (openOnScreen || watchSent || watching || holdsUnsentWork || _state.value.thread == null) {
+            return false
+        }
+        discardPendingPatches()
+        _state.update { it.withThread(null).copy(contextBreakdown = null) }
+        return true
+    }
+
+    /** 打开会话并订阅主机补丁（离线缓存与快照解析均离主线程执行，不阻塞首帧绘制）。 */
+    fun open() {
+        openOnScreen = true
+        lastClosedAtMs = 0L
+        host.onSessionShown(ref.sessionId)
+        val unconfined = host.dispatcher == Dispatchers.Unconfined
+        if (unconfined && _state.value.thread == null) {
+            val cached = host.readCachedThread(ref.sessionId)
+            if (cached != null) {
+                val thread = ThreadState.fromCached(cached)
+                optimistic.onSnapshotLoaded(thread, host.ownDeviceId)
+                toolTimes.observe(thread, nowMs())
+                _state.update { it.withThread(thread).copy(summary = host.sessionSummary(ref.sessionId)) }
+            }
+        }
+        watchSent = true
+        val trace = Traces.begin(Traces.OPEN_SESSION)
+        scope.launch {
+            _state.update { it.copy(loading = it.thread == null, error = null) }
+            val cacheJob = if (!unconfined && _state.value.thread == null) {
+                launch {
+                    val cachedThread = runCatching {
+                        withContext(Dispatchers.IO) {
+                            host.readCachedThread(ref.sessionId)?.let { ThreadState.fromCached(it) }
+                        }
+                    }.getOrNull()
+                    if (cachedThread != null) {
+                        optimistic.onSnapshotLoaded(cachedThread, host.ownDeviceId)
+                        toolTimes.observe(cachedThread, nowMs())
+                        _state.update { cur ->
+                            if (cur.thread == null) {
+                                cur.withThread(cachedThread).copy(
+                                    summary = host.sessionSummary(ref.sessionId) ?: cur.summary,
+                                    loading = false,
+                                )
+                            } else {
+                                cur
+                            }
+                        }
+                    }
+                }
+            } else {
+                null
+            }
+            runCatching {
+                val thread = try {
+                    val snapshot = host.client.watchAndOpen(ref.sessionId)
+                    watching = watchSent
+                    runOffMain(Dispatchers.Default) { ThreadState.fromSnapshot(snapshot) }
+                } finally {
+                    Traces.end(Traces.OPEN_SESSION, trace)
+                }
+                cacheJob?.cancel()
+                discardPendingPatches()
+                optimistic.onSnapshotLoaded(thread, host.ownDeviceId)
+                toolTimes.observe(thread, nowMs())
+                _state.update { cur ->
+                    cur.withThread(thread).copy(
+                        summary = host.sessionSummary(ref.sessionId) ?: cur.summary,
+                        loading = false,
+                    )
+                }
+                host.cacheThread(thread)
+                refreshExtras()
+                flushOfflineOutbox()
+                checkRestoredAttachments()
+            }.onFailure { err ->
+                _state.update { it.copy(loading = false, error = failureWords(err, host.state.value.name)) }
+            }
+        }
+    }
+
+    /** Leaves the session screen and unregisters the active patch watch. */
+    fun close() {
+        flushPendingPatches()
+        openOnScreen = false
+        lastClosedAtMs = nowMs()
+        watching = false
+        host.onSessionHidden(ref.sessionId)
+        if (watchSent) {
+            watchSent = false
+            scope.launch { runCatching { host.client.unwatch(ref.sessionId) } }
+        }
+    }
+
+    /**
+     * Called after the host reconnects with a fresh session (not resumed): re-subscribes and
+     * refreshes the latest snapshot if this session is currently open on screen, and flushes any
+     * queued offline messages.
+     */
+    fun onHostReconnected() {
+        if (openOnScreen || watching) {
+            open()
+        } else {
+            flushOfflineOutbox()
+        }
+    }
+
+    /** Reads the page before the first entry: the job ends once it landed or failed; null when none is asked for. */
+    fun loadOlderPage(): Job? {
+        val thread = _state.value.thread ?: return null
+        val before = thread.older ?: return null
+        if (_state.value.loadingOlder) return null
+        // Set before the job starts, so a second ask right after this one finds it loading.
+        _state.update { it.copy(loadingOlder = true) }
+        return scope.launch {
+            runCatching {
+                val page = host.client.page(ref.sessionId, before = before)
+                flushPendingPatches()
+                val cur = _state.value.thread ?: return@runCatching
+                cur.applyPage(page)
+                _state.update { it.withThread(cur).copy(loadingOlder = false) }
+                host.cacheThread(cur)
+            }.onFailure {
+                _state.update { it.copy(loadingOlder = false) }
+            }
+        }
+    }
+
+    /** 处理来自主机的会话级增量事件。 */
+    fun handleHostEvent(event: HostEventMessage) {
+        when (event) {
+            is HostEventMessage.SessionSummaryUpdated -> {
+                if (event.summary.id == ref.sessionId) {
+                    flushPendingPatches()
+                    _state.update { it.copy(summary = event.summary) }
+                }
+            }
+            is HostEventMessage.SessionPatches -> {
+                if (event.batch.sessionId == ref.sessionId) {
+                    enqueuePatchBatch(event.batch)
+                }
+            }
+            is HostEventMessage.Other -> {
+                val suggestion = WorkflowSuggestion.fromEvent(event.json)
+                if (suggestion != null && suggestion.sessionId == ref.sessionId) {
+                    flushPendingPatches()
+                    _state.update { cur ->
+                        val nextList = cur.suggestions.filterNot { it.id == suggestion.id } + suggestion
+                        cur.copy(suggestions = nextList)
+                    }
+                }
+            }
+            else -> Unit
+        }
+    }
+
+    /** 将高频流式补丁按帧（默认 16 ms）合批；首包立即可见，窗口内连续批次合并为单次状态更新。 */
+    private fun enqueuePatchBatch(batch: PatchBatch) {
+        if (_state.value.thread == null) return
+        pendingPatches.add(batch)
+        if (patchCoalesceMs <= 0L || host.dispatcher == Dispatchers.Unconfined) {
+            flushPendingPatches()
+            return
+        }
+        val now = nowMs()
+        val elapsed = now - lastPatchFlushMs
+        if (patchFlushJob == null && (lastPatchFlushMs == 0L || elapsed >= patchCoalesceMs)) {
+            flushPendingPatches()
+            return
+        }
+        if (patchFlushJob == null) {
+            val waitMs = (patchCoalesceMs - elapsed).coerceAtLeast(1L)
+            patchFlushJob = scope.launch {
+                delay(waitMs)
+                patchFlushJob = null
+                flushPendingPatches()
+            }
+        }
+    }
+
+    /** 立即把队列中积压的补丁批次合并后原地应用到线程状态并触发一次 UI 刷新。 */
+    internal fun flushPendingPatches() {
+        patchFlushJob?.cancel()
+        patchFlushJob = null
+        if (pendingPatches.isEmpty()) return
+        val batches = pendingPatches.toList()
+        pendingPatches.clear()
+        val cur = _state.value.thread ?: return
+        lastPatchFlushMs = nowMs()
+        Traces.section(Traces.APPLY_PATCHES) {
+            runCatching {
+                cur.apply(batches, partial = cur.older != null)
+                optimistic.onPatchesApplied(cur, batches, host.ownDeviceId)
+                toolTimes.observe(cur, nowMs())
+                _state.update { it.withThread(cur) }
+                host.cacheThread(cur)
+            }.onFailure {
+                // 补丁序号断层时静默拉取最新快照对齐
+                reloadSnapshot()
+            }
+        }
+    }
+
+    /** 新快照覆盖当前线程前丢弃过期的待合并补丁，避免旧序号引发断层重载。 */
+    private fun discardPendingPatches() {
+        patchFlushJob?.cancel()
+        patchFlushJob = null
+        pendingPatches.clear()
+    }
+
+    fun reloadSnapshot() {
+        scope.launch {
+            runCatching {
+                val snap = host.client.snapshot(ref.sessionId)
+                val next = runOffMain(Dispatchers.Default) { ThreadState.fromSnapshot(snap) }
+                discardPendingPatches()
+                optimistic.onSnapshotLoaded(next, host.ownDeviceId)
+                toolTimes.observe(next, nowMs())
+                _state.update { it.withThread(next).copy(summary = host.sessionSummary(ref.sessionId) ?: it.summary) }
+                host.cacheThread(next)
+            }
+        }
+    }
+
+    private fun refreshExtras() {
+        scope.launch {
+            runCatching {
+                val ctx = host.client.context(ref.sessionId)
+                _state.update { it.copy(contextBreakdown = ctx) }
+            }
+            runCatching {
+                val sug = host.client.workflowSuggestions(ref.sessionId)
+                _state.update { it.copy(suggestions = sug) }
+            }
+        }
+    }
+
+    /** Changes what the composer holds and saves it on the device. */
+    private fun editDraft(change: (SessionUiState) -> SessionUiState) {
+        _state.update(change)
+        val now = _state.value
+        host.saveDraft(
+            ref.sessionId,
+            SessionDraft(
+                text = now.draft,
+                pasted = now.pasted,
+                annotations = now.annotations,
+                attachments = now.attachments,
+                files = now.pendingFiles,
+                unsent = now.unsent,
+                switchAgentId = now.pendingSwitchAgentId,
+                summarize = now.summarizeBeforeSwitch,
+            ),
+        )
+    }
+
+    /** 空闲会话开始输入时按 60 秒节流触发 `sessions.attachEarly`，减少首条消息等待 Agent 拉起耗时。 */
+    private fun maybeAttachEarly(text: String) {
+        if (text.isBlank() || !host.isOnline || _state.value.isRunning) return
+        val now = nowMs()
+        if (lastAttachEarlyMs > 0L && now - lastAttachEarlyMs < ATTACH_EARLY_THROTTLE_MS) return
+        lastAttachEarlyMs = now
+        scope.launch { runCatching { host.client.attachEarly(ref.sessionId) } }
+    }
+
+    fun updateDraft(text: String) {
+        editDraft { it.copy(draft = text) }
+        maybeAttachEarly(text)
+    }
+
+    /** Adds text after what the composer already holds, as a share does. */
+    fun appendToDraft(text: String) {
+        if (text.isBlank()) return
+        editDraft { it.copy(draft = if (it.draft.isBlank()) text else it.draft.trimEnd() + "\n" + text) }
+        maybeAttachEarly(text)
+    }
+
+    fun addAnnotation(quote: String, note: String) {
+        editDraft { it.copy(annotations = it.annotations + ReplyAnnotation(quote = quote, note = note)) }
+    }
+
+    fun removeAnnotation(id: String) {
+        editDraft { it.copy(annotations = it.annotations.filterNot { a -> a.id == id }) }
+    }
+
+    fun addSharedFile(path: String) {
+        editDraft { it.copy(pendingFiles = (it.pendingFiles + path).distinct()) }
+    }
+
+    fun removeSharedFile(path: String) {
+        editDraft { it.copy(pendingFiles = it.pendingFiles.filterNot { f -> f == path }) }
+    }
+
+    fun addPaste(text: String) {
+        editDraft { it.copy(pasted = it.pasted + PastedText(text = text)) }
+    }
+
+    fun removePaste(id: String) {
+        editDraft { it.copy(pasted = it.pasted.filterNot { p -> p.id == id }) }
+    }
+
+    /** Reads a picked picture or file and adds it on the host for the next message. */
+    fun attach(load: suspend () -> Triple<ByteArray, String, String>, onAdded: () -> Unit = {}) {
+        _state.update { it.copy(uploading = it.uploading + 1) }
+        scope.launch {
+            try {
+                if (upload(load)) onAdded()
+            } finally {
+                _state.update { it.copy(uploading = (it.uploading - 1).coerceAtLeast(0)) }
+            }
+        }
+    }
+
+    /** Adds what another app shared, one file at a time so only one is held in memory. */
+    fun attachShared(loads: List<suspend () -> Triple<ByteArray, String, String>>) {
+        if (loads.isEmpty()) return
+        _state.update { it.copy(uploading = it.uploading + loads.size) }
+        scope.launch {
+            var left = loads.size
+            try {
+                for (load in loads) {
+                    upload(load)
+                    left--
+                    _state.update { it.copy(uploading = (it.uploading - 1).coerceAtLeast(0)) }
+                }
+            } finally {
+                if (left > 0) _state.update { it.copy(uploading = (it.uploading - left).coerceAtLeast(0)) }
+            }
+        }
+    }
+
+    /** Adds one file on the host for the next message; a failure is reported and gives false. */
+    private suspend fun upload(load: suspend () -> Triple<ByteArray, String, String>): Boolean =
+        try {
+            val (bytes, mimeType, name) = load()
+            val thumb = if (host.dispatcher == Dispatchers.Unconfined) {
+                createImageThumbnailDataUrl(bytes, mimeType)
+            } else {
+                withContext(Dispatchers.Default) { createImageThumbnailDataUrl(bytes, mimeType) }
+            }
+            val record = host.client.addAttachment(bytes = bytes, mimeType = mimeType, name = name, thumb = thumb)
+            editDraft { it.copy(attachments = it.attachments + record) }
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            host.reportActionError(e.message ?: KettuStrings.t("Failed to upload attachment"))
+            false
+        }
+
+    fun removeAttachment(id: String) {
+        editDraft { it.copy(attachments = it.attachments.filterNot { a -> a.id == id }) }
+        // The host keeps a record until it is sent or removed.
+        scope.launch { runCatching { host.client.removeAttachment(id) } }
+    }
+
+    /** Drops restored attachments whose records the host no longer holds, which would fail the message. */
+    private suspend fun checkRestoredAttachments() {
+        if (attachmentsChecked) return
+        attachmentsChecked = true
+        val ids = _state.value.attachments.map { it.id }
+        if (ids.isEmpty()) return
+        val held = try {
+            host.client.heldAttachments(ids).toSet()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            // A host without the call refuses a missing one when the message is sent.
+            return
+        }
+        val gone = _state.value.attachments.filter { it.id in ids && it.id !in held }
+        if (gone.isEmpty()) return
+        editDraft { cur -> cur.copy(attachments = cur.attachments.filterNot { a -> gone.any { it.id == a.id } }) }
+        host.app?.showToast(
+            KettuStrings.tf("The computer no longer has %@. Add it again to send it.", gone.joinToString(", ") { it.name }),
+        )
+    }
+
+    fun setReplyInstead(on: Boolean) {
+        _state.update { it.copy(replyInsteadMode = on) }
+    }
+
+    fun setActiveRequestIndex(index: Int) {
+        _state.update { it.copy(activeRequestIndex = index.coerceAtLeast(0)) }
+    }
+
+    fun toggleFind(open: Boolean) {
+        _state.update { it.copy(findOpen = open, findQuery = if (open) it.findQuery else "") }
+    }
+
+    fun updateFindQuery(query: String) {
+        _state.update { it.copy(findQuery = query) }
+    }
+
+    /**
+     * 发送输入框当前内容：支持切换 Agent、运行中排队/插话、立即发送以及离线暂存。
+     * 在线立即发送时马上在对话流末尾插入乐观 `.User` 气泡（前缀 `optimistic:`），
+     * 主机真实回声抵达后原位无感替换；若发送 RPC 失败则立刻撤回该气泡，输入框为空时恢复原草稿并展示错误提示。
+     */
+    fun send(steerNow: Boolean = false) {
+        val cur = _state.value
+        if (!cur.hasDraftPayload || cur.uploading > 0) return
+        val savedDraft = cur.draft
+        val savedPasted = cur.pasted
+        val savedAttachments = cur.attachments
+        val savedAnnotations = cur.annotations
+        val savedPendingFiles = cur.pendingFiles
+        val text = buildPromptText(composedBody(cur), cur.annotations)
+        val content = buildList {
+            if (text.isNotEmpty()) add(UserContent.Text(text))
+            cur.attachments.forEach { add(UserContent.Ref(ContentRef.AttachmentRef(it))) }
+            cur.pendingFiles.forEach { filePath ->
+                add(UserContent.Ref(ContentRef.Link(uri = filePath, name = filePath.substringAfterLast('/'))))
+            }
+        }
+        val sentAt = nowMs()
+        val message = UnsentMessage(
+            text = text,
+            content = content,
+            createdAt = sentAt,
+            switchAgentId = cur.pendingSwitchAgentId,
+            summarize = cur.summarizeBeforeSwitch,
+        )
+        val online = host.isOnline
+        val immediatePrompt = online && message.switchAgentId == null && !cur.isRunning
+        editDraft {
+            it.copy(
+                draft = "",
+                pasted = emptyList(),
+                attachments = emptyList(),
+                annotations = emptyList(),
+                pendingFiles = emptyList(),
+                replyInsteadMode = false,
+                pendingSwitchAgentId = null,
+                sentHistory = if (text.isEmpty()) it.sentHistory else (listOf(text) + it.sentHistory).distinct().take(40),
+                unsent = if (online) it.unsent else it.unsent + message,
+            )
+        }
+        if (!online) return
+
+        // 在线立即发送普通消息时，马上在当前会话线程末尾插入乐观用户气泡，降低发送体感延迟
+        val optimisticEntry = if (immediatePrompt) {
+            val thread = _state.value.thread
+            val created = optimistic.beginSend(
+                content = content,
+                thread = thread,
+                sentAtMs = sentAt,
+            )
+            if (thread != null) {
+                _state.update { it.withThread(thread) }
+            }
+            created
+        } else {
+            null
+        }
+
+        sending += 1
+        scope.launch {
+            try {
+                val switchTo = message.switchAgentId
+                if (switchTo != null) {
+                    host.client.switchAgent(
+                        sessionId = ref.sessionId,
+                        agentId = switchTo,
+                        content = content,
+                        summarize = message.summarize,
+                    )
+                } else if (cur.isRunning) {
+                    val queuedId = host.client.queue(ref.sessionId, content)
+                    if (steerNow && queuedId != null) {
+                        // 消息已排入队列，仅插话失败时留在队列中并提示错误
+                        runCatching { host.client.steer(ref.sessionId, queuedId) }
+                            .onFailure { host.reportActionError(it.message) }
+                    }
+                } else {
+                    host.client.prompt(ref.sessionId, content)
+                }
+            } catch (e: Throwable) {
+                if (optimisticEntry != null) {
+                    val currentThread = _state.value.thread
+                    val stillPending = optimistic.cancel(optimisticEntry.id, currentThread)
+                    if (stillPending) {
+                        if (currentThread != null) {
+                            _state.update { it.withThread(currentThread) }
+                        }
+                        val errText = e.message?.takeIf { it.isNotBlank() } ?: KettuStrings.t("Not sent yet")
+                        host.reportActionError(errText)
+                        if (!_state.value.hasDraftPayload) {
+                            // 输入框仍为空时自动恢复原草稿内容，方便用户直接重试或修改
+                            editDraft {
+                                it.copy(
+                                    draft = savedDraft,
+                                    pasted = savedPasted,
+                                    attachments = savedAttachments,
+                                    annotations = savedAnnotations,
+                                    pendingFiles = savedPendingFiles,
+                                )
+                            }
+                        } else {
+                            // 用户已开始撰写新内容，不覆盖输入框，转入未发送列表供重试
+                            keepUnsent(message, e)
+                        }
+                    }
+                } else {
+                    keepUnsent(message, e)
+                }
+                if (e is CancellationException) throw e
+            } finally {
+                sending -= 1
+            }
+        }
+    }
+
+    /** Sends a command such as `/compact` on its own, leaving the draft as it is. */
+    fun sendCommand(text: String) {
+        scope.launch {
+            runCatching { host.client.prompt(ref.sessionId, listOf(UserContent.Text(text))) }
+                .onFailure { host.reportActionError(it.message) }
+        }
+    }
+
+    /** Sends again the messages held while the computer was away, oldest first. */
+    fun flushOfflineOutbox() {
+        if (!host.isOnline || flushing) return
+        val held = _state.value.unsent.filter { it.failure == null }
+        if (held.isEmpty()) return
+        flushing = true
+        val ids = held.map { it.id }.toSet()
+        editDraft { it.copy(unsent = it.unsent.filterNot { m -> m.id in ids }) }
+        scope.launch {
+            try {
+                for (message in held) resendKeeping(message)
+            } finally {
+                flushing = false
+            }
+        }
+    }
+
+    fun retryUnsent(id: String) {
+        val message = _state.value.unsent.firstOrNull { it.id == id }?.copy(failure = null) ?: return
+        if (!host.isOnline) {
+            editDraft { it.copy(unsent = it.unsent.map { m -> if (m.id == id) message else m }) }
+            return
+        }
+        editDraft { it.copy(unsent = it.unsent.filterNot { m -> m.id == id }) }
+        sending += 1
+        scope.launch {
+            try {
+                resendKeeping(message)
+            } finally {
+                sending -= 1
+            }
+        }
+    }
+
+    /** Puts an unsent message back into the composer, to change it before it goes. */
+    fun editUnsent(id: String) {
+        val message = _state.value.unsent.firstOrNull { it.id == id } ?: return
+        val refs = message.content.mapNotNull { (it as? UserContent.Ref)?.ref }
+        val records = refs.mapNotNull { (it as? ContentRef.AttachmentRef)?.attachment }
+        val files = refs.mapNotNull { (it as? ContentRef.Link)?.uri }
+        editDraft { cur ->
+            val restoresSwitch = cur.pendingSwitchAgentId == null && message.switchAgentId != null
+            cur.copy(
+                unsent = cur.unsent.filterNot { it.id == id },
+                draft = when {
+                    message.text.isEmpty() -> cur.draft
+                    cur.draft.isEmpty() -> message.text
+                    else -> message.text + "\n" + cur.draft
+                },
+                attachments = (records + cur.attachments).distinctBy { it.id },
+                pendingFiles = (files + cur.pendingFiles).distinct(),
+                pendingSwitchAgentId = if (restoresSwitch) message.switchAgentId else cur.pendingSwitchAgentId,
+                summarizeBeforeSwitch = if (restoresSwitch) message.summarize else cur.summarizeBeforeSwitch,
+            )
+        }
+    }
+
+    fun removeUnsent(id: String) {
+        val message = _state.value.unsent.firstOrNull { it.id == id } ?: return
+        editDraft { it.copy(unsent = it.unsent.filterNot { m -> m.id == id }) }
+        val records = message.content.mapNotNull {
+            ((it as? UserContent.Ref)?.ref as? ContentRef.AttachmentRef)?.attachment?.id
+        }
+        // The host keeps a record until it is sent or removed.
+        if (records.isNotEmpty()) {
+            scope.launch { records.forEach { runCatching { host.client.removeAttachment(it) } } }
+        }
+    }
+
+    /**
+     * Sends an unsent message through the queue, which sends at once when no turn runs and keeps
+     * the order; one that does not go back on the list.
+     */
+    private suspend fun resendKeeping(message: UnsentMessage) {
+        try {
+            val switchTo = message.switchAgentId
+            if (switchTo != null) {
+                host.client.switchAgent(
+                    sessionId = ref.sessionId,
+                    agentId = switchTo,
+                    content = message.content,
+                    summarize = message.summarize,
+                )
+            } else {
+                host.client.queue(ref.sessionId, message.content)
+            }
+        } catch (e: Throwable) {
+            keepUnsent(message, e)
+            if (e is CancellationException) throw e
+        }
+    }
+
+    /** Keeps a message that did not go: held when it never left the device, else with why. */
+    private fun keepUnsent(message: UnsentMessage, error: Throwable) {
+        val code = (error as? HostRpcException)?.code
+        val failure = when (code) {
+            "offline" -> null
+            "host_restarted" -> KettuStrings.t("Connection dropped before this computer responded")
+            else -> error.message?.takeIf { it.isNotBlank() } ?: KettuStrings.t("Not sent yet")
+        }
+        val kept = message.copy(failure = failure)
+        editDraft { cur -> cur.copy(unsent = (cur.unsent.filterNot { it.id == kept.id } + kept).sortedBy { it.createdAt }) }
+    }
+
+    fun stopTurn() {
+        scope.launch {
+            runCatching { host.client.cancel(ref.sessionId) }
+                .onFailure { host.reportActionError(it.message) }
+        }
+    }
+
+    fun retryTurn() {
+        scope.launch {
+            runCatching { host.client.retry(ref.sessionId) }
+                .onFailure { host.reportActionError(it.message) }
+        }
+    }
+
+    fun setConfigOption(optionId: String, value: ConfigValue) {
+        _state.update { it.copy(pendingConfigPicks = it.pendingConfigPicks + (optionId to value)) }
+        scope.launch {
+            runCatching {
+                host.client.setConfigOption(ref.sessionId, optionId, value)
+                val snap = host.client.snapshot(ref.sessionId)
+                val next = runOffMain(Dispatchers.Default) { ThreadState.fromSnapshot(snap) }
+                discardPendingPatches()
+                optimistic.onSnapshotLoaded(next, host.ownDeviceId)
+                toolTimes.observe(next, nowMs())
+                _state.update { cur ->
+                    val nextPending = if (cur.pendingConfigPicks[optionId] == value) {
+                        cur.pendingConfigPicks - optionId
+                    } else {
+                        cur.pendingConfigPicks
+                    }
+                    cur.withThread(next).copy(
+                        summary = host.sessionSummary(ref.sessionId) ?: cur.summary,
+                        pendingConfigPicks = nextPending,
+                    )
+                }
+                host.cacheThread(next)
+            }.onFailure { err ->
+                _state.update { cur ->
+                    val nextPending = if (cur.pendingConfigPicks[optionId] == value) {
+                        cur.pendingConfigPicks - optionId
+                    } else {
+                        cur.pendingConfigPicks
+                    }
+                    cur.copy(pendingConfigPicks = nextPending)
+                }
+                host.reportActionError(err.message)
+            }
+        }
+    }
+
+    fun stageAgentSwitch(agentId: String) {
+        editDraft { it.copy(pendingSwitchAgentId = agentId) }
+    }
+
+    fun cancelAgentSwitch() {
+        editDraft { it.copy(pendingSwitchAgentId = null) }
+    }
+
+    fun setSummarizeBeforeSwitch(on: Boolean) {
+        editDraft { it.copy(summarizeBeforeSwitch = on) }
+    }
+
+    fun unqueuePrompt(id: String) {
+        scope.launch { runCatching { host.client.unqueue(ref.sessionId, id) } }
+    }
+
+    fun sendQueuedNow(id: String) {
+        scope.launch { runCatching { host.client.sendNow(ref.sessionId, id) } }
+    }
+
+    /**
+     * Answers one of the session's requests as its card says: the card hides at once and comes
+     * back, with why on it, if the answer fails. [onAnswered] runs once the computer took it.
+     */
+    fun answerRequest(
+        request: ThreadRequest,
+        decision: String,
+        payload: Map<String, Any?> = emptyMap(),
+        onAnswered: () -> Unit = {},
+    ) {
+        host.answers.answer(ref.sessionId, request, decision, payload) { result ->
+            if (result is WorkflowSuggestion) {
+                _state.update { cur ->
+                    cur.copy(suggestions = cur.suggestions.filterNot { it.id == result.id } + result)
+                }
+            }
+            onAnswered()
+        }
+    }
+
+    /** What the session's requests look like after the answers given on this device. */
+    internal fun applyAnswers(answers: SessionAnswers) {
+        _state.update { it.copy(answers = answers) }
+    }
+
+    /** 在会话终端中执行回复中的 Shell 命令条。 */
+    fun runShellCommand(command: String, notifyAgent: Boolean) {
+        scope.launch {
+            runCatching {
+                host.client.runCommand(ref.sessionId, command, notifyAgent)
+                host.app?.showToast(KettuStrings.t("Running in terminal"))
+            }.onFailure { host.reportActionError(it.message) }
+        }
+    }
+
+    /** 发送侧聊（/btw）提问。 */
+    fun askSideChat(question: String, quote: String? = null, agentId: String? = null) {
+        if (question.isBlank()) return
+        scope.launch {
+            runCatching {
+                host.client.sideAsk(ref.sessionId, question, quote = quote, agentId = agentId)
+                reloadSnapshot()
+            }.onFailure { host.reportActionError(it.message) }
+        }
+    }
+
+    fun stopSideChat() {
+        scope.launch {
+            runCatching { host.client.sideStop(ref.sessionId) }
+        }
+    }
+
+    fun clearSideChat() {
+        scope.launch {
+            runCatching {
+                host.client.sideClear(ref.sessionId)
+                reloadSnapshot()
+            }
+        }
+    }
+
+    /** The typed text with the long pastes after it. */
+    private fun composedBody(state: SessionUiState): String =
+        (listOf(state.draft.trim()) + state.pasted.map { it.text })
+            .filter { it.isNotEmpty() }
+            .joinToString("\n\n")
+
+    private fun buildPromptText(body: String, annotations: List<ReplyAnnotation>): String {
+        if (annotations.isEmpty()) return body
+        val header = annotations.joinToString("\n\n") { a ->
+            "> ${a.quote.replace("\n", "\n> ")}\n${a.note}"
+        }
+        return if (body.isBlank()) header else "$header\n\n$body"
+    }
+}
+
+/** The composer as the device saved it; messages held in an earlier run wait for Retry, not sent unasked. */
+private fun SessionUiState.restoring(saved: SessionDraft?): SessionUiState {
+    if (saved == null) return this
+    return copy(
+        draft = saved.text,
+        pasted = saved.pasted,
+        annotations = saved.annotations,
+        attachments = saved.attachments,
+        pendingFiles = saved.files,
+        pendingSwitchAgentId = saved.switchAgentId,
+        summarizeBeforeSwitch = saved.summarize,
+        unsent = saved.unsent.map { if (it.failure == null) it.copy(failure = KettuStrings.t("Not sent yet")) else it },
+    )
+}

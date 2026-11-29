@@ -1,0 +1,1360 @@
+package sh.kettu.kit.model
+
+import kotlinx.serialization.KSerializer
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.descriptors.PrimitiveKind
+import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
+import kotlinx.serialization.descriptors.buildClassSerialDescriptor
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
+import kotlinx.serialization.json.JsonDecoder
+import kotlinx.serialization.json.JsonEncoder
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import sh.kettu.kit.core.bool
+import sh.kettu.kit.core.double
+import sh.kettu.kit.core.int
+import sh.kettu.kit.core.str
+import java.time.DayOfWeek
+import java.time.Instant
+import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.ZoneId
+import java.time.temporal.WeekFields
+import java.util.Locale
+import kotlin.math.ceil
+import kotlin.math.floor
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.round
+
+// ============================================================================
+// 用量统计、套餐限额窗口与趋势热力图算法（1:1 对照 UsageTypes.swift / PlanReadings.swift）
+// ============================================================================
+
+/** 用量页面统计口径：优先读取整台电脑的 Agent 日志，或仅统计 Kettu 记录。 */
+@Serializable
+enum class UsageScope(val rawValue: String) {
+    @SerialName("computer")
+    COMPUTER("computer"),
+
+    @SerialName("kettu")
+    KETTU("kettu"),
+}
+
+/** 单个 Agent 用量数据的来源。 */
+@Serializable(with = UsageSourceSerializer::class)
+sealed class UsageSource {
+    data object Kettu : UsageSource()
+    data object Log : UsageSource()
+    data class Other(val value: String) : UsageSource()
+
+    val rawValue: String
+        get() = when (this) {
+            Kettu -> "kettu"
+            Log -> "log"
+            is Other -> value
+        }
+}
+
+private object UsageSourceSerializer : KSerializer<UsageSource> {
+    override val descriptor = PrimitiveSerialDescriptor("UsageSource", PrimitiveKind.STRING)
+    override fun serialize(encoder: Encoder, value: UsageSource) = encoder.encodeString(value.rawValue)
+    override fun deserialize(decoder: Decoder): UsageSource = when (val raw = decoder.decodeString()) {
+        "kettu" -> UsageSource.Kettu
+        "log" -> UsageSource.Log
+        else -> UsageSource.Other(raw)
+    }
+}
+
+/** Token 计数与附带的请求数、轮次、费用和缓存节省金额。 */
+@Serializable
+data class TokenParts(
+    val input: Int = 0,
+    val output: Int = 0,
+    val reasoning: Int = 0,
+    val cacheRead: Int = 0,
+    val cacheWrite: Int = 0,
+    /** 累加的行数：日志模式为请求数，Kettu 模式为记录行数。 */
+    val requests: Int = 0,
+    /** Kettu 的对话轮次数；导入的日志为 0。 */
+    val turns: Int = 0,
+    /** 已定价模型的费用（美元）；无任何定价模型时为 null。 */
+    val cost: Double? = null,
+    /** 未覆盖定价模型的 Token 总量。 */
+    val unpricedTokens: Int = 0,
+    /** Prompt 缓存读取节省的金额（美元）。 */
+    val cacheSaved: Double = 0.0,
+) {
+    /** Token 总量（仅在单独上报推理 Token 时计入 `reasoning`）。 */
+    val total: Int get() = input + output + reasoning + cacheRead + cacheWrite
+
+    /** 将另一组统计累加到当前值，返回新对象。 */
+    operator fun plus(other: TokenParts): TokenParts = TokenParts(
+        input = input + other.input,
+        output = output + other.output,
+        reasoning = reasoning + other.reasoning,
+        cacheRead = cacheRead + other.cacheRead,
+        cacheWrite = cacheWrite + other.cacheWrite,
+        requests = requests + other.requests,
+        turns = turns + other.turns,
+        cost = when {
+            cost != null && other.cost != null -> cost + other.cost
+            cost != null -> cost
+            else -> other.cost
+        },
+        unpricedTokens = unpricedTokens + other.unpricedTokens,
+        cacheSaved = cacheSaved + other.cacheSaved,
+    )
+
+    internal companion object {
+        fun decodeFromObject(obj: JsonObject): TokenParts = TokenParts(
+            input = obj.int("input") ?: 0,
+            output = obj.int("output") ?: 0,
+            reasoning = obj.int("reasoning") ?: 0,
+            cacheRead = obj.int("cacheRead") ?: 0,
+            cacheWrite = obj.int("cacheWrite") ?: 0,
+            requests = obj.int("requests") ?: 0,
+            turns = obj.int("turns") ?: 0,
+            cost = obj.double("cost"),
+            unpricedTokens = obj.int("unpricedTokens") ?: 0,
+            cacheSaved = obj.double("cacheSaved") ?: 0.0,
+        )
+
+        fun putInto(builder: MutableMap<String, kotlinx.serialization.json.JsonElement>, parts: TokenParts) {
+            builder["input"] = JsonPrimitive(parts.input)
+            builder["output"] = JsonPrimitive(parts.output)
+            builder["reasoning"] = JsonPrimitive(parts.reasoning)
+            builder["cacheRead"] = JsonPrimitive(parts.cacheRead)
+            builder["cacheWrite"] = JsonPrimitive(parts.cacheWrite)
+            builder["requests"] = JsonPrimitive(parts.requests)
+            builder["turns"] = JsonPrimitive(parts.turns)
+            builder["cost"] = parts.cost?.let { JsonPrimitive(it) } ?: JsonNull
+            builder["unpricedTokens"] = JsonPrimitive(parts.unpricedTokens)
+            builder["cacheSaved"] = JsonPrimitive(parts.cacheSaved)
+        }
+    }
+}
+
+/** 按天（或按小时）聚合的单 Agent 用量行，JSON 与 [TokenParts] 扁平展开在同一对象中。 */
+@Serializable(with = DayUsageSerializer::class)
+data class DayUsage(
+    /** 对应请求 `dayStarts` 数组中的索引。 */
+    val day: Int,
+    val agentId: String,
+    val parts: TokenParts = TokenParts(),
+)
+
+private object DayUsageSerializer : KSerializer<DayUsage> {
+    override val descriptor = buildClassSerialDescriptor("DayUsage")
+    override fun serialize(encoder: Encoder, value: DayUsage) {
+        val jsonEncoder = encoder as? JsonEncoder ?: throw SerializationException("DayUsage 仅支持 JSON 编码")
+        val map = linkedMapOf<String, kotlinx.serialization.json.JsonElement>()
+        TokenParts.putInto(map, value.parts)
+        map["day"] = JsonPrimitive(value.day)
+        map["agentId"] = JsonPrimitive(value.agentId)
+        jsonEncoder.encodeJsonElement(JsonObject(map))
+    }
+
+    override fun deserialize(decoder: Decoder): DayUsage {
+        val jsonDecoder = decoder as? JsonDecoder ?: throw SerializationException("DayUsage 仅支持 JSON 解码")
+        val obj = jsonDecoder.decodeJsonElement() as? JsonObject ?: throw SerializationException("DayUsage 必须是 JSON 对象")
+        return DayUsage(
+            day = obj.int("day") ?: throw SerializationException("DayUsage 缺少 day"),
+            agentId = obj.str("agentId") ?: throw SerializationException("DayUsage 缺少 agentId"),
+            parts = TokenParts.decodeFromObject(obj),
+        )
+    }
+}
+
+/** 按模型聚合的用量行（JSON 扁平展开）。 */
+@Serializable(with = ModelUsageSerializer::class)
+data class ModelUsage(
+    val agentId: String,
+    val model: String,
+    val parts: TokenParts = TokenParts(),
+)
+
+private object ModelUsageSerializer : KSerializer<ModelUsage> {
+    override val descriptor = buildClassSerialDescriptor("ModelUsage")
+    override fun serialize(encoder: Encoder, value: ModelUsage) {
+        val jsonEncoder = encoder as? JsonEncoder ?: throw SerializationException("ModelUsage 仅支持 JSON 编码")
+        val map = linkedMapOf<String, kotlinx.serialization.json.JsonElement>()
+        TokenParts.putInto(map, value.parts)
+        map["agentId"] = JsonPrimitive(value.agentId)
+        map["model"] = JsonPrimitive(value.model)
+        jsonEncoder.encodeJsonElement(JsonObject(map))
+    }
+
+    override fun deserialize(decoder: Decoder): ModelUsage {
+        val jsonDecoder = decoder as? JsonDecoder ?: throw SerializationException("ModelUsage 仅支持 JSON 解码")
+        val obj = jsonDecoder.decodeJsonElement() as? JsonObject ?: throw SerializationException("ModelUsage 必须是 JSON 对象")
+        return ModelUsage(
+            agentId = obj.str("agentId") ?: throw SerializationException("ModelUsage 缺少 agentId"),
+            model = obj.str("model") ?: throw SerializationException("ModelUsage 缺少 model"),
+            parts = TokenParts.decodeFromObject(obj),
+        )
+    }
+}
+
+/** 按项目目录聚合的用量行（JSON 扁平展开）。 */
+@Serializable(with = ProjectUsageSerializer::class)
+data class ProjectUsage(
+    val agentId: String,
+    /** 工作目录；Agent 未记录时为 null。 */
+    val project: String? = null,
+    /** 是否属于 Kettu 的“无项目”临时目录。 */
+    val scratch: Boolean = false,
+    val parts: TokenParts = TokenParts(),
+)
+
+private object ProjectUsageSerializer : KSerializer<ProjectUsage> {
+    override val descriptor = buildClassSerialDescriptor("ProjectUsage")
+    override fun serialize(encoder: Encoder, value: ProjectUsage) {
+        val jsonEncoder = encoder as? JsonEncoder ?: throw SerializationException("ProjectUsage 仅支持 JSON 编码")
+        val map = linkedMapOf<String, kotlinx.serialization.json.JsonElement>()
+        TokenParts.putInto(map, value.parts)
+        map["agentId"] = JsonPrimitive(value.agentId)
+        map["project"] = value.project?.let { JsonPrimitive(it) } ?: JsonNull
+        map["scratch"] = JsonPrimitive(value.scratch)
+        jsonEncoder.encodeJsonElement(JsonObject(map))
+    }
+
+    override fun deserialize(decoder: Decoder): ProjectUsage {
+        val jsonDecoder = decoder as? JsonDecoder ?: throw SerializationException("ProjectUsage 仅支持 JSON 解码")
+        val obj = jsonDecoder.decodeJsonElement() as? JsonObject ?: throw SerializationException("ProjectUsage 必须是 JSON 对象")
+        return ProjectUsage(
+            agentId = obj.str("agentId") ?: throw SerializationException("ProjectUsage 缺少 agentId"),
+            project = obj.str("project"),
+            scratch = obj.bool("scratch") ?: false,
+            parts = TokenParts.decodeFromObject(obj),
+        )
+    }
+}
+
+/** 某一时段内的设备 UTC 偏移区间（分钟为单位，东区为正，15 分钟整数倍）。 */
+@Serializable
+data class ClockZone(
+    val from: Double,
+    val offset: Int,
+)
+
+/** 向主机请求按本地小时（0~23）聚合用量的时段与时区表。 */
+@Serializable
+data class ClockRequest(
+    val from: Double,
+    val to: Double,
+    val zones: List<ClockZone>,
+)
+
+/** 单个 Agent 在某本地小时（0~23）内的聚合用量（JSON 扁平展开）。 */
+@Serializable(with = HourUsageSerializer::class)
+data class HourUsage(
+    val hour: Int,
+    val agentId: String,
+    val parts: TokenParts = TokenParts(),
+)
+
+private object HourUsageSerializer : KSerializer<HourUsage> {
+    override val descriptor = buildClassSerialDescriptor("HourUsage")
+    override fun serialize(encoder: Encoder, value: HourUsage) {
+        val jsonEncoder = encoder as? JsonEncoder ?: throw SerializationException("HourUsage 仅支持 JSON 编码")
+        val map = linkedMapOf<String, kotlinx.serialization.json.JsonElement>()
+        TokenParts.putInto(map, value.parts)
+        map["hour"] = JsonPrimitive(value.hour)
+        map["agentId"] = JsonPrimitive(value.agentId)
+        jsonEncoder.encodeJsonElement(JsonObject(map))
+    }
+
+    override fun deserialize(decoder: Decoder): HourUsage {
+        val jsonDecoder = decoder as? JsonDecoder ?: throw SerializationException("HourUsage 仅支持 JSON 解码")
+        val obj = jsonDecoder.decodeJsonElement() as? JsonObject ?: throw SerializationException("HourUsage 必须是 JSON 对象")
+        return HourUsage(
+            hour = obj.int("hour") ?: throw SerializationException("HourUsage 缺少 hour"),
+            agentId = obj.str("agentId") ?: throw SerializationException("HourUsage 缺少 agentId"),
+            parts = TokenParts.decodeFromObject(obj),
+        )
+    }
+}
+
+/** `usage.summary` 响应：所查日期范围内的按天行、按小时分布、模型与项目明细。 */
+@Serializable
+data class UsageSummary(
+    val days: List<DayUsage> = emptyList(),
+    val clock: List<HourUsage> = emptyList(),
+    val models: List<ModelUsage> = emptyList(),
+    val projects: List<ProjectUsage> = emptyList(),
+    val sources: Map<String, UsageSource> = emptyMap(),
+    /** 最早一条记录所在 15 分钟刻度的毫秒时间戳；无数据时为 null。 */
+    val first: Double? = null,
+    val agents: List<String> = emptyList(),
+    /** 计价表生效日期。 */
+    val pricesAsOf: String = "",
+)
+
+/** `usage.total` 响应：某时间段内的总 Token 与按 Agent 分布。 */
+@Serializable
+data class UsageTotal(
+    val total: Int = 0,
+    val byAgent: Map<String, Int> = emptyMap(),
+    val requests: Int = 0,
+    val turns: Int = 0,
+    val cost: Double? = null,
+    val unpricedTokens: Int = 0,
+    val cacheSaved: Double = 0.0,
+)
+
+/** 日志扫描进度。 */
+@Serializable
+data class ScanProgress(
+    val files: Int,
+    val bytes: Int,
+    val doneFiles: Int,
+    val doneBytes: Int,
+)
+
+/** 单个 Agent 的本地日志扫描状态。 */
+@Serializable
+data class UsageLogStatus(
+    val agentId: String,
+    val locations: List<String> = emptyList(),
+    val found: Boolean? = null,
+    val rows: Int = 0,
+    val first: Double? = null,
+    val last: Double? = null,
+    val syncedAt: Double? = null,
+    val error: String? = null,
+)
+
+/** 主机用量扫描器与数据库整体状态。 */
+@Serializable
+data class UsageStatus(
+    val fromComputer: Boolean = false,
+    val scanning: ScanProgress? = null,
+    val recordSince: Double? = null,
+    val logs: List<UsageLogStatus> = emptyList(),
+    val unavailable: Boolean = false,
+) {
+    /** 最近一次任意 Agent 日志完成同步的时间（毫秒）。 */
+    val syncedAt: Double? get() = logs.mapNotNull { it.syncedAt }.maxOrNull()
+}
+
+/** 会话上下文占用分类明细（来自 Agent 自身的 `/context` 报告）。 */
+@Serializable
+data class ContextBreakdown(
+    val model: String? = null,
+    val used: Int,
+    val size: Int,
+    val categories: List<Category> = emptyList(),
+    val lists: List<ContextList> = emptyList(),
+    val observedAt: Double = 0.0,
+) {
+    @Serializable
+    data class Category(
+        val name: String,
+        val tokens: Int,
+        val share: Double? = null,
+    )
+
+    /** 排除空闲空间与自动压缩缓冲后的实际占用来源。 */
+    val sources: List<Category>
+        get() = categories.filter {
+            val lower = it.name.lowercase(Locale.ROOT)
+            lower != "free space" && lower != "autocompact buffer"
+        }
+
+    /** 自动压缩保留缓冲区的 Token 数。 */
+    val buffer: Int
+        get() = categories.firstOrNull { it.name.equals("autocompact buffer", ignoreCase = true) }?.tokens ?: 0
+
+    /** 查找与分类名匹配的细项列表（如 MCP 工具、记忆文件、技能）。 */
+    fun listFor(category: Category): ContextList? =
+        lists.firstOrNull { it.name.equals(category.name, ignoreCase = true) && it.items.isNotEmpty() }
+}
+
+/** 上下文明细中的可展开条目清单。 */
+@Serializable
+data class ContextList(
+    val name: String,
+    val items: List<Item> = emptyList(),
+) {
+    @Serializable
+    data class Item(
+        val name: String,
+        val detail: String? = null,
+        /** 如 `"~310"`。 */
+        val tokens: String,
+    )
+}
+
+// ============================================================================
+// 套餐限额窗口分级、归并排序与跨主机最新读数（PlanLimit / PlanReadings）
+// ============================================================================
+
+/** 限额窗口水位告警等级（与桌面端阈值一致：<70% 正常，70~89% 警告，>=90% 或耗尽危险）。 */
+enum class PlanLimitLevel {
+    OK,
+    WARN,
+    BAD,
+}
+
+/** 限额窗口当前的水位等级。 */
+val PlanLimit.level: PlanLimitLevel
+    get() {
+        if (state == PlanLimit.State.REACHED) return PlanLimitLevel.BAD
+        val used = round(usedPercent ?: 0.0)
+        return when {
+            used >= 90.0 -> PlanLimitLevel.BAD
+            used >= 70.0 -> PlanLimitLevel.WARN
+            else -> PlanLimitLevel.OK
+        }
+    }
+
+/** 重置时间是否落在 24 小时之内（适合显示剩余倒计时）。 */
+fun PlanLimit.resetsSoon(now: Double): Boolean {
+    val reset = resetsAt ?: return false
+    val left = reset - now
+    return left > 0.0 && left < 86_400_000.0
+}
+
+/** 重置时间是否已过（窗口已重新开始）。 */
+fun PlanLimit.isStale(now: Double): Boolean = resetsAt?.let { it <= now } ?: false
+
+/** 当前窗口是否已耗尽且尚未重置。 */
+fun PlanLimit.isReached(now: Double): Boolean {
+    if (resetsAt == null || isStale(now)) return false
+    return state == PlanLimit.State.REACHED || round(usedPercent ?: 0.0) >= 100.0
+}
+
+/** 限额窗口的时长（毫秒），用于排序；无法识别时返回 null。 */
+val PlanLimit.lengthMs: Double?
+    get() {
+        val minute = 60_000.0
+        val hour = 60.0 * minute
+        val day = 24.0 * hour
+        return when {
+            window == "five_hour" || window == "rolling" -> 5.0 * hour
+            window == "seven_day" || window == "weekly" -> 7.0 * day
+            window == "monthly" -> 30.0 * day
+            window == "annual" -> 365.0 * day
+            window.startsWith("seven_day_") -> 7.0 * day
+            window.startsWith("five_hour_") -> 5.0 * hour
+            else -> {
+                val parts = window.split('_')
+                if (parts.size != 2) return null
+                val n = parts[0].toDoubleOrNull() ?: return null
+                when (parts[1]) {
+                    "minute" -> n * minute
+                    "hour" -> n * hour
+                    "day" -> n * day
+                    else -> null
+                }
+            }
+        }
+    }
+
+/** 若该窗口仅针对单个模型或模型组（如 `seven_day_opus`），返回其后缀标识；否则返回 null。 */
+val PlanLimit.model: String?
+    get() {
+        for (prefix in listOf("seven_day_", "five_hour_")) {
+            if (window.startsWith(prefix)) return window.removePrefix(prefix)
+        }
+        return null
+    }
+
+private val TRAILING_MODEL_VERSION_REGEX = Regex("""\s+\d+(?:\.\d+)*$""")
+
+/** 限额窗口对应的展示模型名（如 `"Opus"`、`"Gemini"`）；全套餐窗口返回 null。 */
+val PlanLimit.scope: String?
+    get() {
+        val modelKey = model ?: return null
+        val parts = label.split(" · ")
+        var name = if (parts.size > 1) parts.drop(1).joinToString(" · ") else modelKey.replace('_', ' ')
+        if (name.endsWith(" models", ignoreCase = true)) {
+            name = name.dropLast(" models".length)
+        }
+        name = name.replace(TRAILING_MODEL_VERSION_REGEX, "")
+        return if (name.isEmpty()) name else name.substring(0, 1).uppercase(Locale.ROOT) + name.substring(1)
+    }
+
+/** 卡片上渲染的单个限额窗口（已处理过期归零与取整）。 */
+data class CardWindow(
+    val limit: PlanLimit,
+    val percent: Int,
+    val level: PlanLimitLevel,
+    val reached: Boolean,
+)
+
+/** 按作用范围分组的限额窗口集合（全套餐窗口组 `scope == null` 排在最前）。 */
+data class CardGroup(
+    val scope: String?,
+    val windows: List<CardWindow>,
+)
+
+/** 过滤并排序用于卡片展示的限额窗口（最长周期优先，全套餐优先于单模型）。 */
+fun List<PlanLimit>.cardWindows(now: Double): List<CardWindow> {
+    val ordered = withIndex()
+        .filter { it.value.usedPercent != null }
+        .sortedWith { a, b ->
+            val la = a.value.lengthMs ?: -1.0
+            val lb = b.value.lengthMs ?: -1.0
+            if (la != lb) return@sortedWith lb.compareTo(la)
+            val ma = a.value.model != null
+            val mb = b.value.model != null
+            if (ma != mb) return@sortedWith if (!ma) -1 else 1
+            a.index.compareTo(b.index)
+        }
+    return ordered.map { (_, limit) ->
+        val stale = limit.isStale(now)
+        CardWindow(
+            limit = limit,
+            percent = if (stale) 0 else round(limit.usedPercent ?: 0.0).toInt(),
+            level = if (stale) PlanLimitLevel.OK else limit.level,
+            reached = limit.isReached(now),
+        )
+    }
+}
+
+/** 将窗口按全套餐/单模型分组，供套餐卡片分层展示。 */
+fun List<PlanLimit>.cardGroups(now: Double): List<CardGroup> {
+    val windows = cardWindows(now)
+    val ordered = windows.filter { it.limit.model == null } + windows.filter { it.limit.model != null }
+    val groups = mutableListOf<Pair<String?, MutableList<CardWindow>>>()
+    for (window in ordered) {
+        val scope = window.limit.scope
+        val existing = groups.firstOrNull { it.first == scope }
+        if (existing != null) {
+            existing.second.add(window)
+        } else {
+            groups.add(scope to mutableListOf(window))
+        }
+    }
+    return groups.map { (scope, list) -> CardGroup(scope, list) }
+}
+
+/** 返回最紧张的窗口（已耗尽者优先，否则百分比最高者）。 */
+fun List<PlanLimit>.tightest(now: Double): CardWindow? =
+    cardWindows(now).maxWithOrNull { a, b ->
+        if (a.reached != b.reached) {
+            if (a.reached) 1 else -1
+        } else {
+            a.percent.compareTo(b.percent)
+        }
+    }
+
+/** 返回指定窗口时长下最紧张的窗口。 */
+fun List<PlanLimit>.tightest(now: Double, lengthMs: Double): CardWindow? =
+    cardWindows(now)
+        .filter { it.limit.lengthMs == lengthMs }
+        .maxWithOrNull { a, b ->
+            if (a.reached != b.reached) {
+                if (a.reached) 1 else -1
+            } else {
+                a.percent.compareTo(b.percent)
+            }
+        }
+
+/** 筛出当前所选模型会受到约束的限额窗口（避免无关单模型窗口误报限额）。 */
+fun List<PlanLimit>.holding(option: ConfigOption?): List<PlanLimit> {
+    if (option == null) return this
+    val choices = option.choices ?: return this
+    val value = (option.value as? ConfigValue.Text)?.value ?: return this
+    val current = choices.firstOrNull { it.value == value } ?: return this
+    val known = extractAsciiWords(choices.flatMap { listOf(it.value, it.name) })
+    val own = extractAsciiWords(listOf(current.value, current.name, current.description.orEmpty()))
+    return filter { limit ->
+        val names = limit.model?.split('_')?.filter { it.isNotEmpty() }
+        if (names.isNullOrEmpty() || !names.all { it in known }) {
+            true
+        } else {
+            names.all { it in own }
+        }
+    }
+}
+
+private fun extractAsciiWords(texts: List<String>): Set<String> {
+    val result = hashSetOf<String>()
+    val joined = texts.joinToString(" ").lowercase(Locale.ROOT)
+    val sb = StringBuilder()
+    for (ch in joined) {
+        if ((ch in 'a'..'z') || (ch in '0'..'9')) {
+            sb.append(ch)
+        } else if (sb.isNotEmpty()) {
+            result.add(sb.toString())
+            sb.setLength(0)
+        }
+    }
+    if (sb.isNotEmpty()) result.add(sb.toString())
+    return result
+}
+
+/** 供应商多钱包汇总（以首个钱包的币种汇总相同币种金额）。 */
+data class BalanceTotal(
+    val amount: Double,
+    val currency: String,
+    val wallets: List<ProviderBalance>,
+)
+
+/** 计算供应商余额汇总；无钱包时返回 null。 */
+val List<ProviderBalance>.total: BalanceTotal?
+    get() {
+        val first = firstOrNull() ?: return null
+        val amount = filter { it.currency == first.currency }.sumOf { it.amount }
+        return BalanceTotal(amount = amount, currency = first.currency, wallets = this)
+    }
+
+/** 账号维度的速率重置额度（Reset Credits）最新读数。 */
+data class AccountResets(
+    val count: Int,
+    val each: List<PlanResets.Credit>? = null,
+    val error: String? = null,
+    val observedAt: Double,
+    val hostId: String,
+    val agentId: String,
+) {
+    /** 是否有明确可消耗的额度（未读取到过期明细前不可消耗）。 */
+    val spendable: Boolean get() = count > 0 && !each.isNullOrEmpty()
+
+    companion object {
+        fun from(agent: AgentStatus, hostId: String): AccountResets? {
+            val held = agent.resets?.takeIf { it.count > 0 }
+            if (held == null && agent.resetsError == null) return null
+            return AccountResets(
+                count = held?.count ?: 0,
+                each = held?.each,
+                error = agent.resetsError,
+                observedAt = held?.observedAt ?: 0.0,
+                hostId = hostId,
+                agentId = agent.id,
+            )
+        }
+
+        fun newer(a: AccountResets?, b: AccountResets?): AccountResets? = when {
+            a == null -> b
+            b == null -> a
+            b.observedAt > a.observedAt -> b
+            else -> a
+        }
+    }
+}
+
+private val MAX_TIER_REGEX = Regex("""(?i)(.*\b)max(?:\s+(\d+x))?""")
+private val ULTRA_PLAN_REGEX = Regex("""(?i).*\bultra""")
+
+/** 订阅套餐短等级名（不含品牌前缀，如 `"Max"`、`"Ultra"`、`"Plus"`）。 */
+val AgentAccount.planTier: String?
+    get() {
+        if (kind != "account") return null
+        val parts = label.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+        if (parts.size <= 1) return null
+        val plan = parts.drop(1).joinToString(" ")
+        return joinPlanAndTier(plan, tier)
+    }
+
+/** 完整订阅套餐名（品牌 + 等级，如 `"Claude Max"`、`"ChatGPT Pro"`）。 */
+val AgentAccount.planName: String?
+    get() {
+        val tierName = planTier ?: return null
+        val brand = label.trim().split(Regex("\\s+")).firstOrNull()?.takeIf { it.isNotEmpty() } ?: return null
+        return "$brand $tierName"
+    }
+
+internal fun joinPlanAndTier(plan: String, tier: String?): String {
+    val extra = tier?.trim()
+    val names = mapOf("5x" to "Max", "10x" to "Ultra", "20x" to "Ultra")
+    val match = MAX_TIER_REGEX.matchEntire(plan)
+    if (match != null) {
+        val multiplier = (match.groupValues[2].takeIf { it.isNotEmpty() } ?: extra.orEmpty()).lowercase(Locale.ROOT)
+        val named = names[multiplier]
+        if (named != null) {
+            return "${match.groupValues[1]}$named"
+        }
+    }
+    if (extra.isNullOrEmpty() || plan.contains(extra, ignoreCase = true) || ULTRA_PLAN_REGEX.matches(plan)) {
+        return plan
+    }
+    return "$plan $extra"
+}
+
+/** 返回在用量页面需要展示的 Agent（有限额窗口或有过用量的 Agent）。 */
+fun List<AgentStatus>.planAgents(used: List<String>): List<AgentStatus> =
+    filter { it.limits.isNotEmpty() || it.id in used }
+
+/** 跨多台主机按账号归并最新的完整限额读数（整组替换，避免新旧窗口混用）。 */
+class PlanReadings(hosts: List<Pair<String, List<AgentStatus>>>) {
+    data class Reading(
+        val hostId: String,
+        val agentId: String,
+        val limits: List<PlanLimit>,
+        val readAt: Double,
+    )
+
+    private val byAccount: Map<String, Reading>
+
+    init {
+        val map = linkedMapOf<String, Reading>()
+        for ((hostId, agents) in hosts) {
+            for (agent in agents) {
+                val key = agent.accountKey ?: continue
+                val readAt = agent.limitsReadAt ?: continue
+                val kept = map[key]
+                if (kept != null && kept.readAt >= readAt) continue
+                map[key] = Reading(hostId = hostId, agentId = agent.id, limits = agent.limits, readAt = readAt)
+            }
+        }
+        byAccount = map
+    }
+
+    fun reading(accountKey: String): Reading? = byAccount[accountKey]
+
+    /** 返回该 Agent 所属账号在全网最新采集的限额列表，无法识别账号时回退至自身限额。 */
+    fun limitsOf(agent: AgentStatus): List<PlanLimit> =
+        agent.accountKey?.let { byAccount[it]?.limits } ?: agent.limits
+}
+
+// ============================================================================
+// 日期范围、指标、趋势柱状图、热力图与连续活跃天数（UsageCalendar）
+// ============================================================================
+
+/** 用量页可选时间范围。 */
+sealed class UsageRange {
+    data class Days(val count: Int) : UsageRange()
+    data object All : UsageRange()
+    /** 本地自然日起点（毫秒），两端均包含。 */
+    data class Custom(val from: Double, val to: Double) : UsageRange()
+
+    companion object {
+        val presets: List<UsageRange> = listOf(Days(1), Days(7), Days(30), Days(90), Days(365), All)
+        val segments: List<UsageRange> = listOf(Days(1), Days(7), Days(30), Days(90), Days(365))
+    }
+}
+
+/** 本地半开区间 `[from, to)`（均为本地零点毫秒时间戳）。 */
+data class DayRange(
+    val from: Double,
+    val to: Double,
+)
+
+/** 用量统计指标。 */
+enum class UsageMetric(val rawValue: String) {
+    TOKENS("tokens"),
+    REQUESTS("requests"),
+    COST("cost");
+
+    enum class Kind { TOKENS, REQUESTS, TURNS, COST }
+
+    /** 在指定统计口径下的实际含义：Kettu 口径中 requests 对应对话轮次 turns。 */
+    fun kind(scope: UsageScope): Kind = when (this) {
+        TOKENS -> Kind.TOKENS
+        REQUESTS -> if (scope == UsageScope.KETTU) Kind.TURNS else Kind.REQUESTS
+        COST -> Kind.COST
+    }
+
+    /** 读取一组统计在该指标下的数值；费用缺失时返回 null。 */
+    fun value(parts: TokenParts, scope: UsageScope): Double? = when (kind(scope)) {
+        Kind.TOKENS -> parts.total.toDouble()
+        Kind.REQUESTS -> parts.requests.toDouble()
+        Kind.TURNS -> parts.turns.toDouble()
+        Kind.COST -> parts.cost
+    }
+}
+
+/** 日历快捷预设区间（两端包含）。 */
+data class UsagePreset(
+    val period: Period,
+    val from: Double,
+    val to: Double,
+) {
+    enum class Period { YESTERDAY, THIS_WEEK, LAST_WEEK, THIS_MONTH, LAST_MONTH, THIS_YEAR }
+}
+
+/** 单个自然日（或单小时）的汇总行。 */
+data class DayTotal(
+    val day: Double,
+    val total: Int = 0,
+    val parts: TokenParts = TokenParts(),
+    val byAgent: Map<String, Int> = emptyMap(),
+    val agentParts: Map<String, TokenParts> = emptyMap(),
+)
+
+/** 选定时间范围的汇总指标卡片数据。 */
+data class UsageFigures(
+    val total: Double = 0.0,
+    val tokens: Int = 0,
+    val parts: TokenParts = TokenParts(),
+    val days: Int = 0,
+    val activeDays: Int = 0,
+    val average: Double? = null,
+    val peak: Peak? = null,
+    val cacheShare: Double? = null,
+    val priced: Boolean = false,
+) {
+    data class Peak(
+        val day: Double,
+        val total: Double,
+    )
+}
+
+/** 趋势图中的单根柱子。 */
+data class TrendBar(
+    val from: Double,
+    val to: Double,
+    val total: Double = 0.0,
+    val byAgent: Map<String, Double> = emptyMap(),
+)
+
+/** 趋势图横轴粒度。 */
+enum class TrendUnit { HOUR, DAY, WEEK, MONTH }
+
+/** 趋势结果：横轴粒度与柱子列表。 */
+data class TrendSeries(
+    val unit: TrendUnit,
+    val bars: List<TrendBar>,
+)
+
+/** 分布明细单行（按 Agent、模型或项目）。 */
+data class BreakdownRow(
+    val key: String,
+    val name: String? = null,
+    val path: String? = null,
+    val total: Int = 0,
+    val value: Double? = null,
+) {
+    val id: String get() = key
+}
+
+/** 明细折叠后的“其余 N 项”汇总行。 */
+data class RestRow(
+    val count: Int,
+    val total: Int,
+    val value: Double? = null,
+)
+
+/** 明细折叠结果。 */
+data class FoldedBreakdown(
+    val rows: List<BreakdownRow>,
+    val rest: RestRow?,
+)
+
+/** 连续活跃天数统计。 */
+data class Streaks(
+    val current: Int = 0,
+    val longest: Run? = null,
+) {
+    data class Run(
+        val days: Int,
+        val from: Double,
+        val to: Double,
+    )
+}
+
+/** 用量页面本地日期运算引擎（完整处理夏令时跳变、按小时/按天/按周/按月趋势、热力图分位数和明细汇总）。 */
+class UsageCalendar(
+    val zoneId: ZoneId = ZoneId.systemDefault(),
+    /** 一周起始日（0 表示周日，1 表示周一，依此类推）。 */
+    val firstWeekday: Int = defaultFirstWeekday(),
+) {
+    companion object {
+        const val HEATMAP_WEEKS = 53
+        /** 不超过该天数时趋势图按天展示，超出则按周。 */
+        const val DAILY_BARS = 92
+        /** 不超过该天数时按周展示，超出则按月。 */
+        const val WEEKLY_DAYS = 731
+        const val BREAKDOWN_ROWS = 5
+        /** 仅看 1 天时，按小时分布图回溯最近 30 天。 */
+        const val CLOCK_DAYS = 30
+
+        private fun defaultFirstWeekday(): Int {
+            val dow = WeekFields.of(Locale.getDefault()).firstDayOfWeek
+            return if (dow == DayOfWeek.SUNDAY) 0 else dow.value
+        }
+
+        /** 将每日数值映射为 0~4 热力图色阶（四分位数，防止极端峰值冲淡其余日期）。 */
+        fun heatLevels(totals: List<Double>): List<Int> {
+            val used = totals.filter { it > 0.0 }.sorted()
+            if (used.isEmpty()) return List(totals.size) { 0 }
+            fun at(share: Double): Double =
+                used[min(used.size - 1, floor(used.size * share).toInt())]
+            val q1 = at(0.25)
+            val q2 = at(0.5)
+            val q3 = at(0.75)
+            return totals.map { v ->
+                when {
+                    v <= 0.0 -> 0
+                    v <= q1 -> 1
+                    v <= q2 -> 2
+                    v <= q3 -> 3
+                    else -> 4
+                }
+            }
+        }
+
+        /** 计算 0~23 各本地小时的指标数值。 */
+        fun hourValues(
+            clock: List<HourUsage>,
+            agent: String?,
+            metric: UsageMetric = UsageMetric.TOKENS,
+            scope: UsageScope = UsageScope.COMPUTER,
+        ): List<Double> {
+            val values = DoubleArray(24)
+            for (row in clock) {
+                if ((agent == null || row.agentId == agent) && row.hour in 0 until 24) {
+                    values[row.hour] += metric.value(row.parts, scope) ?: 0.0
+                }
+            }
+            return values.toList()
+        }
+
+        /** 查找连续 `length` 小时内最活跃的时段（支持跨午夜）及其占比。 */
+        fun busiestHours(values: List<Double>, length: Int = 9): Pair<Int, Double>? {
+            val total = values.sum()
+            if (total <= 0.0 || values.isEmpty()) return null
+            var bestFrom = 0
+            var bestSum = -1.0
+            for (from in values.indices) {
+                var sum = 0.0
+                for (offset in 0 until length) {
+                    sum += values[(from + offset) % values.size]
+                }
+                if (sum > bestSum) {
+                    bestFrom = from
+                    bestSum = sum
+                }
+            }
+            return bestFrom to (bestSum / total)
+        }
+
+        /** 按主机顺序返回趋势图中实际有数据的 Agent 系列列表。 */
+        fun series(bars: List<TrendBar>, order: List<String>): List<String> {
+            val used = bars.flatMap { bar -> bar.byAgent.filterValues { it > 0.0 }.keys }.toSet()
+            return order.filter { it in used } + (used - order.toSet()).sorted()
+        }
+
+        /** 按 Agent 汇总并降序排列。 */
+        fun agentRows(
+            summary: UsageSummary,
+            agent: String?,
+            metric: UsageMetric = UsageMetric.TOKENS,
+            scope: UsageScope = UsageScope.COMPUTER,
+        ): List<BreakdownRow> {
+            val rows = linkedMapOf<String, BreakdownRow>()
+            for (row in summary.models) {
+                if (agent == null || row.agentId == agent) {
+                    accumulateRow(rows, key = row.agentId, name = null, path = null, row.parts, metric, scope)
+                }
+            }
+            return rankRows(rows)
+        }
+
+        /** 保留前 `shown` 行，其余超过 1 行时折叠为 [RestRow]。 */
+        fun fold(rows: List<BreakdownRow>, shown: Int = BREAKDOWN_ROWS): FoldedBreakdown {
+            if (rows.size <= shown + 1) return FoldedBreakdown(rows, null)
+            val others = rows.subList(shown, rows.size)
+            val priced = others.mapNotNull { it.value }
+            return FoldedBreakdown(
+                rows = rows.take(shown),
+                rest = RestRow(
+                    count = others.size,
+                    total = others.sumOf { it.total },
+                    value = if (priced.isEmpty()) null else priced.sum(),
+                ),
+            )
+        }
+
+        /** 按模型汇总并降序排列。 */
+        fun modelRows(
+            summary: UsageSummary,
+            agent: String?,
+            metric: UsageMetric = UsageMetric.TOKENS,
+            scope: UsageScope = UsageScope.COMPUTER,
+        ): List<BreakdownRow> {
+            val rows = linkedMapOf<String, BreakdownRow>()
+            for (row in summary.models) {
+                if (agent == null || row.agentId == agent) {
+                    accumulateRow(
+                        rows,
+                        key = row.model,
+                        name = row.model.takeIf { it.isNotEmpty() },
+                        path = null,
+                        parts = row.parts,
+                        metric = metric,
+                        scope = scope,
+                    )
+                }
+            }
+            return rankRows(rows)
+        }
+
+        /** 按项目目录汇总；“无项目”临时目录与未知目录合并为一条无名行。 */
+        fun projectRows(
+            summary: UsageSummary,
+            agent: String?,
+            metric: UsageMetric = UsageMetric.TOKENS,
+            scope: UsageScope = UsageScope.COMPUTER,
+        ): List<BreakdownRow> {
+            val rows = linkedMapOf<String, BreakdownRow>()
+            for (row in summary.projects) {
+                if (agent == null || row.agentId == agent) {
+                    val named = row.project != null && !row.scratch
+                    val path = if (named) row.project else null
+                    val folderName = path?.trimEnd('/', '\\')?.substringAfterLast('/')?.substringAfterLast('\\')
+                    accumulateRow(
+                        rows,
+                        key = path ?: "",
+                        name = folderName,
+                        path = path,
+                        parts = row.parts,
+                        metric = metric,
+                        scope = scope,
+                    )
+                }
+            }
+            return rankRows(rows)
+        }
+
+        private fun accumulateRow(
+            rows: MutableMap<String, BreakdownRow>,
+            key: String,
+            name: String?,
+            path: String?,
+            parts: TokenParts,
+            metric: UsageMetric,
+            scope: UsageScope,
+        ) {
+            val isCost = metric.kind(scope) == UsageMetric.Kind.COST
+            val existing = rows[key] ?: BreakdownRow(key = key, name = name, path = path, value = if (isCost) null else 0.0)
+            val nextValue = if (isCost) {
+                if (parts.cost != null) (existing.value ?: 0.0) + parts.cost else existing.value
+            } else {
+                (existing.value ?: 0.0) + (metric.value(parts, scope) ?: 0.0)
+            }
+            rows[key] = existing.copy(total = existing.total + parts.total, value = nextValue)
+        }
+
+        private fun rankRows(rows: Map<String, BreakdownRow>): List<BreakdownRow> =
+            rows.values
+                .filter { it.total > 0 }
+                .sortedWith { a, b ->
+                    val va = a.value ?: -1.0
+                    val vb = b.value ?: -1.0
+                    if (va != vb) return@sortedWith vb.compareTo(va)
+                    if (a.total != b.total) return@sortedWith b.total.compareTo(a.total)
+                    a.key.compareTo(b.key)
+                }
+    }
+
+    private fun localDate(at: Double): LocalDate =
+        Instant.ofEpochMilli(at.toLong()).atZone(zoneId).toLocalDate()
+
+    private fun startOfDayMillis(date: LocalDate): Double =
+        date.atStartOfDay(zoneId).toInstant().toEpochMilli().toDouble()
+
+    /** 返回时间戳 `at` 所属本地自然日的零点（毫秒）。 */
+    fun day(of: Double): Double = startOfDayMillis(localDate(of))
+
+    /** 在本地自然日基础上增减 `n` 天（正确跨越夏令时）。 */
+    fun addDays(n: Int, to: Double): Double = startOfDayMillis(localDate(to).plusDays(n.toLong()))
+
+    /** 返回该日所在本地周的起始零点（毫秒）。 */
+    fun weekStart(of: Double): Double {
+        val dow = localDate(of).dayOfWeek
+        val weekday = if (dow == DayOfWeek.SUNDAY) 0 else dow.value
+        val back = (weekday - firstWeekday + 7) % 7
+        return addDays(-back, of)
+    }
+
+    /** 返回该日所在自然月的 1 日零点（毫秒）。 */
+    fun monthStart(of: Double): Double = startOfDayMillis(localDate(of).withDayOfMonth(1))
+
+    /** 返回该日所在自然年的 1 月 1 日零点（毫秒）。 */
+    fun yearStart(of: Double): Double = startOfDayMillis(localDate(of).withDayOfYear(1))
+
+    /** 计算两个自然日起点之间相隔的整天数。 */
+    fun days(from: Double, to: Double): Int = round((to - from) / 86_400_000.0).toInt()
+
+    /** 将 [UsageRange] 解析为具体的 `[from, to)` 半开区间。 */
+    fun range(choice: UsageRange, today: Double, first: Double?): DayRange {
+        val to = addDays(1, today)
+        return when (choice) {
+            is UsageRange.Custom -> DayRange(from = choice.from, to = addDays(1, choice.to))
+            UsageRange.All -> DayRange(from = first?.let { min(day(it), today) } ?: today, to = to)
+            is UsageRange.Days -> DayRange(from = addDays(1 - choice.count, today), to = to)
+        }
+    }
+
+    /** 生成 53 周热力图区间（最后一列为本周）。 */
+    fun heatmapRange(today: Double): DayRange =
+        DayRange(from = addDays(-(HEATMAP_WEEKS - 1) * 7, weekStart(today)), to = addDays(1, today))
+
+    /** 生成区间内所有自然日起点及右边界 `to`（N 天共 N + 1 个值）。 */
+    fun dayStarts(range: DayRange): List<Double> {
+        val starts = mutableListOf<Double>()
+        var current = range.from
+        while (current < range.to) {
+            starts.add(current)
+            current = addDays(1, current)
+        }
+        starts.add(range.to)
+        return starts
+    }
+
+    /** 判断区间是否恰好为单个自然日（用于切换按小时趋势）。 */
+    fun isOneDay(range: DayRange): Boolean = addDays(1, range.from) == range.to
+
+    /** 生成单日区间内各本地整点起点及右边界 `to`（夏令时切换日可能为 23 或 25 小时）。 */
+    fun hourStarts(range: DayRange): List<Double> {
+        val hourMs = 3_600_000.0
+        val baseDate = localDate(range.from)
+        val starts = mutableListOf(range.from)
+        var last = range.from
+        var n = 1
+        while (last < range.to) {
+            val wall = LocalDateTime.of(baseDate.year, baseDate.monthValue, baseDate.dayOfMonth, 0, 0).plusHours(n.toLong())
+            val next = min(wall.atZone(zoneId).toInstant().toEpochMilli().toDouble(), range.to)
+            while (next - last > hourMs) {
+                last += hourMs
+                starts.add(last)
+            }
+            if (next > last) {
+                starts.add(next)
+                last = next
+            }
+            n += 1
+        }
+        return starts
+    }
+
+    /** 将 [UsageSummary.days] 映射到对应的时间槽汇总数组。 */
+    fun dayTotals(summary: UsageSummary, starts: List<Double>, agent: String?): List<DayTotal> {
+        if (starts.size <= 1) return emptyList()
+        val count = starts.size - 1
+        val totals = IntArray(count)
+        val parts = Array(count) { TokenParts() }
+        val byAgent = Array(count) { linkedMapOf<String, Int>() }
+        val agentParts = Array(count) { linkedMapOf<String, TokenParts>() }
+        for (row in summary.days) {
+            if (agent != null && row.agentId != agent) continue
+            if (row.day !in 0 until count) continue
+            val t = row.parts.total
+            totals[row.day] += t
+            byAgent[row.day][row.agentId] = (byAgent[row.day][row.agentId] ?: 0) + t
+            agentParts[row.day][row.agentId] = (agentParts[row.day][row.agentId] ?: TokenParts()) + row.parts
+            parts[row.day] = parts[row.day] + row.parts
+        }
+        return List(count) { i ->
+            DayTotal(
+                day = starts[i],
+                total = totals[i],
+                parts = parts[i],
+                byAgent = byAgent[i],
+                agentParts = agentParts[i],
+            )
+        }
+    }
+
+    /** 计算选定区间内的汇总指标卡片数据。 */
+    fun figures(
+        days: List<DayTotal>,
+        range: DayRange,
+        metric: UsageMetric = UsageMetric.TOKENS,
+        scope: UsageScope = UsageScope.COMPUTER,
+    ): UsageFigures {
+        var total = 0.0
+        var tokens = 0
+        var parts = TokenParts()
+        var dayCount = 0
+        var activeDays = 0
+        var priced = false
+        var peak: UsageFigures.Peak? = null
+        for (day in days) {
+            if (day.day < range.from || day.day >= range.to) continue
+            dayCount += 1
+            if (day.total <= 0) continue
+            activeDays += 1
+            tokens += day.total
+            parts += day.parts
+            if (day.parts.cost != null) priced = true
+            val v = metric.value(day.parts, scope) ?: 0.0
+            total += v
+            if (v > 0.0 && v > (peak?.total ?: 0.0)) {
+                peak = UsageFigures.Peak(day = day.day, total = v)
+            }
+        }
+        val inputSide = parts.input + parts.cacheRead + parts.cacheWrite
+        return UsageFigures(
+            total = total,
+            tokens = tokens,
+            parts = parts,
+            days = dayCount,
+            activeDays = activeDays,
+            average = if (activeDays > 0) total / activeDays else null,
+            peak = peak,
+            cacheShare = if (inputSide > 0) parts.cacheRead.toDouble() / inputSide else null,
+            priced = priced,
+        )
+    }
+
+    /** 根据区间天数自动选择按天/按周/按月聚合趋势柱状图。 */
+    fun trend(
+        days: List<DayTotal>,
+        range: DayRange,
+        metric: UsageMetric = UsageMetric.TOKENS,
+        scope: UsageScope = UsageScope.COMPUTER,
+    ): TrendSeries {
+        val inRange = days.filter { it.day >= range.from && it.day < range.to }
+        val unit = when {
+            inRange.size > WEEKLY_DAYS -> TrendUnit.MONTH
+            inRange.size > DAILY_BARS -> TrendUnit.WEEK
+            else -> TrendUnit.DAY
+        }
+        val bars = mutableListOf<TrendBar>()
+        for (day in inRange) {
+            val start = when (unit) {
+                TrendUnit.WEEK -> max(weekStart(day.day), range.from)
+                TrendUnit.MONTH -> max(monthStart(day.day), range.from)
+                else -> day.day
+            }
+            if (bars.lastOrNull()?.from != start) {
+                bars.add(TrendBar(from = start, to = start))
+            }
+            val last = bars.last()
+            val mergedAgents = last.byAgent.toMutableMap()
+            for ((agentId, agentPart) in day.agentParts) {
+                mergedAgents[agentId] = (mergedAgents[agentId] ?: 0.0) + (metric.value(agentPart, scope) ?: 0.0)
+            }
+            bars[bars.lastIndex] = last.copy(
+                to = addDays(1, day.day),
+                total = last.total + (metric.value(day.parts, scope) ?: 0.0),
+                byAgent = mergedAgents,
+            )
+        }
+        return TrendSeries(unit = unit, bars = bars)
+    }
+
+    /** 将按小时的 [DayTotal] 转换为按小时趋势柱子。 */
+    fun hourBars(
+        hours: List<DayTotal>,
+        starts: List<Double>,
+        metric: UsageMetric = UsageMetric.TOKENS,
+        scope: UsageScope = UsageScope.COMPUTER,
+    ): List<TrendBar> = hours.mapIndexed { index, hour ->
+        TrendBar(
+            from = hour.day,
+            to = starts[index + 1],
+            total = metric.value(hour.parts, scope) ?: 0.0,
+            byAgent = hour.agentParts.mapValues { metric.value(it.value, scope) ?: 0.0 },
+        )
+    }
+
+    /** 按小时分布图对应的日期范围：单日模式扩展至最近 30 天。 */
+    fun clockRange(range: DayRange): DayRange =
+        if (isOneDay(range)) DayRange(from = addDays(-CLOCK_DAYS, range.to), to = range.to) else range
+
+    /** 计算区间内设备的 UTC 偏移变化点（精确到 15 分钟刻度）。 */
+    fun clockZones(from: Double, to: Double): List<ClockZone> {
+        val quarter = 900_000.0
+        fun offset(at: Double): Int =
+            zoneId.rules.getOffset(Instant.ofEpochMilli(at.toLong())).totalSeconds / 60
+
+        val start = floor(from / quarter) * quarter
+        val zones = mutableListOf(ClockZone(from = start, offset = offset(start)))
+        var at = from
+        while (at < to) {
+            val next = min(at + 86_400_000.0, to)
+            val current = zones.last().offset
+            if (offset(next) != current) {
+                var low = floor(at / quarter)
+                var high = ceil(next / quarter)
+                while (high - low > 1.0) {
+                    val mid = floor((low + high) / 2.0)
+                    if (offset(mid * quarter) == current) low = mid else high = mid
+                }
+                val changeAt = high * quarter
+                zones.add(ClockZone(from = changeAt, offset = offset(changeAt)))
+            }
+            at = next
+        }
+        return zones
+    }
+
+    /** 返回单日区间内截至 `now` 已开始的小时范围。 */
+    fun hoursSoFar(starts: List<Double>, now: Double): DayRange {
+        val end = starts.drop(1).firstOrNull { it > now } ?: starts.last()
+        return DayRange(from = starts.first(), to = end)
+    }
+
+    /** 计算区间内的最长连续活跃天数及截至今天（含昨日延续）的当前连胜天数。 */
+    fun streaks(days: List<DayTotal>, range: DayRange, today: Double): Streaks {
+        val inRange = days.filter { it.day >= range.from && it.day < range.to }
+        var run = 0
+        var start = 0.0
+        var longest: Streaks.Run? = null
+        for (day in inRange) {
+            if (day.total <= 0) {
+                run = 0
+                continue
+            }
+            if (run == 0) start = day.day
+            run += 1
+            if (run > (longest?.days ?: 0)) {
+                longest = Streaks.Run(days = run, from = start, to = day.day)
+            }
+        }
+        var current = 0
+        var last = inRange.lastIndex
+        if (last >= 0 && inRange[last].day == today && inRange[last].total <= 0) {
+            last -= 1
+        }
+        while (last >= 0 && inRange[last].total > 0) {
+            current += 1
+            last -= 1
+        }
+        return Streaks(current = current, longest = longest)
+    }
+
+    /** 计算区间内最繁忙的星期几（0=周日）及其占比。 */
+    fun busiestWeekday(
+        days: List<DayTotal>,
+        range: DayRange,
+        metric: UsageMetric = UsageMetric.TOKENS,
+        scope: UsageScope = UsageScope.COMPUTER,
+    ): Pair<Int, Double>? {
+        val sums = DoubleArray(7)
+        var total = 0.0
+        for (day in days) {
+            if (day.day < range.from || day.day >= range.to) continue
+            val value = metric.value(day.parts, scope) ?: 0.0
+            val dow = localDate(day.day).dayOfWeek
+            val weekday = if (dow == DayOfWeek.SUNDAY) 0 else dow.value
+            sums[weekday] += value
+            total += value
+        }
+        if (total <= 0.0) return null
+        var best = firstWeekday
+        for (i in 1 until 7) {
+            val weekday = (firstWeekday + i) % 7
+            if (sums[weekday] > sums[best]) best = weekday
+        }
+        return best to (sums[best] / total)
+    }
+
+    /** 生成日历选择器预设项列表。 */
+    fun presets(today: Double): List<UsagePreset> {
+        val week = weekStart(today)
+        val month = monthStart(today)
+        val lastMonth = monthStart(addDays(-1, month))
+        return listOf(
+            UsagePreset(UsagePreset.Period.YESTERDAY, addDays(-1, today), addDays(-1, today)),
+            UsagePreset(UsagePreset.Period.THIS_WEEK, week, today),
+            UsagePreset(UsagePreset.Period.LAST_WEEK, addDays(-7, week), addDays(-1, week)),
+            UsagePreset(UsagePreset.Period.THIS_MONTH, month, today),
+            UsagePreset(UsagePreset.Period.LAST_MONTH, lastMonth, addDays(-1, month)),
+            UsagePreset(UsagePreset.Period.THIS_YEAR, yearStart(today), today),
+        )
+    }
+}

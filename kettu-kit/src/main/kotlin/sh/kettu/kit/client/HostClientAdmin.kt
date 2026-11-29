@@ -1,0 +1,544 @@
+package sh.kettu.kit.client
+
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.put
+import sh.kettu.kit.core.HostRpcException
+import sh.kettu.kit.core.bool
+import sh.kettu.kit.core.bytes
+import sh.kettu.kit.core.int
+import sh.kettu.kit.core.str
+import sh.kettu.kit.model.AgentStatus
+import sh.kettu.kit.model.AutoCompactSettings
+import sh.kettu.kit.model.ClaudeSettingChange
+import sh.kettu.kit.model.ClaudeSettings
+import sh.kettu.kit.model.ClockRequest
+import sh.kettu.kit.model.ContextBreakdown
+import sh.kettu.kit.model.DeviceActivity
+import sh.kettu.kit.model.DeviceReport
+import sh.kettu.kit.model.EnvironmentInfo
+import sh.kettu.kit.model.HarnessUninstall
+import sh.kettu.kit.model.HostDetails
+import sh.kettu.kit.model.HostLoadWatch
+import sh.kettu.kit.model.HostSettings
+import sh.kettu.kit.model.HostSettingsPatch
+import sh.kettu.kit.model.HostUpdateStatus
+import sh.kettu.kit.model.LightAgent
+import sh.kettu.kit.model.MemoryDraft
+import sh.kettu.kit.model.MemoryEntry
+import sh.kettu.kit.model.MemoryImportResult
+import sh.kettu.kit.model.MemoryImportScan
+import sh.kettu.kit.model.MemoryImportSource
+import sh.kettu.kit.model.MemoryOverview
+import sh.kettu.kit.model.MemoryScope
+import sh.kettu.kit.model.ModelJson
+import sh.kettu.kit.model.OwnRelayCheck
+import sh.kettu.kit.model.OwnRelayProblem
+import sh.kettu.kit.model.PathCompletion
+import sh.kettu.kit.model.RemoteAccessStatus
+import sh.kettu.kit.model.ReportContext
+import sh.kettu.kit.model.ReportDraft
+import sh.kettu.kit.model.ReportExtra
+import sh.kettu.kit.model.ReportNotBuiltException
+import sh.kettu.kit.model.ReportNotSubmittedException
+import sh.kettu.kit.model.ReportOrigin
+import sh.kettu.kit.model.ReportRange
+import sh.kettu.kit.model.ResetSpendCode
+import sh.kettu.kit.model.SubmittedReport
+import sh.kettu.kit.model.UpdateConfirmationAction
+import sh.kettu.kit.model.UsageScope
+import sh.kettu.kit.model.UsageStatus
+import sh.kettu.kit.model.UsageSummary
+import sh.kettu.kit.model.UsageTotal
+import java.util.Base64
+import java.util.UUID
+
+// ============================================================================
+// 主机设置、远程访问、配对、更新、Harnesses、Memory、Usage 与 HostLoad RPC
+// （1:1 对照 HostClient+Admin / Harnesses / Memory / Usage / HostLoad.swift）
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// 主机设置
+// ----------------------------------------------------------------------------
+
+suspend fun HostClient.hostSettings(): HostSettings = call("settings.get")
+
+suspend fun HostClient.updateHostSettings(patch: HostSettingsPatch): HostSettings =
+    call("settings.update", buildJsonObject { put("patch", patch.json) })
+
+suspend fun HostClient.setAgentBinary(harnessId: String, path: String): HostSettings =
+    call("settings.setAgentBinary", buildJsonObject {
+        put("harnessId", harnessId)
+        put("path", path)
+    })
+
+suspend fun HostClient.setShellPath(path: String): HostSettings =
+    call("settings.setShellPath", buildJsonObject { put("path", path) })
+
+suspend fun HostClient.addAgent(harnessId: String, name: String, folder: String?): String =
+    call("settings.addAgent", buildJsonObject {
+        put("harnessId", harnessId)
+        put("name", name)
+        put("folder", folder?.let { JsonPrimitive(it) } ?: JsonNull)
+    })
+
+suspend fun HostClient.renameAgent(agentId: String, name: String) {
+    send("settings.renameAgent", buildJsonObject {
+        put("agentId", agentId)
+        put("name", name)
+    })
+}
+
+suspend fun HostClient.removeAgent(agentId: String, trash: Boolean) {
+    send("settings.removeAgent", buildJsonObject {
+        put("agentId", agentId)
+        put("trash", trash)
+    })
+}
+
+suspend fun HostClient.setAgentColor(agentId: String, color: String) {
+    send("settings.setAgentColor", buildJsonObject {
+        put("agentId", agentId)
+        put("color", color)
+    })
+}
+
+// ----------------------------------------------------------------------------
+// 远程访问、配对设备与自建中继
+// ----------------------------------------------------------------------------
+
+suspend fun HostClient.remoteStatus(): RemoteAccessStatus = call("remote.status")
+
+/** Host-only RPC: paired devices receive `forbidden` on current hosts. */
+suspend fun HostClient.openPairing(): Int? = callNullable("remote.pair")
+
+/** Host-only RPC: paired devices receive `forbidden` on current hosts. */
+suspend fun HostClient.closePairing(codeId: Int) {
+    send("remote.closePairing", buildJsonObject { put("codeId", codeId) })
+}
+
+/** Host-only RPC: paired devices receive `forbidden` on current hosts. */
+suspend fun HostClient.answerPairing(codeId: Int, add: Boolean, name: String) {
+    send("remote.answerPairing", buildJsonObject {
+        put("codeId", codeId)
+        put("add", add)
+        put("name", name)
+    })
+}
+
+suspend fun HostClient.renameDevice(id: String, name: String) {
+    val result = channel.request("remote.renameDevice", buildJsonObject {
+        put("id", id)
+        put("name", name)
+    })
+    val failure = (result as? JsonPrimitive)?.takeIf { it.isString }?.content
+    if (failure != null) throw HostRpcException(failure, failure)
+}
+
+/** Removes a paired device; on current hosts a paired device may only remove itself. */
+suspend fun HostClient.removeDevice(id: String) {
+    val result = channel.request("remote.removeDevice", buildJsonObject { put("id", id) })
+    val failure = (result as? JsonPrimitive)?.takeIf { it.isString }?.content
+    if (failure != null) throw HostRpcException(failure, failure)
+}
+
+suspend fun HostClient.deviceActivity(id: String): List<DeviceActivity> =
+    call("remote.activity", buildJsonObject { put("id", id) })
+
+/** Host-only RPC: paired devices receive `forbidden` on current hosts. */
+suspend fun HostClient.resetRemoteAccess() {
+    send("remote.reset")
+}
+
+suspend fun HostClient.retryDirect() {
+    send("remote.retryDirect")
+}
+
+suspend fun HostClient.retryRelay() {
+    send("remote.retryRelay")
+}
+
+/** Host-only RPC: paired devices receive `forbidden` on current hosts. */
+suspend fun HostClient.useOwnRelay(url: String, key: String?, pin: String?): OwnRelayCheck {
+    val result = channel.request("remote.useOwnRelay", buildJsonObject {
+        put("url", url)
+        put("key", key?.let { JsonPrimitive(it) } ?: JsonNull)
+        put("pin", pin?.let { JsonPrimitive(it) } ?: JsonNull)
+    }) as? JsonObject
+    if (result?.bool("ok") == true) {
+        return OwnRelayCheck.Ok(
+            url = result.str("url") ?: url,
+            pin = result.str("pin"),
+            version = result.str("version"),
+        )
+    }
+    return OwnRelayCheck.Failed(OwnRelayProblem.fromRaw(result?.str("problem")))
+}
+
+// ----------------------------------------------------------------------------
+// 主机详情、更新器、路径补全、清空会话与问题报告
+// ----------------------------------------------------------------------------
+
+suspend fun HostClient.hostDetails(): HostDetails = call("host.info")
+
+suspend fun HostClient.updateStatus(): HostUpdateStatus = call("updates.status")
+
+suspend fun HostClient.checkForUpdate(): HostUpdateStatus = call("updates.check")
+
+/** 开始下载更新；新版主机同步返回最新更新状态，旧版主机返回 `null`。 */
+suspend fun HostClient.downloadUpdate(): HostUpdateStatus? {
+    val raw = channel.request("updates.download") ?: return null
+    if (raw is JsonNull) return null
+    return runCatching { ModelJson.decodeFromJsonElement<HostUpdateStatus>(raw) }.getOrNull()
+}
+
+/** 请求主机重启以安装已就绪的更新；新版主机同步返回最新更新状态，旧版主机返回 `null`。 */
+suspend fun HostClient.restartToUpdate(): HostUpdateStatus? {
+    val raw = channel.request("updates.restart") ?: return null
+    if (raw is JsonNull) return null
+    return runCatching { ModelJson.decodeFromJsonElement<HostUpdateStatus>(raw) }.getOrNull()
+}
+
+/** 取消正在进行的下载、待确认请求或空闲等待；新版主机同步返回最新更新状态，旧版主机返回 `null`。 */
+suspend fun HostClient.cancelUpdate(): HostUpdateStatus? {
+    val raw = channel.request("updates.cancel") ?: return null
+    if (raw is JsonNull) return null
+    return runCatching { ModelJson.decodeFromJsonElement<HostUpdateStatus>(raw) }.getOrNull()
+}
+
+/** 响应主机待确认的更新时机请求（立即重启 / 空闲后重启 / 取消），并返回最新更新状态。 */
+suspend fun HostClient.confirmUpdate(
+    requestId: String,
+    action: UpdateConfirmationAction,
+): HostUpdateStatus = call(
+    "updates.confirm",
+    buildJsonObject {
+        put("requestId", requestId)
+        put("action", action.rawValue)
+    },
+)
+
+suspend fun HostClient.dismissUpdate() {
+    send("updates.dismiss")
+}
+
+suspend fun HostClient.completePath(typed: String): PathCompletion =
+    call("paths.complete", buildJsonObject { put("path", typed) })
+
+suspend fun HostClient.removeAllSessions() {
+    send("sessions.removeAll")
+}
+
+suspend fun HostClient.buildReport(
+    description: String,
+    range: ReportRange,
+    extras: List<ReportExtra>,
+    context: ReportContext? = null,
+): DeviceReport {
+    val request = buildJsonObject {
+        put("description", description)
+        put("range", buildJsonObject { put("kind", range.rawValue) })
+        put("extras", JsonArray(extras.map { JsonPrimitive(it.rawValue) }))
+        put("context", context?.toJson() ?: JsonNull)
+    }
+    val answer = channel.request("host.report", buildJsonObject { put("request", request) }) as? JsonObject
+    if (answer?.bool("ok") != true) {
+        throw ReportNotBuiltException(answer?.str("reason") ?: "failed")
+    }
+    val ref = answer.str("ref")
+    val zip = answer.bytes("zip")
+    if (ref == null || zip == null) throw ReportNotBuiltException("failed")
+    val files = answer["files"]
+        ?.let { runCatching { ModelJson.decodeFromJsonElement<List<DeviceReport.File>>(it) }.getOrNull() }
+        ?: emptyList()
+    return DeviceReport(
+        files = files,
+        size = answer.int("size") ?: zip.size,
+        ref = ref,
+        zip = zip,
+    )
+}
+
+suspend fun HostClient.submitReport(ref: String): SubmittedReport {
+    val answer = channel.request("host.submitReport", buildJsonObject { put("ref", ref) }) as? JsonObject
+    val id = answer?.str("id")
+    if (answer?.bool("ok") != true || id == null) {
+        throw ReportNotSubmittedException(answer?.str("reason") ?: "failed")
+    }
+    return SubmittedReport(
+        id = id,
+        version = answer.str("version") ?: "",
+        system = answer.str("system") ?: "",
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Harnesses 生命周期、环境、认证、供应商凭据、自动压缩与重置额度
+// ----------------------------------------------------------------------------
+
+suspend fun HostClient.logOut(agentId: String) {
+    send("agents.logout", buildJsonObject { put("agentId", agentId) })
+}
+
+suspend fun HostClient.updateProgram(agentId: String) {
+    send("agents.updateCli", buildJsonObject { put("agentId", agentId) })
+}
+
+suspend fun HostClient.updateAgent(agentId: String) {
+    send("agents.update", buildJsonObject { put("agentId", agentId) })
+}
+
+suspend fun HostClient.installAgent(agentId: String, method: String? = null) {
+    send("agents.install", buildJsonObject {
+        put("agentId", agentId)
+        if (method != null) put("method", method)
+    })
+}
+
+suspend fun HostClient.refreshAccount(agentId: String) {
+    send("agents.refreshAccount", buildJsonObject { put("agentId", agentId) })
+}
+
+suspend fun HostClient.claudeSettings(agentId: String): ClaudeSettings =
+    call("agents.claudeSettings", buildJsonObject { put("agentId", agentId) })
+
+suspend fun HostClient.setClaudeSetting(agentId: String, change: ClaudeSettingChange) {
+    send("agents.setClaudeSetting", buildJsonObject {
+        put("agentId", agentId)
+        put("change", change.toJson())
+    })
+}
+
+suspend fun HostClient.autoCompact(agentId: String): AutoCompactSettings =
+    call("agents.autoCompact", buildJsonObject { put("agentId", agentId) })
+
+suspend fun HostClient.setAutoCompact(agentId: String, model: String?, value: Int?) {
+    send("agents.setAutoCompact", buildJsonObject {
+        put("agentId", agentId)
+        put("change", buildJsonObject {
+            put("model", model?.let { JsonPrimitive(it) } ?: JsonNull)
+            put("value", value?.let { JsonPrimitive(it) } ?: JsonNull)
+        })
+    })
+}
+
+suspend fun HostClient.spendReset(agentId: String, creditId: String, requestId: UUID): ResetSpendCode {
+    val result = channel.request("agents.spendReset", buildJsonObject {
+        put("agentId", agentId)
+        put("creditId", creditId)
+        put("requestId", requestId.toString().lowercase())
+    }) as? JsonObject
+    val codeEl = result?.get("code") ?: JsonPrimitive("other")
+    return ModelJson.decodeFromJsonElement(codeEl)
+}
+
+suspend fun HostClient.lightAgents(): List<LightAgent> {
+    val result = channel.request("agents.lightAgents") as? JsonObject
+    val agentsEl = result?.get("agents") ?: JsonArray(emptyList())
+    return ModelJson.decodeFromJsonElement(agentsEl)
+}
+
+suspend fun HostClient.draftReport(
+    origin: ReportOrigin?,
+    sessionId: String?,
+    agentId: String?,
+    error: String?,
+    language: String,
+): ReportDraft = call("agents.draftReport", buildJsonObject {
+    put("origin", origin?.let { JsonPrimitive(it.rawValue) } ?: JsonNull)
+    put("sessionId", sessionId?.let { JsonPrimitive(it) } ?: JsonNull)
+    put("agentId", agentId?.let { JsonPrimitive(it) } ?: JsonNull)
+    put("error", error?.let { JsonPrimitive(it) } ?: JsonNull)
+    put("language", language)
+})
+
+suspend fun HostClient.checkAgentUpdates(): List<AgentStatus> = call("agents.checkUpdates")
+
+suspend fun HostClient.agentEnvironment(): EnvironmentInfo = call("agents.environment")
+
+suspend fun HostClient.reloadEnvironment(): List<AgentStatus> = call("agents.reloadEnvironment")
+
+suspend fun HostClient.checkAgents(agentId: String? = null): List<AgentStatus> =
+    call("agents.check", buildJsonObject {
+        if (agentId != null) put("agentId", agentId)
+    })
+
+suspend fun HostClient.reinstallHarness(agentId: String) {
+    send("agents.reinstall", buildJsonObject { put("agentId", agentId) })
+}
+
+suspend fun HostClient.uninstallHarness(agentId: String, removeProgram: Boolean): HarnessUninstall =
+    call("agents.uninstall", buildJsonObject {
+        put("agentId", agentId)
+        put("removeProgram", removeProgram)
+    })
+
+suspend fun HostClient.retryAgent(agentId: String) {
+    send("agents.retry", buildJsonObject { put("agentId", agentId) })
+}
+
+suspend fun HostClient.cancelAgentTask(agentId: String) {
+    send("agents.cancelTask", buildJsonObject { put("agentId", agentId) })
+}
+
+suspend fun HostClient.skipAgentUpdate(agentId: String) {
+    send("agents.skipUpdate", buildJsonObject { put("agentId", agentId) })
+}
+
+suspend fun HostClient.unskipAgentUpdate(agentId: String) {
+    send("agents.unskipUpdate", buildJsonObject { put("agentId", agentId) })
+}
+
+suspend fun HostClient.setApiKey(
+    agentId: String,
+    key: String,
+    baseUrl: String? = null,
+    model: String? = null,
+) {
+    send("agents.setApiKey", buildJsonObject {
+        put("agentId", agentId)
+        put("key", key)
+        if (!baseUrl.isNullOrEmpty()) put("baseUrl", baseUrl)
+        if (!model.isNullOrEmpty()) put("model", model)
+    })
+}
+
+suspend fun HostClient.clearApiKey(agentId: String) {
+    send("agents.clearApiKey", buildJsonObject { put("agentId", agentId) })
+}
+
+private suspend fun HostClient.providerAction(
+    agentId: String,
+    providerId: String,
+    action: String,
+    extra: Map<String, JsonPrimitive>,
+) {
+    send("agents.providerAction", buildJsonObject {
+        put("agentId", agentId)
+        put("providerId", providerId)
+        put("action", action)
+        for ((k, v) in extra) put(k, v)
+    })
+}
+
+suspend fun HostClient.activateProvider(agentId: String, providerId: String, credentialId: String) {
+    providerAction(agentId, providerId, "activate", mapOf("credentialId" to JsonPrimitive(credentialId)))
+}
+
+suspend fun HostClient.logOutProvider(agentId: String, providerId: String, credentialId: String) {
+    providerAction(agentId, providerId, "logout", mapOf("credentialId" to JsonPrimitive(credentialId)))
+}
+
+suspend fun HostClient.setProviderKey(agentId: String, providerId: String, key: String) {
+    providerAction(agentId, providerId, "set-key", mapOf("key" to JsonPrimitive(key)))
+}
+
+// ----------------------------------------------------------------------------
+// Memory 记忆系统
+// ----------------------------------------------------------------------------
+
+suspend fun HostClient.memoryOverview(): MemoryOverview = call("memory.overview")
+
+suspend fun HostClient.memoryEntries(scope: MemoryScope): List<MemoryEntry> =
+    call("memory.list", buildJsonObject { put("scope", scope.toJson()) })
+
+suspend fun HostClient.saveMemory(scope: MemoryScope, id: String?, draft: MemoryDraft): MemoryEntry =
+    call("memory.save", buildJsonObject {
+        put("scope", scope.toJson())
+        put("id", id?.let { JsonPrimitive(it) } ?: JsonNull)
+        put("draft", draft.toJson())
+    })
+
+suspend fun HostClient.removeMemory(scope: MemoryScope, id: String) {
+    send("memory.remove", buildJsonObject {
+        put("scope", scope.toJson())
+        put("id", id)
+    })
+}
+
+suspend fun HostClient.moveMemoryToGlobal(project: String, id: String): MemoryEntry =
+    call("memory.moveToGlobal", buildJsonObject {
+        put("project", project)
+        put("id", id)
+    })
+
+suspend fun HostClient.setMemoryEnabled(enabled: Boolean) {
+    send("memory.setEnabled", buildJsonObject { put("enabled", enabled) })
+}
+
+suspend fun HostClient.memoryImportScan(): MemoryImportScan = call("memory.importScan")
+
+suspend fun HostClient.importMemory(
+    sources: List<MemoryImportSource>,
+    global: List<String>,
+): MemoryImportResult = call("memory.import", buildJsonObject {
+    put(
+        "sources",
+        JsonArray(
+            sources.map { src ->
+                buildJsonObject {
+                    put("agentId", src.agentId)
+                    put("project", src.project)
+                }
+            },
+        ),
+    )
+    put("global", JsonArray(global.map { JsonPrimitive(it) }))
+})
+
+// ----------------------------------------------------------------------------
+// Usage 用量统计与上下文拆解、HostLoad 实时负载监听
+// ----------------------------------------------------------------------------
+
+suspend fun HostClient.usageSummary(
+    dayStarts: List<Double>,
+    from: Double,
+    to: Double,
+    scope: UsageScope,
+    clock: ClockRequest? = null,
+): UsageSummary = call("usage.summary", buildJsonObject {
+    put("dayStarts", JsonArray(dayStarts.map { JsonPrimitive(it) }))
+    put("from", from)
+    put("to", to)
+    put("scope", scope.rawValue)
+    if (clock != null) put("clock", ModelJson.encodeToJsonElement(clock))
+})
+
+suspend fun HostClient.usageTotal(from: Double, to: Double): UsageTotal =
+    call("usage.total", buildJsonObject {
+        put("from", from)
+        put("to", to)
+    })
+
+suspend fun HostClient.usageStatus(): UsageStatus = call("usage.status")
+
+suspend fun HostClient.syncUsage() {
+    send("usage.sync")
+}
+
+suspend fun HostClient.reimportUsage(agentId: String) {
+    send("usage.reimport", buildJsonObject { put("agentId", agentId) })
+}
+
+suspend fun HostClient.clearUsageRecord() {
+    send("usage.clearRecord")
+}
+
+suspend fun HostClient.context(sessionId: String): ContextBreakdown? =
+    callNullable("sessions.context", buildJsonObject { put("sessionId", sessionId) })
+
+suspend fun HostClient.refreshLimits(agentId: String) {
+    send("agents.refreshLimits", buildJsonObject { put("agentId", agentId) })
+}
+
+suspend fun HostClient.watchLoad(): HostLoadWatch = call("host.load.watch")
+
+suspend fun HostClient.unwatchLoad() {
+    send("host.load.unwatch")
+}

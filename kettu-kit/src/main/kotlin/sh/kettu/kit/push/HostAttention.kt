@@ -1,0 +1,65 @@
+package sh.kettu.kit.push
+
+import kotlinx.serialization.json.JsonElement
+import sh.kettu.kit.core.obj
+import sh.kettu.kit.core.str
+
+/**
+ * What a host says needs the user in one of its sessions, as its own window notifies it. Every
+ * owner's device hears it as the `attention` event, with the title and body the host wrote.
+ */
+data class HostAttention(
+    val kind: Kind,
+    val sessionId: String,
+    val title: String,
+    val body: String,
+    /** The request a notification may allow once by itself, and the option that does it. */
+    val allowOnce: AllowOnce? = null,
+) {
+    enum class Kind(val rawValue: String) {
+        PERMISSION("permission"),
+        TURN_ENDED("turn-ended"),
+        ERROR("error"),
+    }
+
+    data class AllowOnce(val requestId: String, val optionId: String)
+
+    companion object {
+        const val MAX_TITLE: Int = 120
+        const val MAX_BODY: Int = 400
+        private const val MAX_ID = 200
+
+        /**
+         * A session's notice from an `attention` event, its text held to what a notification
+         * shows; null for any other event, for kinds that are not a session's, or a malformed one.
+         */
+        fun fromEvent(json: JsonElement?): HostAttention? {
+            if (json.str("type") != "attention") return null
+            val attention = json.obj("attention") ?: return null
+            val kind = Kind.entries.firstOrNull { it.rawValue == attention.str("kind") } ?: return null
+            val sessionId = attention.str("sessionId")?.takeIf(::isId) ?: return null
+            val title = attention.str("title") ?: return null
+            val body = attention.str("body") ?: return null
+            val allow = attention.obj("allowOnce")
+            val requestId = allow.str("requestId")?.takeIf(::isId)
+            val optionId = allow.str("optionId")?.takeIf(::isId)
+            return HostAttention(
+                kind = kind,
+                sessionId = sessionId,
+                title = clip(title, MAX_TITLE),
+                body = clip(body, MAX_BODY),
+                allowOnce = if (requestId != null && optionId != null) AllowOnce(requestId, optionId) else null,
+            )
+        }
+
+        private fun isId(value: String): Boolean = value.isNotEmpty() && value.length <= MAX_ID
+
+        private fun clip(text: String, max: Int): String {
+            if (text.length <= max) return text
+            var end = max - 1
+            // Never split a surrogate pair at the cut.
+            if (text[end - 1].isHighSurrogate()) end -= 1
+            return text.substring(0, end) + "…"
+        }
+    }
+}

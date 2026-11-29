@@ -1,0 +1,406 @@
+package sh.kettu.android.app
+
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.serialization.SerializationException
+import sh.kettu.kit.client.HostClient
+import sh.kettu.kit.client.answerBrowserOrigin
+import sh.kettu.kit.client.answerBotChange
+import sh.kettu.kit.client.answerComputerApp
+import sh.kettu.kit.client.answerControlAsk
+import sh.kettu.kit.client.answerMemory
+import sh.kettu.kit.client.answerProjectHooks
+import sh.kettu.kit.client.answerPublish
+import sh.kettu.kit.client.answerReport
+import sh.kettu.kit.client.answerSettingsChange
+import sh.kettu.kit.client.answerSurfaceAccess
+import sh.kettu.kit.client.answerWorkflowSuggestion
+import sh.kettu.kit.client.declineComputerSetup
+import sh.kettu.kit.client.genUiDismiss
+import sh.kettu.kit.client.respondWithValues
+import sh.kettu.kit.core.HostRpcException
+import sh.kettu.kit.model.BotChangeEntry
+import sh.kettu.kit.model.ControlAskEntry
+import sh.kettu.kit.model.DeviceAccessEntry
+import sh.kettu.kit.model.FormValue
+import sh.kettu.kit.model.HostRequestEntry
+import sh.kettu.kit.model.MarketPublishEntry
+import sh.kettu.kit.model.PendingPermission
+import sh.kettu.kit.model.PermissionKind
+import sh.kettu.kit.model.ProblemReportEntry
+import sh.kettu.kit.model.ProjectHooksEntry
+import sh.kettu.kit.model.ProjectMcpEntry
+import sh.kettu.kit.model.QuestionAnswer
+import sh.kettu.kit.model.SettingsChangeEntry
+import sh.kettu.kit.model.SurfaceAccessEntry
+import sh.kettu.kit.model.ThreadEntry
+import sh.kettu.kit.model.ThreadRequest
+import sh.kettu.kit.model.WorkflowSuggestion
+
+/** What one session's requests look like after the answers given on this device. */
+data class SessionAnswers(
+    /** The requests whose answer went or is on its way, by [answerKey]. */
+    val hidden: Set<String> = emptySet(),
+    /** Why the last answer to a request failed, by [answerKey]. */
+    val failures: Map<String, String> = emptyMap(),
+) {
+    fun hides(request: ThreadRequest): Boolean = request.answerKey in hidden
+
+    fun failure(request: ThreadRequest): String? = failures[request.answerKey]
+
+    /** The requests still to show, leaving out those answered here. */
+    fun showing(waiting: List<ThreadRequest>): List<ThreadRequest> =
+        if (hidden.isEmpty()) waiting else waiting.filterNot { hides(it) }
+}
+
+/**
+ * Sends the answers to one computer's requests, wherever they are given: a session's dock, Home's
+ * Needs you card or a notification. A request hides as soon as its answer goes and comes back,
+ * with why, if the answer fails; one answered first on another device stays gone without a word.
+ * The computer never asks twice under one request id, so a request answered here stays hidden.
+ */
+class RequestAnswerer(
+    private val client: HostClient,
+    private val scope: CoroutineScope,
+    private val mayAllow: suspend () -> Boolean,
+    private val computerName: () -> String,
+    /** Once the computer took an answer in the session. */
+    private val answered: (sessionId: String) -> Unit = {},
+    /** Whenever what the session's requests look like changes. */
+    private val changed: (sessionId: String, answers: SessionAnswers) -> Unit = { _, _ -> },
+) {
+    private val _state = MutableStateFlow<Map<String, SessionAnswers>>(emptyMap())
+
+    /** Each session's answers, by session id; a session with none is left out. */
+    val state: StateFlow<Map<String, SessionAnswers>> = _state.asStateFlow()
+
+    /** Answers on their way, a verification included, so a second tap sends nothing. */
+    private val sending = mutableSetOf<Pair<String, String>>()
+
+    fun of(sessionId: String): SessionAnswers = _state.value[sessionId] ?: SessionAnswers()
+
+    /**
+     * Answers [request] in [sessionId] as its card's [decision] says. [onAnswered] runs once the
+     * computer took the answer, with what the call returned, and [onFailed] with why it did not.
+     * False when nothing went: the answer names nothing the request offers, or one is on its way.
+     */
+    fun answer(
+        sessionId: String,
+        request: ThreadRequest,
+        decision: String,
+        payload: Map<String, Any?> = emptyMap(),
+        onFailed: (String) -> Unit = {},
+        onAnswered: (Any?) -> Unit = {},
+    ): Boolean {
+        val call = answerCall(sessionId, request, decision, payload) ?: return false
+        return send(sessionId, request.answerKey, answerAllows(request, decision, payload), call, onFailed, onAnswered)
+    }
+
+    /** Sends [call] as the answer to the request [requestId] names, its [answerKey]. */
+    fun send(
+        sessionId: String,
+        requestId: String,
+        allows: Boolean,
+        call: suspend (HostClient) -> Any?,
+        onFailed: (String) -> Unit = {},
+        onAnswered: (Any?) -> Unit = {},
+    ): Boolean {
+        val key = sessionId to requestId
+        if (!sending.add(key)) return false
+        scope.launch {
+            try {
+                if (allows && !mayAllow()) return@launch
+                edit(sessionId) { it.copy(hidden = it.hidden + requestId, failures = it.failures - requestId) }
+                val result = try {
+                    call(client)
+                } catch (e: CancellationException) {
+                    edit(sessionId) { it.copy(hidden = it.hidden - requestId) }
+                    throw e
+                } catch (e: Throwable) {
+                    // Answered first on another device, or ended: nothing waits for this answer any more.
+                    if (e is HostRpcException && e.code == "not_found") return@launch
+                    val words = failureWords(e, computerName())
+                    edit(sessionId) { it.copy(hidden = it.hidden - requestId, failures = it.failures + (requestId to words)) }
+                    onFailed(words)
+                    return@launch
+                }
+                answered(sessionId)
+                onAnswered(result)
+            } finally {
+                sending.remove(key)
+            }
+        }
+        return true
+    }
+
+    private fun edit(sessionId: String, change: (SessionAnswers) -> SessionAnswers) {
+        val before = of(sessionId)
+        val after = change(before)
+        if (after == before) return
+        _state.update { all ->
+            if (after.hidden.isEmpty() && after.failures.isEmpty()) all - sessionId else all + (sessionId to after)
+        }
+        changed(sessionId, after)
+    }
+}
+
+/** What tells one ask apart: a permission's own request id, which a new ask on the same tool call does not share. */
+val ThreadRequest.answerKey: String
+    get() = when (this) {
+        is ThreadRequest.Permission -> permission.requestId
+        is ThreadRequest.Questions -> permission.requestId
+        is ThreadRequest.PlanApproval -> permission.requestId
+        is ThreadRequest.Elicitation -> permission.requestId
+        else -> id
+    }
+
+/** The requests among [entries] that still wait for an answer, oldest first. */
+internal fun waitingRequests(entries: List<ThreadEntry>): List<ThreadRequest> =
+    entries.mapNotNull { it.toPendingRequest() }
+
+/** The answer a request's card gives, as the call that sends it; null when it names nothing the request offers. */
+internal fun answerCall(
+    sessionId: String,
+    request: ThreadRequest,
+    decision: String,
+    payload: Map<String, Any?>,
+): (suspend (HostClient) -> Any?)? = when (request) {
+    is ThreadRequest.Permission -> permissionCall(sessionId, request.permission, decision, payload)
+    is ThreadRequest.PlanApproval -> permissionCall(sessionId, request.permission, decision, payload)
+    is ThreadRequest.Questions -> {
+        val answers = (payload["answers"] as? List<*>)?.filterIsInstance<QuestionAnswer>() ?: emptyList()
+        val requestId = request.permission.requestId
+        ({ client -> client.respondToQuestions(sessionId, requestId, answers) })
+    }
+    is ThreadRequest.Elicitation -> {
+        @Suppress("UNCHECKED_CAST")
+        val values = payload["values"] as? Map<String, FormValue>
+        val requestId = request.permission.requestId
+        if (values != null) {
+            ({ client -> client.respondWithValues(sessionId, requestId, values) })
+        } else {
+            permissionOptionId(request.permission.options, decision, payload)?.let { optionId ->
+                { client -> client.respondToPermission(sessionId, requestId, optionId) }
+            }
+        }
+    }
+    is ThreadRequest.DeviceAccess -> {
+        val choice = deviceAccessChoice(decision)
+        ({ client -> client.answerDeviceAccess(sessionId, request.entry.id, choice) })
+    }
+    is ThreadRequest.ProjectMcp -> {
+        val choice = projectMcpChoice(decision)
+        ({ client -> client.answerProjectMcp(sessionId, request.entry.id, choice) })
+    }
+    is ThreadRequest.HostAccess -> when (request.entry.subject) {
+        is HostRequestEntry.Subject.Site -> {
+            val choice = siteChoice(decision)
+            ({ client -> client.answerBrowserOrigin(sessionId, request.entry.id, choice) })
+        }
+        is HostRequestEntry.Subject.App -> {
+            val choice = appChoice(decision)
+            ({ client -> client.answerComputerApp(sessionId, request.entry.id, choice) })
+        }
+        HostRequestEntry.Subject.ComputerSetup -> ({ client -> client.declineComputerSetup(sessionId, request.entry.id) })
+    }
+    is ThreadRequest.MemoryProposal -> {
+        val remember = decision == "remember" || decision == "allow"
+        ({ client -> client.answerMemory(sessionId, request.entry.id, remember) })
+    }
+    is ThreadRequest.ControlStep -> {
+        val outcome = if (decision == "done") ControlAskEntry.Answer.DONE else ControlAskEntry.Answer.SKIPPED
+        ({ client -> client.answerControlAsk(sessionId, request.entry.id, outcome) })
+    }
+    is ThreadRequest.ProjectHooks -> {
+        val choice = projectHooksChoice(decision)
+        ({ client -> client.answerProjectHooks(sessionId, request.entry.id, choice) })
+    }
+    is ThreadRequest.ProblemReport -> {
+        val outcome = when (decision) {
+            // 未获得服务端返回的报告编号时，绝不按已发送回填
+            "sent" -> (payload["reportId"] as? String)?.takeIf { it.isNotBlank() }?.let { ProblemReportEntry.Outcome.Sent(it) }
+            "saved" -> ProblemReportEntry.Outcome.Saved
+            else -> ProblemReportEntry.Outcome.Skipped
+        }
+        outcome?.let { answered ->
+            { client -> client.answerReport(sessionId, request.entry.id, answered) }
+        }
+    }
+    is ThreadRequest.MarketPublish -> {
+        val publishDecision = if (decision == "confirm" || decision == "publish") {
+            MarketPublishEntry.Decision.CONFIRM
+        } else {
+            MarketPublishEntry.Decision.LATER
+        }
+        val visibility = payload["visibility"] as? MarketPublishEntry.Visibility
+        val notes = payload["notes"] as? String
+        val handle = payload["handle"] as? String
+        ({ client ->
+            client.answerPublish(
+                sessionId = sessionId,
+                entryId = request.entry.id,
+                decision = publishDecision,
+                visibility = visibility,
+                notes = notes,
+                handle = handle,
+            )
+        })
+    }
+    is ThreadRequest.SettingsChange -> {
+        val settings = settingsDecision(decision)
+        ({ client -> client.answerSettingsChange(sessionId, request.entry.id, settings) })
+    }
+    is ThreadRequest.SurfaceAccess -> {
+        val choice = surfaceChoice(decision)
+        ({ client -> client.answerSurfaceAccess(sessionId, request.entry.id, choice) })
+    }
+    is ThreadRequest.WorkflowProposal -> {
+        val reply = WorkflowSuggestion.Reply.entries.firstOrNull { it.rawValue == decision }
+            ?: WorkflowSuggestion.Reply.DECLINE
+        val agentId = payload["agentId"] as? String
+        ({ client -> client.answerWorkflowSuggestion(id = request.suggestion.id, reply = reply, agentId = agentId) })
+    }
+    is ThreadRequest.BotChange -> {
+        val botDecision = if (decision == "confirm" || decision == "allow") {
+            BotChangeEntry.Decision.CONFIRM
+        } else {
+            BotChangeEntry.Decision.DECLINE
+        }
+        val keepSessions = payload["keepSessions"] as? Boolean
+        ({ client -> client.answerBotChange(sessionId, request.entry.id, botDecision, keepSessions) })
+    }
+    is ThreadRequest.GenUi -> {
+        if (decision == "dismiss") {
+            ({ client -> client.genUiDismiss(sessionId, request.entry.id) })
+        } else {
+            null
+        }
+    }
+}
+
+private fun permissionCall(
+    sessionId: String,
+    permission: PendingPermission,
+    decision: String,
+    payload: Map<String, Any?>,
+): (suspend (HostClient) -> Any?)? {
+    val optionId = permissionOptionId(permission.options, decision, payload) ?: return null
+    val note = payload["note"] as? String
+    return { client -> client.respondToPermission(sessionId, permission.requestId, optionId, note) }
+}
+
+/**
+ * What went wrong with a request to [computer], as the page that asked says it: what happened and
+ * what to do next for the failures this device meets on its own, the computer's own words for its
+ * refusals.
+ */
+internal fun failureWords(error: Throwable, computer: String): String {
+    if (error is SerializationException) {
+        return KettuStrings.tf("%@ sent an answer this phone can't read. Updating Kettu on both may fix it.", computer)
+    }
+    if (error !is HostRpcException) return KettuStrings.t("Something went wrong on this phone. Try again.")
+    return when {
+        error.code == "offline" -> KettuStrings.tf("%@ isn't connected. Try again once it's back.", computer)
+        error.code == "host_restarted" -> KettuStrings.tf("The connection to %@ dropped. Try again once it's back.", computer)
+        error.code == "unknown_method" -> KettuStrings.tf("%@ can't do this yet. Update Kettu on it, then try again.", computer)
+        error.code == "busy" && error.message.isBlank() ->
+            KettuStrings.tf("%@ is busy with this right now. Try again in a moment.", computer)
+        error.message.isNotBlank() -> error.message
+        else -> KettuStrings.t("Something went wrong on this phone. Try again.")
+    }
+}
+
+/**
+ * Whether an answer lets the agent do something, which waits for verification when the user asked
+ * for it. Denying, skipping and answering questions never wait.
+ */
+internal fun answerAllows(request: ThreadRequest, decision: String, payload: Map<String, Any?>): Boolean =
+    when (request) {
+        is ThreadRequest.Permission ->
+            optionAllows(request.permission.options, permissionOptionId(request.permission.options, decision, payload))
+        is ThreadRequest.PlanApproval ->
+            optionAllows(request.permission.options, permissionOptionId(request.permission.options, decision, payload))
+        is ThreadRequest.Elicitation ->
+            payload["values"] != null ||
+                optionAllows(request.permission.options, permissionOptionId(request.permission.options, decision, payload))
+        is ThreadRequest.DeviceAccess -> deviceAccessChoice(decision) != DeviceAccessEntry.Choice.DENY
+        is ThreadRequest.ProjectMcp -> projectMcpChoice(decision) != ProjectMcpEntry.Choice.SKIP
+        is ThreadRequest.ProjectHooks -> projectHooksChoice(decision) != ProjectHooksEntry.Choice.SKIP
+        is ThreadRequest.HostAccess -> when (request.entry.subject) {
+            is HostRequestEntry.Subject.Site -> siteChoice(decision) != HostRequestEntry.SiteChoice.DENY
+            is HostRequestEntry.Subject.App -> appChoice(decision) != HostRequestEntry.AppChoice.DENY
+            HostRequestEntry.Subject.ComputerSetup -> false
+        }
+        is ThreadRequest.SettingsChange -> settingsDecision(decision) == SettingsChangeEntry.Decision.CHANGE
+        is ThreadRequest.SurfaceAccess -> surfaceChoice(decision) == SurfaceAccessEntry.Choice.ALLOW
+        is ThreadRequest.BotChange -> decision == "confirm" || decision == "allow"
+        is ThreadRequest.Questions,
+        is ThreadRequest.MemoryProposal,
+        is ThreadRequest.ControlStep,
+        is ThreadRequest.ProblemReport,
+        is ThreadRequest.MarketPublish,
+        is ThreadRequest.WorkflowProposal,
+        is ThreadRequest.GenUi,
+        -> false
+    }
+
+/** The option a permission answer picks: the one the card names, else the first of the decision's kind. */
+internal fun permissionOptionId(
+    options: List<PendingPermission.Option>,
+    decision: String,
+    payload: Map<String, Any?> = emptyMap(),
+): String? = payload["optionId"] as? String ?: when (decision) {
+    "allow_once" -> options.firstOrNull { it.kind == PermissionKind.ALLOW_ONCE }?.id
+        ?: options.firstOrNull { it.kind.allows }?.id
+    "allow_always" -> options.firstOrNull { it.kind == PermissionKind.ALLOW_ALWAYS }?.id
+        ?: options.firstOrNull { it.kind.allows }?.id
+    "reject_always" -> options.firstOrNull { it.kind == PermissionKind.REJECT_ALWAYS }?.id
+        ?: options.firstOrNull { !it.kind.allows }?.id
+    else -> options.firstOrNull { it.kind == PermissionKind.REJECT_ONCE }?.id
+        ?: options.firstOrNull { !it.kind.allows }?.id
+}
+
+/** An option the request does not list counts as allowing, so it never goes unverified. */
+internal fun optionAllows(options: List<PendingPermission.Option>, optionId: String?): Boolean =
+    optionId != null && (options.firstOrNull { it.id == optionId }?.kind?.allows ?: true)
+
+internal fun deviceAccessChoice(decision: String): DeviceAccessEntry.Choice = when (decision) {
+    "session" -> DeviceAccessEntry.Choice.SESSION
+    "always" -> DeviceAccessEntry.Choice.ALWAYS
+    else -> DeviceAccessEntry.Choice.DENY
+}
+
+internal fun projectMcpChoice(decision: String): ProjectMcpEntry.Choice = when (decision) {
+    "use" -> ProjectMcpEntry.Choice.USE
+    "all" -> ProjectMcpEntry.Choice.ALL
+    else -> ProjectMcpEntry.Choice.SKIP
+}
+
+internal fun projectHooksChoice(decision: String): ProjectHooksEntry.Choice = when (decision) {
+    "use" -> ProjectHooksEntry.Choice.USE
+    "all" -> ProjectHooksEntry.Choice.ALL
+    else -> ProjectHooksEntry.Choice.SKIP
+}
+
+internal fun siteChoice(decision: String): HostRequestEntry.SiteChoice = when (decision) {
+    "session" -> HostRequestEntry.SiteChoice.SESSION
+    "project" -> HostRequestEntry.SiteChoice.PROJECT
+    else -> HostRequestEntry.SiteChoice.DENY
+}
+
+internal fun appChoice(decision: String): HostRequestEntry.AppChoice = when (decision) {
+    "session" -> HostRequestEntry.AppChoice.SESSION
+    "always" -> HostRequestEntry.AppChoice.ALWAYS
+    else -> HostRequestEntry.AppChoice.DENY
+}
+
+internal fun settingsDecision(decision: String): SettingsChangeEntry.Decision =
+    if (decision == "change" || decision == "allow") SettingsChangeEntry.Decision.CHANGE else SettingsChangeEntry.Decision.KEEP
+
+internal fun surfaceChoice(decision: String): SurfaceAccessEntry.Choice =
+    if (decision == "allow") SurfaceAccessEntry.Choice.ALLOW else SurfaceAccessEntry.Choice.DENY
