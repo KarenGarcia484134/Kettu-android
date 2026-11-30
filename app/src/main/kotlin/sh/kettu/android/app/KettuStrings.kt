@@ -6107,6 +6107,7 @@ object KettuStrings {
         m["Uploads"] = "上传"
         m["URL"] = "URL"
         m["Usage"] = "用量"
+        m["Accounts"] = "账号"
         m["Usage and the Marketplace redesigned"] = "用量和市场重新设计"
         m["Usage cleared"] = "用量记录已清除"
         m["Usage on %@"] = "%@ 上的用量"

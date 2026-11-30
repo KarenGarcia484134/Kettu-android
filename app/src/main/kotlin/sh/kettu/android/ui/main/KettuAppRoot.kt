@@ -708,6 +708,7 @@ private fun PhoneFloatingBottomBar(
         Triple(AppSection.Bots, KettuStrings.t("Bots"), KettuIcon.Bot),
         Triple(AppSection.Artifacts, KettuStrings.t("Artifacts"), KettuIcon.Artifacts),
         Triple(AppSection.Usage, KettuStrings.t("Usage"), KettuIcon.Usage),
+        Triple(AppSection.Accounts, KettuStrings.t("Accounts"), KettuIcon.Users),
     )
     val dockHeight = if (showLabels) 58.dp else 54.dp
 
@@ -893,6 +894,7 @@ private fun TabletMainShell(
                 Triple(AppSection.Bots, KettuStrings.t("Bots"), KettuIcon.Bot),
                 Triple(AppSection.Artifacts, KettuStrings.t("Artifacts"), KettuIcon.Artifacts),
                 Triple(AppSection.Usage, KettuStrings.t("Usage"), KettuIcon.Usage),
+                Triple(AppSection.Accounts, KettuStrings.t("Accounts"), KettuIcon.Users),
             )
             navItems.forEach { (tabSection, label, icon) ->
                 val selected = section == tabSection && activeRoute == null
@@ -1397,7 +1399,8 @@ private fun PrimarySectionContent(
         AppSection.Sessions -> HomeScreen(app = app, onNavigate = onNavigate)
         AppSection.Bots,
         AppSection.Artifacts,
-        AppSection.Usage -> SecondaryTabPlaceholder(
+        AppSection.Usage,
+        AppSection.Accounts -> SecondaryTabPlaceholder(
             section = section,
             app = app,
             onNavigate = onNavigate,

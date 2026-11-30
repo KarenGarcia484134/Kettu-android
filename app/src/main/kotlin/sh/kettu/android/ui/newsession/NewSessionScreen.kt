@@ -1,6 +1,8 @@
 package sh.kettu.android.ui.newsession
 
 import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
@@ -57,7 +59,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import sh.kettu.android.app.AppModel
@@ -69,6 +73,7 @@ import sh.kettu.android.app.MarketTabKind
 import sh.kettu.android.app.NewSessionTarget
 import sh.kettu.android.app.SessionRef
 import sh.kettu.android.app.TaskRef
+import sh.kettu.android.share.copySharedFiles
 import sh.kettu.android.share.discard
 import sh.kettu.android.share.read
 import sh.kettu.android.theme.AgentMark
@@ -242,14 +247,93 @@ fun NewSessionScreen(
     // 输入草稿、共享文件与发送状态
     var draft by remember(target.draft) { mutableStateOf(target.draft) }
     var sharedFiles by remember(target.sharedFiles) { mutableStateOf(target.sharedFiles) }
+    var attachingFiles by remember { mutableStateOf(false) }
     var submitting by remember { mutableStateOf(false) }
     var errorText by remember { mutableStateOf<String?>(null) }
 
     // 各类 BottomSheet 开关
+    var showAttachSheet by remember { mutableStateOf(false) }
     var showProjectSheet by remember { mutableStateOf(false) }
     var showFolderBrowser by remember { mutableStateOf(false) }
     var showWorktreeSheet by remember { mutableStateOf(false) }
     var showOptionsSheet by remember { mutableStateOf(false) }
+
+    fun attachPickedUris(uris: List<Uri>) {
+        if (uris.isEmpty() || submitting) return
+        val maxAttachments = 10
+        val remaining = (maxAttachments - sharedFiles.size).coerceAtLeast(0)
+        if (remaining == 0) {
+            errorText = if (KettuStrings.isChinese()) {
+                "最多添加 $maxAttachments 个附件。"
+            } else {
+                "You can attach up to $maxAttachments files."
+            }
+            return
+        }
+        val toCopy = uris.take(remaining)
+        val overflowCount = uris.size - toCopy.size
+        attachingFiles = true
+        errorText = null
+        scope.launch {
+            var copiedFiles: List<sh.kettu.android.app.SharedFile> = emptyList()
+            try {
+                val copied = withContext(Dispatchers.IO) { copySharedFiles(appContext, toCopy) }
+                copiedFiles = copied.files
+                if (copied.files.isNotEmpty()) {
+                    sharedFiles = sharedFiles + copied.files
+                    copiedFiles = emptyList()
+                }
+                val issues = buildList {
+                    if (copied.tooLarge.isNotEmpty()) {
+                        add(
+                            if (KettuStrings.isChinese()) {
+                                "文件过大已跳过：${copied.tooLarge.joinToString(", ")}"
+                            } else {
+                                "Too large: ${copied.tooLarge.joinToString(", ")}"
+                            },
+                        )
+                    }
+                    if (copied.unreadable.isNotEmpty()) {
+                        add(
+                            if (KettuStrings.isChinese()) {
+                                "无法读取文件：${copied.unreadable.joinToString(", ")}"
+                            } else {
+                                "Could not read: ${copied.unreadable.joinToString(", ")}"
+                            },
+                        )
+                    }
+                    if (overflowCount > 0) {
+                        add(
+                            if (KettuStrings.isChinese()) {
+                                "超出 $maxAttachments 个附件上限，已忽略 $overflowCount 个。"
+                            } else {
+                                "Ignored $overflowCount file(s) over the $maxAttachments-file limit."
+                            },
+                        )
+                    }
+                }
+                if (issues.isNotEmpty()) {
+                    errorText = issues.joinToString(" ")
+                }
+            } catch (ce: CancellationException) {
+                if (copiedFiles.isNotEmpty()) {
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        copiedFiles.forEach { it.discard(appContext) }
+                    }
+                }
+                throw ce
+            } finally {
+                attachingFiles = false
+            }
+        }
+    }
+
+    val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
+        attachPickedUris(uris)
+    }
+    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        attachPickedUris(uris)
+    }
 
     // 温和 GitHub Star 状态
     var starState by remember(selectedHostId) { mutableStateOf<GitHubStarState?>(null) }
@@ -381,7 +465,8 @@ fun NewSessionScreen(
                         submitting = false
                     }
             } else {
-                val wt = if (worktree.enabled && selectedProjectPath != null && worktree.base != null) {
+                val targetProjectPath = selectedProjectPath
+                val wt = if (worktree.enabled && targetProjectPath != null && worktree.base != null) {
                     NewWorktree(base = worktree.base!!, branch = customFullBranch)
                 } else {
                     null
@@ -403,7 +488,7 @@ fun NewSessionScreen(
                     }
                     h.client.createSession(
                         agentId = agentId,
-                        projectPath = selectedProjectPath,
+                        projectPath = targetProjectPath,
                         options = startOpts,
                         prompt = content,
                         worktree = wt,
@@ -936,7 +1021,7 @@ fun NewSessionScreen(
                                 icon = KettuIcon.Close,
                                 size = 12.dp,
                                 tint = colors.faint,
-                                modifier = Modifier.clickable {
+                                modifier = Modifier.clickable(enabled = !submitting) {
                                     sharedFiles = sharedFiles - file
                                     scope.launch(Dispatchers.IO) { file.discard(appContext) }
                                 },
@@ -991,6 +1076,32 @@ fun NewSessionScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    // Attach images or files before creating the session.
+                    if (composeKind == ComposeKind.Session) {
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(colors.subtle)
+                                .clickable(enabled = !submitting && !attachingFiles) { showAttachSheet = true },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (attachingFiles) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    strokeWidth = 1.8.dp,
+                                    color = colors.control,
+                                )
+                            } else {
+                                KettuIconView(
+                                    icon = KettuIcon.Attach,
+                                    size = 16.dp,
+                                    tint = colors.ink2,
+                                )
+                            }
+                        }
+                    }
+
                     // Model, speed tier, and permission mode quick pill
                     if (activeOptions.isNotEmpty()) {
                         val modelOpt = activeOptions.firstOrNull { it.category == ConfigOption.Category.MODEL }
@@ -1047,7 +1158,7 @@ fun NewSessionScreen(
 
                     // 发送创建圆形主按钮
                     val canSend = (draft.isNotBlank() || sharedFiles.isNotEmpty()) &&
-                        !submitting && isOnline && selectedAgentId != null && branchError == null &&
+                        !submitting && !attachingFiles && isOnline && selectedAgentId != null && branchError == null &&
                         (
                             composeKind == ComposeKind.Session ||
                                 (selectedWorkflow != null && selectedProjectPath != null && sharedFiles.isEmpty())
@@ -1074,6 +1185,65 @@ fun NewSessionScreen(
                             )
                         }
                     }
+                }
+            }
+        }
+    }
+
+    // Attachment picker sheet for new session composer.
+    if (showAttachSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showAttachSheet = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = colors.card,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(colors.subtle)
+                        .clickable {
+                            showAttachSheet = false
+                            imagePicker.launch("image/*")
+                        }
+                        .padding(horizontal = 14.dp, vertical = 13.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    KettuIconView(icon = KettuIcon.Image, size = 18.dp, tint = colors.ink)
+                    Text(
+                        text = if (KettuStrings.isChinese()) "选择图片" else "Choose photos",
+                        style = KettuType.rowTitle,
+                        color = colors.ink,
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(colors.subtle)
+                        .clickable {
+                            showAttachSheet = false
+                            filePicker.launch(arrayOf("*/*"))
+                        }
+                        .padding(horizontal = 14.dp, vertical = 13.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    KettuIconView(icon = KettuIcon.Attach, size = 18.dp, tint = colors.ink)
+                    Text(
+                        text = if (KettuStrings.isChinese()) "选择文件" else "Choose files",
+                        style = KettuType.rowTitle,
+                        color = colors.ink,
+                    )
                 }
             }
         }

@@ -361,6 +361,8 @@ private enum class UsageRangeSegment {
     D7, D30, D90, YEAR, CUSTOM
 }
 
+private enum class UsageViewTab { USAGE, QUOSPARR }
+
 // ============================================================================
 // 1. Usage 主页（Plan Limits + 时间筛选 + 概览 + 趋势柱图 + 明细排行 + 时段 + 热力图）
 // ============================================================================
@@ -381,6 +383,8 @@ fun UsageTabScreen(
     val cal = remember { UsageCalendar() }
 
     // 筛选状态：主机、Agent、口径、时间范围、趋势指标
+    var activeTab by remember { mutableStateOf(UsageViewTab.USAGE) }
+    var quosparrRefreshSignal by remember { mutableIntStateOf(0) }
     var localHostFilter by remember(hostIdFilter) { mutableStateOf(hostIdFilter) }
     val effectiveHostId = hostIdFilter ?: localHostFilter ?: appState.hostFilter
     val allHosts = appState.hosts
@@ -662,20 +666,22 @@ fun UsageTabScreen(
                 }
             }
 
-            // 筛选按钮
-            Box(
-                modifier = Modifier
-                    .size(34.dp)
-                    .clip(CircleShape)
-                    .background(if (activeFilterCount > 0) colors.primaryBg else colors.subtle)
-                    .clickable { showFilterSheet = true },
-                contentAlignment = Alignment.Center,
-            ) {
-                KettuIconView(
-                    KettuIcon.Filter,
-                    size = 17.dp,
-                    tint = if (activeFilterCount > 0) colors.primaryInk else colors.ink2,
-                )
+            // 筛选按钮（仅原生用量页展示）
+            if (activeTab == UsageViewTab.USAGE) {
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(if (activeFilterCount > 0) colors.primaryBg else colors.subtle)
+                        .clickable { showFilterSheet = true },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    KettuIconView(
+                        KettuIcon.Filter,
+                        size = 17.dp,
+                        tint = if (activeFilterCount > 0) colors.primaryInk else colors.ink2,
+                    )
+                }
             }
 
             // 手动同步按钮
@@ -684,7 +690,13 @@ fun UsageTabScreen(
                     .size(34.dp)
                     .clip(CircleShape)
                     .background(colors.subtle)
-                    .clickable(enabled = !syncing && targetHosts.any { it.isOnline }) { triggerManualSync() },
+                    .clickable(enabled = !syncing && targetHosts.any { it.isOnline }) {
+                        if (activeTab == UsageViewTab.QUOSPARR) {
+                            quosparrRefreshSignal++
+                        } else {
+                            triggerManualSync()
+                        }
+                    },
                 contentAlignment = Alignment.Center,
             ) {
                 if (syncing) {
@@ -696,6 +708,24 @@ fun UsageTabScreen(
                 } else {
                     KettuIconView(KettuIcon.Refresh, size = 17.dp, tint = colors.ink2)
                 }
+            }
+        }
+        if (allHosts.isNotEmpty()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(colors.app)
+                    .padding(start = 16.dp, end = 16.dp, bottom = 10.dp),
+            ) {
+                KettuSegmentedControl(
+                    options = listOf(
+                        UsageViewTab.USAGE to KettuStrings.t("Usage"),
+                        UsageViewTab.QUOSPARR to trU(isZh, "Quosparr", "实时配额"),
+                    ),
+                    selected = activeTab,
+                    onSelect = { activeTab = it },
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
         }
         HorizontalDivider(thickness = 0.5.dp, color = colors.line)
@@ -736,6 +766,14 @@ fun UsageTabScreen(
                     }
                 }
             }
+        } else if (activeTab == UsageViewTab.QUOSPARR) {
+            QuosparrTabContent(
+                app = app,
+                targetHosts = targetHosts,
+                isZh = isZh,
+                nowMs = nowMs.toLong(),
+                refreshSignal = quosparrRefreshSignal,
+            )
         } else {
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),

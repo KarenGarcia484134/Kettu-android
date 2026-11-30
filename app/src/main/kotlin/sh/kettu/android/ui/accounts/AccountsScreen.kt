@@ -1,0 +1,971 @@
+package sh.kettu.android.ui.accounts
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import sh.kettu.android.app.AppModel
+import sh.kettu.android.app.HostModel
+import sh.kettu.android.app.KettuStrings
+import sh.kettu.android.theme.AgentMark
+import sh.kettu.android.theme.KettuIcon
+import sh.kettu.android.theme.KettuIconView
+import sh.kettu.android.theme.KettuType
+import sh.kettu.android.theme.LocalLanguageVersion
+import sh.kettu.android.theme.Palette
+import sh.kettu.android.ui.common.KettuButton
+import sh.kettu.android.ui.common.KettuButtonStyle
+import sh.kettu.android.ui.common.KettuCard
+import sh.kettu.kit.client.readCockpitAccounts
+import sh.kettu.kit.client.switchCockpitAccount
+import sh.kettu.kit.model.CockpitAccountCard
+import sh.kettu.kit.model.CockpitAccountsSnapshot
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+import kotlin.math.ceil
+import kotlin.math.max
+import kotlin.math.roundToInt
+
+private val PLATFORMS = listOf("codex", "antigravity", "claude", "grok")
+private const val AUTO_POLL_MS = 60_000L
+private const val URGENT_RESET_MS = 12 * 60 * 60 * 1000L
+private const val DAY_MS = 86_400_000L
+
+private enum class QuotaTone { OK, WARN, BAD }
+
+private val FMT_MD_HM: DateTimeFormatter = DateTimeFormatter.ofPattern("MM/dd HH:mm", Locale.US)
+private val FMT_FULL_DASH: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", Locale.US)
+private val FMT_FULL_SLASH: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy/MM/dd HH:mm", Locale.US)
+
+private fun tr(isZh: Boolean, en: String, zh: String): String = if (isZh) zh else en
+
+private fun platformLabel(platform: String): String = when (platform) {
+    "codex" -> "Codex"
+    "antigravity" -> "Agy"
+    "claude" -> "Claude"
+    "grok" -> "Grok"
+    else -> platform
+}
+
+private fun platformAgentId(platform: String): String = when (platform) {
+    "codex" -> "codex"
+    "antigravity" -> "antigravity"
+    "claude" -> "claude-code"
+    "grok" -> "grok"
+    else -> platform
+}
+
+private fun toneForRemaining(percent: Int): QuotaTone = when {
+    percent <= 15 -> QuotaTone.BAD
+    percent <= 35 -> QuotaTone.WARN
+    else -> QuotaTone.OK
+}
+
+@Composable
+private fun toneTextColor(tone: QuotaTone): Color {
+    val colors = Palette.colors
+    return when (tone) {
+        QuotaTone.OK -> colors.limitOk
+        QuotaTone.WARN -> colors.planWarnText
+        QuotaTone.BAD -> colors.planBadText
+    }
+}
+
+@Composable
+private fun toneBarColor(tone: QuotaTone): Color {
+    val colors = Palette.colors
+    return when (tone) {
+        QuotaTone.OK -> colors.limitOk
+        QuotaTone.WARN -> colors.limitWarn
+        QuotaTone.BAD -> colors.limitBad
+    }
+}
+
+private fun formatTime(ms: Long, fmt: DateTimeFormatter): String =
+    runCatching { Instant.ofEpochMilli(ms).atZone(ZoneId.systemDefault()).format(fmt) }.getOrDefault("")
+
+private fun parseIsoMs(iso: String?): Long? {
+    if (iso.isNullOrBlank()) return null
+    return runCatching { Instant.parse(iso).toEpochMilli() }.getOrNull()
+}
+
+private fun formatCountdown(targetMs: Long, nowMs: Long): String? {
+    val diffSec = (targetMs - nowMs) / 1000L
+    if (diffSec <= 0L) return null
+    val days = diffSec / 86_400L
+    val hours = (diffSec % 86_400L) / 3600L
+    val mins = (diffSec % 3600L) / 60L
+    return when {
+        days > 0L -> "${days}d ${hours}h ${mins}m"
+        hours > 0L -> "${hours}h ${mins}m"
+        else -> "${max(1L, mins)}m"
+    }
+}
+
+private fun speedLabel(speed: String?, isZh: Boolean): String? {
+    val value = speed?.trim().orEmpty()
+    if (value.isEmpty()) return null
+    return when (value.lowercase(Locale.ROOT)) {
+        "standard", "default" -> tr(isZh, "Standard", "标准")
+        "fast" -> tr(isZh, "Fast", "快速")
+        "ultrafast", "priority" -> tr(isZh, "Priority", "极速")
+        else -> value
+    }
+}
+
+private fun authDisplay(authLabel: String?, isZh: Boolean): String? {
+    val value = authLabel?.trim().orEmpty()
+    if (value.isEmpty()) return null
+    val provider = when (value.lowercase(Locale.ROOT)) {
+        "google" -> "Google"
+        "apple" -> "Apple"
+        "microsoft" -> "Microsoft"
+        "github" -> "GitHub"
+        "oauth" -> "OAuth"
+        else -> value
+    }
+    return tr(isZh, "Signed in with $provider", "使用 $provider 登录")
+}
+
+@Composable
+fun AccountsTabScreen(app: AppModel) {
+    @Suppress("UNUSED_VARIABLE")
+    val langVersion = LocalLanguageVersion.current
+    val isZh = KettuStrings.isChinese()
+    val colors = Palette.colors
+    val scope = rememberCoroutineScope()
+    val clipboard = LocalClipboardManager.current
+
+    val appUi by app.state.collectAsState()
+    val targetHosts = remember(appUi.hosts, appUi.hostFilter) {
+        val selected = appUi.hostFilter
+        if (selected != null) appUi.hosts.filter { it.id == selected } else appUi.hosts
+    }
+    var pickedHostId by remember(targetHosts.map { it.id }) {
+        mutableStateOf(targetHosts.firstOrNull { it.isOnline }?.id ?: targetHosts.firstOrNull()?.id)
+    }
+    val activeHost: HostModel? = remember(targetHosts, pickedHostId) {
+        targetHosts.firstOrNull { it.id == pickedHostId }
+            ?: targetHosts.firstOrNull { it.isOnline }
+            ?: targetHosts.firstOrNull()
+    }
+    val hostOnline = activeHost?.isOnline == true
+
+    var selectedPlatform by remember { mutableStateOf("codex") }
+    var snapshot by remember(activeHost?.id) { mutableStateOf<CockpitAccountsSnapshot?>(null) }
+    var loading by remember(activeHost?.id) { mutableStateOf(true) }
+    var refreshingPlatform by remember(activeHost?.id) { mutableStateOf(false) }
+    var refreshingAccountId by remember(activeHost?.id) { mutableStateOf<String?>(null) }
+    var switchingKey by remember(activeHost?.id) { mutableStateOf<String?>(null) }
+    var errorText by remember(activeHost?.id) { mutableStateOf<String?>(null) }
+    var snapshotSeq by remember(activeHost?.id) { mutableLongStateOf(0L) }
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(30_000L)
+            nowMs = System.currentTimeMillis()
+        }
+    }
+
+    suspend fun fetchAccounts(
+        host: HostModel,
+        refresh: Boolean = false,
+        platform: String? = null,
+        accountId: String? = null,
+    ) {
+        if (!host.isOnline) {
+            loading = false
+            return
+        }
+        val hostId = host.id
+        val seq = ++snapshotSeq
+        if (refresh && accountId != null) {
+            refreshingAccountId = accountId
+        } else if (refresh) {
+            refreshingPlatform = true
+        } else if (snapshot == null) {
+            loading = true
+        }
+        try {
+            val data = host.client.readCockpitAccounts(
+                platform = if (refresh) platform else null,
+                refresh = refresh,
+                accountId = if (refresh) accountId else null,
+            )
+            if (activeHost?.id != hostId || seq != snapshotSeq) return
+            snapshot = if (refresh && platform != null && snapshot != null) {
+                val others = snapshot!!.accounts.filter { it.platform != platform }
+                data.copy(accounts = others + data.accounts)
+            } else {
+                data
+            }
+            errorText = null
+            nowMs = System.currentTimeMillis()
+            if (refresh) {
+                val msg = data.warnings.firstOrNull()
+                    ?: tr(isZh, "Account quotas refreshed", "账号配额已刷新")
+                app.showToast(msg)
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Throwable) {
+            if (activeHost?.id != hostId) return
+            val msg = err.message ?: tr(isZh, "Could not load accounts", "无法加载账号信息")
+            errorText = msg
+            if (refresh) app.showToast(msg)
+        } finally {
+            if (activeHost?.id == hostId) {
+                loading = false
+                if (refresh && accountId != null && refreshingAccountId == accountId) {
+                    refreshingAccountId = null
+                } else if (refresh && accountId == null) {
+                    refreshingPlatform = false
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(activeHost?.id, hostOnline) {
+        val host = activeHost ?: run {
+            loading = false
+            return@LaunchedEffect
+        }
+        if (!host.isOnline) {
+            loading = false
+            return@LaunchedEffect
+        }
+        fetchAccounts(host)
+        while (true) {
+            delay(AUTO_POLL_MS)
+            if (host.isOnline && !refreshingPlatform && refreshingAccountId == null && switchingKey == null) {
+                fetchAccounts(host)
+            }
+        }
+    }
+
+    val counts = remember(snapshot) {
+        val map = mutableMapOf<String, Int>()
+        PLATFORMS.forEach { map[it] = 0 }
+        snapshot?.accounts?.forEach { acc ->
+            map[acc.platform] = (map[acc.platform] ?: 0) + 1
+        }
+        map
+    }
+    val visibleAccounts = remember(snapshot, selectedPlatform) {
+        snapshot?.accounts?.filter { it.platform == selectedPlatform }.orEmpty()
+    }
+
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(colors.app),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 108.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        // Header row: title + connection status + refresh button
+        item(key = "accounts_header") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = tr(isZh, "Accounts", "账号"),
+                        style = KettuType.pageTitle,
+                        color = colors.ink,
+                    )
+                    if (snapshot != null) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(if (snapshot!!.automationConnected) colors.limitOk else colors.ink3),
+                            )
+                            Text(
+                                text = if (snapshot!!.automationConnected) {
+                                    tr(isZh, "Cockpit connected", "Cockpit 在线")
+                                } else {
+                                    tr(isZh, "Cockpit offline", "Cockpit 未连接")
+                                },
+                                style = KettuType.facts,
+                                color = colors.ink3,
+                            )
+                        }
+                    }
+                }
+                KettuButton(
+                    text = if (refreshingPlatform) tr(isZh, "Refreshing...", "刷新中…") else tr(isZh, "Refresh", "刷新"),
+                    icon = KettuIcon.Refresh,
+                    style = KettuButtonStyle.Subtle,
+                    enabled = hostOnline && !refreshingPlatform && snapshot?.available == true,
+                    onClick = {
+                        val host = activeHost ?: return@KettuButton
+                        scope.launch { fetchAccounts(host, refresh = true, platform = selectedPlatform) }
+                    },
+                )
+            }
+        }
+
+        // Host switcher when multiple computers exist
+        if (targetHosts.size > 1) {
+            item(key = "accounts_hosts") {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    targetHosts.forEach { host ->
+                        val hostUi by host.state.collectAsState()
+                        val selected = host.id == activeHost?.id
+                        Surface(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable { pickedHostId = host.id },
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (selected) colors.selected else colors.card,
+                            border = BorderStroke(0.5.dp, if (selected) colors.ink2 else colors.line),
+                        ) {
+                            Text(
+                                text = hostUi.name,
+                                style = KettuType.tag,
+                                color = if (selected) colors.ink else colors.ink2,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Platform filter pills: Codex / Agy / Claude / Grok
+        item(key = "accounts_platforms") {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                PLATFORMS.forEach { plat ->
+                    val selected = selectedPlatform == plat
+                    val count = counts[plat] ?: 0
+                    Surface(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable { selectedPlatform = plat },
+                        shape = RoundedCornerShape(999.dp),
+                        color = if (selected) colors.selected else colors.card,
+                        border = BorderStroke(0.5.dp, if (selected) colors.ink2 else colors.line),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            AgentMark(agentId = platformAgentId(plat), size = 15.dp)
+                            Text(
+                                text = platformLabel(plat),
+                                style = KettuType.buttonSmall.copy(
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                ),
+                                color = if (selected) colors.ink else colors.ink2,
+                            )
+                            Text(
+                                text = count.toString(),
+                                style = KettuType.tag,
+                                color = if (selected) colors.ink2 else colors.ink3,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Warnings / errors
+        val bannerText = errorText ?: snapshot?.warnings?.firstOrNull()
+        if (!bannerText.isNullOrBlank()) {
+            item(key = "accounts_banner") {
+                KettuCard(modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        text = bannerText,
+                        style = KettuType.facts,
+                        color = colors.planWarnText,
+                    )
+                }
+            }
+        }
+
+        if (!hostOnline) {
+            item(key = "accounts_offline") {
+                KettuCard(modifier = Modifier.fillMaxWidth()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = tr(isZh, "Computer is offline", "电脑未连接"),
+                            style = KettuType.rowTitle,
+                            color = colors.ink,
+                        )
+                        Text(
+                            text = tr(
+                                isZh,
+                                "Connect to a host running Cockpit Tools to view and switch accounts.",
+                                "请先连接运行 Cockpit Tools 的主机以查看额度并切号。",
+                            ),
+                            style = KettuType.facts,
+                            color = colors.ink3,
+                        )
+                    }
+                }
+            }
+        } else if (loading && snapshot == null) {
+            item(key = "accounts_loading") {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 48.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
+                }
+            }
+        } else if (snapshot?.available == false) {
+            item(key = "accounts_unavailable") {
+                KettuCard(modifier = Modifier.fillMaxWidth()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = tr(isZh, "Cockpit Tools data not found", "未检测到 Cockpit Tools 账号目录"),
+                            style = KettuType.rowTitle,
+                            color = colors.ink,
+                        )
+                        Text(
+                            text = tr(
+                                isZh,
+                                "Make sure Cockpit Tools is installed on the host (~/.antigravity_cockpit/).",
+                                "请确认主机已安装并运行 Cockpit Tools（~/.antigravity_cockpit/）。",
+                            ),
+                            style = KettuType.facts,
+                            color = colors.ink3,
+                        )
+                    }
+                }
+            }
+        } else if (visibleAccounts.isEmpty()) {
+            item(key = "accounts_empty") {
+                KettuCard(modifier = Modifier.fillMaxWidth()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = tr(
+                                isZh,
+                                "No ${platformLabel(selectedPlatform)} accounts",
+                                "暂无 ${platformLabel(selectedPlatform)} 账号",
+                            ),
+                            style = KettuType.rowTitle,
+                            color = colors.ink,
+                        )
+                        Text(
+                            text = tr(
+                                isZh,
+                                "Add and sign in to accounts in Cockpit Tools on your computer.",
+                                "在电脑端 Cockpit Tools 中添加并登录账号后，这里会自动同步展示。",
+                            ),
+                            style = KettuType.facts,
+                            color = colors.ink3,
+                        )
+                    }
+                }
+            }
+        } else {
+            items(visibleAccounts, key = { "${it.platform}:${it.id}" }) { card ->
+                val cardKey = "${card.platform}:${card.id}"
+                AccountCardItem(
+                    card = card,
+                    nowMs = nowMs,
+                    isZh = isZh,
+                    refreshing = refreshingAccountId == card.id,
+                    switching = switchingKey == cardKey,
+                    anySwitching = switchingKey != null,
+                    onCopyEmail = {
+                        if (card.email.isNotBlank()) {
+                            clipboard.setText(AnnotatedString(card.email))
+                            app.showToast(tr(isZh, "Copied email", "已复制账号邮箱"))
+                        }
+                    },
+                    onRefresh = {
+                        val host = activeHost ?: return@AccountCardItem
+                        scope.launch {
+                            fetchAccounts(host, refresh = true, platform = card.platform, accountId = card.id)
+                        }
+                    },
+                    onSwitch = {
+                        val host = activeHost ?: return@AccountCardItem
+                        scope.launch {
+                            val seq = ++snapshotSeq
+                            switchingKey = cardKey
+                            try {
+                                val res = host.client.switchCockpitAccount(card.platform, card.id)
+                                if (seq == snapshotSeq) {
+                                    snapshot = res.snapshot
+                                    nowMs = System.currentTimeMillis()
+                                }
+                                app.showToast(
+                                    if (res.ok) {
+                                        tr(
+                                            isZh,
+                                            "Switched ${platformLabel(card.platform)}: ${card.email.ifBlank { card.id }}",
+                                            "已切换 ${platformLabel(card.platform)}：${card.email.ifBlank { card.id }}",
+                                        )
+                                    } else {
+                                        res.warnings.firstOrNull() ?: tr(isZh, "Switch failed", "切号失败")
+                                    },
+                                )
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (err: Throwable) {
+                                app.showToast(err.message ?: tr(isZh, "Switch failed", "切号失败"))
+                            } finally {
+                                if (switchingKey == cardKey) switchingKey = null
+                            }
+                        }
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AccountCardItem(
+    card: CockpitAccountCard,
+    nowMs: Long,
+    isZh: Boolean,
+    refreshing: Boolean,
+    switching: Boolean,
+    anySwitching: Boolean,
+    onCopyEmail: () -> Unit,
+    onRefresh: () -> Unit,
+    onSwitch: () -> Unit,
+) {
+    val colors = Palette.colors
+    val subMs = parseIsoMs(card.subscriptionActiveUntil)
+    val subDays = subMs?.let { ceil((it - nowMs).toDouble() / DAY_MS).toInt() }
+    val subTone = when {
+        subDays == null -> QuotaTone.OK
+        subDays <= 0 -> QuotaTone.BAD
+        subDays <= 3 -> QuotaTone.WARN
+        else -> QuotaTone.OK
+    }
+
+    val resetCredits = card.resetCredits
+    val showResetExpiry = resetCredits != null && resetCredits.availableCount > 0
+    val creditExpMs = resetCredits?.nextExpiresAt
+    val creditCountdown = creditExpMs?.let { formatCountdown(it, nowMs) }
+    val creditExpired = creditExpMs != null && creditExpMs <= nowMs
+    val creditUrgent = creditExpMs != null && (creditExpired || (creditExpMs - nowMs) < URGENT_RESET_MS)
+
+    val authLine = authDisplay(card.authLabel, isZh)
+    val speed = speedLabel(card.speedMode, isZh)
+    val shape = RoundedCornerShape(14.dp)
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(
+                width = if (card.isCurrent) 1.dp else 0.5.dp,
+                color = if (card.isCurrent) colors.limitOk else colors.line,
+                shape = shape,
+            ),
+        shape = shape,
+        color = colors.card,
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            // Top row: email + current + plan
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = card.email.ifBlank { card.name ?: card.id },
+                    style = KettuType.rowTitle.copy(fontWeight = FontWeight.SemiBold),
+                    color = colors.ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f)
+                        .clickable(onClick = onCopyEmail),
+                )
+                if (card.isCurrent) {
+                    StatusPill(
+                        text = tr(isZh, "Current", "当前"),
+                        textColor = colors.limitOk,
+                        borderColor = colors.limitOk,
+                        bgColor = colors.subtle,
+                    )
+                }
+                if (!card.plan.isNullOrBlank()) {
+                    StatusPill(
+                        text = card.plan!!.uppercase(Locale.ROOT),
+                        textColor = colors.ink,
+                        borderColor = colors.line,
+                        bgColor = colors.subtle,
+                    )
+                }
+            }
+
+            // Meta badges: Team Name + Reset count + Proxy + tags
+            val hasMeta = !card.name.isNullOrBlank() ||
+                (resetCredits != null && resetCredits.availableCount > 0) ||
+                card.proxyEnabled ||
+                card.tags.isNotEmpty()
+            if (hasMeta) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (!card.name.isNullOrBlank()) {
+                        Text(
+                            text = if (card.platform == "codex") "Team: ${card.name}" else card.name!!,
+                            style = KettuType.facts,
+                            color = colors.ink2,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (resetCredits != null && resetCredits.availableCount > 0) {
+                        StatusPill(
+                            text = tr(isZh, "Reset ${resetCredits.availableCount}", "重置 ${resetCredits.availableCount}"),
+                            textColor = colors.ink,
+                            borderColor = colors.ink3,
+                            bgColor = colors.subtle,
+                        )
+                    }
+                    if (card.proxyEnabled) {
+                        StatusPill(
+                            text = tr(isZh, "Proxy", "代理"),
+                            textColor = colors.ink2,
+                            borderColor = colors.line,
+                            bgColor = colors.subtle,
+                        )
+                    }
+                    card.tags.forEach { tag ->
+                        StatusPill(
+                            text = tag,
+                            textColor = colors.ink2,
+                            borderColor = colors.line,
+                            bgColor = colors.subtle,
+                        )
+                    }
+                }
+            }
+
+            // Next reset credit expiry warning
+            if (showResetExpiry) {
+                val expiryText = when {
+                    creditExpMs == null -> tr(isZh, "Next reset expiry: unknown", "最近重置到期 时间未知")
+                    creditExpired -> tr(
+                        isZh,
+                        "Next reset expired (${formatTime(creditExpMs, FMT_MD_HM)})",
+                        "最近重置到期 已过期 (${formatTime(creditExpMs, FMT_MD_HM)})",
+                    )
+                    else -> tr(
+                        isZh,
+                        "Next reset expires in $creditCountdown (${formatTime(creditExpMs, FMT_MD_HM)})",
+                        "最近重置到期 $creditCountdown (${formatTime(creditExpMs, FMT_MD_HM)})",
+                    )
+                }
+                Text(
+                    text = expiryText,
+                    style = KettuType.facts.copy(
+                        fontWeight = if (creditUrgent) FontWeight.SemiBold else FontWeight.Medium,
+                    ),
+                    color = if (creditUrgent) colors.planBadText else colors.ink2,
+                )
+            }
+
+            // Auth & User ID
+            val authParts = buildList {
+                if (authLine != null) add(authLine)
+                if (!card.userId.isNullOrBlank()) add("${tr(isZh, "User ID", "用户 ID")}: ${card.userId}")
+            }
+            if (authParts.isNotEmpty()) {
+                Text(
+                    text = authParts.joinToString(" | "),
+                    style = KettuType.tag,
+                    color = colors.ink3,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            if (!card.extraNote.isNullOrBlank()) {
+                Text(
+                    text = card.extraNote!!,
+                    style = KettuType.facts,
+                    color = colors.planWarnText,
+                )
+            }
+
+            // Quota windows
+            if (card.windows.isEmpty()) {
+                Text(
+                    text = tr(isZh, "No quota data", "暂无配额数据"),
+                    style = KettuType.facts,
+                    color = colors.ink3,
+                )
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
+                    card.windows.forEach { win ->
+                        val pct = win.remainingPercent.roundToInt().coerceIn(0, 100)
+                        val tone = toneForRemaining(pct)
+                        val resetMs = win.resetsAt
+                        val cd = resetMs?.let { formatCountdown(it, nowMs) }
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = win.label,
+                                    style = KettuType.facts.copy(fontWeight = FontWeight.SemiBold),
+                                    color = colors.ink,
+                                )
+                                Text(
+                                    text = "$pct%",
+                                    style = KettuType.facts.copy(fontWeight = FontWeight.SemiBold),
+                                    color = toneTextColor(tone),
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp)
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(colors.subtle),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxHeight()
+                                        .fillMaxWidth(pct / 100f)
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(toneBarColor(tone)),
+                                )
+                            }
+                            if (resetMs != null) {
+                                val resetLabel = if (cd != null) {
+                                    "$cd (${formatTime(resetMs, FMT_MD_HM)})"
+                                } else {
+                                    "${tr(isZh, "Reset", "已重置")} (${formatTime(resetMs, FMT_MD_HM)})"
+                                }
+                                Text(
+                                    text = resetLabel,
+                                    style = KettuType.tag,
+                                    color = colors.ink3,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Subscription expiry box
+            if (subMs != null && subDays != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(colors.subtle)
+                        .border(0.5.dp, colors.line, RoundedCornerShape(10.dp))
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        KettuIconView(icon = KettuIcon.Calendar, size = 14.dp, tint = toneTextColor(subTone))
+                        Text(
+                            text = if (subDays <= 0) {
+                                tr(isZh, "Expired", "订阅已过期")
+                            } else {
+                                tr(isZh, "Subscription ${subDays}d", "订阅有效期 ${subDays}天")
+                            },
+                            style = KettuType.facts.copy(fontWeight = FontWeight.SemiBold),
+                            color = toneTextColor(subTone),
+                        )
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = formatTime(subMs, FMT_FULL_DASH),
+                            style = KettuType.tag,
+                            color = colors.ink2,
+                        )
+                        Text(
+                            text = if (refreshing) tr(isZh, "...", "刷新中") else tr(isZh, "Refresh", "刷新"),
+                            style = KettuType.tag.copy(fontWeight = FontWeight.Medium),
+                            color = if (refreshing) colors.ink3 else colors.ink,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable(enabled = !refreshing, onClick = onRefresh)
+                                .padding(horizontal = 4.dp, vertical = 2.dp),
+                        )
+                    }
+                }
+            }
+
+            HorizontalDivider(thickness = 0.5.dp, color = colors.line)
+
+            // Footer: last switched time + speed + refresh/switch actions
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    KettuIconView(icon = KettuIcon.Clock, size = 13.dp, tint = colors.ink3)
+                    val stamp = when {
+                        card.lastSwitchedAt != null ->
+                            "${tr(isZh, "Switched", "切换时间")}: ${formatTime(card.lastSwitchedAt!!, FMT_FULL_SLASH)}"
+                        card.quotaUpdatedAt != null ->
+                            "${tr(isZh, "Updated", "更新于")}: ${formatTime(card.quotaUpdatedAt!!, FMT_FULL_SLASH)}"
+                        else -> tr(isZh, "Not switched yet", "暂无切换记录")
+                    }
+                    Text(
+                        text = stamp,
+                        style = KettuType.tag,
+                        color = colors.ink3,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                Spacer(Modifier.width(8.dp))
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (subMs == null) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable(enabled = !refreshing, onClick = onRefresh)
+                                .padding(6.dp),
+                        ) {
+                            KettuIconView(
+                                icon = KettuIcon.Refresh,
+                                size = 14.dp,
+                                tint = if (refreshing) colors.ink3 else colors.ink2,
+                            )
+                        }
+                    }
+                    if (speed != null) {
+                        StatusPill(
+                            text = speed,
+                            textColor = colors.ink2,
+                            borderColor = colors.line,
+                            bgColor = colors.subtle,
+                        )
+                    }
+                    KettuButton(
+                        text = when {
+                            switching -> tr(isZh, "Switching...", "切换中…")
+                            card.isCurrent -> tr(isZh, "Active", "当前账号")
+                            else -> tr(isZh, "Switch", "切号")
+                        },
+                        style = if (card.isCurrent) KettuButtonStyle.Subtle else KettuButtonStyle.InkFill,
+                        enabled = !card.isCurrent && !anySwitching,
+                        onClick = onSwitch,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun StatusPill(
+    text: String,
+    textColor: Color,
+    borderColor: Color,
+    bgColor: Color,
+) {
+    Surface(
+        shape = RoundedCornerShape(999.dp),
+        color = bgColor,
+        border = BorderStroke(0.5.dp, borderColor),
+    ) {
+        Text(
+            text = text,
+            style = KettuType.tag.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
+            color = textColor,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+        )
+    }
+}

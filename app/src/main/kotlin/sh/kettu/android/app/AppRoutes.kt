@@ -8,6 +8,7 @@ enum class AppSection {
     Bots,
     Artifacts,
     Usage,
+    Accounts,
 }
 
 /** 会话引用。 */

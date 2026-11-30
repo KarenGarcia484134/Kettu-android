@@ -90,12 +90,21 @@ window.kettuMermaid = async function (code, variables) {
     return { ok: false, message: error && error.message ? error.message : String(error) }
   }
   // Mermaid sizes its SVG to its container, so the picture takes the size its view box gives it.
-  const root = new DOMParser().parseFromString(svg, 'image/svg+xml').documentElement
-  if (root.nodeName !== 'svg') return { ok: false, message: '' }
-  const [, , width, height] = (root.getAttribute('viewBox') || '').split(/[\s,]+/).map(Number)
-  if (!width || !height) return { ok: false, message: '' }
-  root.setAttribute('width', String(width))
-  root.setAttribute('height', String(height))
+  // When Mermaid emits HTML tags such as unclosed <br> inside foreignObject labels, strict XML
+  // parsing yields a parsererror; falling back to the HTML parser lets XMLSerializer produce valid XML.
+  const xmlRoot = new DOMParser().parseFromString(svg, 'image/svg+xml').documentElement
+  const root =
+    xmlRoot && xmlRoot.nodeName === 'svg'
+      ? xmlRoot
+      : new DOMParser().parseFromString(svg, 'text/html').querySelector('svg')
+  if (!root || root.nodeName !== 'svg') return { ok: false, message: '' }
+  const [, , rawW, rawH] = (root.getAttribute('viewBox') || '').split(/[\s,]+/).map(Number)
+  if (!Number.isFinite(rawW) || !Number.isFinite(rawH) || rawW <= 0 || rawH <= 0) {
+    return { ok: false, message: '' }
+  }
+  const scale = Math.min(1, 2048 / Math.max(rawW, rawH))
+  root.setAttribute('width', String(Math.ceil(rawW * scale)))
+  root.setAttribute('height', String(Math.ceil(rawH * scale)))
   root.removeAttribute('style')
   return picture(root)
 }

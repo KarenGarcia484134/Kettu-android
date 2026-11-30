@@ -40,6 +40,7 @@ import sh.kettu.android.theme.KettuIconView
 import sh.kettu.android.theme.KettuType
 import sh.kettu.android.theme.LocalLanguageVersion
 import sh.kettu.android.theme.Palette
+import sh.kettu.android.ui.accounts.AccountsTabScreen
 import sh.kettu.android.ui.artifacts.ArtifactViewerScreen
 import sh.kettu.android.ui.artifacts.ArtifactsTabScreen
 import sh.kettu.android.ui.artifacts.SessionArtifactsPanelScreen
@@ -103,6 +104,7 @@ fun SecondaryTabPlaceholder(
         AppSection.Bots -> BotsListScreen(app = app, onBack = {}, onNavigate = onNavigate, isTabRoot = true)
         AppSection.Artifacts -> ArtifactsTabScreen(app = app, onNavigate = onNavigate)
         AppSection.Usage -> UsageTabScreen(app = app, onNavigate = onNavigate)
+        AppSection.Accounts -> AccountsTabScreen(app = app)
     }
 }
 
