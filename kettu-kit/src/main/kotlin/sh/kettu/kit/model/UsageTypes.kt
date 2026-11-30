@@ -19,6 +19,7 @@ import kotlinx.serialization.json.put
 import sh.kettu.kit.core.bool
 import sh.kettu.kit.core.double
 import sh.kettu.kit.core.int
+import sh.kettu.kit.core.long
 import sh.kettu.kit.core.str
 import java.time.DayOfWeek
 import java.time.Instant
@@ -75,24 +76,24 @@ private object UsageSourceSerializer : KSerializer<UsageSource> {
 /** Token 计数与附带的请求数、轮次、费用和缓存节省金额。 */
 @Serializable
 data class TokenParts(
-    val input: Int = 0,
-    val output: Int = 0,
-    val reasoning: Int = 0,
-    val cacheRead: Int = 0,
-    val cacheWrite: Int = 0,
+    val input: Long = 0L,
+    val output: Long = 0L,
+    val reasoning: Long = 0L,
+    val cacheRead: Long = 0L,
+    val cacheWrite: Long = 0L,
     /** 累加的行数：日志模式为请求数，Kettu 模式为记录行数。 */
-    val requests: Int = 0,
+    val requests: Long = 0L,
     /** Kettu 的对话轮次数；导入的日志为 0。 */
-    val turns: Int = 0,
+    val turns: Long = 0L,
     /** 已定价模型的费用（美元）；无任何定价模型时为 null。 */
     val cost: Double? = null,
     /** 未覆盖定价模型的 Token 总量。 */
-    val unpricedTokens: Int = 0,
+    val unpricedTokens: Long = 0L,
     /** Prompt 缓存读取节省的金额（美元）。 */
     val cacheSaved: Double = 0.0,
 ) {
     /** Token 总量（仅在单独上报推理 Token 时计入 `reasoning`）。 */
-    val total: Int get() = input + output + reasoning + cacheRead + cacheWrite
+    val total: Long get() = input + output + reasoning + cacheRead + cacheWrite
 
     /** 将另一组统计累加到当前值，返回新对象。 */
     operator fun plus(other: TokenParts): TokenParts = TokenParts(
@@ -114,15 +115,15 @@ data class TokenParts(
 
     internal companion object {
         fun decodeFromObject(obj: JsonObject): TokenParts = TokenParts(
-            input = obj.int("input") ?: 0,
-            output = obj.int("output") ?: 0,
-            reasoning = obj.int("reasoning") ?: 0,
-            cacheRead = obj.int("cacheRead") ?: 0,
-            cacheWrite = obj.int("cacheWrite") ?: 0,
-            requests = obj.int("requests") ?: 0,
-            turns = obj.int("turns") ?: 0,
+            input = obj.long("input") ?: 0L,
+            output = obj.long("output") ?: 0L,
+            reasoning = obj.long("reasoning") ?: 0L,
+            cacheRead = obj.long("cacheRead") ?: 0L,
+            cacheWrite = obj.long("cacheWrite") ?: 0L,
+            requests = obj.long("requests") ?: 0L,
+            turns = obj.long("turns") ?: 0L,
             cost = obj.double("cost"),
-            unpricedTokens = obj.int("unpricedTokens") ?: 0,
+            unpricedTokens = obj.long("unpricedTokens") ?: 0L,
             cacheSaved = obj.double("cacheSaved") ?: 0.0,
         )
 
@@ -300,12 +301,12 @@ data class UsageSummary(
 /** `usage.total` 响应：某时间段内的总 Token 与按 Agent 分布。 */
 @Serializable
 data class UsageTotal(
-    val total: Int = 0,
-    val byAgent: Map<String, Int> = emptyMap(),
-    val requests: Int = 0,
-    val turns: Int = 0,
+    val total: Long = 0L,
+    val byAgent: Map<String, Long> = emptyMap(),
+    val requests: Long = 0L,
+    val turns: Long = 0L,
     val cost: Double? = null,
-    val unpricedTokens: Int = 0,
+    val unpricedTokens: Long = 0L,
     val cacheSaved: Double = 0.0,
 )
 
@@ -313,9 +314,9 @@ data class UsageTotal(
 @Serializable
 data class ScanProgress(
     val files: Int,
-    val bytes: Int,
+    val bytes: Long,
     val doneFiles: Int,
-    val doneBytes: Int,
+    val doneBytes: Long,
 )
 
 /** 单个 Agent 的本地日志扫描状态。 */
@@ -324,7 +325,7 @@ data class UsageLogStatus(
     val agentId: String,
     val locations: List<String> = emptyList(),
     val found: Boolean? = null,
-    val rows: Int = 0,
+    val rows: Long = 0L,
     val first: Double? = null,
     val last: Double? = null,
     val syncedAt: Double? = null,
@@ -776,16 +777,16 @@ data class UsagePreset(
 /** 单个自然日（或单小时）的汇总行。 */
 data class DayTotal(
     val day: Double,
-    val total: Int = 0,
+    val total: Long = 0L,
     val parts: TokenParts = TokenParts(),
-    val byAgent: Map<String, Int> = emptyMap(),
+    val byAgent: Map<String, Long> = emptyMap(),
     val agentParts: Map<String, TokenParts> = emptyMap(),
 )
 
 /** 选定时间范围的汇总指标卡片数据。 */
 data class UsageFigures(
     val total: Double = 0.0,
-    val tokens: Int = 0,
+    val tokens: Long = 0L,
     val parts: TokenParts = TokenParts(),
     val days: Int = 0,
     val activeDays: Int = 0,
@@ -822,7 +823,7 @@ data class BreakdownRow(
     val key: String,
     val name: String? = null,
     val path: String? = null,
-    val total: Int = 0,
+    val total: Long = 0L,
     val value: Double? = null,
 ) {
     val id: String get() = key
@@ -831,7 +832,7 @@ data class BreakdownRow(
 /** 明细折叠后的“其余 N 项”汇总行。 */
 data class RestRow(
     val count: Int,
-    val total: Int,
+    val total: Long,
     val value: Double? = null,
 )
 
@@ -1133,16 +1134,16 @@ class UsageCalendar(
     fun dayTotals(summary: UsageSummary, starts: List<Double>, agent: String?): List<DayTotal> {
         if (starts.size <= 1) return emptyList()
         val count = starts.size - 1
-        val totals = IntArray(count)
+        val totals = LongArray(count)
         val parts = Array(count) { TokenParts() }
-        val byAgent = Array(count) { linkedMapOf<String, Int>() }
+        val byAgent = Array(count) { linkedMapOf<String, Long>() }
         val agentParts = Array(count) { linkedMapOf<String, TokenParts>() }
         for (row in summary.days) {
             if (agent != null && row.agentId != agent) continue
             if (row.day !in 0 until count) continue
             val t = row.parts.total
             totals[row.day] += t
-            byAgent[row.day][row.agentId] = (byAgent[row.day][row.agentId] ?: 0) + t
+            byAgent[row.day][row.agentId] = (byAgent[row.day][row.agentId] ?: 0L) + t
             agentParts[row.day][row.agentId] = (agentParts[row.day][row.agentId] ?: TokenParts()) + row.parts
             parts[row.day] = parts[row.day] + row.parts
         }
@@ -1165,7 +1166,7 @@ class UsageCalendar(
         scope: UsageScope = UsageScope.COMPUTER,
     ): UsageFigures {
         var total = 0.0
-        var tokens = 0
+        var tokens = 0L
         var parts = TokenParts()
         var dayCount = 0
         var activeDays = 0

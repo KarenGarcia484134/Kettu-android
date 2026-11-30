@@ -149,6 +149,7 @@ import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 // ============================================================================
 // 跨主机套餐限额卡片聚合模型（1:1 对照 UsageLimits.swift）
@@ -327,12 +328,12 @@ private fun mergeUsageSummaries(summaries: List<UsageSummary>): UsageSummary {
 /** 合并多台主机的 UsageTotal。 */
 private fun mergeUsageTotals(totals: List<UsageTotal>): UsageTotal {
     if (totals.isEmpty()) return UsageTotal()
-    val byAgent = LinkedHashMap<String, Int>()
-    var total = 0
-    var requests = 0
-    var turns = 0
+    val byAgent = LinkedHashMap<String, Long>()
+    var total = 0L
+    var requests = 0L
+    var turns = 0L
     var cost: Double? = null
-    var unpriced = 0
+    var unpriced = 0L
     var saved = 0.0
     for (t in totals) {
         total += t.total
@@ -342,7 +343,7 @@ private fun mergeUsageTotals(totals: List<UsageTotal>): UsageTotal {
         unpriced += t.unpricedTokens
         saved += t.cacheSaved
         for ((k, v) in t.byAgent) {
-            byAgent[k] = (byAgent[k] ?: 0) + v
+            byAgent[k] = (byAgent[k] ?: 0L) + v
         }
     }
     return UsageTotal(
@@ -915,7 +916,7 @@ fun UsageTabScreen(
                         figures = figures,
                         rangeTotal = rangeTotal,
                         scope = usageScope,
-                        loading = loading && figures.tokens == 0,
+                        loading = loading && figures.tokens == 0L,
                         isZh = isZh,
                         modifier = Modifier.padding(horizontal = 16.dp),
                     )
@@ -1508,7 +1509,7 @@ private fun OverviewMetricsCard(
                         horizontalArrangement = Arrangement.spacedBy(1.5.dp),
                     ) {
                         segments.forEach { seg ->
-                            val weight = (seg.tokens.toFloat() / totalForBar.toFloat()).coerceAtLeast(0.015f)
+                            val weight = (seg.tokens.toDouble() / totalForBar.toDouble()).toFloat().coerceAtLeast(0.015f)
                             Box(
                                 modifier = Modifier
                                     .weight(weight)
@@ -1524,7 +1525,7 @@ private fun OverviewMetricsCard(
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
                             pair.forEach { seg ->
-                                val pct = (seg.tokens * 100.0 / totalForBar).roundToInt()
+                                val pct = (seg.tokens.toDouble() * 100.0 / totalForBar.toDouble()).roundToInt()
                                 Row(
                                     modifier = Modifier.weight(1f),
                                     verticalAlignment = Alignment.CenterVertically,
@@ -1562,7 +1563,7 @@ private fun OverviewMetricsCard(
 
 private data class TokenSegment(
     val label: String,
-    val tokens: Int,
+    val tokens: Long,
     val color: Color,
 )
 
@@ -3904,13 +3905,13 @@ private fun formatCompactNumber(n: Double): String = when {
     else -> n.roundToInt().toString()
 }
 
-private fun formatInteger(n: Int): String = "%,d".format(Locale.US, n)
+private fun formatInteger(n: Long): String = "%,d".format(Locale.US, n)
 
 private fun formatMetricValue(value: Double, metric: UsageMetric, scope: UsageScope): String =
     when (metric.kind(scope)) {
         UsageMetric.Kind.COST -> formatUsd(value)
         UsageMetric.Kind.TOKENS -> formatCompactNumber(value)
-        UsageMetric.Kind.REQUESTS, UsageMetric.Kind.TURNS -> formatInteger(value.roundToInt())
+        UsageMetric.Kind.REQUESTS, UsageMetric.Kind.TURNS -> formatInteger(value.roundToLong())
     }
 
 private fun shortWindowLabel(limit: PlanLimit, isZh: Boolean): String = when (limit.window) {

@@ -194,7 +194,7 @@ class GitAndScheduleTest {
 
         val dayTotals = cal.dayTotals(summary, starts, agent = null)
         val figs = cal.figures(dayTotals, range, UsageMetric.TOKENS, UsageScope.COMPUTER)
-        assertEquals(7000, figs.tokens)
+        assertEquals(7000L, figs.tokens)
         assertEquals(3, figs.activeDays)
         assertEquals(3, cal.streaks(dayTotals, range, today).current)
 
@@ -215,5 +215,36 @@ class GitAndScheduleTest {
         assertEquals(PlanLimitLevel.BAD, limits.tightest(today)?.level)
         assertFalse(limits[0].isReached(today))
         assertEquals(2, limits.cardGroups(today).size)
+    }
+
+    @Test
+    fun `TokenParts 与 UsageCalendar 支持超过 32 位 Int 上限的多十亿 Token 汇总不溢出`() {
+        val cal = UsageCalendar(zoneId = ZoneId.of("UTC"), firstWeekday = 1)
+        val today = ZonedDateTime.of(2026, 12, 1, 0, 0, 0, 0, ZoneId.of("UTC")).toInstant().toEpochMilli().toDouble()
+        val range = cal.range(UsageRange.Days(30), today = today, first = null)
+        val starts = cal.dayStarts(range)
+
+        val bigDayJson = """
+            {"day":0,"agentId":"codex","input":100000000,"output":20000000,"reasoning":0,"cacheRead":2500000000,"cacheWrite":0,"requests":1000,"turns":500,"cost":120.5,"unpricedTokens":0,"cacheSaved":800.0}
+        """.trimIndent()
+        val decodedDay = ModelJson.decodeFromString<DayUsage>(bigDayJson)
+        assertEquals(2_500_000_000L, decodedDay.parts.cacheRead)
+        assertEquals(2_620_000_000L, decodedDay.parts.total)
+
+        val summary = UsageSummary(
+            days = listOf(
+                decodedDay,
+                DayUsage(day = 1, agentId = "antigravity", parts = TokenParts(input = 150_000_000L, output = 30_000_000L, cacheRead = 2_000_000_000L, cost = 100.0, requests = 800L)),
+            ),
+            models = listOf(
+                ModelUsage("codex", "gpt-6.2-sol", decodedDay.parts),
+                ModelUsage("antigravity", "gemini-4-neon", TokenParts(input = 150_000_000L, output = 30_000_000L, cacheRead = 2_000_000_000L, cost = 100.0)),
+            ),
+        )
+        val dayTotals = cal.dayTotals(summary, starts, agent = null)
+        val figs = cal.figures(dayTotals, range, UsageMetric.TOKENS, UsageScope.COMPUTER)
+        assertEquals(4_800_000_000L, figs.tokens)
+        assertEquals(4_500_000_000L, figs.parts.cacheRead)
+        assertTrue((figs.cacheShare ?: 0.0) in 0.94..0.95)
     }
 }

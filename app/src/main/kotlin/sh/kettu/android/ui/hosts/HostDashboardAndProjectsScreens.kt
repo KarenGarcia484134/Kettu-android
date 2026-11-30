@@ -848,9 +848,10 @@ internal fun BatteryStatusBar(
     }
 }
 
-private fun formatCompactTokens(tokens: Int): String = when {
-    tokens >= 1_000_000 -> String.format(Locale.US, "%.1fM", tokens / 1_000_000.0)
-    tokens >= 1_000 -> String.format(Locale.US, "%.1fK", tokens / 1_000.0)
+private fun formatCompactTokens(tokens: Long): String = when {
+    tokens >= 1_000_000_000L -> String.format(Locale.US, "%.2fB", tokens / 1_000_000_000.0)
+    tokens >= 1_000_000L -> String.format(Locale.US, "%.1fM", tokens / 1_000_000.0)
+    tokens >= 1_000L -> String.format(Locale.US, "%.1fK", tokens / 1_000.0)
     else -> tokens.toString()
 }
 
