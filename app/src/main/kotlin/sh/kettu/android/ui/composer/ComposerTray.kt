@@ -215,24 +215,35 @@ fun ComposerTray(
         }
     }
 
-    // 相册选图与文件选择器
-    fun uploadPickedUri(uri: Uri, fallbackMime: String) {
+    // 相册选图与文件选择器（串行上传，避免并发超出主机流上限或内存峰值）
+    fun uploadPickedUris(uris: List<Uri>, fallbackMime: String) {
+        if (uris.isEmpty()) return
         if (!isOnline) {
             host.reportActionError(KettuStrings.t("Host is offline"))
             return
         }
         val appContext = context.applicationContext
-        sessionModel.attach(
-            load = { withContext(Dispatchers.IO) { readUriAttachment(appContext, uri, fallbackMime) } },
-            onAdded = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove) },
+        if (uris.size == 1) {
+            val uri = uris.first()
+            sessionModel.attach(
+                load = { withContext(Dispatchers.IO) { readUriAttachment(appContext, uri, fallbackMime) } },
+                onAdded = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove) },
+            )
+            return
+        }
+        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        sessionModel.attachShared(
+            uris.map { uri ->
+                suspend { withContext(Dispatchers.IO) { readUriAttachment(appContext, uri, fallbackMime) } }
+            },
         )
     }
 
-    val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        if (uri != null) uploadPickedUri(uri, "image/png")
+    val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
+        uploadPickedUris(uris, "image/png")
     }
-    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        if (uri != null) uploadPickedUri(uri, "application/octet-stream")
+    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
+        uploadPickedUris(uris, "application/octet-stream")
     }
 
     // 解析当前草稿是否触发内联斜杠命令或 @ 提及补全

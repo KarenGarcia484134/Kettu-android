@@ -11,9 +11,17 @@ data class CockpitQuotaWindow(
 )
 
 @Serializable
+data class CockpitResetCreditItem(
+    val id: String = "",
+    val expiresAt: Long? = null,
+)
+
+@Serializable
 data class CockpitResetCredits(
     val availableCount: Int = 0,
     val nextExpiresAt: Long? = null,
+    val items: List<CockpitResetCreditItem> = emptyList(),
+    val detailsState: String? = null,
 )
 
 @Serializable
@@ -26,6 +34,8 @@ data class CockpitAccountCard(
     val authLabel: String? = null,
     val plan: String? = null,
     val isCurrent: Boolean = false,
+    val source: String? = null,
+    val switchable: Boolean = true,
     val tags: List<String> = emptyList(),
     val speedMode: String? = null,
     val proxyEnabled: Boolean = false,
@@ -54,6 +64,17 @@ data class CockpitAccountSwitchResult(
     val platform: String = "codex",
     val accountId: String = "",
     val effect: String? = null,
+    val warnings: List<String> = emptyList(),
+    val snapshot: CockpitAccountsSnapshot = CockpitAccountsSnapshot(),
+)
+
+@Serializable
+data class CockpitResetCreditRedeemResult(
+    val ok: Boolean = false,
+    val code: String? = null,
+    val platform: String = "codex",
+    val accountId: String = "",
+    val creditId: String = "",
     val warnings: List<String> = emptyList(),
     val snapshot: CockpitAccountsSnapshot = CockpitAccountsSnapshot(),
 )

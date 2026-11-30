@@ -23,10 +23,15 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -62,6 +67,7 @@ import sh.kettu.android.ui.common.KettuButton
 import sh.kettu.android.ui.common.KettuButtonStyle
 import sh.kettu.android.ui.common.KettuCard
 import sh.kettu.kit.client.readCockpitAccounts
+import sh.kettu.kit.client.redeemCockpitResetCredit
 import sh.kettu.kit.client.switchCockpitAccount
 import sh.kettu.kit.model.CockpitAccountCard
 import sh.kettu.kit.model.CockpitAccountsSnapshot
@@ -69,6 +75,7 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.UUID
 import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -204,6 +211,7 @@ fun AccountsTabScreen(app: AppModel) {
     var refreshingPlatform by remember(activeHost?.id) { mutableStateOf(false) }
     var refreshingAccountId by remember(activeHost?.id) { mutableStateOf<String?>(null) }
     var switchingKey by remember(activeHost?.id) { mutableStateOf<String?>(null) }
+    var inspectCreditsAccountId by remember(activeHost?.id) { mutableStateOf<String?>(null) }
     var errorText by remember(activeHost?.id) { mutableStateOf<String?>(null) }
     var snapshotSeq by remember(activeHost?.id) { mutableLongStateOf(0L) }
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
@@ -548,6 +556,18 @@ fun AccountsTabScreen(app: AppModel) {
                             fetchAccounts(host, refresh = true, platform = card.platform, accountId = card.id)
                         }
                     },
+                    onOpenResetCredits = if (card.platform == "codex" && (card.resetCredits?.availableCount ?: 0) > 0) {
+                        {
+                            inspectCreditsAccountId = card.id
+                            val host = activeHost
+                            val credits = card.resetCredits
+                            if (host != null && credits != null && credits.items.isEmpty() && credits.detailsState != "read") {
+                                scope.launch {
+                                    fetchAccounts(host, refresh = true, platform = "codex", accountId = card.id)
+                                }
+                            }
+                        }
+                    } else null,
                     onSwitch = {
                         val host = activeHost ?: return@AccountCardItem
                         scope.launch {
@@ -583,6 +603,43 @@ fun AccountsTabScreen(app: AppModel) {
             }
         }
     }
+
+    val inspectCard = remember(snapshot, inspectCreditsAccountId) {
+        val id = inspectCreditsAccountId ?: return@remember null
+        snapshot?.accounts?.firstOrNull { it.platform == "codex" && it.id == id }
+    }
+    val inspectHost = activeHost
+    if (inspectCard != null && inspectHost != null) {
+        CodexResetCreditsSheet(
+            card = inspectCard,
+            host = inspectHost,
+            nowMs = nowMs,
+            isZh = isZh,
+            refreshing = refreshingAccountId == inspectCard.id,
+            onRefresh = {
+                scope.launch {
+                    fetchAccounts(inspectHost, refresh = true, platform = "codex", accountId = inspectCard.id)
+                }
+            },
+            onSnapshotUpdated = { updated ->
+                ++snapshotSeq
+                val prev = snapshot
+                val onlyCodex = updated.accounts.isNotEmpty() && updated.accounts.all { it.platform == "codex" }
+                snapshot = if (prev != null && onlyCodex && prev.accounts.any { it.platform != "codex" }) {
+                    val others = prev.accounts.filter { it.platform != "codex" }
+                    updated.copy(
+                        platforms = prev.platforms.ifEmpty { updated.platforms },
+                        accounts = others + updated.accounts,
+                    )
+                } else {
+                    updated
+                }
+                nowMs = System.currentTimeMillis()
+            },
+            onToast = { app.showToast(it) },
+            onDismiss = { inspectCreditsAccountId = null },
+        )
+    }
 }
 
 @Composable
@@ -595,6 +652,7 @@ private fun AccountCardItem(
     anySwitching: Boolean,
     onCopyEmail: () -> Unit,
     onRefresh: () -> Unit,
+    onOpenResetCredits: (() -> Unit)?,
     onSwitch: () -> Unit,
 ) {
     val colors = Palette.colors
@@ -667,9 +725,10 @@ private fun AccountCardItem(
                 }
             }
 
-            // Meta badges: Team Name + Reset count + Proxy + tags
+            // Meta badges: Team Name + Reset count + Source + Proxy + tags
             val hasMeta = !card.name.isNullOrBlank() ||
                 (resetCredits != null && resetCredits.availableCount > 0) ||
+                card.source == "quosparr" ||
                 card.proxyEnabled ||
                 card.tags.isNotEmpty()
             if (hasMeta) {
@@ -691,9 +750,22 @@ private fun AccountCardItem(
                     }
                     if (resetCredits != null && resetCredits.availableCount > 0) {
                         StatusPill(
-                            text = tr(isZh, "Reset ${resetCredits.availableCount}", "重置 ${resetCredits.availableCount}"),
+                            text = if (onOpenResetCredits != null) {
+                                tr(isZh, "Reset ${resetCredits.availableCount} · Details", "重置 ${resetCredits.availableCount} · 详情")
+                            } else {
+                                tr(isZh, "Reset ${resetCredits.availableCount}", "重置 ${resetCredits.availableCount}")
+                            },
                             textColor = colors.ink,
                             borderColor = colors.ink3,
+                            bgColor = colors.subtle,
+                            onClick = onOpenResetCredits,
+                        )
+                    }
+                    if (card.source == "quosparr") {
+                        StatusPill(
+                            text = "Quosparr",
+                            textColor = colors.ink2,
+                            borderColor = colors.line,
                             bgColor = colors.subtle,
                         )
                     }
@@ -716,7 +788,7 @@ private fun AccountCardItem(
                 }
             }
 
-            // Next reset credit expiry warning
+            // Next reset credit expiry warning (tappable for Codex reset-credit details & redeem)
             if (showResetExpiry) {
                 val expiryText = when {
                     creditExpMs == null -> tr(isZh, "Next reset expiry: unknown", "最近重置到期 时间未知")
@@ -731,13 +803,35 @@ private fun AccountCardItem(
                         "最近重置到期 $creditCountdown (${formatTime(creditExpMs, FMT_MD_HM)})",
                     )
                 }
-                Text(
-                    text = expiryText,
-                    style = KettuType.facts.copy(
-                        fontWeight = if (creditUrgent) FontWeight.SemiBold else FontWeight.Medium,
-                    ),
-                    color = if (creditUrgent) colors.planBadText else colors.ink2,
-                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .let { mod ->
+                            if (onOpenResetCredits != null) {
+                                mod.clip(RoundedCornerShape(6.dp)).clickable(onClick = onOpenResetCredits).padding(vertical = 2.dp)
+                            } else {
+                                mod
+                            }
+                        },
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = expiryText,
+                        style = KettuType.facts.copy(
+                            fontWeight = if (creditUrgent) FontWeight.SemiBold else FontWeight.Medium,
+                        ),
+                        color = if (creditUrgent) colors.planBadText else colors.ink2,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (onOpenResetCredits != null) {
+                        Text(
+                            text = tr(isZh, "Manage ›", "查看/使用 ›"),
+                            style = KettuType.tag.copy(fontWeight = FontWeight.Medium),
+                            color = colors.ink2,
+                        )
+                    }
+                }
             }
 
             // Auth & User ID
@@ -933,18 +1027,303 @@ private fun AccountCardItem(
                             bgColor = colors.subtle,
                         )
                     }
-                    KettuButton(
-                        text = when {
-                            switching -> tr(isZh, "Switching...", "切换中…")
-                            card.isCurrent -> tr(isZh, "Active", "当前账号")
-                            else -> tr(isZh, "Switch", "切号")
-                        },
-                        style = if (card.isCurrent) KettuButtonStyle.Subtle else KettuButtonStyle.InkFill,
-                        enabled = !card.isCurrent && !anySwitching,
-                        onClick = onSwitch,
-                    )
+                    when {
+                        card.isCurrent -> {
+                            Text(
+                                text = tr(isZh, "Active", "当前使用"),
+                                style = KettuType.tag.copy(fontWeight = FontWeight.Medium),
+                                color = colors.limitOk,
+                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                            )
+                        }
+                        card.switchable -> {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = colors.subtle,
+                                border = BorderStroke(0.5.dp, colors.line),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .clickable(enabled = !anySwitching, onClick = onSwitch),
+                            ) {
+                                Text(
+                                    text = if (switching) tr(isZh, "Switching...", "切换中…") else tr(isZh, "Switch", "切号"),
+                                    style = KettuType.tag.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
+                                    color = if (anySwitching && !switching) colors.ink3 else colors.ink,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                                )
+                            }
+                        }
+                    }
                 }
             }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun CodexResetCreditsSheet(
+    card: CockpitAccountCard,
+    host: HostModel,
+    nowMs: Long,
+    isZh: Boolean,
+    refreshing: Boolean,
+    onRefresh: () -> Unit,
+    onSnapshotUpdated: (CockpitAccountsSnapshot) -> Unit,
+    onToast: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = Palette.colors
+    val scope = rememberCoroutineScope()
+    val resetCredits = card.resetCredits
+    val items = resetCredits?.items.orEmpty()
+    val count = resetCredits?.availableCount ?: items.size
+
+    var pickedOverride by remember(card.id) { mutableStateOf<String?>(null) }
+    val selectedId = remember(items, pickedOverride) {
+        when {
+            pickedOverride != null && items.any { it.id == pickedOverride } -> pickedOverride
+            pickedOverride != null -> null
+            else -> items.firstOrNull()?.id
+        }
+    }
+    val requestIds = remember(card.id) { mutableMapOf<String, String>() }
+    var spending by remember { mutableStateOf(false) }
+    var feedback by remember { mutableStateOf<String?>(null) }
+    val sheetState = rememberModalBottomSheetState(
+        skipPartiallyExpanded = true,
+        confirmValueChange = { !spending || it != SheetValue.Hidden },
+    )
+
+    ModalBottomSheet(
+        onDismissRequest = { if (!spending) onDismiss() },
+        sheetState = sheetState,
+        containerColor = colors.card,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = tr(isZh, "Reset credits", "重置卡详情"),
+                        style = KettuType.navTitle,
+                        color = colors.ink,
+                    )
+                    Text(
+                        text = "${card.email.ifBlank { card.id }} · ${tr(isZh, "$count available", "共 $count 张可用")}",
+                        style = KettuType.facts,
+                        color = colors.ink3,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                KettuButton(
+                    text = if (refreshing) tr(isZh, "...", "刷新中") else tr(isZh, "Refresh", "刷新"),
+                    icon = KettuIcon.Refresh,
+                    style = KettuButtonStyle.Subtle,
+                    compact = true,
+                    enabled = host.isOnline && !refreshing && !spending,
+                    onClick = onRefresh,
+                )
+            }
+
+            when {
+                refreshing && items.isEmpty() -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 20.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp, color = colors.control)
+                    }
+                }
+                items.isEmpty() -> {
+                    KettuCard(modifier = Modifier.fillMaxWidth(), backgroundColor = colors.subtle) {
+                        Text(
+                            text = if (card.proxyEnabled) {
+                                tr(
+                                    isZh,
+                                    "This account uses an isolated proxy; detailed card list is unavailable directly. Refresh or redeem inside Cockpit Tools.",
+                                    "该账号启用了独立出口代理，为避免直连泄露已跳过直连拉取明细；请在 Cockpit Tools 中查看或使用。",
+                                )
+                            } else {
+                                tr(
+                                    isZh,
+                                    "No detailed reset cards loaded yet. Tap Refresh to fetch the latest list.",
+                                    "暂未获取到重置卡明细，可点击右上角刷新拉取。",
+                                )
+                            },
+                            style = KettuType.facts,
+                            color = colors.ink2,
+                        )
+                    }
+                }
+                else -> {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items.forEachIndexed { idx, item ->
+                            val picked = item.id == selectedId
+                            val expMs = item.expiresAt
+                            val cd = expMs?.let { formatCountdown(it, nowMs) }
+                            val urgent = expMs != null && (expMs <= nowMs || (expMs - nowMs) < URGENT_RESET_MS)
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (picked) colors.selected else colors.subtle,
+                                border = BorderStroke(
+                                    width = if (picked) 1.dp else 0.5.dp,
+                                    color = if (picked) colors.ink2 else colors.line,
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable(enabled = !spending) { pickedOverride = item.id },
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(
+                                            text = if (idx == 0) {
+                                                tr(isZh, "Card #1 · Soonest", "重置卡 #1 · 最早到期")
+                                            } else {
+                                                tr(isZh, "Card #${idx + 1}", "重置卡 #${idx + 1}")
+                                            },
+                                            style = KettuType.facts.copy(fontWeight = FontWeight.SemiBold),
+                                            color = colors.ink,
+                                        )
+                                        Text(
+                                            text = when {
+                                                expMs == null -> tr(isZh, "No expiration", "永不过期")
+                                                expMs <= nowMs -> tr(
+                                                    isZh,
+                                                    "Expired (${formatTime(expMs, FMT_FULL_DASH)})",
+                                                    "已过期 (${formatTime(expMs, FMT_FULL_DASH)})",
+                                                )
+                                                else -> tr(
+                                                    isZh,
+                                                    "Expires in $cd (${formatTime(expMs, FMT_FULL_DASH)})",
+                                                    "剩余 $cd (${formatTime(expMs, FMT_FULL_DASH)})",
+                                                )
+                                            },
+                                            style = KettuType.tag,
+                                            color = if (urgent) colors.planBadText else colors.ink3,
+                                        )
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .size(16.dp)
+                                            .clip(CircleShape)
+                                            .border(
+                                                width = if (picked) 5.dp else 1.5.dp,
+                                                color = if (picked) colors.ink else colors.ink3,
+                                                shape = CircleShape,
+                                            ),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Text(
+                text = tr(
+                    isZh,
+                    "Spending 1 reset card immediately resets this account's active rate limit window and cannot be undone.",
+                    "使用 1 张重置卡将立即重置该账号当前的速率限额窗口，操作不可撤销。",
+                ),
+                style = KettuType.tag,
+                color = colors.ink3,
+            )
+
+            if (!feedback.isNullOrBlank()) {
+                Text(
+                    text = feedback!!,
+                    style = KettuType.facts,
+                    color = colors.danger,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(colors.dangerTint)
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                KettuButton(
+                    text = tr(isZh, "Close", "关闭"),
+                    style = KettuButtonStyle.Subtle,
+                    enabled = !spending,
+                    onClick = onDismiss,
+                    modifier = Modifier.weight(1f),
+                )
+                KettuButton(
+                    text = if (spending) tr(isZh, "Using...", "使用中…") else tr(isZh, "Use 1 card", "使用重置卡"),
+                    style = KettuButtonStyle.InkFill,
+                    enabled = host.isOnline && selectedId != null && !spending && !refreshing,
+                    onClick = {
+                        val creditId = selectedId ?: return@KettuButton
+                        pickedOverride = creditId
+                        val reqId = requestIds.getOrPut(creditId) { UUID.randomUUID().toString() }
+                        spending = true
+                        feedback = null
+                        scope.launch {
+                            runCatching {
+                                host.client.redeemCockpitResetCredit(
+                                    accountId = card.id,
+                                    creditId = creditId,
+                                    requestId = reqId,
+                                )
+                            }.onSuccess { res ->
+                                onSnapshotUpdated(res.snapshot)
+                                when (res.code) {
+                                    "reset" -> {
+                                        requestIds.remove(creditId)
+                                        onToast(tr(isZh, "Reset card used; quota reset", "已使用 1 张重置卡，配额已重置"))
+                                        onDismiss()
+                                    }
+                                    "already_redeemed" -> {
+                                        requestIds.remove(creditId)
+                                        onToast(tr(isZh, "This reset card was already used", "该重置卡已被使用"))
+                                        onDismiss()
+                                    }
+                                    "nothing_to_reset" -> {
+                                        feedback = tr(isZh, "No active limit window needs resetting right now.", "当前额度窗口无需重置。")
+                                    }
+                                    "no_credit" -> {
+                                        feedback = tr(isZh, "This reset card is no longer available.", "该重置卡已不可用。")
+                                    }
+                                    else -> {
+                                        feedback = res.warnings.firstOrNull()
+                                            ?: tr(isZh, "Could not redeem reset card.", "使用重置卡失败，请稍后重试。")
+                                    }
+                                }
+                            }.onFailure { err ->
+                                feedback = err.message ?: tr(isZh, "Request failed", "请求失败")
+                            }
+                            spending = false
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            Spacer(Modifier.height(6.dp))
         }
     }
 }
@@ -955,11 +1334,17 @@ private fun StatusPill(
     textColor: Color,
     borderColor: Color,
     bgColor: Color,
+    onClick: (() -> Unit)? = null,
 ) {
     Surface(
         shape = RoundedCornerShape(999.dp),
         color = bgColor,
         border = BorderStroke(0.5.dp, borderColor),
+        modifier = if (onClick != null) {
+            Modifier.clip(RoundedCornerShape(999.dp)).clickable(onClick = onClick)
+        } else {
+            Modifier
+        },
     ) {
         Text(
             text = text,

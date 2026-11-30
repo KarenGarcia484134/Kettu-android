@@ -2027,7 +2027,11 @@ private fun AgentBreakdownCard(
     modifier: Modifier = Modifier,
 ) {
     val colors = Palette.colors
-    val totalVal = remember(rows) { rows.sumOf { it.value ?: it.total.toDouble() }.coerceAtLeast(1e-6) }
+    val isCostMetric = metric.kind(scope) == UsageMetric.Kind.COST
+    val rowMeasure: (BreakdownRow) -> Double = { row ->
+        if (isCostMetric) row.value ?: 0.0 else row.value ?: row.total.toDouble()
+    }
+    val totalVal = remember(rows, isCostMetric) { rows.sumOf(rowMeasure) }
 
     KettuCard(modifier = modifier.fillMaxWidth()) {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -2048,21 +2052,23 @@ private fun AgentBreakdownCard(
                     val inset = strokeW / 2f
                     val arcSize = Size(size.width - strokeW, size.height - strokeW)
                     var startAngle = -90f
-                    rows.forEachIndexed { idx, row ->
-                        val v = row.value ?: row.total.toDouble()
-                        val sweep = ((v / totalVal) * 360.0).toFloat()
-                        if (sweep > 0.5f) {
-                            drawArc(
-                                color = colors.chartSeries[idx % colors.chartSeries.size],
-                                startAngle = startAngle,
-                                sweepAngle = (sweep - 2f).coerceAtLeast(1f),
-                                useCenter = false,
-                                topLeft = Offset(inset, inset),
-                                size = arcSize,
-                                style = Stroke(width = strokeW, cap = StrokeCap.Butt),
-                            )
+                    if (totalVal > 0.0) {
+                        rows.forEachIndexed { idx, row ->
+                            val v = rowMeasure(row)
+                            val sweep = ((v / totalVal) * 360.0).toFloat()
+                            if (sweep > 0.5f) {
+                                drawArc(
+                                    color = colors.chartSeries[idx % colors.chartSeries.size],
+                                    startAngle = startAngle,
+                                    sweepAngle = (sweep - 2f).coerceAtLeast(1f),
+                                    useCenter = false,
+                                    topLeft = Offset(inset, inset),
+                                    size = arcSize,
+                                    style = Stroke(width = strokeW, cap = StrokeCap.Butt),
+                                )
+                            }
+                            startAngle += sweep
                         }
-                        startAngle += sweep
                     }
                 }
 
@@ -2072,8 +2078,8 @@ private fun AgentBreakdownCard(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     rows.forEachIndexed { idx, row ->
-                        val v = row.value ?: row.total.toDouble()
-                        val ratio = (v / totalVal).toFloat().coerceIn(0f, 1f)
+                        val v = rowMeasure(row)
+                        val ratio = if (totalVal > 0.0) (v / totalVal).toFloat().coerceIn(0f, 1f) else 0f
                         val barColor = colors.chartSeries[idx % colors.chartSeries.size]
                         Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                             Row(
@@ -2091,10 +2097,13 @@ private fun AgentBreakdownCard(
                                     modifier = Modifier.weight(1f),
                                 )
                                 Text(
-                                    text = row.value?.let { formatMetricValue(it, metric, scope) }
-                                        ?: formatCompactNumber(row.total.toDouble()),
+                                    text = when {
+                                        row.value != null -> formatMetricValue(row.value!!, metric, scope)
+                                        isCostMetric -> trU(isZh, "Unpriced", "无价格")
+                                        else -> formatCompactNumber(row.total.toDouble())
+                                    },
                                     style = KettuType.facts.copy(fontWeight = FontWeight.SemiBold),
-                                    color = colors.ink,
+                                    color = if (isCostMetric && row.value == null) colors.ink3 else colors.ink,
                                 )
                             }
                             Row(
@@ -2111,14 +2120,18 @@ private fun AgentBreakdownCard(
                                 ) {
                                     Box(
                                         modifier = Modifier
-                                            .fillMaxWidth(ratio.coerceAtLeast(0.02f))
+                                            .fillMaxWidth(if (v <= 0.0) 0f else ratio.coerceAtLeast(0.02f))
                                             .fillMaxHeight()
                                             .clip(RoundedCornerShape(999.dp))
                                             .background(barColor),
                                     )
                                 }
                                 Text(
-                                    text = "${(ratio * 100f).roundToInt()}% · ${formatCompactNumber(row.total.toDouble())}",
+                                    text = if (isCostMetric && row.value == null) {
+                                        "— · ${formatCompactNumber(row.total.toDouble())}"
+                                    } else {
+                                        "${(ratio * 100f).roundToInt()}% · ${formatCompactNumber(row.total.toDouble())}"
+                                    },
                                     style = KettuType.tag,
                                     color = colors.ink3,
                                 )
@@ -2146,8 +2159,12 @@ private fun RankedBreakdownCard(
     val colors = Palette.colors
     val folded = remember(rows) { UsageCalendar.fold(rows) }
     val displayRows = if (expanded) rows else folded.rows
-    val totalVal = remember(rows) { rows.sumOf { it.value ?: it.total.toDouble() }.coerceAtLeast(1e-6) }
-    val maxVal = remember(rows) { rows.maxOfOrNull { it.value ?: it.total.toDouble() }?.coerceAtLeast(1e-6) ?: 1.0 }
+    val isCostMetric = metric.kind(scope) == UsageMetric.Kind.COST
+    val rowMeasure: (BreakdownRow) -> Double = { row ->
+        if (isCostMetric) row.value ?: 0.0 else row.value ?: row.total.toDouble()
+    }
+    val totalVal = remember(rows, isCostMetric) { rows.sumOf(rowMeasure) }
+    val maxVal = remember(rows, isCostMetric) { rows.maxOfOrNull(rowMeasure) ?: 0.0 }
 
     KettuCard(modifier = modifier.fillMaxWidth()) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -2165,9 +2182,9 @@ private fun RankedBreakdownCard(
             }
 
             displayRows.forEachIndexed { idx, row ->
-                val v = row.value ?: row.total.toDouble()
-                val barRatio = (v / maxVal).toFloat().coerceIn(0.02f, 1f)
-                val sharePct = ((v / totalVal) * 100.0).roundToInt()
+                val v = rowMeasure(row)
+                val barRatio = if (v <= 0.0 || maxVal <= 0.0) 0f else (v / maxVal).toFloat().coerceIn(0.02f, 1f)
+                val sharePct = if (totalVal > 0.0) ((v / totalVal) * 100.0).roundToInt() else 0
                 val barColor = colors.share[idx % colors.share.size]
                 val displayLabel = row.name?.takeIf { it.isNotBlank() } ?: emptyName
 
@@ -2185,12 +2202,15 @@ private fun RankedBreakdownCard(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f),
                         )
-                        val primaryText = row.value?.let { formatMetricValue(it, metric, scope) }
-                            ?: formatCompactNumber(row.total.toDouble())
+                        val primaryText = when {
+                            row.value != null -> formatMetricValue(row.value!!, metric, scope)
+                            isCostMetric -> trU(isZh, "Unpriced", "无价格")
+                            else -> formatCompactNumber(row.total.toDouble())
+                        }
                         Text(
                             text = primaryText,
                             style = KettuType.facts.copy(fontWeight = FontWeight.SemiBold),
-                            color = colors.ink,
+                            color = if (isCostMetric && row.value == null) colors.ink3 else colors.ink,
                         )
                         if (metric != UsageMetric.TOKENS) {
                             Text(
@@ -2222,7 +2242,7 @@ private fun RankedBreakdownCard(
                             )
                         }
                         Text(
-                            text = "$sharePct%",
+                            text = if (isCostMetric && row.value == null) "—" else "$sharePct%",
                             style = KettuType.tag,
                             color = colors.ink3,
                             modifier = Modifier.width(34.dp),
@@ -2255,8 +2275,11 @@ private fun RankedBreakdownCard(
                     )
                     if (!expanded) {
                         Text(
-                            text = rest.value?.let { formatMetricValue(it, metric, scope) }
-                                ?: formatCompactNumber(rest.total.toDouble()),
+                            text = when {
+                                rest.value != null -> formatMetricValue(rest.value!!, metric, scope)
+                                isCostMetric -> trU(isZh, "Unpriced", "无价格")
+                                else -> formatCompactNumber(rest.total.toDouble())
+                            },
                             style = KettuType.facts,
                             color = colors.ink3,
                         )

@@ -4,6 +4,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import sh.kettu.kit.model.CockpitAccountSwitchResult
 import sh.kettu.kit.model.CockpitAccountsSnapshot
+import sh.kettu.kit.model.CockpitResetCreditRedeemResult
 
 private val VALID_PLATFORMS = setOf("codex", "antigravity", "claude", "grok")
 
@@ -28,5 +29,19 @@ suspend fun HostClient.switchCockpitAccount(
     buildJsonObject {
         put("platform", platform)
         put("accountId", accountId)
+    },
+)
+
+suspend fun HostClient.redeemCockpitResetCredit(
+    accountId: String,
+    creditId: String,
+    requestId: String,
+): CockpitResetCreditRedeemResult = call(
+    "cockpit.accounts.redeemResetCredit",
+    buildJsonObject {
+        put("platform", "codex")
+        put("accountId", accountId)
+        put("creditId", creditId)
+        put("requestId", requestId)
     },
 )
