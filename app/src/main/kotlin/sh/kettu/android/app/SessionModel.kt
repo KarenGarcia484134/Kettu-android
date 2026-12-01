@@ -12,6 +12,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import sh.kettu.android.system.Traces
 import sh.kettu.android.ui.composer.formatAttachmentBatchError
@@ -57,6 +59,7 @@ import sh.kettu.kit.model.ToolTimes
 import sh.kettu.kit.model.UnsentMessage
 import sh.kettu.kit.model.UserContent
 import sh.kettu.kit.model.WorkflowSuggestion
+import sh.kettu.kit.model.applyConfigOptionPick
 import sh.kettu.kit.model.showing
 
 /** 单个会话页完整可观察状态快照。 */
@@ -237,6 +240,8 @@ class SessionModel(
     private var patchFlushJob: Job? = null
     private var lastPatchFlushMs: Long = 0L
     private var lastAttachEarlyMs: Long = 0L
+    /** Serializes `sessions.setConfigOption` calls so model switches settle before speed/effort updates. */
+    private val configOptionMutex = Mutex()
     /** 本地乐观发送气泡状态追踪器，等待主机真实回声原位无感替换。 */
     private val optimistic = OptimisticSendTracker()
     /** 客户端观测的工具调用执行起止时间追踪器，用于运行中卡片实时耗时展示。 */
@@ -1069,37 +1074,58 @@ class SessionModel(
     }
 
     fun setConfigOption(optionId: String, value: ConfigValue) {
-        _state.update { it.copy(pendingConfigPicks = it.pendingConfigPicks + (optionId to value)) }
+        val agentId = _state.value.sessionView?.agentId ?: _state.value.summary?.agentId
+        val agentLevels = agentId?.let { id ->
+            host.state.value.agentOptions.firstOrNull { it.agentId == id }?.levels
+        }.orEmpty()
+        _state.update { cur ->
+            val nextPending = applyConfigOptionPick(
+                picks = cur.pendingConfigPicks,
+                options = cur.configOptions,
+                levels = agentLevels,
+                optionId = optionId,
+                value = value,
+            )
+            cur.copy(pendingConfigPicks = nextPending)
+        }
         scope.launch {
-            runCatching {
-                host.client.setConfigOption(ref.sessionId, optionId, value)
-                val snap = host.client.snapshot(ref.sessionId)
-                val next = runOffMain(Dispatchers.Default) { ThreadState.fromSnapshot(snap) }
-                discardPendingPatches()
-                optimistic.onSnapshotLoaded(next, host.ownDeviceId)
-                toolTimes.observe(next, nowMs())
-                _state.update { cur ->
-                    val nextPending = if (cur.pendingConfigPicks[optionId] == value) {
-                        cur.pendingConfigPicks - optionId
-                    } else {
-                        cur.pendingConfigPicks
+            configOptionMutex.withLock {
+                runCatching {
+                    host.client.setConfigOption(ref.sessionId, optionId, value)
+                    val snap = host.client.snapshot(ref.sessionId)
+                    val next = runOffMain(Dispatchers.Default) { ThreadState.fromSnapshot(snap) }
+                    discardPendingPatches()
+                    optimistic.onSnapshotLoaded(next, host.ownDeviceId)
+                    toolTimes.observe(next, nowMs())
+                    _state.update { cur ->
+                        val nextConfig = next.session.config
+                        val isModelSwitch = nextConfig.any {
+                            it.id == optionId && it.category == ConfigOption.Category.MODEL && !it.isBoolean
+                        }
+                        val nextPending = cur.pendingConfigPicks.filter { (key, pendingVal) ->
+                            if (key == optionId && pendingVal == value) return@filter false
+                            val updatedOpt = nextConfig.firstOrNull { it.id == key }
+                            if (updatedOpt != null && updatedOpt.value == pendingVal) return@filter false
+                            if (isModelSwitch && updatedOpt == null) return@filter false
+                            true
+                        }
+                        cur.withThread(next).copy(
+                            summary = host.sessionSummary(ref.sessionId) ?: cur.summary,
+                            pendingConfigPicks = nextPending,
+                        )
                     }
-                    cur.withThread(next).copy(
-                        summary = host.sessionSummary(ref.sessionId) ?: cur.summary,
-                        pendingConfigPicks = nextPending,
-                    )
-                }
-                host.cacheThread(next)
-            }.onFailure { err ->
-                _state.update { cur ->
-                    val nextPending = if (cur.pendingConfigPicks[optionId] == value) {
-                        cur.pendingConfigPicks - optionId
-                    } else {
-                        cur.pendingConfigPicks
+                    host.cacheThread(next)
+                }.onFailure { err ->
+                    _state.update { cur ->
+                        val nextPending = if (cur.pendingConfigPicks[optionId] == value) {
+                            cur.pendingConfigPicks - optionId
+                        } else {
+                            cur.pendingConfigPicks
+                        }
+                        cur.copy(pendingConfigPicks = nextPending)
                     }
-                    cur.copy(pendingConfigPicks = nextPending)
+                    host.reportActionError(err.message)
                 }
-                host.reportActionError(err.message)
             }
         }
     }

@@ -1199,7 +1199,7 @@ data class ActiveSpeed(
     val isUltrafast: Boolean get() = tier == Tier.ULTRAFAST
 }
 
-/** Agent 暴露的可配置项（模型、权限模式、推理档位、布尔开关等）。 */
+/** Configurable option exposed by an agent (model, permission mode, reasoning effort, speed tier, toggles). */
 @Serializable
 data class ConfigOption(
     val id: String,
@@ -1220,8 +1220,14 @@ data class ConfigOption(
         OTHER("other");
 
         companion object {
-            fun fromRaw(raw: String?): Category =
-                entries.firstOrNull { it.rawValue == raw } ?: OTHER
+            fun fromRaw(raw: String?): Category {
+                val trimmed = raw?.trim()?.lowercase(Locale.ROOT) ?: return OTHER
+                entries.firstOrNull { it.rawValue == trimmed }?.let { return it }
+                return when (trimmed) {
+                    "model-config", "speed", "service_tier", "service-tier" -> MODEL_CONFIG
+                    else -> OTHER
+                }
+            }
         }
     }
 
@@ -1249,10 +1255,19 @@ data class ConfigOption(
     val isFast: Boolean get() = isBoolean && id.contains("fast", ignoreCase = true)
 
     /**
-     * True when this option is a multi-tier speed selector (`service-tier`), emitted instead of a
-     * boolean fast toggle when a model advertises multiple speed tiers.
+     * True when this option is a multi-tier speed / service-tier selector (such as Codex's
+     * `service-tier`, or adapter variants like `service_tier`, `serviceTier`, `speed`, `speed-tier`,
+     * or legacy select `fast-mode`), emitted instead of a boolean fast toggle.
      */
-    val isSpeedSelect: Boolean get() = isSelect && id == SERVICE_TIER_ID
+    val isSpeedSelect: Boolean
+        get() = isSelect &&
+            category != Category.MODEL &&
+            category != Category.MODE &&
+            category != Category.THOUGHT_LEVEL &&
+            isSpeedSelectId(id)
+
+    /** True when this option controls processing speed as either a multi-tier select or fast toggle. */
+    val isSpeedOption: Boolean get() = isSpeedSelect || isFast
 
     /** Currently selected choice entry when this option's string value matches one of [choices]. */
     val activeChoice: Choice?
@@ -1302,15 +1317,34 @@ data class ConfigOption(
 
     companion object {
         const val SERVICE_TIER_ID = "service-tier"
+        const val FAST_MODE_ID = "fast-mode"
 
+        private val OPTION_KEY_SEPARATOR_REGEX = Regex("""[\s_-]+""")
+        private val SPEED_SELECT_KEYS = setOf("servicetier", "speed", "speedtier", "fastmode", "fast")
         private val STANDARD_SPEED_ALIASES = setOf("default", "standard", "off", "normal")
+        private val FAST_SPEED_ALIASES = setOf("fast", "priority", "on")
         private val ULTRAFAST_SPEED_REGEX = Regex("""ultra[\s_-]*fast""", RegexOption.IGNORE_CASE)
+
+        /** Normalizes an option identifier for case- and separator-insensitive matching. */
+        internal fun normalizeOptionKey(id: String): String =
+            id.trim().lowercase(Locale.ROOT).replace(OPTION_KEY_SEPARATOR_REGEX, "")
+
+        /** True when [id] names a multi-tier speed or service-tier selector. */
+        fun isSpeedSelectId(id: String): Boolean = normalizeOptionKey(id) in SPEED_SELECT_KEYS
+
+        /** True when [id] names either a speed selector or a boolean fast toggle. */
+        fun isSpeedOptionId(id: String): Boolean =
+            isSpeedSelectId(id) || id.contains("fast", ignoreCase = true)
 
         /** True when a speed-tier value represents the standard (non-accelerated) tier. */
         fun isStandardSpeed(value: String): Boolean {
             val normalized = value.trim().lowercase(Locale.ROOT)
             return normalized.isEmpty() || normalized in STANDARD_SPEED_ALIASES
         }
+
+        /** True when a speed-tier value or label represents the Fast / Priority tier. */
+        fun isFastSpeedAlias(value: String): Boolean =
+            value.trim().lowercase(Locale.ROOT) in FAST_SPEED_ALIASES
 
         /** True when a speed-tier value or choice label represents an ultrafast tier. */
         fun isUltrafastSpeed(value: String): Boolean = ULTRAFAST_SPEED_REGEX.containsMatchIn(value)
@@ -1334,6 +1368,10 @@ fun List<ConfigOption>.switches(): List<ConfigOption> = filter { it.isBoolean }
 fun List<ConfigOption>.modelConfigSelects(): List<ConfigOption> =
     filter { it.isModelConfigSelect || it.isSpeedSelect }
 
+/** Returns the primary speed control option, preferring a multi-tier selector over a fast toggle. */
+fun List<ConfigOption>.speedOption(): ConfigOption? =
+    firstOrNull { it.isSpeedSelect } ?: firstOrNull { it.isFast }
+
 /**
  * Returns the active non-standard speed tier across these options, preferring a multi-tier
  * `service-tier` select over a legacy boolean fast switch.
@@ -1344,7 +1382,147 @@ fun List<ConfigOption>.activeSpeed(): ActiveSpeed? =
 /** True when any accelerated speed tier (select or legacy boolean fast mode) is active. */
 fun List<ConfigOption>.isFastOn(): Boolean = activeSpeed() != null
 
-/** 将用户刚选择但 Agent 尚未响应的选项叠加到当前配置列表，并按选中模型同步对应推理档位。 */
+/**
+ * Translates a speed pick across single-tier (`fast-mode` / `fast` boolean) and multi-tier
+ * (`service-tier` / `service_tier` / `speed` select) forms when [option]'s own id is not in [picks]
+ * but a peer speed option id is. Returns null when no equivalent value exists on [option]
+ * (for example `ultrafast` or `flex` on a Fast-only boolean toggle).
+ */
+fun resolveCrossSpeedPick(
+    option: ConfigOption,
+    picks: Map<String, ConfigValue>,
+): ConfigValue? {
+    if (!option.isSpeedOption || option.id in picks) return null
+    val peerEntry = picks.entries.lastOrNull { (peerId, _) ->
+        peerId != option.id && ConfigOption.isSpeedOptionId(peerId)
+    } ?: return null
+    val peerValue = peerEntry.value
+    if (option.isFast) {
+        return when (peerValue) {
+            is ConfigValue.Bool -> peerValue
+            is ConfigValue.Text -> when {
+                ConfigOption.isStandardSpeed(peerValue.value) -> ConfigValue.Bool(false)
+                ConfigOption.isFastSpeedAlias(peerValue.value) -> ConfigValue.Bool(true)
+                else -> null
+            }
+        }
+    }
+    if (option.isSpeedSelect) {
+        val choices = option.choices.orEmpty()
+        if (choices.isEmpty()) return null
+        return when (peerValue) {
+            is ConfigValue.Bool -> {
+                val choice = if (peerValue.value) {
+                    choices.firstOrNull {
+                        ConfigOption.isFastSpeedAlias(it.value) || ConfigOption.isFastSpeedAlias(it.name)
+                    }
+                } else {
+                    choices.firstOrNull { ConfigOption.isStandardSpeed(it.value) }
+                }
+                choice?.let { ConfigValue.Text(it.value) }
+            }
+            is ConfigValue.Text -> {
+                val raw = peerValue.value.trim()
+                val matched = choices.firstOrNull { it.value.equals(raw, ignoreCase = true) }
+                    ?: when {
+                        ConfigOption.isStandardSpeed(raw) ->
+                            choices.firstOrNull { ConfigOption.isStandardSpeed(it.value) }
+                        ConfigOption.isFastSpeedAlias(raw) ->
+                            choices.firstOrNull {
+                                ConfigOption.isFastSpeedAlias(it.value) || ConfigOption.isFastSpeedAlias(it.name)
+                            }
+                        ConfigOption.isUltrafastSpeed(raw) ->
+                            choices.firstOrNull {
+                                ConfigOption.isUltrafastSpeed(it.value) || ConfigOption.isUltrafastSpeed(it.name)
+                            }
+                        else -> null
+                    }
+                matched?.let { ConfigValue.Text(it.value) }
+            }
+        }
+    }
+    return null
+}
+
+/**
+ * Applies a single user option pick onto [picks], keeping peer speed keys mutually exclusive and
+ * carrying or clearing `thought_level` picks when switching models so unsupported effort levels are
+ * not sent to the target model.
+ */
+fun applyConfigOptionPick(
+    picks: Map<String, ConfigValue>,
+    options: List<ConfigOption>,
+    levels: Map<String, ConfigOption> = emptyMap(),
+    optionId: String,
+    value: ConfigValue,
+): Map<String, ConfigValue> {
+    val next = LinkedHashMap(picks)
+    val pickedOption = options.firstOrNull { it.id == optionId }
+    val isSpeedPick = pickedOption?.isSpeedOption == true || ConfigOption.isSpeedOptionId(optionId)
+    if (isSpeedPick) {
+        val staleSpeedIds = next.keys.filter { key ->
+            key != optionId && (
+                options.any { it.id == key && it.isSpeedOption } || ConfigOption.isSpeedOptionId(key)
+                )
+        }
+        staleSpeedIds.forEach { next.remove(it) }
+    }
+    next[optionId] = value
+
+    val isModelPick = pickedOption?.category == ConfigOption.Category.MODEL && !pickedOption.isBoolean
+    if (isModelPick && value is ConfigValue.Text) {
+        val currentBaseModel = pickedOption?.stringValue
+        val targetLevel = levels[value.value]
+            ?: if (currentBaseModel == value.value) {
+                options.firstOrNull { it.category == ConfigOption.Category.THOUGHT_LEVEL && !it.isBoolean }
+            } else {
+                null
+            }
+        val effortIds = buildSet {
+            options.filter { it.category == ConfigOption.Category.THOUGHT_LEVEL }.forEach { add(it.id) }
+            levels.values.filter { it.category == ConfigOption.Category.THOUGHT_LEVEL }.forEach { add(it.id) }
+        }
+        for (effortId in effortIds) {
+            val prev = next[effortId] ?: continue
+            val carried = if (targetLevel?.id == effortId && prev is ConfigValue.Text) {
+                carriedLevel(targetLevel, prev.value)?.let { ConfigValue.Text(it) }
+            } else {
+                null
+            }
+            if (carried == null) {
+                next.remove(effortId)
+            } else {
+                next[effortId] = carried
+            }
+        }
+    }
+    return next
+}
+
+/**
+ * Orders option ids for sequential host application: model first (its choices govern effort and
+ * speed options), then model_config / speed options, thought_level, other options, and mode last.
+ */
+fun orderStartOptionIds(
+    config: List<ConfigOption>,
+    ids: Collection<String>,
+): List<String> {
+    fun rank(optionId: String): Int {
+        val option = config.firstOrNull { it.id == optionId }
+        return when {
+            option?.category == ConfigOption.Category.MODEL -> 0
+            option?.category == ConfigOption.Category.MODEL_CONFIG ||
+                option?.isSpeedOption == true ||
+                ConfigOption.isSpeedOptionId(optionId) -> 1
+            option?.category == ConfigOption.Category.THOUGHT_LEVEL -> 2
+            option?.category == ConfigOption.Category.MODE || optionId == "mode" -> 4
+            else -> 3
+        }
+    }
+    return ids.sortedBy(::rank)
+}
+
+/** Overlays pending local picks onto current options and aligns per-model effort levels and cross-form speed picks. */
 fun List<ConfigOption>.showing(
     picks: Map<String, ConfigValue>,
     levels: Map<String, ConfigOption> = emptyMap(),
@@ -1359,20 +1537,33 @@ fun List<ConfigOption>.showing(
         if (option.category == ConfigOption.Category.THOUGHT_LEVEL && pickedModel != null) {
             levels[pickedModel]?.let { option = it }
         }
-        val pick = picks[option.id]
-        if (pick != null && option.takes(pick)) {
-            option = option.copy(value = pick)
+        val directPick = picks[option.id]
+        val resolvedPick = when {
+            directPick != null && option.takes(directPick) -> directPick
+            directPick is ConfigValue.Text && option.category == ConfigOption.Category.THOUGHT_LEVEL ->
+                carriedLevel(option, directPick.value)?.let { ConfigValue.Text(it) }
+            directPick == null && option.isSpeedOption ->
+                resolveCrossSpeedPick(option, picks)?.takeIf { option.takes(it) }
+            else -> null
+        }
+        if (resolvedPick != null) {
+            option = option.copy(value = resolvedPick)
         }
         option
     }
 }
 
-/** 构造 `sessions.create` 启动时应携带的初始选项映射。 */
+/** Builds the initial option map sent to `sessions.create`. */
 fun List<ConfigOption>.startValues(picks: Map<String, ConfigValue>): Map<String, ConfigValue> {
     val values = LinkedHashMap<String, ConfigValue>()
     for (option in this) {
-        val pick = picks[option.id]?.takeIf { option.takes(it) }
-        if (option.category == ConfigOption.Category.OTHER && !option.isSpeedSelect) {
+        val directPick = picks[option.id]?.takeIf { option.takes(it) }
+        val pick = directPick ?: if (option.id !in picks && option.isSpeedOption) {
+            resolveCrossSpeedPick(option, picks)?.takeIf { option.takes(it) }
+        } else {
+            null
+        }
+        if (option.category == ConfigOption.Category.OTHER && !option.isSpeedOption) {
             if (pick != null) values[option.id] = pick
         } else {
             values[option.id] = pick ?: option.value
@@ -1381,30 +1572,40 @@ fun List<ConfigOption>.startValues(picks: Map<String, ConfigValue>): Map<String,
     return values
 }
 
-/** 新建会话前 Agent 记忆与上报的选项快照。 */
+/** Snapshot of an agent's cached and remembered config options before a session starts. */
 @Serializable
 data class AgentOptions(
     val agentId: String,
     val config: List<ConfigOption> = emptyList(),
-    /** 各模型上次见到的推理档位配置项，键为模型 value。 */
+    /** Last observed `thought_level` option per model choice value. */
     val levels: Map<String, ConfigOption>? = null,
     val remembered: Map<String, ConfigValue> = emptyMap(),
     val observedAt: Double = 0.0,
-    /** 主机设置中为该 Agent 配置的新会话起始权限模式。 */
+    /** Host-configured default permission mode for new sessions of this agent. */
     val startMode: String? = null,
 ) {
-    /** 合并默认选项、记忆值、起始权限模式与本次用户选择。 */
+    /** Merges agent defaults, remembered selections, configured start mode, and local picks. */
     fun startConfig(picks: Map<String, ConfigValue> = emptyMap()): List<ConfigOption> {
         val carriedIds = config.filter {
             it.category in setOf(
                 ConfigOption.Category.MODEL,
                 ConfigOption.Category.MODEL_CONFIG,
                 ConfigOption.Category.THOUGHT_LEVEL,
-            ) || it.isSpeedSelect
+            ) || it.isSpeedOption
         }.map { it.id }.toSet()
+        val hasSpeedOption = config.any { it.isSpeedOption }
+        val explicitSpeedPicked = picks.keys.any { key ->
+            config.any { it.id == key && it.isSpeedOption } || ConfigOption.isSpeedOptionId(key)
+        }
         val values = LinkedHashMap<String, ConfigValue>()
         for ((id, value) in remembered) {
-            if (id in carriedIds) values[id] = value
+            val isPeerSpeed = hasSpeedOption && ConfigOption.isSpeedOptionId(id)
+            if (id in carriedIds || isPeerSpeed) {
+                if (explicitSpeedPicked && (isPeerSpeed || config.any { it.id == id && it.isSpeedOption })) {
+                    continue
+                }
+                values[id] = value
+            }
         }
         if (startMode != null) {
             val modeOpt = config.firstOrNull { it.category == ConfigOption.Category.MODE && !it.isBoolean }

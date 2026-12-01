@@ -155,16 +155,20 @@ class HostClient(
         return call("sessions.create", params)
     }
 
-    /** 打开当前连接的预热会话，拉取对应配置项并替换此前预热会话。 */
+    /** Opens this connection's prepared session to fetch live model-specific config options. */
     suspend fun prepareSession(
         agentId: String,
         projectPath: String?,
         options: Map<String, ConfigValue> = emptyMap(),
+        parentId: String? = null,
+        replace: Boolean = false,
     ): SessionSummary {
         val params = buildJsonObject {
             put("agentId", agentId)
             put("projectPath", projectPath?.let { JsonPrimitive(it) } ?: JsonNull)
+            if (parentId != null) put("parentId", parentId)
             if (options.isNotEmpty()) put("options", JsonObject(options.mapValues { it.value.toJsonElement() }))
+            if (replace) put("replace", true)
         }
         return call("sessions.prepare", params)
     }

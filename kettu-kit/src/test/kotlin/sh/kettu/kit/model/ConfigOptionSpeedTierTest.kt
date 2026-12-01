@@ -358,4 +358,315 @@ class ConfigOptionSpeedTierTest {
         assertEquals(false, (r3.params["value"] as JsonPrimitive).booleanOrNull)
         assertFalse((r3.params["value"] as JsonPrimitive).isString)
     }
+
+    @Test
+    fun `matches all Codex and adapter speed-select id and category variants without false positives`() {
+        val variants = decodeOptions(
+            """
+            [
+              {
+                "id": "service-tier",
+                "name": "Speed",
+                "category": "model_config",
+                "type": "select",
+                "value": "priority",
+                "choices": [
+                  { "value": "default", "name": "Standard" },
+                  { "value": "priority", "name": "Fast" },
+                  { "value": "flex", "name": "Flex" }
+                ]
+              },
+              {
+                "id": "service_tier",
+                "name": "Service tier",
+                "category": "service_tier",
+                "type": "select",
+                "value": "flex",
+                "choices": [
+                  { "value": "standard", "name": "Standard" },
+                  { "value": "flex", "name": "Flex" },
+                  { "value": "fast", "name": "Fast" }
+                ]
+              },
+              {
+                "id": "serviceTier",
+                "name": "Speed",
+                "category": "other",
+                "type": "select",
+                "value": "fast",
+                "choices": [
+                  { "value": "default", "name": "Standard" },
+                  { "value": "fast", "name": "Fast" }
+                ]
+              },
+              {
+                "id": "speed",
+                "name": "Speed",
+                "category": "speed",
+                "type": "select",
+                "value": "ultrafast",
+                "choices": [
+                  { "value": "standard", "name": "Standard" },
+                  { "value": "fast", "name": "Fast" },
+                  { "value": "ultrafast", "name": "Ultrafast" }
+                ]
+              },
+              {
+                "id": "speed_tier",
+                "name": "Speed tier",
+                "category": "other",
+                "type": "select",
+                "value": "default",
+                "choices": [
+                  { "value": "default", "name": "Standard" },
+                  { "value": "priority", "name": "Fast" }
+                ]
+              },
+              {
+                "id": "fast-mode",
+                "name": "Fast mode",
+                "category": "model_config",
+                "type": "select",
+                "value": "on",
+                "choices": [
+                  { "value": "off", "name": "Off" },
+                  { "value": "on", "name": "On" }
+                ]
+              }
+            ]
+            """.trimIndent(),
+        )
+
+        variants.forEach { option ->
+            assertTrue(option.isSpeedSelect, "Expected ${option.id} (${option.category}) to match isSpeedSelect")
+            assertTrue(option.isSpeedOption, "Expected ${option.id} to match isSpeedOption")
+        }
+        // `service_tier` and `speed` raw categories normalize into MODEL_CONFIG.
+        assertEquals(ConfigOption.Category.MODEL_CONFIG, variants[1].category)
+        assertEquals(ConfigOption.Category.MODEL_CONFIG, variants[3].category)
+        // Flex is a non-standard tier choice preserved in activeSpeed and startValues.
+        assertEquals(
+            ActiveSpeed(tier = ActiveSpeed.Tier.FAST, label = "Flex", isSelect = true),
+            variants[1].activeSpeed,
+        )
+        assertEquals(ConfigValue.Text("flex"), listOf(variants[1]).startValues(emptyMap())["service_tier"])
+        assertEquals(ConfigValue.Text("fast"), listOf(variants[2]).startValues(emptyMap())["serviceTier"])
+        assertEquals(
+            ActiveSpeed(tier = ActiveSpeed.Tier.ULTRAFAST, label = "Ultrafast", isSelect = true),
+            variants[3].activeSpeed,
+        )
+        assertEquals(
+            ActiveSpeed(tier = ActiveSpeed.Tier.FAST, label = "On", isSelect = true),
+            variants[5].activeSpeed,
+        )
+
+        // Core categories (model, mode, thought_level) and unrelated model_config selects never match isSpeedSelect.
+        val nonSpeed = decodeOptions(
+            """
+            [
+              {
+                "id": "speed",
+                "name": "Model",
+                "category": "model",
+                "type": "select",
+                "value": "fast",
+                "choices": [{ "value": "fast", "name": "Fast" }]
+              },
+              {
+                "id": "speed",
+                "name": "Mode",
+                "category": "mode",
+                "type": "select",
+                "value": "fast",
+                "choices": [{ "value": "fast", "name": "Fast" }]
+              },
+              {
+                "id": "speed",
+                "name": "Effort",
+                "category": "thought_level",
+                "type": "select",
+                "value": "low",
+                "choices": [{ "value": "low", "name": "Low" }]
+              },
+              {
+                "id": "collaboration_mode",
+                "name": "Collaboration",
+                "category": "other",
+                "type": "select",
+                "value": "default",
+                "choices": [{ "value": "default", "name": "Default" }]
+              }
+            ]
+            """.trimIndent(),
+        )
+        nonSpeed.forEach { option ->
+            assertFalse(option.isSpeedSelect, "Expected ${option.id} (${option.category}) NOT to match isSpeedSelect")
+        }
+    }
+
+    @Test
+    fun `translates cross-form speed picks between service-tier select and fast-mode boolean cleanly`() {
+        val multiConfig = decodeOptions(codexMultiTierJson(tier = "default"))
+        val fastOnlyConfig = decodeOptions(legacyBooleanFastJson(optionId = "fast-mode", enabled = false))
+
+        // Remembered boolean fast-mode carries onto a multi-tier service-tier model as Fast (`priority`).
+        val multiFromLegacy = AgentOptions(
+            agentId = "codex",
+            config = multiConfig,
+            remembered = mapOf("fast-mode" to ConfigValue.Bool(true)),
+        ).startConfig()
+        assertEquals(ConfigValue.Text("priority"), multiFromLegacy.first { it.id == "service-tier" }.value)
+
+        // Explicit user pick overrides remembered peer speed key.
+        val overridden = AgentOptions(
+            agentId = "codex",
+            config = multiConfig,
+            remembered = mapOf("fast-mode" to ConfigValue.Bool(true)),
+        ).startConfig(mapOf("service-tier" to ConfigValue.Text("default")))
+        assertEquals(ConfigValue.Text("default"), overridden.first { it.id == "service-tier" }.value)
+
+        // Remembered service-tier `priority` maps to boolean fast-mode = true, `default` maps to false,
+        // and unsupported tiers (`ultrafast`, `flex`) do not force fast-mode on.
+        val fastFromPriority = fastOnlyConfig.showing(mapOf("service-tier" to ConfigValue.Text("priority")))
+        assertEquals(ConfigValue.Bool(true), fastFromPriority.first { it.id == "fast-mode" }.value)
+
+        val fastFromDefault = decodeOptions(legacyBooleanFastJson(optionId = "fast-mode", enabled = true))
+            .showing(mapOf("service-tier" to ConfigValue.Text("default")))
+        assertEquals(ConfigValue.Bool(false), fastFromDefault.first { it.id == "fast-mode" }.value)
+
+        val fastFromUltrafast = fastOnlyConfig.showing(mapOf("service-tier" to ConfigValue.Text("ultrafast")))
+        assertEquals(ConfigValue.Bool(false), fastFromUltrafast.first { it.id == "fast-mode" }.value)
+
+        val fastFromFlex = fastOnlyConfig.showing(mapOf("service-tier" to ConfigValue.Text("flex")))
+        assertEquals(ConfigValue.Bool(false), fastFromFlex.first { it.id == "fast-mode" }.value)
+
+        // startValues preserves speed toggles even when an adapter tags them with category `other`,
+        // while still keeping non-speed `other` toggles (e.g. `__ultracode`) opt-in only.
+        val otherCategoryToggles = decodeOptions(
+            """
+            [
+              {
+                "id": "fast",
+                "name": "Fast mode",
+                "category": "other",
+                "type": "boolean",
+                "value": true
+              },
+              {
+                "id": "__ultracode",
+                "name": "Ultracode",
+                "category": "other",
+                "type": "boolean",
+                "value": false
+              }
+            ]
+            """.trimIndent(),
+        )
+        val plainValues = otherCategoryToggles.startValues(emptyMap())
+        assertEquals(ConfigValue.Bool(true), plainValues["fast"])
+        assertNull(plainValues["__ultracode"])
+        assertEquals(
+            ConfigValue.Bool(true),
+            otherCategoryToggles.startValues(mapOf("__ultracode" to ConfigValue.Bool(true)))["__ultracode"],
+        )
+    }
+
+    @Test
+    fun `applyConfigOptionPick reconciles peer speed keys and carries effort levels on model switches`() {
+        val base = decodeOptions(codexMultiTierJson(model = "gpt-5.4", tier = "default"))
+        val miniEffort = ConfigOption(
+            id = "reasoning_effort",
+            name = "Reasoning effort",
+            category = ConfigOption.Category.THOUGHT_LEVEL,
+            type = "select",
+            value = ConfigValue.Text("medium"),
+            choices = listOf(
+                ConfigOption.Choice("low", "Low"),
+                ConfigOption.Choice("medium", "Medium"),
+            ),
+        )
+        val levels = mapOf("gpt-5.4-mini" to miniEffort)
+
+        // Picking service-tier clears any stale peer fast-mode pick.
+        val afterSpeed = applyConfigOptionPick(
+            picks = mapOf("fast-mode" to ConfigValue.Bool(true), "reasoning_effort" to ConfigValue.Text("high")),
+            options = base,
+            levels = levels,
+            optionId = "service-tier",
+            value = ConfigValue.Text("ultrafast"),
+        )
+        assertNull(afterSpeed["fast-mode"])
+        assertEquals(ConfigValue.Text("ultrafast"), afterSpeed["service-tier"])
+
+        // Switching to a model with narrower effort choices steps high -> medium while keeping speed pick.
+        val afterModelSwitch = applyConfigOptionPick(
+            picks = afterSpeed,
+            options = base,
+            levels = levels,
+            optionId = "model",
+            value = ConfigValue.Text("gpt-5.4-mini"),
+        )
+        assertEquals(ConfigValue.Text("gpt-5.4-mini"), afterModelSwitch["model"])
+        assertEquals(ConfigValue.Text("medium"), afterModelSwitch["reasoning_effort"])
+        assertEquals(ConfigValue.Text("ultrafast"), afterModelSwitch["service-tier"])
+
+        // Dependency order puts model first, speed/model_config next, effort third, and mode last.
+        assertEquals(
+            listOf("model", "service-tier", "reasoning_effort", "collaboration_mode", "mode"),
+            orderStartOptionIds(
+                base,
+                listOf("mode", "collaboration_mode", "reasoning_effort", "service-tier", "model"),
+            ),
+        )
+    }
+
+    @Test
+    fun `prepareSession and createSession encode preparedId and speed options accurately`() = runTest {
+        val summaryJson = """
+            {
+              "id": "prep-1",
+              "agentId": "codex",
+              "projectPath": "/work/app",
+              "status": "ready",
+              "prepared": {
+                "openedAt": 1000,
+                "config": ${codexMultiTierJson(model = "gpt-5.4", tier = "priority")}
+              }
+            }
+        """.trimIndent()
+        val channel = FixtureChannel()
+            .respond("sessions.prepare", KettuJson.parseToJsonElement(summaryJson))
+            .respond("sessions.create", KettuJson.parseToJsonElement(summaryJson))
+        val client = HostClient(channel)
+
+        val prepared = client.prepareSession(
+            agentId = "codex",
+            projectPath = "/work/app",
+            options = mapOf("service-tier" to ConfigValue.Text("priority")),
+            replace = true,
+        )
+        assertEquals("prep-1", prepared.id)
+        assertEquals(listOf("service-tier"), prepared.prepared?.config?.modelConfigSelects()?.map { it.id })
+
+        client.createSession(
+            agentId = "codex",
+            projectPath = "/work/app",
+            options = mapOf(
+                "model" to ConfigValue.Text("gpt-5.4"),
+                "service-tier" to ConfigValue.Text("ultrafast"),
+            ),
+            prompt = listOf(UserContent.Text("Hello")),
+            preparedId = "prep-1",
+        )
+
+        val prepReq = channel.recorded[0]
+        assertEquals("sessions.prepare", prepReq.method)
+        assertEquals("codex", prepReq.params.str("agentId"))
+        assertEquals("/work/app", prepReq.params.str("projectPath"))
+        assertEquals(JsonPrimitive(true), prepReq.params["replace"])
+
+        val createReq = channel.recorded[1]
+        assertEquals("sessions.create", createReq.method)
+        assertEquals("prep-1", createReq.params.str("preparedId"))
+    }
 }

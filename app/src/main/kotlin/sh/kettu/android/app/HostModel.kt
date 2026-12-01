@@ -159,6 +159,10 @@ data class HostUiState(
     val projects: List<Project> = emptyList(),
     val agents: List<AgentStatus> = emptyList(),
     val agentOptions: List<AgentOptions> = emptyList(),
+    /** Connection-scoped prepared session used by New Session to discover live model options. */
+    val prepared: SessionSummary? = null,
+    /** Increments on each fresh online connection so screens can re-open prepared sessions. */
+    val connectionEpoch: Long = 0L,
     val openRequests: List<OpenRequests> = emptyList(),
     val planLimits: List<PlanLimit> = emptyList(),
     val loaded: Boolean = false,
@@ -431,6 +435,10 @@ class HostModel(
     private var loadRenewJob: Job? = null
     private var savesDrafts = true
     private var notificationChoices: NotificationChoices? = null
+    /** Target key (`hostId\nagentId\nprojectPath`) associated with the held prepared session. */
+    private var preparedKey: String? = null
+    /** Reference counts of screens currently claiming a prepared session per target key. */
+    private val preparedClaims = HashMap<String, Int>()
 
     /** 本设备在当前主机上的稳定设备标识（由设备静态公钥派生，非远程通道时为 null）。 */
     internal val ownDeviceId: String?
@@ -656,6 +664,9 @@ class HostModel(
         }
         if (st is ConnectionState.Online) {
             if (shouldRefreshIfOnline) {
+                preparedKey = null
+                hostCache.clearPrepared()
+                _state.update { it.copy(prepared = null, connectionEpoch = it.connectionEpoch + 1L) }
                 lastReportedShownIds = null
                 scheduleRefresh()
                 scheduleUpdateAdminRefresh()
@@ -674,6 +685,9 @@ class HostModel(
             }
         } else {
             stayedOnlineSinceSync = false
+            preparedKey = null
+            hostCache.clearPrepared()
+            _state.update { it.copy(prepared = null) }
             updateTrackerState { it.connectionChanged(connected = false, nowMs = nowMs()) }
         }
         runCatching { app?.syncWidgetsAndLiveNotifications() }
@@ -922,7 +936,8 @@ class HostModel(
             fetched.bots.isSuccess
         if (!anySucceeded) return
 
-        // 仅替换成功拉取到的分项，单项 RPC 失败时保留已有数据而不误清空项目或会话列表
+        // Replace only sections that succeeded; preserve existing data for any failed RPC.
+        val keepPrepared = stayedOnlineSinceSync && isOnline
         fetched.sessions.onSuccess { result ->
             when (result) {
                 is SessionsFetchResult.Delta -> {
@@ -931,6 +946,7 @@ class HostModel(
                         full = delta.full,
                         changed = delta.changed,
                         removed = delta.removed,
+                        clearPreparedOnFull = !keepPrepared,
                     )
                     if (!delta.full && delta.removed.isNotEmpty()) {
                         var shownChanged = false
@@ -942,7 +958,7 @@ class HostModel(
                         }
                         if (shownChanged) syncShownSessions()
                     }
-                    // full=true 时直接以主机返回的修订号重置基线（兼容主机重启后修订号变小及旧主机 revision=0）
+                    // Reset baseline on full=true (handles host restarts with smaller revisions and legacy rev=0).
                     sessionsRevision = if (delta.full) {
                         delta.revision.takeIf { it > 0L }
                     } else {
@@ -950,7 +966,7 @@ class HostModel(
                     }
                 }
                 is SessionsFetchResult.Legacy -> {
-                    hostCache.loadSessions(result.data.sessions)
+                    hostCache.loadSessions(result.data.sessions, clearPrepared = !keepPrepared)
                     sessionsRevision = null
                 }
             }
@@ -996,9 +1012,50 @@ class HostModel(
                 projects = hostCache.projects,
                 agents = visibleAgents,
                 agentOptions = hostCache.agentOptions,
+                prepared = hostCache.prepared,
                 planLimits = limits,
                 loaded = hostCache.loaded,
             )
+        }
+    }
+
+    /** Records a freshly prepared session summary immediately, before its push event arrives. */
+    fun holdPrepared(summary: SessionSummary, key: String) {
+        hostCache.apply(HostEventMessage.SessionSummaryUpdated(summary))
+        preparedKey = key
+        publishCache()
+    }
+
+    /** Registers an active New Session screen claiming a prepared session for [key]. */
+    fun claimPrepared(key: String) {
+        preparedClaims[key] = (preparedClaims[key] ?: 0) + 1
+    }
+
+    /** Returns true when another screen besides the caller still claims a prepared session for [key]. */
+    fun preparedClaimedByOthers(key: String): Boolean = (preparedClaims[key] ?: 0) > 1
+
+    /** Releases a New Session screen's claim on [key], discarding the held prepared session once unreferenced. */
+    fun releasePrepared(key: String) {
+        val remaining = (preparedClaims[key] ?: 1) - 1
+        if (remaining > 0) {
+            preparedClaims[key] = remaining
+            return
+        }
+        preparedClaims.remove(key)
+        if (preparedKey != key) return
+        preparedKey = null
+        val held = hostCache.prepared ?: return
+        hostCache.clearPrepared()
+        publishCache()
+        scope.launch { runCatching { client.discardSession(held.id) } }
+    }
+
+    /** Clears local prepared tracking after `sessions.create` adopts the prepared session. */
+    fun adoptPrepared(sessionId: String) {
+        if (hostCache.prepared?.id == sessionId) {
+            hostCache.clearPrepared()
+            preparedKey = null
+            publishCache()
         }
     }
 
