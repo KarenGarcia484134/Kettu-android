@@ -48,6 +48,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.MeasurePolicy
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -55,6 +57,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -1451,7 +1454,14 @@ fun SessionInfoSheet(
                         Text(parts.joinToString(" · "), style = KettuType.facts, color = colors.ink2)
                         if (view != null) {
                             InfoKeyValRow(KettuStrings.t("Session ID"), view.id.take(12))
-                            InfoKeyValRow(KettuStrings.t("Project"), view.projectPath.substringAfterLast('/'))
+                            val projectPath = formatSessionInfoProjectPath(view.projectPath)
+                            if (projectPath.isNotEmpty()) {
+                                InfoKeyValRow(
+                                    label = KettuStrings.t("Project"),
+                                    value = projectPath,
+                                    stacked = true,
+                                )
+                            }
                         }
                     }
                 }
@@ -1630,16 +1640,243 @@ private fun SpeedStatCell(value: String, label: String) {
     }
 }
 
-@Composable
-private fun InfoKeyValRow(label: String, value: String) {
-    val colors = Palette.colors
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(label, style = KettuType.facts, color = colors.ink3, modifier = Modifier.weight(1f))
-        Text(value, style = KettuType.code.copy(fontSize = 12.5.sp), color = colors.ink)
+private val INFO_KEY_VAL_INLINE_GAP = 12.dp
+private val INFO_KEY_VAL_STACKED_GAP = 2.dp
+private val WINDOWS_DRIVE_ROOT_REGEX = Regex("""^[A-Za-z]:[/\\]+$""")
+private const val ZERO_WIDTH_SPACE = '\u200B'
+
+/**
+ * Layout mode for a session info metadata row.
+ */
+internal enum class InfoKeyValLayoutMode {
+    /** Label on the leading edge and value on the trailing edge in a single row. */
+    Inline,
+
+    /** Label stacked above a full-width value so long values wrap without squeezing the label. */
+    Stacked,
+}
+
+/**
+ * Resolved non-overlapping placement geometry for a session info metadata row.
+ */
+internal data class InfoKeyValLayoutPlan(
+    val mode: InfoKeyValLayoutMode,
+    val totalWidthPx: Int,
+    val totalHeightPx: Int,
+    val labelX: Int,
+    val labelY: Int,
+    val valueX: Int,
+    val valueY: Int,
+)
+
+/**
+ * Normalizes a session project path for display in the Session info sheet.
+ * Preserves full POSIX, Windows drive, and UNC paths while trimming surrounding whitespace
+ * and redundant trailing separators outside root paths.
+ */
+internal fun formatSessionInfoProjectPath(rawPath: String): String {
+    val trimmed = rawPath.trim()
+    if (trimmed.isEmpty()) return ""
+    if (trimmed.all { it == '/' }) return "/"
+    if (trimmed.all { it == '\\' }) return if (trimmed.length >= 2) "\\\\" else "\\"
+    if (trimmed.all { it == '/' || it == '\\' }) return trimmed.first().toString()
+    if (WINDOWS_DRIVE_ROOT_REGEX.matches(trimmed)) {
+        return trimmed.substring(0, 3)
     }
+    return trimmed.trimEnd('/', '\\')
+}
+
+/**
+ * Inserts zero-width line-break opportunities after Windows backslash separators so Android text
+ * layout wraps deep Windows paths cleanly at directory boundaries rather than breaking right after
+ * the drive colon or splitting directory segments mid-word.
+ */
+internal fun formatWrappablePathForDisplay(path: String): String {
+    if ('\\' !in path) return path
+    val out = StringBuilder(path.length + 16)
+    for (i in path.indices) {
+        val ch = path[i]
+        out.append(ch)
+        if (ch == '\\' && i + 1 < path.length) {
+            val next = path[i + 1]
+            if (next != '\\' && next != '/' && next != ZERO_WIDTH_SPACE && !next.isWhitespace()) {
+                out.append(ZERO_WIDTH_SPACE)
+            }
+        }
+    }
+    return out.toString()
+}
+
+/**
+ * Decides whether a key-value metadata row can fit inline with [inlineGapPx] or must stack
+ * vertically so the value never crushes the label into vertical wrapping.
+ */
+internal fun resolveInfoKeyValMode(
+    maxWidthPx: Int,
+    labelIntrinsicWidthPx: Int,
+    valueIntrinsicWidthPx: Int,
+    inlineGapPx: Int,
+    forceStacked: Boolean,
+): InfoKeyValLayoutMode {
+    if (forceStacked) return InfoKeyValLayoutMode.Stacked
+    val safeMax = maxWidthPx.coerceAtLeast(0)
+    val safeLabel = labelIntrinsicWidthPx.coerceAtLeast(0)
+    val safeValue = valueIntrinsicWidthPx.coerceAtLeast(0)
+    val safeGap = inlineGapPx.coerceAtLeast(0)
+    return if (safeLabel + safeGap + safeValue <= safeMax) {
+        InfoKeyValLayoutMode.Inline
+    } else {
+        InfoKeyValLayoutMode.Stacked
+    }
+}
+
+/**
+ * Computes non-overlapping coordinates and bounds for the measured label and value placeables.
+ * Falls back to [InfoKeyValLayoutMode.Stacked] if the measured widths exceed [containerWidthPx].
+ */
+internal fun resolveInfoKeyValPlacement(
+    containerWidthPx: Int,
+    labelWidthPx: Int,
+    labelHeightPx: Int,
+    valueWidthPx: Int,
+    valueHeightPx: Int,
+    inlineGapPx: Int,
+    stackedGapPx: Int,
+    preferredMode: InfoKeyValLayoutMode,
+): InfoKeyValLayoutPlan {
+    val safeContainer = containerWidthPx.coerceAtLeast(0)
+    val safeLabelW = labelWidthPx.coerceAtLeast(0)
+    val safeLabelH = labelHeightPx.coerceAtLeast(0)
+    val safeValueW = valueWidthPx.coerceAtLeast(0)
+    val safeValueH = valueHeightPx.coerceAtLeast(0)
+    val safeInlineGap = inlineGapPx.coerceAtLeast(0)
+    val safeStackedGap = stackedGapPx.coerceAtLeast(0)
+
+    val canPlaceInline = preferredMode == InfoKeyValLayoutMode.Inline &&
+        safeLabelW + safeInlineGap + safeValueW <= safeContainer
+
+    return if (canPlaceInline) {
+        val totalHeight = max(safeLabelH, safeValueH)
+        InfoKeyValLayoutPlan(
+            mode = InfoKeyValLayoutMode.Inline,
+            totalWidthPx = safeContainer,
+            totalHeightPx = totalHeight,
+            labelX = 0,
+            labelY = (totalHeight - safeLabelH) / 2,
+            valueX = (safeContainer - safeValueW).coerceAtLeast(safeLabelW + safeInlineGap),
+            valueY = (totalHeight - safeValueH) / 2,
+        )
+    } else {
+        val totalWidth = max(safeContainer, max(safeLabelW, safeValueW))
+        val totalHeight = safeLabelH + safeStackedGap + safeValueH
+        InfoKeyValLayoutPlan(
+            mode = InfoKeyValLayoutMode.Stacked,
+            totalWidthPx = totalWidth,
+            totalHeightPx = totalHeight,
+            labelX = 0,
+            labelY = 0,
+            valueX = 0,
+            valueY = safeLabelH + safeStackedGap,
+        )
+    }
+}
+
+/**
+ * Measure policy for [InfoKeyValRow] that keeps short key-value pairs inline with a guaranteed gap
+ * and stacks label over full-width value when [forceStacked] is true or inline placement would
+ * squeeze the label.
+ */
+internal fun infoKeyValMeasurePolicy(forceStacked: Boolean): MeasurePolicy =
+    MeasurePolicy { measurables, constraints ->
+        require(measurables.size == 2) {
+            "InfoKeyValRow requires exactly 2 children (label and value)"
+        }
+        val labelMeasurable = measurables[0]
+        val valueMeasurable = measurables[1]
+        val inlineGapPx = INFO_KEY_VAL_INLINE_GAP.roundToPx()
+        val stackedGapPx = INFO_KEY_VAL_STACKED_GAP.roundToPx()
+
+        val boundedWidth = constraints.hasBoundedWidth
+        val maxChildWidth = if (boundedWidth) constraints.maxWidth else Constraints.Infinity
+        val childConstraints = Constraints(
+            minWidth = 0,
+            maxWidth = maxChildWidth,
+            minHeight = 0,
+            maxHeight = constraints.maxHeight,
+        )
+
+        val preferredMode = when {
+            forceStacked -> InfoKeyValLayoutMode.Stacked
+            !boundedWidth -> InfoKeyValLayoutMode.Inline
+            else -> resolveInfoKeyValMode(
+                maxWidthPx = constraints.maxWidth,
+                labelIntrinsicWidthPx = labelMeasurable.maxIntrinsicWidth(Constraints.Infinity),
+                valueIntrinsicWidthPx = valueMeasurable.maxIntrinsicWidth(Constraints.Infinity),
+                inlineGapPx = inlineGapPx,
+                forceStacked = false,
+            )
+        }
+
+        val labelPlaceable = labelMeasurable.measure(childConstraints)
+        val valuePlaceable = valueMeasurable.measure(childConstraints)
+
+        val containerWidthPx = if (boundedWidth) {
+            constraints.maxWidth
+        } else {
+            val naturalWidth = if (preferredMode == InfoKeyValLayoutMode.Stacked) {
+                max(labelPlaceable.width, valuePlaceable.width)
+            } else {
+                labelPlaceable.width + inlineGapPx + valuePlaceable.width
+            }
+            naturalWidth.coerceAtLeast(constraints.minWidth)
+        }
+
+        val plan = resolveInfoKeyValPlacement(
+            containerWidthPx = containerWidthPx,
+            labelWidthPx = labelPlaceable.width,
+            labelHeightPx = labelPlaceable.height,
+            valueWidthPx = valuePlaceable.width,
+            valueHeightPx = valuePlaceable.height,
+            inlineGapPx = inlineGapPx,
+            stackedGapPx = stackedGapPx,
+            preferredMode = preferredMode,
+        )
+
+        val layoutWidth = plan.totalWidthPx.coerceIn(constraints.minWidth, constraints.maxWidth)
+        val layoutHeight = plan.totalHeightPx.coerceIn(constraints.minHeight, constraints.maxHeight)
+
+        layout(layoutWidth, layoutHeight) {
+            labelPlaceable.placeRelative(plan.labelX, plan.labelY)
+            valuePlaceable.placeRelative(plan.valueX, plan.valueY)
+        }
+    }
+
+@Composable
+private fun InfoKeyValRow(
+    label: String,
+    value: String,
+    stacked: Boolean = false,
+) {
+    val colors = Palette.colors
+    val displayValue = remember(value) { formatWrappablePathForDisplay(value) }
+    val measurePolicy = remember(stacked) { infoKeyValMeasurePolicy(forceStacked = stacked) }
+
+    Layout(
+        modifier = Modifier.fillMaxWidth(),
+        content = {
+            Text(
+                text = label,
+                style = KettuType.facts,
+                color = colors.ink3,
+            )
+            Text(
+                text = displayValue,
+                style = KettuType.code.copy(fontSize = 12.5.sp, lineHeight = 18.sp),
+                color = colors.ink,
+            )
+        },
+        measurePolicy = measurePolicy,
+    )
 }
 
 // ============================================================================
