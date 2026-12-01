@@ -764,6 +764,8 @@ data class SessionSummary(
     val subagentCount: Int? = null,
     /** Bot ownership metadata for `bot_main` and `bot_work` sessions; null on older hosts. */
     val bot: BotSessionRef? = null,
+    /** Main thread's prompt cache snapshot as its last turn or request left it; null on older hosts. */
+    val cache: PromptCache? = null,
 ) {
     /** 实际工作目录：有 Worktree 时为其目录，否则为项目目录。 */
     val folder: String get() = worktree?.path ?: projectPath
@@ -1963,6 +1965,40 @@ data class PromptCache(
     val ttl: Double? = null,
 )
 
+/** Measured prompt cache hit-rate drop observed after a completed turn compared with the prior baseline. */
+@Serializable
+data class PromptCacheDrop(
+    val at: Double,
+    val baselineShare: Double,
+    val currentShare: Double,
+    val baselineCacheRead: Int,
+    val currentCacheRead: Int,
+    val currentTotalInput: Int,
+    val missedTokens: Int,
+    val reason: Reason? = null,
+    val extraCostUsd: Double? = null,
+) {
+    @Serializable(with = PromptCacheDropReasonSerializer::class)
+    enum class Reason(val rawValue: String) {
+        MODEL_CHANGED("model_changed"),
+        COMPACTED("compacted"),
+        EXPIRED("expired"),
+        OTHER("other");
+
+        companion object {
+            fun fromRaw(raw: String?): Reason =
+                entries.firstOrNull { it.rawValue == raw } ?: OTHER
+        }
+    }
+}
+
+private object PromptCacheDropReasonSerializer : KSerializer<PromptCacheDrop.Reason> {
+    override val descriptor = PrimitiveSerialDescriptor("PromptCacheDropReason", PrimitiveKind.STRING)
+    override fun serialize(encoder: Encoder, value: PromptCacheDrop.Reason) = encoder.encodeString(value.rawValue)
+    override fun deserialize(decoder: Decoder): PromptCacheDrop.Reason =
+        PromptCacheDrop.Reason.fromRaw(decoder.decodeString())
+}
+
 /** Token 用量汇总。 */
 @Serializable
 data class TokenTotals(
@@ -1982,6 +2018,8 @@ data class SessionUsage(
     val cost: Cost? = null,
     val tokens: TokenTotals? = null,
     val cache: PromptCache? = null,
+    /** True right after compaction while waiting for the next model request's fresh count. */
+    val pending: Boolean? = null,
 ) {
     @Serializable
     data class Cost(
@@ -2100,6 +2138,8 @@ data class SessionView(
     val rewound: RewoundView? = null,
     /** True when the agent reported this conversation cannot be cut (for example legacy Codex threads). */
     val noRewind: Boolean? = null,
+    /** Ephemeral prompt cache hit drop observed after the latest completed turn; null when none occurred. */
+    val cacheDrop: PromptCacheDrop? = null,
 )
 
 // ============================================================================

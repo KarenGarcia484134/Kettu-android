@@ -36,6 +36,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -62,6 +63,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import sh.kettu.android.app.AppRoute
 import sh.kettu.android.app.HostModel
@@ -98,6 +100,7 @@ import sh.kettu.kit.model.OutputSpeed
 import sh.kettu.kit.model.PlanLimitLevel
 import sh.kettu.kit.model.SessionUsage
 import sh.kettu.kit.model.cardWindows
+import sh.kettu.kit.model.resolvePromptCacheSnapshot
 import sh.kettu.kit.model.dialStops
 import sh.kettu.kit.model.isStale
 import sh.kettu.kit.model.menuAgents
@@ -1113,9 +1116,42 @@ fun SessionInfoSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     val view = sessionState.sessionView
+    val summary = sessionState.summary
     val usage = sessionState.sessionUsage
-    val agent = remember(view, hostState.agents) {
-        view?.let { v -> hostState.agents.firstOrNull { it.id == v.agentId } }
+    val agentId = view?.agentId ?: summary?.agentId
+    val agent = remember(agentId, hostState.agents) {
+        agentId?.let { id -> hostState.agents.firstOrNull { it.id == id } }
+    }
+    val promptCacheSnapshot = remember(view, summary, agent?.account) {
+        resolvePromptCacheSnapshot(
+            session = view,
+            summary = summary,
+            account = agent?.account,
+        )
+    }
+    var cacheNowMs by remember(promptCacheSnapshot.expiry) {
+        mutableLongStateOf(System.currentTimeMillis())
+    }
+    LaunchedEffect(promptCacheSnapshot.expiry) {
+        val expiry = promptCacheSnapshot.expiry ?: return@LaunchedEffect
+        while (true) {
+            val now = System.currentTimeMillis()
+            cacheNowMs = now
+            val waitMs = nextPromptCacheTickDelayMs(expiry, now) ?: break
+            delay(waitMs)
+        }
+    }
+    val promptCacheInfo = remember(
+        promptCacheSnapshot,
+        sessionState.isRunning,
+        cacheNowMs,
+        KettuStrings.currentLocale,
+    ) {
+        buildPromptCacheInfoPresentation(
+            snapshot = promptCacheSnapshot,
+            running = sessionState.isRunning,
+            nowMs = cacheNowMs,
+        )
     }
 
     var breakdown by remember { mutableStateOf(sessionState.contextBreakdown) }
@@ -1352,7 +1388,12 @@ fun SessionInfoSheet(
                     }
                 }
 
-                // 2. Output speed 分区（速率大字 + 最近 12 次趋势条）
+                // 2. Prompt cache section (hit rate, TTL status, and token breakdown)
+                if (promptCacheInfo != null) {
+                    PromptCacheSection(info = promptCacheInfo)
+                }
+
+                // 3. Output speed section (latest rate and recent trend bars)
                 val speed = sessionState.outputSpeed
                 if (speed != null) {
                     InfoSectionBlock(
@@ -1475,9 +1516,11 @@ private fun InfoSectionBlock(
     title: String,
     detail: String,
     leading: @Composable () -> Unit,
+    detailColor: Color = Color.Unspecified,
     content: @Composable () -> Unit,
 ) {
     val colors = Palette.colors
+    val resolvedDetailColor = if (detailColor == Color.Unspecified) colors.ink3 else detailColor
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         HorizontalDivider(color = colors.lineSubtle, thickness = 0.5.dp)
         Row(
@@ -1488,10 +1531,121 @@ private fun InfoSectionBlock(
             leading()
             Text(title, style = KettuType.rowTitle.copy(fontSize = 14.5.sp), color = colors.ink, modifier = Modifier.weight(1f))
             if (detail.isNotBlank()) {
-                Text(detail, style = KettuType.facts, color = colors.ink3, maxLines = 1)
+                Text(
+                    text = detail,
+                    style = KettuType.facts,
+                    color = resolvedDetailColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
         content()
+    }
+}
+
+@Composable
+private fun PromptCacheSection(info: PromptCacheInfoPresentation) {
+    val colors = Palette.colors
+    val isWarning = info.detailTone == PromptCacheTone.WARNING
+    val headerIcon = when (info.iconKind) {
+        PromptCacheIconKind.TIMER -> KettuIcon.Timer
+        PromptCacheIconKind.DATABASE -> KettuIcon.Database
+    }
+    InfoSectionBlock(
+        title = KettuStrings.t("Prompt cache"),
+        detail = info.detail,
+        detailColor = if (isWarning) colors.warning else colors.ink3,
+        leading = {
+            KettuIconView(
+                icon = headerIcon,
+                size = 15.dp,
+                tint = if (isWarning) colors.warning else colors.ink2,
+            )
+        },
+    ) {
+        PromptCacheProgressBar(
+            share = info.progressShare,
+            tone = info.progressTone,
+        )
+        val statusSummary = info.statusSummary
+        if (!statusSummary.isNullOrBlank()) {
+            Text(
+                text = statusSummary,
+                style = KettuType.facts,
+                color = if (isWarning) colors.warning else colors.ink2,
+            )
+        }
+        val dropNotice = info.dropNotice
+        if (dropNotice != null) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(colors.warningTint)
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                KettuIconView(
+                    icon = KettuIcon.Alert,
+                    size = 14.dp,
+                    tint = colors.warning,
+                    modifier = Modifier.padding(top = 2.dp),
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = dropNotice.title,
+                        style = KettuType.facts.copy(fontWeight = FontWeight.Medium),
+                        color = colors.warning,
+                    )
+                    Text(
+                        text = dropNotice.detail,
+                        style = KettuType.tag,
+                        color = colors.ink2,
+                    )
+                }
+            }
+        }
+        if (info.rows.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                info.rows.forEach { row ->
+                    InfoKeyValRow(label = row.label, value = row.value)
+                }
+            }
+        }
+        val footnote = info.footnote
+        if (!footnote.isNullOrBlank()) {
+            Text(
+                text = footnote,
+                style = KettuType.tag,
+                color = colors.ink3,
+            )
+        }
+    }
+}
+
+@Composable
+private fun PromptCacheProgressBar(
+    share: Float,
+    tone: PromptCacheTone,
+) {
+    val colors = Palette.colors
+    val clamped = share.coerceIn(0f, 1f)
+    val fillColor = if (tone == PromptCacheTone.WARNING) colors.limitWarn else colors.control
+    Canvas(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(6.dp)
+            .clip(CircleShape)
+            .background(colors.selected),
+    ) {
+        if (clamped <= 0f) return@Canvas
+        drawRect(
+            color = fillColor,
+            topLeft = Offset.Zero,
+            size = androidx.compose.ui.geometry.Size(size.width * clamped, size.height),
+        )
     }
 }
 

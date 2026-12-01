@@ -45,6 +45,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -73,6 +74,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import sh.kettu.android.app.AppRoute
@@ -118,6 +120,7 @@ import sh.kettu.kit.model.UserContent
 import sh.kettu.kit.model.activeSpeed
 import sh.kettu.kit.model.cardWindows
 import sh.kettu.kit.model.plainText
+import sh.kettu.kit.model.resolvePromptCacheSnapshot
 import sh.kettu.kit.model.shownEffortLabel
 import sh.kettu.kit.model.switches
 import java.util.Locale
@@ -822,6 +825,37 @@ fun ComposerTray(
         }
         val resolvedProjectName = resolvedProject?.name
         val resolvedProjectIcon = resolvedProject?.icon
+        val promptCacheSnapshot = remember(view, summary, currentAgent?.account) {
+            resolvePromptCacheSnapshot(
+                session = view,
+                summary = summary,
+                account = currentAgent?.account,
+            )
+        }
+        var cacheNowMs by remember(promptCacheSnapshot.expiry) {
+            mutableLongStateOf(System.currentTimeMillis())
+        }
+        LaunchedEffect(promptCacheSnapshot.expiry) {
+            val expiry = promptCacheSnapshot.expiry ?: return@LaunchedEffect
+            while (true) {
+                val now = System.currentTimeMillis()
+                cacheNowMs = now
+                val waitMs = nextPromptCacheTickDelayMs(expiry, now) ?: break
+                delay(waitMs)
+            }
+        }
+        val promptCacheIndicator = remember(
+            promptCacheSnapshot,
+            isRunning,
+            cacheNowMs,
+            KettuStrings.currentLocale,
+        ) {
+            buildPromptCacheFooterIndicator(
+                snapshot = promptCacheSnapshot,
+                running = isRunning,
+                nowMs = cacheNowMs,
+            )
+        }
         val footerModel = remember(
             hostState.name,
             projectFolder,
@@ -830,6 +864,7 @@ fun ComposerTray(
             limitRatios,
             usage,
             sessionState.outputSpeed,
+            promptCacheIndicator,
         ) {
             buildComposerFooterModel(
                 hostName = hostState.name,
@@ -839,6 +874,7 @@ fun ComposerTray(
                 limitRatios = limitRatios,
                 usage = usage,
                 outputSpeed = sessionState.outputSpeed,
+                promptCache = promptCacheIndicator,
             )
         }
         ComposerFooterRow(
@@ -1623,6 +1659,7 @@ internal val COMPOSER_FOOTER_SLOT_ORDER: List<ComposerFooterSlot> = listOf(
 internal sealed interface ComposerFooterMetric {
     data class Speed(val tokensPerSecond: Int) : ComposerFooterMetric
     data class Limits(val ratios: List<Float>) : ComposerFooterMetric
+    data class Cache(val indicator: PromptCacheFooterIndicator) : ComposerFooterMetric
     data class Context(val share: Float, val percent: Int) : ComposerFooterMetric
     data object Info : ComposerFooterMetric
 }
@@ -1643,10 +1680,27 @@ internal data class ComposerFooterLayoutPlan(
     val showSpeed: Boolean,
 )
 
+/** Progressive degradation tiers for trailing footer metrics on constrained widths. */
+internal enum class ComposerFooterMetricsTier {
+    FULL,
+    NO_SPEED,
+    COMPACT_CACHE,
+    NO_CACHE,
+}
+
+/** Computed horizontal placement and active degradation tier for the composer footer row. */
+internal data class ComposerFooterTierPlan(
+    val tier: ComposerFooterMetricsTier,
+    val leadingWidthPx: Int,
+    val trailingWidthPx: Int,
+    val leadingX: Int,
+    val trailingX: Int,
+)
+
 /**
  * Builds the composer footer model with host/project on the leading side and usage metrics
- * (optional TPS, optional plan limit rings, and context pie/percent or info icon) on the trailing
- * side, matching the desktop and iOS tray order.
+ * (optional TPS, optional plan limit rings, optional prompt cache pill, and context pie/percent
+ * or info icon) on the trailing side, matching the desktop and iOS tray order.
  */
 internal fun buildComposerFooterModel(
     hostName: String,
@@ -1656,6 +1710,7 @@ internal fun buildComposerFooterModel(
     limitRatios: List<Float>,
     usage: SessionUsage?,
     outputSpeed: OutputSpeed?,
+    promptCache: PromptCacheFooterIndicator? = null,
 ): ComposerFooterModel {
     val trimmedHost = hostName.trim()
     val folderName = projectFolder
@@ -1669,7 +1724,7 @@ internal fun buildComposerFooterModel(
         else -> folderName
     }
     val placeLabel = when {
-        trimmedHost.isNotEmpty() && projectSegment.isNotEmpty() -> "$trimmedHost · $projectSegment"
+        trimmedHost.isNotEmpty() && projectSegment.isNotEmpty() -> "$trimmedHost \u00B7 $projectSegment"
         trimmedHost.isNotEmpty() -> trimmedHost
         else -> projectSegment
     }
@@ -1683,6 +1738,9 @@ internal fun buildComposerFooterModel(
         }
         if (limitRatios.isNotEmpty()) {
             add(ComposerFooterMetric.Limits(limitRatios))
+        }
+        if (promptCache != null) {
+            add(ComposerFooterMetric.Cache(promptCache))
         }
         if (usage != null && usage.size > 0) {
             add(
@@ -1700,6 +1758,39 @@ internal fun buildComposerFooterModel(
         slots = COMPOSER_FOOTER_SLOT_ORDER,
         placeLabel = placeLabel,
         metrics = metrics,
+    )
+}
+
+/**
+ * Resolves non-overlapping horizontal bounds for the leading host/project label and the trailing
+ * usage metrics group across progressive fallback tiers:
+ * 1. Keep full metrics when the leading label still receives at least [minLeadingWidthPx].
+ * 2. Otherwise step through [tierWidthsPx] (drop speed, compact cache label, drop cache) and pick
+ *    the first tier that fits cleanly.
+ * 3. On extreme narrow viewports where no tier fits, clamp the most compact tier safely.
+ */
+internal fun resolveComposerFooterTierPlan(
+    totalWidthPx: Int,
+    gapPx: Int,
+    minLeadingWidthPx: Int,
+    tierWidthsPx: List<Pair<ComposerFooterMetricsTier, Int>>,
+): ComposerFooterTierPlan {
+    val safeTotal = totalWidthPx.coerceAtLeast(0)
+    val safeGap = gapPx.coerceAtLeast(0)
+    val safeMinLeading = minLeadingWidthPx.coerceAtLeast(0)
+    val candidates = tierWidthsPx.ifEmpty { listOf(ComposerFooterMetricsTier.FULL to 0) }
+    val chosen = candidates.firstOrNull { (_, width) ->
+        width.coerceAtLeast(0) + safeGap + safeMinLeading <= safeTotal
+    } ?: candidates.last()
+    val trailingWidth = chosen.second.coerceAtLeast(0).coerceAtMost(safeTotal)
+    val leadingWidth = (safeTotal - trailingWidth - safeGap).coerceAtLeast(0)
+    val trailingX = (safeTotal - trailingWidth).coerceAtLeast(0)
+    return ComposerFooterTierPlan(
+        tier = chosen.first,
+        leadingWidthPx = leadingWidth,
+        trailingWidthPx = trailingWidth,
+        leadingX = 0,
+        trailingX = trailingX,
     )
 }
 
@@ -1745,6 +1836,18 @@ internal fun resolveComposerFooterLayout(
     )
 }
 
+private fun metricsForTier(
+    metrics: List<ComposerFooterMetric>,
+    tier: ComposerFooterMetricsTier,
+): Pair<List<ComposerFooterMetric>, Boolean> = when (tier) {
+    ComposerFooterMetricsTier.FULL -> metrics to false
+    ComposerFooterMetricsTier.NO_SPEED -> metrics.filterNot { it is ComposerFooterMetric.Speed } to false
+    ComposerFooterMetricsTier.COMPACT_CACHE -> metrics.filterNot { it is ComposerFooterMetric.Speed } to true
+    ComposerFooterMetricsTier.NO_CACHE -> metrics.filterNot {
+        it is ComposerFooterMetric.Speed || it is ComposerFooterMetric.Cache
+    } to false
+}
+
 @Composable
 private fun ComposerFooterRow(
     model: ComposerFooterModel,
@@ -1769,60 +1872,65 @@ private fun ComposerFooterRow(
         )
 
         val hasSpeed = model.metrics.any { it is ComposerFooterMetric.Speed }
-        val fullMetrics = model.metrics
-        val compactMetrics = if (hasSpeed) {
-            model.metrics.filterNot { it is ComposerFooterMetric.Speed }
-        } else {
-            fullMetrics
+        val cacheMetric = model.metrics.firstOrNull { it is ComposerFooterMetric.Cache } as? ComposerFooterMetric.Cache
+        val hasCompactCache = cacheMetric != null && cacheMetric.indicator.compactLabel != cacheMetric.indicator.label
+
+        val candidateTiers = buildList {
+            add(ComposerFooterMetricsTier.FULL)
+            if (hasSpeed) add(ComposerFooterMetricsTier.NO_SPEED)
+            if (hasCompactCache) add(ComposerFooterMetricsTier.COMPACT_CACHE)
+            if (cacheMetric != null) add(ComposerFooterMetricsTier.NO_CACHE)
         }
 
-        val fullTrailingPlaceables = subcompose("trailing_full") {
-            ComposerFooterMetricsRow(metrics = fullMetrics)
+        val measuredByTier = LinkedHashMap<ComposerFooterMetricsTier, List<androidx.compose.ui.layout.Placeable>>()
+        val tierWidths = ArrayList<Pair<ComposerFooterMetricsTier, Int>>(candidateTiers.size)
+
+        val firstMetrics = metricsForTier(model.metrics, ComposerFooterMetricsTier.FULL)
+        val fullPlaceables = subcompose("trailing_full") {
+            ComposerFooterMetricsRow(metrics = firstMetrics.first, compactCache = firstMetrics.second)
         }.map { it.measure(unconstrained) }
-        val fullTrailingWidth = fullTrailingPlaceables.maxOfOrNull { it.width } ?: 0
+        val fullWidth = fullPlaceables.maxOfOrNull { it.width } ?: 0
+        measuredByTier[ComposerFooterMetricsTier.FULL] = fullPlaceables
+        tierWidths.add(ComposerFooterMetricsTier.FULL to fullWidth)
+
         val totalWidth = if (constraints.hasBoundedWidth) {
             constraints.maxWidth
         } else {
-            (fullTrailingWidth + gapPx + minLeadingPx).coerceAtLeast(constraints.minWidth)
+            (fullWidth + gapPx + minLeadingPx).coerceAtLeast(constraints.minWidth)
         }
 
-        val needsCompactCheck = hasSpeed &&
-            compactMetrics.isNotEmpty() &&
-            fullTrailingWidth + gapPx + minLeadingPx > totalWidth
-        val compactTrailingPlaceables = if (needsCompactCheck) {
-            subcompose("trailing_compact") {
-                ComposerFooterMetricsRow(metrics = compactMetrics)
-            }.map { it.measure(unconstrained) }
-        } else {
-            null
+        // Only measure progressively more compact tiers when the previous tier overflows budget.
+        if (fullWidth + gapPx + minLeadingPx > totalWidth) {
+            for (idx in 1 until candidateTiers.size) {
+                val tier = candidateTiers[idx]
+                val (tierMetrics, compactCache) = metricsForTier(model.metrics, tier)
+                if (tierMetrics.isEmpty()) continue
+                val placeables = subcompose("trailing_${tier.name}") {
+                    ComposerFooterMetricsRow(metrics = tierMetrics, compactCache = compactCache)
+                }.map { it.measure(unconstrained) }
+                val width = placeables.maxOfOrNull { it.width } ?: 0
+                measuredByTier[tier] = placeables
+                tierWidths.add(tier to width)
+                if (width + gapPx + minLeadingPx <= totalWidth) break
+            }
         }
-        val compactTrailingWidth = compactTrailingPlaceables?.maxOfOrNull { it.width } ?: fullTrailingWidth
 
-        val plan = resolveComposerFooterLayout(
+        val plan = resolveComposerFooterTierPlan(
             totalWidthPx = totalWidth,
             gapPx = gapPx,
             minLeadingWidthPx = minLeadingPx,
-            fullTrailingWidthPx = fullTrailingWidth,
-            compactTrailingWidthPx = compactTrailingWidth,
-            hasSpeed = hasSpeed && compactMetrics.isNotEmpty(),
+            tierWidthsPx = tierWidths,
         )
 
-        val chosenTrailing = if (plan.showSpeed || compactTrailingPlaceables == null) {
-            if (fullTrailingWidth <= totalWidth) {
-                fullTrailingPlaceables
-            } else {
-                subcompose("trailing_clamped") {
-                    ComposerFooterMetricsRow(metrics = fullMetrics)
-                }.map { it.measure(constraints.copy(minWidth = 0, maxWidth = plan.trailingWidthPx)) }
-            }
+        val chosenRaw = measuredByTier[plan.tier] ?: fullPlaceables
+        val chosenRawWidth = chosenRaw.maxOfOrNull { it.width } ?: 0
+        val chosenTrailing = if (chosenRawWidth <= totalWidth) {
+            chosenRaw
         } else {
-            if (compactTrailingWidth <= totalWidth) {
-                compactTrailingPlaceables
-            } else {
-                subcompose("trailing_compact_clamped") {
-                    ComposerFooterMetricsRow(metrics = compactMetrics)
-                }.map { it.measure(constraints.copy(minWidth = 0, maxWidth = plan.trailingWidthPx)) }
-            }
+            val (clampedMetrics, compactCache) = metricsForTier(model.metrics, plan.tier)
+            subcompose("trailing_clamped_${plan.tier.name}") {
+                ComposerFooterMetricsRow(metrics = clampedMetrics, compactCache = compactCache)
+            }.map { it.measure(constraints.copy(minWidth = 0, maxWidth = plan.trailingWidthPx)) }
         }
 
         val leadingPlaceables = if (plan.leadingWidthPx > 0) {
@@ -1909,6 +2017,7 @@ private fun ComposerFooterPlaceRow(
 @Composable
 private fun ComposerFooterMetricsRow(
     metrics: List<ComposerFooterMetric>,
+    compactCache: Boolean = false,
 ) {
     val colors = Palette.colors
     Row(
@@ -1935,6 +2044,13 @@ private fun ComposerFooterMetricsRow(
                     )
                 }
 
+                is ComposerFooterMetric.Cache -> {
+                    PromptCacheFooterPill(
+                        indicator = metric.indicator,
+                        compact = compactCache,
+                    )
+                }
+
                 is ComposerFooterMetric.Context -> {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -1956,6 +2072,40 @@ private fun ComposerFooterMetricsRow(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun PromptCacheFooterPill(
+    indicator: PromptCacheFooterIndicator,
+    compact: Boolean,
+) {
+    val colors = Palette.colors
+    val isWarning = indicator.tone == PromptCacheTone.WARNING
+    val backgroundColor = if (isWarning) colors.warningTint else colors.selected
+    val iconColor = if (isWarning) colors.warning else colors.ink3
+    val textColor = if (isWarning) colors.warning else colors.ink2
+    val icon = when (indicator.iconKind) {
+        PromptCacheIconKind.TIMER -> KettuIcon.Timer
+        PromptCacheIconKind.DATABASE -> KettuIcon.Database
+    }
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(backgroundColor)
+            .clearAndSetSemantics { contentDescription = indicator.contentDescription }
+            .padding(horizontal = 6.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        KettuIconView(icon = icon, size = 11.dp, tint = iconColor)
+        Text(
+            text = if (compact) indicator.compactLabel else indicator.label,
+            style = KettuType.tag.copy(fontWeight = FontWeight.Medium),
+            color = textColor,
+            maxLines = 1,
+            softWrap = false,
+        )
     }
 }
 

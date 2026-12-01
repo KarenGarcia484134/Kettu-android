@@ -1,9 +1,5 @@
 package sh.kettu.kit.model
 
-import kotlin.math.roundToLong
-
-private const val MINUTE_MS: Long = 60_000L
-private const val HOUR_MS: Long = 60L * MINUTE_MS
 private const val STARTED_OPTIMISTIC_ENTRY_ID: String = "started:prompt"
 
 private val FILE_EDIT_TOOL_KINDS: Set<ToolEntry.Kind> = setOf(
@@ -11,9 +7,6 @@ private val FILE_EDIT_TOOL_KINDS: Set<ToolEntry.Kind> = setOf(
     ToolEntry.Kind.DELETE,
     ToolEntry.Kind.MOVE,
 )
-
-private val GPT_VERSION_REGEX = Regex("""^(?:[^/]+/)?gpt-(\d+)(?:\.(\d+))?""", RegexOption.IGNORE_CASE)
-private val CLAUDE_MODEL_REGEX = Regex("""^(?:[^/]+/)?claude-""", RegexOption.IGNORE_CASE)
 
 /**
  * Facts describing what an Edit from here operation removes, stops, and keeps, used to decide
@@ -42,34 +35,6 @@ data class EditFromFacts(
      */
     val needsConfirmation: Boolean
         get() = turns > 1 || files > 0 || commands || running || tasks > 0
-}
-
-/** Retention phase of a session's prompt cache relative to its expiry timestamp. */
-enum class PromptCachePhase {
-    WARM,
-    ENDING,
-    EXPIRED,
-}
-
-/** A session prompt cache whose retention lifetime and expiry timestamp are known. */
-data class KnownPromptCacheExpiry(
-    val lastRequestAtMs: Long,
-    val ttlMs: Long,
-    val expiresAtMs: Long,
-    /** True when [ttlMs] comes from the provider's documented minimum rather than the agent transcript. */
-    val estimate: Boolean,
-) {
-    /** Final countdown window before expiry: 5 minutes for >= 1 hour TTLs, else 1 minute. */
-    val endingWindowMs: Long
-        get() = if (ttlMs >= HOUR_MS) 5L * MINUTE_MS else MINUTE_MS
-
-    fun remainingMs(nowMs: Long): Long = (expiresAtMs - nowMs).coerceAtLeast(0L)
-
-    fun phaseAt(nowMs: Long): PromptCachePhase = when {
-        nowMs >= expiresAtMs -> PromptCachePhase.EXPIRED
-        expiresAtMs - nowMs <= endingWindowMs -> PromptCachePhase.ENDING
-        else -> PromptCachePhase.WARM
-    }
 }
 
 /** Extracted composer fields from a host-returned [UserContent] list (rewind message or Put back draft). */
@@ -231,64 +196,6 @@ fun computeEditFromFacts(
 fun harnessOf(agentId: String): String {
     val tilde = agentId.indexOf('~')
     return if (tilde < 0) agentId else agentId.substring(0, tilde)
-}
-
-private fun isGpt55OrLater(model: String): Boolean {
-    val match = GPT_VERSION_REGEX.find(model) ?: return false
-    val major = match.groupValues[1].toIntOrNull() ?: return false
-    val minor = match.groupValues[2].toIntOrNull() ?: 0
-    return major > 5 || (major == 5 && minor >= 5)
-}
-
-private fun documentedCacheTtlMs(provider: String?, model: String?): Long? = when (provider) {
-    "anthropic" -> 5L * MINUTE_MS
-    "openai" -> if (model != null && isGpt55OrLater(model)) 30L * MINUTE_MS else 5L * MINUTE_MS
-    else -> null
-}
-
-private fun cacheProviderOf(
-    agentId: String,
-    model: String?,
-    account: AgentAccount?,
-): String? = when (harnessOf(agentId)) {
-    "codex" -> if (account?.kind == "account" || account?.kind == "api_key") "openai" else null
-    "antigravity" -> if (model != null && CLAUDE_MODEL_REGEX.containsMatchIn(model)) "anthropic" else null
-    "opencode" -> {
-        val slash = model?.indexOf('/') ?: -1
-        if (slash > 0) model!!.substring(0, slash).lowercase() else null
-    }
-    else -> null
-}
-
-/**
- * Resolves the session's known prompt cache expiry, matching desktop `knownExpiry(cacheExpiry(...))`.
- * Returns null when the host has not reported a cache timestamp or no TTL can be determined.
- */
-fun knownPromptCacheExpiry(
-    session: SessionView?,
-    account: AgentAccount?,
-): KnownPromptCacheExpiry? {
-    val cache = session?.usage?.cache ?: return null
-    val lastRequestAtMs = cache.lastRequestAt.roundToLong()
-    val explicitTtl = cache.ttl
-    if (explicitTtl != null) {
-        val ttlMs = explicitTtl.roundToLong()
-        return KnownPromptCacheExpiry(
-            lastRequestAtMs = lastRequestAtMs,
-            ttlMs = ttlMs,
-            expiresAtMs = lastRequestAtMs + ttlMs,
-            estimate = false,
-        )
-    }
-    val model = (session.config.firstOrNull { it.category == ConfigOption.Category.MODEL }?.value as? ConfigValue.Text)?.value
-    val documented = documentedCacheTtlMs(cacheProviderOf(session.agentId, model, account), model)
-        ?: return null
-    return KnownPromptCacheExpiry(
-        lastRequestAtMs = lastRequestAtMs,
-        ttlMs = documented,
-        expiresAtMs = lastRequestAtMs + documented,
-        estimate = true,
-    )
 }
 
 /** Extracts plain text, attachment records, and file links from a [UserContent] payload. */

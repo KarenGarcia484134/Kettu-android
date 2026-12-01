@@ -31,11 +31,13 @@ import sh.kettu.kit.model.ConfigValue
 import sh.kettu.kit.model.ContentRef
 import sh.kettu.kit.model.ContextBreakdown
 import sh.kettu.kit.model.HostEventMessage
+import sh.kettu.kit.model.LastRequest
 import sh.kettu.kit.model.OptimisticSendTracker
 import sh.kettu.kit.model.OutputSpeed
 import sh.kettu.kit.model.PatchBatch
 import sh.kettu.kit.model.PastedText
 import sh.kettu.kit.model.PlanEntry
+import sh.kettu.kit.model.PromptCacheDrop
 import sh.kettu.kit.model.QueuedPrompt
 import sh.kettu.kit.model.ReplyAnnotation
 import sh.kettu.kit.model.RewoundView
@@ -129,6 +131,14 @@ data class SessionUiState(
     /** 当前输出速率统计。 */
     val outputSpeed: OutputSpeed?
         get() = sessionView?.speed
+
+    /** Latest main-thread model request reported by the host, used for real cache hit rate. */
+    val lastRequest: LastRequest?
+        get() = sessionView?.lastRequest
+
+    /** Ephemeral prompt cache hit drop observed after the latest completed turn, if any. */
+    val cacheDrop: PromptCacheDrop?
+        get() = sessionView?.cacheDrop
 
     /** 侧聊视图。 */
     val sideChat: SideChatView?
