@@ -98,6 +98,7 @@ import sh.kettu.android.ui.common.AlertDialog
 import sh.kettu.android.ui.common.AttentionCountBadge
 import sh.kettu.android.ui.common.AttentionDot
 import sh.kettu.android.ui.common.ConnectionStatusDot
+import sh.kettu.android.ui.common.ImportSessionsSheet
 import sh.kettu.android.ui.common.DropdownMenu
 import sh.kettu.android.ui.common.HostLinkVisual
 import sh.kettu.android.ui.common.ModalBottomSheet
@@ -558,6 +559,7 @@ fun HomeScreen(
     var renameTarget by remember { mutableStateOf<Pair<HostModel, SessionSummary>?>(null) }
     var projectActionTarget by remember { mutableStateOf<Pair<HostModel, Project>?>(null) }
     var iconPickerTarget by remember { mutableStateOf<Pair<HostModel, Project>?>(null) }
+    var importSessionsTarget by remember { mutableStateOf<Pair<HostModel, Project>?>(null) }
     var openedSwipeKey by remember { mutableStateOf<String?>(null) }
     val listState = rememberLazyListState()
 
@@ -1456,6 +1458,20 @@ fun HomeScreen(
                         )
                     },
                 )
+                if (!targetProject.missing) {
+                    SessionMenuRow(
+                        icon = KettuIcon.Download,
+                        label = KettuStrings.t("Import sessions…"),
+                        onClick = {
+                            projectActionTarget = null
+                            if (hostOnline) {
+                                importSessionsTarget = targetHost to targetProject
+                            } else {
+                                app.showToast(KettuStrings.t("This computer is offline."))
+                            }
+                        },
+                    )
+                }
                 SessionMenuRow(
                     icon = KettuIcon.Folder,
                     label = KettuStrings.t("Project details"),
@@ -1489,6 +1505,18 @@ fun HomeScreen(
                     },
                 )
             },
+        )
+    }
+
+    importSessionsTarget?.let { (targetHost, targetProject) ->
+        val hostSnapshot by targetHost.state.collectAsState()
+        val liveProject = hostSnapshot.projects.firstOrNull { it.path == targetProject.path } ?: targetProject
+        ImportSessionsSheet(
+            app = app,
+            host = targetHost,
+            project = liveProject,
+            onDismiss = { importSessionsTarget = null },
+            onOpenSession = { ref -> onNavigate(AppRoute.Session(ref)) },
         )
     }
 }

@@ -75,6 +75,7 @@ import sh.kettu.android.app.AppModel
 import sh.kettu.android.app.AppRoute
 import sh.kettu.android.app.HostModel
 import sh.kettu.android.app.KettuStrings
+import sh.kettu.android.app.UsageLimitView
 import sh.kettu.android.theme.AgentMark
 import sh.kettu.android.theme.HostSystemIcon
 import sh.kettu.android.theme.KettuIcon
@@ -91,6 +92,7 @@ import sh.kettu.android.ui.common.KettuSectionHeader
 import sh.kettu.android.ui.common.KettuSegmentedControl
 import sh.kettu.android.ui.common.KettuTag
 import sh.kettu.android.ui.common.ModalBottomSheet
+import sh.kettu.android.ui.common.UsageLimitViewToggle
 import sh.kettu.kit.client.refreshLimits
 import sh.kettu.kit.client.spendReset
 import sh.kettu.kit.client.syncUsage
@@ -774,8 +776,11 @@ fun UsageTabScreen(
                 isZh = isZh,
                 nowMs = nowMs.toLong(),
                 refreshSignal = quosparrRefreshSignal,
+                limitView = appState.usageLimitView,
+                onSelectLimitView = { app.setUsageLimitView(it) },
             )
         } else {
+            val showUsed = appState.usageLimitView == UsageLimitView.Used
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(top = 12.dp, bottom = 96.dp),
@@ -788,11 +793,19 @@ fun UsageTabScreen(
                             KettuSectionHeader(
                                 title = trU(isZh, "Plan limits", "套餐限额"),
                                 count = planCards.size,
+                                trailing = {
+                                    UsageLimitViewToggle(
+                                        selected = appState.usageLimitView,
+                                        isZh = isZh,
+                                        onSelect = { app.setUsageLimitView(it) },
+                                    )
+                                },
                             )
                             PlanLimitsGrid(
                                 cards = planCards,
                                 nowMs = nowMs,
                                 isZh = isZh,
+                                showUsed = showUsed,
                                 onOpenCard = { card ->
                                     onNavigate(AppRoute.PlanLimits(card.primaryHostId, card.cardKey))
                                 },
@@ -1091,6 +1104,7 @@ private fun PlanLimitsGrid(
     cards: List<PlanCardItem>,
     nowMs: Double,
     isZh: Boolean,
+    showUsed: Boolean,
     onOpenCard: (PlanCardItem) -> Unit,
     onOpenResets: (PlanCardItem) -> Unit,
 ) {
@@ -1119,6 +1133,7 @@ private fun PlanLimitsGrid(
                 nowMs = nowMs,
                 isWide = true,
                 isZh = isZh,
+                showUsed = showUsed,
                 onClick = { onOpenCard(card) },
                 onClickResets = { onOpenResets(card) },
                 modifier = Modifier.fillMaxWidth(),
@@ -1133,6 +1148,7 @@ private fun PlanLimitsGrid(
                     nowMs = nowMs,
                     isWide = true,
                     isZh = isZh,
+                    showUsed = showUsed,
                     onClick = { onOpenCard(rowItems.first()) },
                     onClickResets = { onOpenResets(rowItems.first()) },
                     modifier = Modifier.fillMaxWidth(),
@@ -1148,6 +1164,7 @@ private fun PlanLimitsGrid(
                             nowMs = nowMs,
                             isWide = false,
                             isZh = isZh,
+                            showUsed = showUsed,
                             onClick = { onOpenCard(item) },
                             onClickResets = { onOpenResets(item) },
                             modifier = Modifier.weight(1f),
@@ -1165,6 +1182,7 @@ private fun PlanLimitCardView(
     nowMs: Double,
     isWide: Boolean,
     isZh: Boolean,
+    showUsed: Boolean,
     onClick: () -> Unit,
     onClickResets: () -> Unit,
     modifier: Modifier = Modifier,
@@ -1173,8 +1191,14 @@ private fun PlanLimitCardView(
     val groups = remember(card.limits, nowMs) { card.limits.cardGroups(nowMs) }
     val primaryGroup = groups.firstOrNull()
     val extraGroups = groups.drop(1)
-    val ratios = remember(primaryGroup) {
+    val usedRatios = remember(primaryGroup) {
         primaryGroup?.windows?.map { it.percent / 100f }.orEmpty()
+    }
+    val displayRatios = remember(primaryGroup, showUsed) {
+        primaryGroup?.windows?.map {
+            val pct = if (showUsed) it.percent else (100 - it.percent).coerceIn(0, 100)
+            pct / 100f
+        }.orEmpty()
     }
     val hasReached = remember(groups) { groups.any { g -> g.windows.any { it.reached } } }
 
@@ -1233,13 +1257,18 @@ private fun PlanLimitCardView(
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            ConcentricLimitRings(ratios = ratios, size = 44.dp, strokeWidth = 4.5.dp)
+                            ConcentricLimitRings(
+                                ratios = displayRatios,
+                                colorRatios = usedRatios,
+                                size = 44.dp,
+                                strokeWidth = 4.5.dp,
+                            )
                             Column(
                                 modifier = Modifier.weight(1f),
                                 verticalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
                                 primaryGroup.windows.forEach { w ->
-                                    CompactWindowLine(w, nowMs, isZh)
+                                    CompactWindowLine(w, nowMs, isZh, showUsed = showUsed)
                                 }
                             }
                         }
@@ -1255,7 +1284,7 @@ private fun PlanLimitCardView(
                         ) {
                             extraGroups.take(2).forEach { grp ->
                                 grp.windows.take(2).forEach { w ->
-                                    CompactWindowLine(w, nowMs, isZh, prefix = grp.scope)
+                                    CompactWindowLine(w, nowMs, isZh, showUsed = showUsed, prefix = grp.scope)
                                 }
                             }
                         }
@@ -1267,7 +1296,8 @@ private fun PlanLimitCardView(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         ConcentricLimitRings(
-                            ratios = ratios,
+                            ratios = displayRatios,
+                            colorRatios = usedRatios,
                             size = if (isWide) 46.dp else 38.dp,
                             strokeWidth = if (isWide) 4.5.dp else 3.8.dp,
                         )
@@ -1276,7 +1306,7 @@ private fun PlanLimitCardView(
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             primaryGroup.windows.take(2).forEach { w ->
-                                CompactWindowLine(w, nowMs, isZh)
+                                CompactWindowLine(w, nowMs, isZh, showUsed = showUsed)
                             }
                         }
                     }
@@ -1343,6 +1373,7 @@ private fun CompactWindowLine(
     window: CardWindow,
     nowMs: Double,
     isZh: Boolean,
+    showUsed: Boolean,
     prefix: String? = null,
 ) {
     val colors = Palette.colors
@@ -1351,6 +1382,7 @@ private fun CompactWindowLine(
         PlanLimitLevel.WARN -> colors.planWarnText
         PlanLimitLevel.OK -> colors.ink
     }
+    val shownPct = if (showUsed) window.percent else (100 - window.percent).coerceIn(0, 100)
     val shortTitle = prefix ?: shortWindowLabel(window.limit, isZh)
     val resetText = window.limit.resetsAt?.let { formatResetShort(it, nowMs, isZh) }
 
@@ -1369,7 +1401,7 @@ private fun CompactWindowLine(
                 modifier = Modifier.weight(1f),
             )
             Text(
-                text = "${window.percent}%",
+                text = "$shownPct%",
                 style = KettuType.tag.copy(fontWeight = FontWeight.SemiBold),
                 color = pctColor,
             )
@@ -2870,9 +2902,16 @@ fun PlanLimitsDetailScreen(
                 }
             }
         } else {
+            val showUsed = appState.usageLimitView == UsageLimitView.Used
             val groups = remember(card.limits, nowMs) { card.limits.cardGroups(nowMs) }
-            val heroRatios = remember(groups) {
+            val heroUsedRatios = remember(groups) {
                 groups.firstOrNull()?.windows?.map { it.percent / 100f }.orEmpty()
+            }
+            val heroDisplayRatios = remember(groups, showUsed) {
+                groups.firstOrNull()?.windows?.map {
+                    val pct = if (showUsed) it.percent else (100 - it.percent).coerceIn(0, 100)
+                    pct / 100f
+                }.orEmpty()
             }
 
             Column(
@@ -2894,8 +2933,13 @@ fun PlanLimitsDetailScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
-                        if (heroRatios.isNotEmpty()) {
-                            ConcentricLimitRings(ratios = heroRatios, size = 62.dp, strokeWidth = 5.5.dp)
+                        if (heroDisplayRatios.isNotEmpty()) {
+                            ConcentricLimitRings(
+                                ratios = heroDisplayRatios,
+                                colorRatios = heroUsedRatios,
+                                size = 62.dp,
+                                strokeWidth = 5.5.dp,
+                            )
                         } else {
                             AgentMark(card.agentId, size = 44.dp)
                         }
@@ -2942,11 +2986,25 @@ fun PlanLimitsDetailScreen(
 
                 // 2. 完整限额窗口列表（按全套餐 / 单模型分组）
                 if (groups.isNotEmpty()) {
-                    groups.forEach { group ->
+                    groups.forEachIndexed { groupIdx, group ->
                         val headerTitle = group.scope?.let {
                             trU(isZh, "$it limits", "$it 专属窗口")
                         } ?: trU(isZh, "Usage windows", "限额窗口")
-                        KettuSectionHeader(title = headerTitle, count = group.windows.size)
+                        KettuSectionHeader(
+                            title = headerTitle,
+                            count = group.windows.size,
+                            trailing = if (groupIdx == 0) {
+                                {
+                                    UsageLimitViewToggle(
+                                        selected = appState.usageLimitView,
+                                        isZh = isZh,
+                                        onSelect = { app.setUsageLimitView(it) },
+                                    )
+                                }
+                            } else {
+                                null
+                            },
+                        )
 
                         KettuCard(
                             modifier = Modifier
@@ -2958,7 +3016,7 @@ fun PlanLimitsDetailScreen(
                                     if (idx > 0) {
                                         HorizontalDivider(thickness = 0.5.dp, color = colors.lineSubtle)
                                     }
-                                    PlanWindowDetailRow(window = w, nowMs = nowMs, isZh = isZh)
+                                    PlanWindowDetailRow(window = w, nowMs = nowMs, isZh = isZh, showUsed = showUsed)
                                 }
                             }
                         }
@@ -3139,6 +3197,7 @@ private fun PlanWindowDetailRow(
     window: CardWindow,
     nowMs: Double,
     isZh: Boolean,
+    showUsed: Boolean,
 ) {
     val colors = Palette.colors
     val barColor = when (window.level) {
@@ -3151,7 +3210,8 @@ private fun PlanWindowDetailRow(
         PlanLimitLevel.WARN -> colors.planWarnText
         PlanLimitLevel.OK -> colors.ink
     }
-    val ratio = (window.percent / 100f).coerceIn(0f, 1f)
+    val shownPct = if (showUsed) window.percent else (100 - window.percent).coerceIn(0, 100)
+    val ratio = (shownPct / 100f).coerceIn(0f, 1f)
     val stale = window.limit.isStale(nowMs)
 
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -3179,7 +3239,7 @@ private fun PlanWindowDetailRow(
                 }
             }
             Text(
-                text = "${window.percent}%",
+                text = "$shownPct%",
                 style = KettuType.mono.copy(fontWeight = FontWeight.SemiBold),
                 color = pctTextColor,
             )

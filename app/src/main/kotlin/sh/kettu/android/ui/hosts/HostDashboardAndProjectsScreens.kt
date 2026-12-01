@@ -80,6 +80,7 @@ import sh.kettu.android.ui.common.AttentionCountBadge
 import sh.kettu.android.ui.common.ConnectionStatusDot
 import sh.kettu.android.ui.common.DotMatrix
 import sh.kettu.android.ui.common.HostLinkVisual
+import sh.kettu.android.ui.common.ImportSessionsSheet
 import sh.kettu.android.ui.common.KettuButton
 import sh.kettu.android.ui.common.KettuButtonStyle
 import sh.kettu.android.ui.common.KettuCard
@@ -1787,6 +1788,7 @@ fun ProjectDetailScreen(
     var wtError by remember { mutableStateOf<String?>(null) }
     var confirmRemoveProject by remember { mutableStateOf(false) }
     var showIconPicker by remember { mutableStateOf(false) }
+    var showImportSessions by remember { mutableStateOf(false) }
 
     LaunchedEffect(host.id, projectPath, online) {
         if (!online) return@LaunchedEffect
@@ -1898,15 +1900,27 @@ fun ProjectDetailScreen(
                     }
 
                     Spacer(Modifier.height(14.dp))
-                    KettuButton(
-                        text = KettuStrings.t("New session in this project"),
-                        icon = KettuIcon.NewSession,
-                        enabled = online && !project.missing,
+                    Row(
                         modifier = Modifier.fillMaxWidth(),
-                        onClick = {
-                            onNavigate(AppRoute.NewSession(NewSessionTarget(hostId = host.id, projectPath = projectPath)))
-                        },
-                    )
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        KettuButton(
+                            text = KettuStrings.t("New session in this project"),
+                            icon = KettuIcon.NewSession,
+                            enabled = online && !project.missing,
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                onNavigate(AppRoute.NewSession(NewSessionTarget(hostId = host.id, projectPath = projectPath)))
+                            },
+                        )
+                        KettuButton(
+                            text = KettuStrings.t("Import sessions"),
+                            icon = KettuIcon.Download,
+                            style = KettuButtonStyle.Subtle,
+                            enabled = online && !project.missing,
+                            onClick = { showImportSessions = true },
+                        )
+                    }
                     Spacer(Modifier.height(10.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -2214,6 +2228,16 @@ fun ProjectDetailScreen(
                     },
                 )
             },
+        )
+    }
+
+    if (showImportSessions) {
+        ImportSessionsSheet(
+            app = app,
+            host = host,
+            project = project,
+            onDismiss = { showImportSessions = false },
+            onOpenSession = { ref -> onNavigate(AppRoute.Session(ref)) },
         )
     }
 }

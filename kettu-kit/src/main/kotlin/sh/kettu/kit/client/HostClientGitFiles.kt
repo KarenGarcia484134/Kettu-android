@@ -85,10 +85,12 @@ suspend fun HostClient.importableSessions(
     agentId: String,
     projectPath: String,
     cursor: String? = null,
+    allFolders: Boolean = false,
 ): ImportableSessions = call("agents.listSessions", buildJsonObject {
     put("agentId", agentId)
     put("projectPath", projectPath)
     if (cursor != null) put("cursor", cursor)
+    if (allFolders) put("allFolders", true)
 })
 
 suspend fun HostClient.importSession(

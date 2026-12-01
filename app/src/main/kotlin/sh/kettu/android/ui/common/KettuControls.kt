@@ -77,6 +77,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import sh.kettu.android.app.KettuStrings
+import sh.kettu.android.app.UsageLimitView
 import sh.kettu.android.theme.KettuIcon
 import sh.kettu.android.theme.KettuIconView
 import sh.kettu.android.theme.KettuType
@@ -582,13 +583,14 @@ fun WorkflowSegmentedRing(
     }
 }
 
-/** 套餐限额单环或同心多环（外圈到内圈依次对应各窗口：<70% 蓝，70% 起琥珀，90% 起红）。 */
+/** 套餐限额单环或同心多环（外圈到内圈依次对应各窗口；颜色阈值由 `colorRatios` 决定，默认与 `ratios` 一致）。 */
 @Composable
 fun ConcentricLimitRings(
     ratios: List<Float>,
     modifier: Modifier = Modifier,
     size: Dp = 44.dp,
     strokeWidth: Dp = 4.5.dp,
+    colorRatios: List<Float> = ratios,
 ) {
     val colors = Palette.colors
     val safeRatios = if (ratios.isEmpty()) listOf(0f) else ratios.take(4)
@@ -597,16 +599,22 @@ fun ConcentricLimitRings(
         val gap = 2.5.dp.toPx()
         safeRatios.forEachIndexed { idx, raw ->
             val r = raw.coerceIn(0f, 1f)
+            val colorRatio = colorRatios.getOrElse(idx) { raw }.coerceIn(0f, 1f)
             val inset = sw / 2f + idx * (sw + gap)
             val diameter = this.size.minDimension - inset * 2f
             if (diameter <= 4f) return@forEachIndexed
             val arcColor = when {
-                r >= 0.90f -> colors.limitBad
-                r >= 0.70f -> colors.limitWarn
+                colorRatio >= 0.90f -> colors.limitBad
+                colorRatio >= 0.70f -> colors.limitWarn
                 else -> colors.limitOk
             }
+            val trackColor = if (r <= 0f && colorRatio >= 0.90f) {
+                colors.limitBad.copy(alpha = 0.35f)
+            } else {
+                colors.ringTrack
+            }
             drawArc(
-                color = colors.ringTrack,
+                color = trackColor,
                 startAngle = 0f,
                 sweepAngle = 360f,
                 useCenter = false,
@@ -799,6 +807,50 @@ fun KettuCard(
             .padding(padding),
         content = content,
     )
+}
+
+/** 紧凑型「已用 / 剩余」配额口径切换胶囊，用于用量页、实时配额页与设置页。 */
+@Composable
+fun UsageLimitViewToggle(
+    selected: UsageLimitView,
+    isZh: Boolean,
+    onSelect: (UsageLimitView) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = Palette.colors
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(colors.subtle)
+            .border(0.5.dp, colors.line, RoundedCornerShape(999.dp))
+            .padding(2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        val options = listOf(
+            UsageLimitView.Used to (if (isZh) "已用" else "Used"),
+            UsageLimitView.Left to (if (isZh) "剩余" else "Left"),
+        )
+        options.forEach { (value, label) ->
+            val active = value == selected
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(if (active) colors.card else Color.Transparent)
+                    .clickable { if (!active) onSelect(value) }
+                    .padding(horizontal = 9.dp, vertical = 4.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = label,
+                    style = KettuType.tag.copy(
+                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                    ),
+                    color = if (active) colors.ink else colors.ink3,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
 }
 
 /** 分组小标题（灰色 13.5sp，可带右侧数量或操作）。 */

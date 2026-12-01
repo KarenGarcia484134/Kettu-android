@@ -94,6 +94,7 @@ import sh.kettu.android.app.HostModel
 import sh.kettu.android.app.HostUiState
 import sh.kettu.android.app.KettuStrings
 import sh.kettu.android.app.RelayDisplay
+import sh.kettu.android.app.UsageLimitView
 import sh.kettu.android.app.YouSubPage
 import sh.kettu.android.system.BiometricHelper
 import sh.kettu.android.system.KettuAppIcon
@@ -118,6 +119,7 @@ import sh.kettu.android.ui.common.KettuCard
 import sh.kettu.android.ui.common.KettuSwitch
 import sh.kettu.android.ui.common.KettuTag
 import sh.kettu.android.ui.common.LinkConfirmationDialog
+import sh.kettu.android.ui.common.UsageLimitViewToggle
 import sh.kettu.kit.account.AccountClient
 import sh.kettu.kit.account.AccountStatus
 import sh.kettu.kit.account.SignInFailure
@@ -3351,6 +3353,39 @@ private fun AppearanceSettingsSubScreen(
                             )
                         },
                         onClick = { app.setShowTabBarLabels(!ui.showTabBarLabels) },
+                    )
+                }
+            }
+
+            // 3.5 配额百分比显示口径（统一用量双圈图与实时配额进度条）
+            item(key = "usage_limit_view") {
+                val isZh = KettuStrings.isChinese()
+                SettingsGroupSection(
+                    header = if (isZh) "用量与配额" else "Usage & Quota",
+                    footer = if (isZh) {
+                        "统一控制「用量」双圈图与「实时配额」进度条的百分比显示方式（已用百分比或剩余百分比）。"
+                    } else {
+                        "Applies to both Usage limit rings and Quosparr live quota bars."
+                    },
+                ) {
+                    SettingsItemRow(
+                        title = if (isZh) "配额百分比显示" else "Quota percentage",
+                        icon = KettuIcon.Usage,
+                        trailing = {
+                            UsageLimitViewToggle(
+                                selected = ui.usageLimitView,
+                                isZh = isZh,
+                                onSelect = { app.setUsageLimitView(it) },
+                            )
+                        },
+                        onClick = {
+                            val next = if (ui.usageLimitView == UsageLimitView.Used) {
+                                UsageLimitView.Left
+                            } else {
+                                UsageLimitView.Used
+                            }
+                            app.setUsageLimitView(next)
+                        },
                     )
                 }
             }

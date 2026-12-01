@@ -45,6 +45,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import sh.kettu.android.app.AppModel
 import sh.kettu.android.app.HostModel
+import sh.kettu.android.app.UsageLimitView
 import sh.kettu.android.theme.AgentMark
 import sh.kettu.android.theme.KettuIcon
 import sh.kettu.android.theme.KettuIconView
@@ -55,6 +56,7 @@ import sh.kettu.android.ui.common.KettuButtonStyle
 import sh.kettu.android.ui.common.KettuCard
 import sh.kettu.android.ui.common.KettuSegmentedControl
 import sh.kettu.android.ui.common.KettuTag
+import sh.kettu.android.ui.common.UsageLimitViewToggle
 import sh.kettu.kit.client.readQuosparr
 import sh.kettu.kit.model.QuosparrCostReport
 import sh.kettu.kit.model.QuosparrCostRow
@@ -120,14 +122,20 @@ private fun toneBarColor(tone: QuosparrTone): Color {
     }
 }
 
+/** 按与套餐限额一致的规则先对已用百分比取整，再派生剩余百分比，避免 99.5%/0.5% 边界不一致。 */
+private fun normalizedQuota(remainingPercent: Double): Pair<Int, Int> {
+    val used = (100.0 - remainingPercent).roundToInt().coerceIn(0, 100)
+    return used to (100 - used)
+}
+
 private fun lowestRemaining(provider: QuosparrProvider): Pair<Int, String>? {
     if (provider.availability != "available") return null
     var best: Pair<Int, String>? = null
     for (q in provider.quota) {
         if (!q.valueText.isNullOrBlank() || !q.remainingPercent.isFinite()) continue
-        val pct = q.remainingPercent.roundToInt().coerceIn(0, 100)
-        if (best == null || pct < best.first) {
-            best = pct to q.title
+        val (_, remaining) = normalizedQuota(q.remainingPercent)
+        if (best == null || remaining < best.first) {
+            best = remaining to q.title
         }
     }
     return best
@@ -226,6 +234,11 @@ private fun orderedProviders(providers: List<QuosparrProvider>): List<QuosparrPr
             .thenBy { PROVIDER_ORDER.indexOf(it.provider).let { idx -> if (idx < 0) 99 else idx } },
     )
 
+private fun displayQuotaPercent(remaining: Int, showUsed: Boolean): Int {
+    val clamped = remaining.coerceIn(0, 100)
+    return if (showUsed) 100 - clamped else clamped
+}
+
 /**
  * Embedded Quosparr real-time quota and API-equivalent cost dashboard inside the Android Usage tab.
  * Reads directly from the host's `quosparr.read` RPC and supports manual refresh matching Quosparr.
@@ -237,7 +250,10 @@ internal fun QuosparrTabContent(
     isZh: Boolean,
     nowMs: Long,
     refreshSignal: Int,
+    limitView: UsageLimitView,
+    onSelectLimitView: (UsageLimitView) -> Unit,
 ) {
+    val showUsed = limitView == UsageLimitView.Used
     val colors = Palette.colors
     val scope = rememberCoroutineScope()
 
@@ -470,6 +486,11 @@ internal fun QuosparrTabContent(
                 } else {
                     Spacer(Modifier.weight(1f))
                 }
+                UsageLimitViewToggle(
+                    selected = limitView,
+                    isZh = isZh,
+                    onSelect = onSelectLimitView,
+                )
                 Row(
                     modifier = Modifier
                         .clip(RoundedCornerShape(999.dp))
@@ -525,7 +546,7 @@ internal fun QuosparrTabContent(
                         ProviderPill(
                             label = providerDisplayName(p.provider),
                             agentId = providerAgentId(p.provider),
-                            badge = bal ?: low?.let { "${it.first}%" },
+                            badge = bal ?: low?.let { "${displayQuotaPercent(it.first, showUsed)}%" },
                             badgeTone = if (bal == null && low != null) toneForRemaining(low.first) else null,
                             selected = filter == p.provider,
                             onClick = { filter = p.provider },
@@ -657,8 +678,12 @@ internal fun QuosparrTabContent(
                                     modifier = Modifier.weight(1f),
                                 )
                                 KpiTile(
-                                    label = trU(isZh, "Lowest remaining", "最低剩余额度"),
-                                    value = lowestSummary?.let { "${it.first}%" } ?: "—",
+                                    label = if (showUsed) {
+                                        trU(isZh, "Highest used", "最高已用额度")
+                                    } else {
+                                        trU(isZh, "Lowest remaining", "最低剩余额度")
+                                    },
+                                    value = lowestSummary?.let { "${displayQuotaPercent(it.first, showUsed)}%" } ?: "—",
                                     sub = lowestSummary?.second ?: trU(isZh, "No windows", "暂无窗口"),
                                     valueColor = lowestSummary?.let { toneColor(toneForRemaining(it.first)) } ?: colors.ink,
                                     modifier = Modifier.weight(1f),
@@ -719,6 +744,7 @@ internal fun QuosparrTabContent(
                         provider = provider,
                         nowMs = nowMs,
                         isZh = isZh,
+                        showUsed = showUsed,
                     )
                 }
 
@@ -834,6 +860,7 @@ private fun QuosparrProviderCard(
     provider: QuosparrProvider,
     nowMs: Long,
     isZh: Boolean,
+    showUsed: Boolean,
 ) {
     val colors = Palette.colors
     val agentId = providerAgentId(provider.provider)
@@ -921,13 +948,13 @@ private fun QuosparrProviderCard(
         if (provider.quota.isNotEmpty()) {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 standard.forEach { q ->
-                    QuosparrQuotaBar(window = q, nowMs = nowMs, isZh = isZh)
+                    QuosparrQuotaBar(window = q, nowMs = nowMs, isZh = isZh, showUsed = showUsed)
                 }
                 if (standard.isNotEmpty() && modelSpecific.isNotEmpty()) {
                     HorizontalDivider(thickness = 0.5.dp, color = colors.lineSubtle)
                 }
                 modelSpecific.forEach { q ->
-                    QuosparrQuotaBar(window = q, nowMs = nowMs, isZh = isZh)
+                    QuosparrQuotaBar(window = q, nowMs = nowMs, isZh = isZh, showUsed = showUsed)
                 }
             }
         } else {
@@ -1013,10 +1040,12 @@ private fun QuosparrQuotaBar(
     window: QuosparrQuotaWindow,
     nowMs: Long,
     isZh: Boolean,
+    showUsed: Boolean,
 ) {
     val colors = Palette.colors
     val isRelay = !window.valueText.isNullOrBlank()
-    val remaining = window.remainingPercent.roundToInt().coerceIn(0, 100)
+    val (used, remaining) = normalizedQuota(window.remainingPercent)
+    val shown = if (showUsed) used else remaining
     val tone = if (isRelay) QuosparrTone.OK else toneForRemaining(remaining)
     val resetMs = parseIsoMs(window.resetsAt)
     val resetText = when {
@@ -1050,7 +1079,7 @@ private fun QuosparrQuotaBar(
                 )
             }
             Text(
-                text = window.valueText ?: "$remaining%",
+                text = window.valueText ?: "$shown%",
                 style = KettuType.facts.copy(fontWeight = FontWeight.SemiBold),
                 color = toneColor(tone),
             )
@@ -1065,7 +1094,7 @@ private fun QuosparrQuotaBar(
             ) {
                 Box(
                     modifier = Modifier
-                        .fillMaxWidth(remaining / 100f)
+                        .fillMaxWidth(shown / 100f)
                         .fillMaxHeight()
                         .clip(RoundedCornerShape(999.dp))
                         .background(toneBarColor(tone)),

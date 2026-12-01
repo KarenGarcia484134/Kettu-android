@@ -81,6 +81,9 @@ enum class AppPhase { Welcome, Main }
 /** Home 分组方式（按状态或按项目）。 */
 enum class HomeGroupMode { Status, Project }
 
+/** 套餐限额与实时配额的百分比展示口径：已用百分比或剩余百分比。 */
+enum class UsageLimitView { Used, Left }
+
 /** 跨应用全局状态快照。 */
 data class AppUiState(
     val phase: AppPhase = AppPhase.Welcome,
@@ -91,6 +94,7 @@ data class AppUiState(
     val showFinishedSubAgents: Boolean = false,
     val foldedParents: Set<String> = emptySet(),
     val collapsedHomeGroups: Set<String> = emptySet(),
+    val usageLimitView: UsageLimitView = UsageLimitView.Used,
     val localMode: Boolean = false,
     val relayEnabled: Boolean = true,
     val preferredRelay: RelayPreference = RelayPreference.Automatic,
@@ -226,6 +230,7 @@ class AppModel(val context: Context) {
             showFinishedSubAgents = prefs.getBoolean("showFinishedSubAgents", false),
             foldedParents = prefs.getStringSet("foldedParents", emptySet())?.toSet() ?: emptySet(),
             collapsedHomeGroups = prefs.getStringSet("collapsedHomeGroups", emptySet())?.toSet() ?: emptySet(),
+            usageLimitView = if (prefs.getString("usageLimitView", "used") == "left") UsageLimitView.Left else UsageLimitView.Used,
             localMode = prefs.getBoolean("localMode", false),
             relayEnabled = prefs.getBoolean("relayEnabled", true),
             preferredRelay = RelayPreference.fromRawValue(prefs.getString("preferredRelay", null)),
@@ -552,6 +557,11 @@ class AppModel(val context: Context) {
         if (!next.add(groupKey)) next.remove(groupKey)
         prefs.edit().putStringSet("collapsedHomeGroups", next).apply()
         _state.update { it.copy(collapsedHomeGroups = next) }
+    }
+
+    fun setUsageLimitView(view: UsageLimitView) {
+        prefs.edit().putString("usageLimitView", if (view == UsageLimitView.Left) "left" else "used").apply()
+        _state.update { it.copy(usageLimitView = view) }
     }
 
     fun setShowFinishedSubAgents(on: Boolean) {

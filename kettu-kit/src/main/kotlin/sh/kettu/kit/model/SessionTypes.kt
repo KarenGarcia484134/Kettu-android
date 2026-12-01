@@ -423,6 +423,10 @@ data class ImportableSession(
     val cache: PromptCache? = null,
     /** 外部进程（如终端）是否仍占用该会话。 */
     val held: Boolean? = null,
+    /** 会话原始工作目录（跨目录列出时返回）。 */
+    val cwd: String? = null,
+    /** 已导入时所属的项目路径（与主机 `importedProjectPath` 协议字段一致）。 */
+    val importedProjectPath: String? = null,
 ) {
     val id: String get() = acpSessionId
 
@@ -1026,6 +1030,7 @@ data class AgentStatus(
     data class Capabilities(
         val reports: Boolean? = null,
         val listSessions: Boolean? = null,
+        val listAllSessions: Boolean? = null,
         val forkSession: Boolean? = null,
         val forkAtMessage: Boolean? = null,
         /** Whether the agent can cut its conversation before a turn for Edit from here. */
