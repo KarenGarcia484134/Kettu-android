@@ -59,6 +59,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -824,67 +828,53 @@ fun HomeScreen(
                         val projGroupKey = "project:${host.id}:$projPath"
                         val projCollapsed = projGroupKey in ui.collapsedHomeGroups
                         item(key = "proj_${host.id}_$projPath") {
+                            val canOpenProject = !group.scratch && projPath.isNotEmpty()
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .combinedClickable(
-                                        enabled = (!group.scratch && projPath.isNotEmpty()) || group.nodes.isNotEmpty(),
-                                        onClick = {
-                                            if (!group.scratch && projPath.isNotEmpty()) {
-                                                onNavigate(AppRoute.Project(host.id, projPath))
-                                            } else {
-                                                openedSwipeKey = null
-                                                app.toggleHomeGroup(projGroupKey)
-                                            }
-                                        },
-                                        onLongClick = {
-                                            if (projectModel != null) {
-                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                projectActionTarget = host to projectModel
-                                            }
-                                        },
-                                    )
-                                    .padding(start = 12.dp, end = 16.dp, top = 6.dp, bottom = 6.dp),
+                                    .padding(start = 16.dp, end = 12.dp, top = 2.dp, bottom = 2.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                Box(
+                                Row(
                                     modifier = Modifier
-                                        .size(26.dp)
-                                        .clip(CircleShape)
-                                        .clickable(enabled = group.nodes.isNotEmpty()) {
-                                            openedSwipeKey = null
-                                            app.toggleHomeGroup(projGroupKey)
-                                        },
-                                    contentAlignment = Alignment.Center,
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .combinedClickable(
+                                            enabled = group.nodes.isNotEmpty() || canOpenProject || projectModel != null,
+                                            onClick = {
+                                                if (group.nodes.isNotEmpty()) {
+                                                    openedSwipeKey = null
+                                                    app.toggleHomeGroup(projGroupKey)
+                                                } else if (canOpenProject) {
+                                                    onNavigate(AppRoute.Project(host.id, projPath))
+                                                }
+                                            },
+                                            onLongClick = {
+                                                if (projectModel != null) {
+                                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                    projectActionTarget = host to projectModel
+                                                }
+                                            },
+                                        )
+                                        .padding(vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
-                                    if (group.nodes.isNotEmpty()) {
+                                    if (group.scratch) {
                                         KettuIconView(
-                                            icon = if (projCollapsed) KettuIcon.ChevronRight else KettuIcon.ChevronDown,
-                                            size = 13.dp,
+                                            icon = KettuIcon.Chat,
+                                            size = 15.dp,
                                             tint = colors.ink3,
                                         )
+                                    } else {
+                                        ProjectIconMark(
+                                            icon = group.icon,
+                                            size = 16.dp,
+                                            defaultTint = colors.folder,
+                                            iconDefaultTint = colors.iconInk,
+                                        )
                                     }
-                                }
-                                if (group.scratch) {
-                                    KettuIconView(
-                                        icon = KettuIcon.Chat,
-                                        size = 15.dp,
-                                        tint = colors.ink3,
-                                    )
-                                } else {
-                                    ProjectIconMark(
-                                        icon = group.icon,
-                                        size = 16.dp,
-                                        defaultTint = colors.folder,
-                                        iconDefaultTint = colors.iconInk,
-                                    )
-                                }
-                                Row(
-                                    modifier = Modifier.weight(1f),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
                                     Text(
                                         text = projName,
                                         style = KettuType.buttonSmall.copy(fontWeight = FontWeight.Medium),
@@ -901,23 +891,51 @@ fun HomeScreen(
                                         )
                                     }
                                 }
-                                Box(
-                                    modifier = Modifier
-                                        .size(28.dp)
-                                        .clip(CircleShape)
-                                        .clickable {
-                                            onNavigate(
-                                                AppRoute.NewSession(
-                                                    NewSessionTarget(
-                                                        hostId = host.id,
-                                                        projectPath = if (group.scratch) null else projPath.ifEmpty { null },
-                                                    ),
-                                                ),
-                                            )
-                                        },
-                                    contentAlignment = Alignment.Center,
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 ) {
-                                    KettuIconView(icon = KettuIcon.Plus, size = 15.dp, tint = colors.ink3)
+                                    if (canOpenProject) {
+                                        val detailsLabel = "${KettuStrings.t("Project details")}: $projName"
+                                        Box(
+                                            modifier = Modifier
+                                                .size(34.dp)
+                                                .clip(CircleShape)
+                                                .semantics {
+                                                    contentDescription = detailsLabel
+                                                    role = Role.Button
+                                                }
+                                                .clickable {
+                                                    onNavigate(AppRoute.Project(host.id, projPath))
+                                                },
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            KettuIconView(icon = KettuIcon.More, size = 15.dp, tint = colors.ink3)
+                                        }
+                                    }
+                                    val newSessionLabel = KettuStrings.t("New session in this project")
+                                    Box(
+                                        modifier = Modifier
+                                            .size(34.dp)
+                                            .clip(CircleShape)
+                                            .semantics {
+                                                contentDescription = newSessionLabel
+                                                role = Role.Button
+                                            }
+                                            .clickable {
+                                                onNavigate(
+                                                    AppRoute.NewSession(
+                                                        NewSessionTarget(
+                                                            hostId = host.id,
+                                                            projectPath = if (group.scratch) null else projPath.ifEmpty { null },
+                                                        ),
+                                                    ),
+                                                )
+                                            },
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        KettuIconView(icon = KettuIcon.Plus, size = 15.dp, tint = colors.ink3)
+                                    }
                                 }
                             }
                         }
@@ -966,7 +984,6 @@ fun HomeScreen(
                     KettuSectionHeader(
                         title = KettuStrings.t("Needs you"),
                         count = needItems.size,
-                        collapsed = needsCollapsed,
                         onToggleCollapse = {
                             openedSwipeKey = null
                             app.toggleHomeGroup("status:needs_you")
@@ -1035,7 +1052,6 @@ fun HomeScreen(
                     KettuSectionHeader(
                         title = KettuStrings.t("Running"),
                         count = runningNodes.size,
-                        collapsed = runningCollapsed,
                         onToggleCollapse = {
                             openedSwipeKey = null
                             app.toggleHomeGroup("status:running")
@@ -1072,7 +1088,6 @@ fun HomeScreen(
                 KettuSectionHeader(
                     title = KettuStrings.t("Recent"),
                     count = visibleRecent.size,
-                    collapsed = if (visibleRecent.isNotEmpty()) recentCollapsed else null,
                     onToggleCollapse = if (visibleRecent.isNotEmpty()) {
                         {
                             openedSwipeKey = null
