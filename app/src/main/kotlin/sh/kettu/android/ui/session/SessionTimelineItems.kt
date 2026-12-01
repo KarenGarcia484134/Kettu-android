@@ -3012,18 +3012,24 @@ private fun RequestTimelineCardFrame(
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
+            verticalAlignment = Alignment.Top,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             if (isWaiting) {
-                AttentionDot(size = 7.dp)
+                AttentionDot(size = 7.dp, modifier = Modifier.padding(top = 4.dp))
             }
-            KettuIconView(icon = icon, size = 15.dp, tint = badgeColor)
+            KettuIconView(
+                icon = icon,
+                size = 15.dp,
+                tint = badgeColor,
+                modifier = Modifier.padding(top = 2.dp),
+            )
             Text(
                 text = title,
                 style = KettuType.facts.copy(fontWeight = FontWeight.SemiBold),
                 color = colors.ink,
-                maxLines = 1,
+                softWrap = true,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
@@ -3035,7 +3041,8 @@ private fun RequestTimelineCardFrame(
                 text = detail,
                 style = KettuType.facts,
                 color = colors.ink2,
-                maxLines = 3,
+                softWrap = true,
+                maxLines = 4,
                 overflow = TextOverflow.Ellipsis,
             )
         }

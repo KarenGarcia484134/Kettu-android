@@ -1891,29 +1891,41 @@ private fun TaskNeedActionBox(
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     KettuButton(
                         text = KettuStrings.t("Approve"),
                         icon = KettuIcon.Check,
                         style = KettuButtonStyle.Primary,
-                        compact = true,
+                        maxLines = Int.MAX_VALUE,
                         enabled = !busy,
                         onClick = { onReview(need.roundId, true) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 44.dp),
                     )
                     KettuButton(
                         text = KettuStrings.t("Request changes"),
                         icon = KettuIcon.Undo,
                         style = KettuButtonStyle.Subtle,
-                        compact = true,
+                        maxLines = Int.MAX_VALUE,
                         enabled = !busy,
                         onClick = { onReview(need.roundId, false) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 44.dp),
                     )
                     KettuButton(
                         text = KettuStrings.t("Document"),
                         icon = KettuIcon.Doc,
                         style = KettuButtonStyle.Ghost,
-                        compact = true,
+                        maxLines = Int.MAX_VALUE,
                         onClick = { onOpenDocument(need.roundId) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 44.dp),
                     )
                 }
             }
@@ -1949,14 +1961,20 @@ private fun TaskNeedActionBox(
                 val choices = step.outcomes.ifEmpty {
                     listOf(sh.kettu.kit.model.WorkflowOutcome(name = "done"))
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     choices.forEachIndexed { idx, outcome ->
                         KettuButton(
                             text = outcome.name,
                             style = if (idx == 0) KettuButtonStyle.Primary else KettuButtonStyle.Subtle,
-                            compact = true,
+                            maxLines = Int.MAX_VALUE,
                             enabled = !busy,
                             onClick = { onAnswer(need.roundId, outcome.name) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 44.dp),
                         )
                     }
                 }
