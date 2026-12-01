@@ -334,8 +334,15 @@ fun ChangesPanelScreen(
                 Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         KettuIconView(icon = KettuIcon.Alert, size = 32.dp, tint = colors.faint)
-                        Text(text = KettuStrings.t("Couldn't load the changes"), style = KettuType.navTitle, color = colors.ink)
-                        Text(text = loadError.orEmpty(), style = KettuType.facts, color = colors.ink3)
+                        SelectionContainer {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(text = KettuStrings.t("Couldn't load the changes"), style = KettuType.navTitle, color = colors.ink)
+                                Text(text = loadError.orEmpty(), style = KettuType.facts, color = colors.ink3)
+                            }
+                        }
                         KettuButton(text = KettuStrings.t("Try again"), compact = true, onClick = { scope.launch { loadAll() } })
                     }
                 }
@@ -1072,7 +1079,9 @@ fun DiffViewerScreen(
             errorText != null -> {
                 Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(text = errorText.orEmpty(), style = KettuType.body, color = colors.dangerStrong)
+                        SelectionContainer {
+                            Text(text = errorText.orEmpty(), style = KettuType.body, color = colors.dangerStrong)
+                        }
                         KettuButton(text = KettuStrings.t("Try again"), compact = true, onClick = { scope.launch { loadDiff() } })
                     }
                 }

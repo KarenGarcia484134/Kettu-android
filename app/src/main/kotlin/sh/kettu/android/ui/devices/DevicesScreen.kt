@@ -37,6 +37,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
@@ -574,7 +575,9 @@ fun DevicesPanelScreen(
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             KettuIconView(icon = KettuIcon.Alert, size = 30.dp, tint = colors.faint)
-                            Text(text = loadError.orEmpty(), style = KettuType.body, color = colors.ink2)
+                            SelectionContainer {
+                                Text(text = loadError.orEmpty(), style = KettuType.body, color = colors.ink2)
+                            }
                             KettuButton(text = KettuStrings.t("Try again"), compact = true, onClick = { scope.launch { loadDevices() } })
                         }
                     }
@@ -600,9 +603,13 @@ fun DevicesPanelScreen(
                 selectedDevice != null && selectedDevice.problems.isNotEmpty() && frameBitmap == null -> {
                     KettuCard(modifier = Modifier.fillMaxWidth()) {
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(text = selectedDevice.name, style = KettuType.navTitle, color = colors.ink)
-                            selectedDevice.problems.forEach { p ->
-                                Text(text = "• ${problemLabel(p)}", style = KettuType.facts, color = colors.warning)
+                            SelectionContainer {
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(text = selectedDevice.name, style = KettuType.navTitle, color = colors.ink)
+                                    selectedDevice.problems.forEach { p ->
+                                        Text(text = "• ${problemLabel(p)}", style = KettuType.facts, color = colors.warning)
+                                    }
+                                }
                             }
                             Spacer(Modifier.height(4.dp))
                             KettuButton(
@@ -626,9 +633,16 @@ fun DevicesPanelScreen(
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Text(text = KettuStrings.t("Stream interrupted"), style = KettuType.navTitle, color = colors.ink)
-                            if (!streamError.isNullOrBlank()) {
-                                Text(text = streamError!!, style = KettuType.facts, color = colors.dangerStrong)
+                            SelectionContainer {
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(text = KettuStrings.t("Stream interrupted"), style = KettuType.navTitle, color = colors.ink)
+                                    if (!streamError.isNullOrBlank()) {
+                                        Text(text = streamError!!, style = KettuType.facts, color = colors.dangerStrong)
+                                    }
+                                }
                             }
                             selectedDevice?.let { dev ->
                                 KettuButton(text = KettuStrings.t("Reconnect"), compact = true, onClick = {

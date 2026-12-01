@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -717,13 +718,25 @@ fun BotDispatchCard(
             // Optional brief error or summary note
             val noteText = entry.error?.takeIf { it.isNotBlank() } ?: entry.summary?.takeIf { it.isNotBlank() }
             if (noteText != null) {
-                Text(
-                    text = noteText,
-                    style = KettuType.tag,
-                    color = if (!entry.error.isNullOrBlank()) colors.danger else colors.ink3,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                if (!entry.error.isNullOrBlank()) {
+                    SelectionContainer {
+                        Text(
+                            text = noteText,
+                            style = KettuType.tag,
+                            color = colors.danger,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                } else {
+                    Text(
+                        text = noteText,
+                        style = KettuType.tag,
+                        color = colors.ink3,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
     }
@@ -875,13 +888,25 @@ fun BotChangeTimelineCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Text(
-                    text = statusText,
-                    style = KettuType.tag,
-                    color = statusTint,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                if (entry.outcome is BotChangeEntry.Outcome.Failed) {
+                    SelectionContainer {
+                        Text(
+                            text = statusText,
+                            style = KettuType.tag,
+                            color = statusTint,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                } else {
+                    Text(
+                        text = statusText,
+                        style = KettuType.tag,
+                        color = statusTint,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
             if (waiting && onJumpToPending != null) {
                 Text(

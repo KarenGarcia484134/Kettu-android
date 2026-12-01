@@ -1263,11 +1263,13 @@ internal fun ToolCallCard(
                                 .background(colors.codeBlock)
                                 .padding(horizontal = 8.dp, vertical = 6.dp),
                         ) {
-                            Text(
-                                text = tool.rawInput!!.take(2400),
-                                style = KettuType.code.copy(fontSize = 12.sp),
-                                color = colors.threadInk,
-                            )
+                            SelectionContainer {
+                                Text(
+                                    text = tool.rawInput!!.take(2400),
+                                    style = KettuType.code.copy(fontSize = 12.sp),
+                                    color = colors.threadInk,
+                                )
+                            }
                         }
                     }
                 } else if (tool.rawInputDigest != null) {
@@ -1297,11 +1299,13 @@ internal fun ToolCallCard(
                                         .background(colors.codeBlock)
                                         .padding(horizontal = 8.dp, vertical = 6.dp),
                                 ) {
-                                    Text(
-                                        text = rendered,
-                                        style = KettuType.code.copy(fontSize = 12.sp),
-                                        color = colors.threadInk,
-                                    )
+                                    SelectionContainer {
+                                        Text(
+                                            text = rendered,
+                                            style = KettuType.code.copy(fontSize = 12.sp),
+                                            color = colors.threadInk,
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -2194,16 +2198,20 @@ internal fun NoticeCard(
         ) {
             KettuIconView(icon = icon, size = 16.dp, tint = fg, modifier = Modifier.padding(top = 2.dp))
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(
-                    text = entry.title,
-                    style = KettuType.facts.copy(fontWeight = FontWeight.SemiBold),
-                    color = fg,
-                )
-                if (!entry.description.isNullOrBlank()) {
-                    Text(text = entry.description!!, style = KettuType.facts, color = colors.ink2)
-                }
-                if (!entry.cause.isNullOrBlank()) {
-                    Text(text = entry.cause!!, style = KettuType.code.copy(fontSize = 11.5.sp), color = colors.ink3)
+                SelectionContainer {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = entry.title,
+                            style = KettuType.facts.copy(fontWeight = FontWeight.SemiBold),
+                            color = fg,
+                        )
+                        if (!entry.description.isNullOrBlank()) {
+                            Text(text = entry.description!!, style = KettuType.facts, color = colors.ink2)
+                        }
+                        if (!entry.cause.isNullOrBlank()) {
+                            Text(text = entry.cause!!, style = KettuType.code.copy(fontSize = 11.5.sp), color = colors.ink3)
+                        }
+                    }
                 }
                 if (entry.severity == NoticeEntry.Severity.ERROR) {
                     Spacer(Modifier.height(4.dp))
@@ -2253,45 +2261,49 @@ internal fun WorktreeStatusCard(
         cornerRadius = 14.dp,
         padding = PaddingValues(12.dp),
     ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            KettuIconView(icon = KettuIcon.Branch, size = 15.dp, tint = tint)
-            Text(
-                text = when (worktree.state) {
-                    "setup" -> KettuStrings.t("Setting up worktree…")
-                    "setup-failed" -> KettuStrings.t("Worktree setup failed")
-                    "missing" -> KettuStrings.t("Worktree folder missing")
-                    "gone", "removed" -> KettuStrings.t("Worktree removed")
-                    else -> KettuStrings.tf("Worktree · %@", worktree.branch)
-                },
-                style = KettuType.facts.copy(fontWeight = FontWeight.SemiBold),
-                color = tint,
-                modifier = Modifier.weight(1f),
-            )
-            if (isSettingUp) {
-                DotMatrix(size = 11.dp, color = colors.fox, animated = true)
+        SelectionContainer {
+            Column {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    KettuIconView(icon = KettuIcon.Branch, size = 15.dp, tint = tint)
+                    Text(
+                        text = when (worktree.state) {
+                            "setup" -> KettuStrings.t("Setting up worktree…")
+                            "setup-failed" -> KettuStrings.t("Worktree setup failed")
+                            "missing" -> KettuStrings.t("Worktree folder missing")
+                            "gone", "removed" -> KettuStrings.t("Worktree removed")
+                            else -> KettuStrings.tf("Worktree · %@", worktree.branch)
+                        },
+                        style = KettuType.facts.copy(fontWeight = FontWeight.SemiBold),
+                        color = tint,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (isSettingUp) {
+                        DotMatrix(size = 11.dp, color = colors.fox, animated = true)
+                    }
+                }
+                if (worktree.failure != null) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = worktree.failure!!.message,
+                        style = KettuType.code.copy(fontSize = 12.sp),
+                        color = colors.ink2,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                } else if (worktree.branch.isNotBlank()) {
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = "${worktree.branch} · ${worktree.path.substringAfterLast('/')}",
+                        style = KettuType.code.copy(fontSize = 12.sp),
+                        color = colors.ink3,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
-        }
-        if (worktree.failure != null) {
-            Spacer(Modifier.height(4.dp))
-            Text(
-                text = worktree.failure!!.message,
-                style = KettuType.code.copy(fontSize = 12.sp),
-                color = colors.ink2,
-                maxLines = 3,
-                overflow = TextOverflow.Ellipsis,
-            )
-        } else if (worktree.branch.isNotBlank()) {
-            Spacer(Modifier.height(2.dp))
-            Text(
-                text = "${worktree.branch} · ${worktree.path.substringAfterLast('/')}",
-                style = KettuType.code.copy(fontSize = 12.sp),
-                color = colors.ink3,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
         }
         if (isFailed || isSettingUp) {
             Spacer(Modifier.height(8.dp))
@@ -2586,14 +2598,16 @@ internal fun PluginDenialCard(entry: PluginDenialEntry) {
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             KettuIconView(icon = KettuIcon.Puzzle, size = 15.dp, tint = colors.warning)
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    text = KettuStrings.tf("%@ blocked %@", entry.plugin, entry.request),
-                    style = KettuType.facts.copy(fontWeight = FontWeight.Medium),
-                    color = colors.ink,
-                )
-                if (entry.reason.isNotBlank()) {
-                    Text(text = entry.reason, style = KettuType.tag, color = colors.ink3)
+            SelectionContainer(modifier = Modifier.weight(1f)) {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = KettuStrings.tf("%@ blocked %@", entry.plugin, entry.request),
+                        style = KettuType.facts.copy(fontWeight = FontWeight.Medium),
+                        color = colors.ink,
+                    )
+                    if (entry.reason.isNotBlank()) {
+                        Text(text = entry.reason, style = KettuType.tag, color = colors.ink3)
+                    }
                 }
             }
         }

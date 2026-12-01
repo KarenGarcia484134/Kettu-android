@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -542,18 +543,20 @@ fun GenUiTimelineCard(
         // Inline error message (if an RPC fails)
         if (!errorMessage.isNullOrBlank()) {
             val errShape = RoundedCornerShape(8.dp)
-            Text(
-                text = errorMessage!!,
-                style = KettuType.facts.copy(fontSize = 12.sp),
-                color = colors.danger,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 14.dp, end = 14.dp, bottom = 10.dp)
-                    .clip(errShape)
-                    .background(colors.dangerTint)
-                    .border(0.5.dp, colors.dangerBorder, errShape)
-                    .padding(horizontal = 10.dp, vertical = 7.dp),
-            )
+            SelectionContainer(modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    text = errorMessage!!,
+                    style = KettuType.facts.copy(fontSize = 12.sp),
+                    color = colors.danger,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 14.dp, end = 14.dp, bottom = 10.dp)
+                        .clip(errShape)
+                        .background(colors.dangerTint)
+                        .border(0.5.dp, colors.dangerBorder, errShape)
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                )
+            }
         }
 
         // Card footer

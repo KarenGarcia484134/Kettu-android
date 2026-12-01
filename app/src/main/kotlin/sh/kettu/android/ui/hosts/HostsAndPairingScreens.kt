@@ -57,6 +57,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -428,23 +429,22 @@ internal fun HostBanner(
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         KettuIconView(icon = icon, size = 18.dp, tint = fg)
-        Column(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
-        ) {
-            if (!title.isNullOrBlank()) {
-                Text(
-                    text = title,
-                    style = KettuType.facts.copy(fontWeight = FontWeight.SemiBold),
-                    color = fg,
-                )
-            }
-            if (text.isNotBlank()) {
-                Text(
-                    text = text,
-                    style = KettuType.facts,
-                    color = if (title.isNullOrBlank()) fg else colors.ink2,
-                )
+        SelectionContainer(modifier = Modifier.weight(1f)) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                if (!title.isNullOrBlank()) {
+                    Text(
+                        text = title,
+                        style = KettuType.facts.copy(fontWeight = FontWeight.SemiBold),
+                        color = fg,
+                    )
+                }
+                if (text.isNotBlank()) {
+                    Text(
+                        text = text,
+                        style = KettuType.facts,
+                        color = if (title.isNullOrBlank()) fg else colors.ink2,
+                    )
+                }
             }
         }
         if (!actionLabel.isNullOrBlank() && onAction != null) {
@@ -1392,11 +1392,13 @@ fun AddComputerScreen(
                                     tone = "warn",
                                 )
                             } else if (pasteText.isNotBlank() && parsedPreview == null) {
-                                Text(
-                                    text = KettuStrings.t("Not a valid Kettu pairing link or code"),
-                                    style = KettuType.facts,
-                                    color = colors.dangerStrong,
-                                )
+                                SelectionContainer {
+                                    Text(
+                                        text = KettuStrings.t("Not a valid Kettu pairing link or code"),
+                                        style = KettuType.facts,
+                                        color = colors.dangerStrong,
+                                    )
+                                }
                             } else if (parsedPreview != null) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
@@ -2537,19 +2539,21 @@ fun PairingScreen(
                                     )
                                 }
                             } else if (isOwnRelayLink) {
-                                Text(
-                                    text = if (KettuStrings.isChinese()) "这是自建中继链接，非配对码" else "Relay setup link, not pairing code",
-                                    style = KettuType.facts,
-                                    color = colors.warning,
-                                    modifier = Modifier.weight(1f),
-                                )
+                                SelectionContainer(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = if (KettuStrings.isChinese()) "这是自建中继链接，非配对码" else "Relay setup link, not pairing code",
+                                        style = KettuType.facts,
+                                        color = colors.warning,
+                                    )
+                                }
                             } else if (rawCode.isNotBlank()) {
-                                Text(
-                                    text = KettuStrings.t("Unrecognized format"),
-                                    style = KettuType.facts,
-                                    color = colors.dangerStrong,
-                                    modifier = Modifier.weight(1f),
-                                )
+                                SelectionContainer(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = KettuStrings.t("Unrecognized format"),
+                                        style = KettuType.facts,
+                                        color = colors.dangerStrong,
+                                    )
+                                }
                             } else {
                                 Spacer(Modifier.width(1.dp))
                             }

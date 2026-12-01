@@ -33,6 +33,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
@@ -1713,11 +1714,13 @@ private fun TaskStepCard(
                         }
 
                         if (round.stuck != null) {
-                            Text(
-                                text = stuckReasonText(round.stuck!!.reason, round.stuck!!.detail),
-                                style = KettuType.facts,
-                                color = colors.dangerStrong,
-                            )
+                            SelectionContainer {
+                                Text(
+                                    text = stuckReasonText(round.stuck!!.reason, round.stuck!!.detail),
+                                    style = KettuType.facts,
+                                    color = colors.dangerStrong,
+                                )
+                            }
                         }
 
                         // 关联会话与交付文档跳转按钮
@@ -1973,11 +1976,13 @@ private fun TaskNeedActionBox(
                 )
             }
             is TaskNeed.Stuck -> {
-                Text(
-                    text = stuckReasonText(need.reason, need.detail),
-                    style = KettuType.facts,
-                    color = colors.dangerStrong,
-                )
+                SelectionContainer {
+                    Text(
+                        text = stuckReasonText(need.reason, need.detail),
+                        style = KettuType.facts,
+                        color = colors.dangerStrong,
+                    )
+                }
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -2011,11 +2016,13 @@ private fun TaskNeedActionBox(
                 )
             }
             is TaskNeed.Blocked -> {
-                Text(
-                    text = blockedReasonText(need.reason),
-                    style = KettuType.facts,
-                    color = colors.att,
-                )
+                SelectionContainer {
+                    Text(
+                        text = blockedReasonText(need.reason),
+                        style = KettuType.facts,
+                        color = colors.att,
+                    )
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     KettuButton(
                         text = KettuStrings.t("Choose agent"),
@@ -2040,7 +2047,9 @@ private fun TaskNeedActionBox(
                 } else {
                     KettuStrings.t("Final merge needs attention.")
                 }
-                Text(text = msg, style = KettuType.facts, color = colors.dangerStrong)
+                SelectionContainer {
+                    Text(text = msg, style = KettuType.facts, color = colors.dangerStrong)
+                }
             }
             TaskNeed.Unknown -> Unit
         }
@@ -3003,8 +3012,15 @@ private fun TaskCenteredState(
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             KettuIconView(icon = icon, size = 34.dp, tint = colors.faint)
-            Text(text = title, style = KettuType.navTitle, color = colors.ink)
-            Text(text = detail, style = KettuType.facts, color = colors.ink3)
+            SelectionContainer {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(text = title, style = KettuType.navTitle, color = colors.ink)
+                    Text(text = detail, style = KettuType.facts, color = colors.ink3)
+                }
+            }
             if (actionLabel != null && onAction != null) {
                 Spacer(Modifier.height(6.dp))
                 KettuButton(text = actionLabel, onClick = onAction, compact = true)

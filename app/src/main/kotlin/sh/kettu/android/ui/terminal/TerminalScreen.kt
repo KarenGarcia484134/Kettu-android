@@ -523,11 +523,13 @@ fun TerminalPanelScreen(
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             KettuIconView(icon = KettuIcon.Terminal, size = 34.dp, tint = TerminalMuted)
-                            Text(
-                                text = errorText ?: KettuStrings.t("No terminals open"),
-                                style = KettuType.body,
-                                color = TerminalFg,
-                            )
+                            SelectionContainer {
+                                Text(
+                                    text = errorText ?: KettuStrings.t("No terminals open"),
+                                    style = KettuType.body,
+                                    color = TerminalFg,
+                                )
+                            }
                             KettuButton(
                                 text = KettuStrings.t("New terminal"),
                                 icon = KettuIcon.Plus,

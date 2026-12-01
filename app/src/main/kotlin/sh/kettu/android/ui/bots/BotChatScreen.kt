@@ -38,6 +38,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -498,13 +499,14 @@ fun BotChatScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 KettuIconView(icon = KettuIcon.Pause, size = 14.dp, tint = colors.warning)
-                Text(
-                    text = KettuStrings.t("This Bot is paused and won't dispatch new work."),
-                    style = KettuType.facts,
-                    color = colors.warning,
-                    modifier = Modifier.weight(1f),
-                    maxLines = 2,
-                )
+                SelectionContainer(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = KettuStrings.t("This Bot is paused and won't dispatch new work."),
+                        style = KettuType.facts,
+                        color = colors.warning,
+                        maxLines = 2,
+                    )
+                }
                 Text(
                     text = KettuStrings.t("Resume"),
                     style = KettuType.buttonSmall.copy(fontWeight = FontWeight.SemiBold),

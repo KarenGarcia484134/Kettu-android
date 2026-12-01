@@ -35,6 +35,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -938,12 +939,14 @@ fun ArtifactsTabScreen(
                     val err = buckets[host.id]?.error
                     if (!err.isNullOrBlank()) {
                         item(key = "err_${host.id}") {
-                            Text(
-                                text = "${host.state.value.name}: $err",
-                                style = KettuType.facts,
-                                color = colors.danger,
-                                modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
-                            )
+                            SelectionContainer {
+                                Text(
+                                    text = "${host.state.value.name}: $err",
+                                    style = KettuType.facts,
+                                    color = colors.danger,
+                                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+                                )
+                            }
                         }
                     }
                 }
@@ -1560,7 +1563,9 @@ fun SessionArtifactsPanelScreen(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text(text = error.orEmpty(), style = KettuType.facts, color = colors.danger)
+                SelectionContainer {
+                    Text(text = error.orEmpty(), style = KettuType.facts, color = colors.danger)
+                }
                 KettuButton(
                     text = KettuStrings.t("Retry"),
                     style = KettuButtonStyle.Subtle,

@@ -35,6 +35,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -896,14 +897,15 @@ fun KettuToastBar(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text(
-                text = toast.message,
-                style = KettuType.buttonSmall,
-                color = colors.toastInk,
-                modifier = Modifier.weight(1f),
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
+            SelectionContainer(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = toast.message,
+                    style = KettuType.buttonSmall,
+                    color = colors.toastInk,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
             if (toast.actionLabel != null && toast.onAction != null) {
                 Text(
                     text = toast.actionLabel,
@@ -941,11 +943,13 @@ fun LinkConfirmationDialog(
             )
         },
         text = {
-            Text(
-                text = url,
-                style = KettuType.code,
-                color = colors.ink2,
-            )
+            SelectionContainer {
+                Text(
+                    text = url,
+                    style = KettuType.code,
+                    color = colors.ink2,
+                )
+            }
         },
         confirmButton = {
             TextButton(onClick = onConfirm) {

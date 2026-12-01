@@ -30,6 +30,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
@@ -1351,17 +1352,19 @@ fun PhoneReportScreen(
                                 )
                             }
                             AnimatedVisibility(visible = crashExpanded) {
-                                Text(
-                                    text = crashPreview.orEmpty(),
-                                    style = KettuType.code.copy(fontSize = 11.5.sp, lineHeight = 16.sp),
-                                    color = colors.ink2,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(colors.codeBlock)
-                                        .border(0.5.dp, colors.line, RoundedCornerShape(10.dp))
-                                        .padding(10.dp),
-                                )
+                                SelectionContainer {
+                                    Text(
+                                        text = crashPreview.orEmpty(),
+                                        style = KettuType.code.copy(fontSize = 11.5.sp, lineHeight = 16.sp),
+                                        color = colors.ink2,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(colors.codeBlock)
+                                            .border(0.5.dp, colors.line, RoundedCornerShape(10.dp))
+                                            .padding(10.dp),
+                                    )
+                                }
                             }
                         }
                     }
@@ -1481,11 +1484,13 @@ fun PhoneReportScreen(
                         cornerRadius = 12.dp,
                         padding = PaddingValues(12.dp),
                     ) {
-                        Text(
-                            text = errorMessage!!,
-                            style = KettuType.facts,
-                            color = colors.dangerStrong,
-                        )
+                        SelectionContainer {
+                            Text(
+                                text = errorMessage!!,
+                                style = KettuType.facts,
+                                color = colors.dangerStrong,
+                            )
+                        }
                     }
                 }
             }

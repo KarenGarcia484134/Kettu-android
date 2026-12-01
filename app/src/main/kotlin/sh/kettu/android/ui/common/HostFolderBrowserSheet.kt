@@ -21,6 +21,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -417,14 +418,15 @@ private fun HostFolderBrowserContent(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     KettuIconView(icon = KettuIcon.Alert, size = 14.dp, tint = colors.dangerStrong)
-                    Text(
-                        text = loadError!!,
-                        style = KettuType.tag,
-                        color = colors.dangerStrong,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
+                    SelectionContainer(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = loadError!!,
+                            style = KettuType.tag,
+                            color = colors.dangerStrong,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                     Text(
                         text = KettuStrings.t("Try again"),
                         style = KettuType.tag.copy(fontWeight = FontWeight.SemiBold),
@@ -494,16 +496,20 @@ private fun HostFolderBrowserContent(
                             .padding(18.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Text(
-                            text = loadError!!,
-                            style = KettuType.facts,
-                            color = colors.dangerStrong,
-                        )
-                        Text(
-                            text = KettuStrings.t("You can go up, or try again."),
-                            style = KettuType.facts,
-                            color = colors.ink3,
-                        )
+                        SelectionContainer {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(
+                                    text = loadError!!,
+                                    style = KettuType.facts,
+                                    color = colors.dangerStrong,
+                                )
+                                Text(
+                                    text = KettuStrings.t("You can go up, or try again."),
+                                    style = KettuType.facts,
+                                    color = colors.ink3,
+                                )
+                            }
+                        }
                         KettuButton(
                             text = KettuStrings.t("Try again"),
                             style = KettuButtonStyle.Subtle,
@@ -634,13 +640,15 @@ private fun HostFolderBrowserContent(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     KettuIconView(icon = KettuIcon.Alert, size = 14.dp, tint = colors.dangerStrong)
-                    Text(
-                        text = actionError!!,
-                        style = KettuType.tag,
-                        color = colors.dangerStrong,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    SelectionContainer(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = actionError!!,
+                            style = KettuType.tag,
+                            color = colors.dangerStrong,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             } else {
                 val previewPath = shortenWithHome(targetPath ?: shownDir, homePath)

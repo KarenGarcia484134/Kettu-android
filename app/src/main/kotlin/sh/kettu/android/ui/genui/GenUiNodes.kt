@@ -31,6 +31,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.DatePicker
@@ -631,27 +632,29 @@ private fun KvNodeView(node: GenUiNode.Kv, ctx: GenUiRenderContext) {
 private fun CalloutNodeView(node: GenUiNode.Callout, ctx: GenUiRenderContext) {
     val colors = Palette.colors
     val shape = RoundedCornerShape(10.dp)
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .background(toneBackground(node.tone, colors))
-            .border(0.5.dp, toneBorder(node.tone, colors), shape)
-            .padding(horizontal = 12.dp, vertical = 9.dp),
-        verticalArrangement = Arrangement.spacedBy(3.dp),
-    ) {
-        if (!node.title.isNullOrBlank()) {
+    SelectionContainer {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(shape)
+                .background(toneBackground(node.tone, colors))
+                .border(0.5.dp, toneBorder(node.tone, colors), shape)
+                .padding(horizontal = 12.dp, vertical = 9.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            if (!node.title.isNullOrBlank()) {
+                Text(
+                    text = interpolateGenUiText(node.title!!, ctx.state),
+                    style = KettuType.facts.copy(fontWeight = FontWeight.SemiBold),
+                    color = toneForeground(node.tone, colors),
+                )
+            }
             Text(
-                text = interpolateGenUiText(node.title!!, ctx.state),
-                style = KettuType.facts.copy(fontWeight = FontWeight.SemiBold),
-                color = toneForeground(node.tone, colors),
+                text = interpolateGenUiText(node.content, ctx.state),
+                style = KettuType.facts.copy(fontSize = 13.sp, lineHeight = 19.sp),
+                color = colors.ink,
             )
         }
-        Text(
-            text = interpolateGenUiText(node.content, ctx.state),
-            style = KettuType.facts.copy(fontSize = 13.sp, lineHeight = 19.sp),
-            color = colors.ink,
-        )
     }
 }
 

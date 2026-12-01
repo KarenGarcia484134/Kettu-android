@@ -45,6 +45,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
@@ -1139,16 +1140,20 @@ private fun WelcomeStepOneContent(
                 ) {
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         KettuIconView(icon = KettuIcon.Info, size = 16.dp, tint = colors.warning)
-                        Text(
-                            text = KettuStrings.t("Signing out a device frees its place. Its computers stay paired, and it can sign in again later."),
-                            style = KettuType.facts,
-                            color = colors.ink,
-                        )
+                        SelectionContainer(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = KettuStrings.t("Signing out a device frees its place. Its computers stay paired, and it can sign in again later."),
+                                style = KettuType.facts,
+                                color = colors.ink,
+                            )
+                        }
                     }
                 }
             } else if (!signInError.isNullOrBlank()) {
                 Spacer(Modifier.height(12.dp))
-                Text(text = signInError, style = KettuType.facts, color = colors.dangerStrong)
+                SelectionContainer {
+                    Text(text = signInError, style = KettuType.facts, color = colors.dangerStrong)
+                }
             } else {
                 Spacer(Modifier.height(18.dp))
                 // 账号方式亮点简要预览行
@@ -1466,11 +1471,13 @@ private fun WelcomeStepTwoComputers(
                     }
                     if (!pairError.isNullOrBlank()) {
                         Spacer(Modifier.height(8.dp))
-                        Text(
-                            text = pairError,
-                            style = KettuType.facts,
-                            color = colors.dangerStrong,
-                        )
+                        SelectionContainer {
+                            Text(
+                                text = pairError,
+                                style = KettuType.facts,
+                                color = colors.dangerStrong,
+                            )
+                        }
                     }
                     Spacer(Modifier.height(10.dp))
                     Row(
@@ -1849,15 +1856,19 @@ private fun WelcomeStepFourPairOrDone(
                         }
                     } else if (pastedOwnRelayLink) {
                         Spacer(Modifier.height(8.dp))
-                        Text(
-                            text = ownRelayLinkInPairingHint(),
-                            style = KettuType.facts,
-                            color = colors.warning,
-                        )
+                        SelectionContainer {
+                            Text(
+                                text = ownRelayLinkInPairingHint(),
+                                style = KettuType.facts,
+                                color = colors.warning,
+                            )
+                        }
                     }
                     if (!errorText.isNullOrBlank()) {
                         Spacer(Modifier.height(8.dp))
-                        Text(text = errorText, style = KettuType.facts, color = colors.dangerStrong)
+                        SelectionContainer {
+                            Text(text = errorText, style = KettuType.facts, color = colors.dangerStrong)
+                        }
                     }
                     Spacer(Modifier.height(12.dp))
                     KettuButton(

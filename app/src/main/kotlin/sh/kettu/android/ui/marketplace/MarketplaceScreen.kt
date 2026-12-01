@@ -29,6 +29,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -646,11 +647,13 @@ fun MarketplaceScreen(
                             Spacer(Modifier.height(4.dp))
                             if (communityItems.isEmpty()) {
                                 KettuCard(modifier = Modifier.fillMaxWidth()) {
-                                    Text(
-                                        text = community?.error ?: KettuStrings.t("No community listings match this filter."),
-                                        style = KettuType.facts,
-                                        color = colors.ink3,
-                                    )
+                                    SelectionContainer {
+                                        Text(
+                                            text = community?.error ?: KettuStrings.t("No community listings match this filter."),
+                                            style = KettuType.facts,
+                                            color = colors.ink3,
+                                        )
+                                    }
                                 }
                             } else {
                                 KettuCard(modifier = Modifier.fillMaxWidth(), padding = PaddingValues(0.dp)) {
@@ -1091,11 +1094,21 @@ fun MarketplaceScreen(
                                     ) {
                                         Column(modifier = Modifier.weight(1f)) {
                                             Text(text = srv.title.ifBlank { srv.name }, style = KettuType.rowTitle, color = colors.ink)
-                                            Text(
-                                                text = srv.error ?: KettuStrings.tf("%lld tools exposed", srv.tools.size),
-                                                style = KettuType.facts,
-                                                color = if (srv.error != null) colors.dangerStrong else colors.ink3,
-                                            )
+                                            if (srv.error != null) {
+                                                SelectionContainer {
+                                                    Text(
+                                                        text = srv.error!!,
+                                                        style = KettuType.facts,
+                                                        color = colors.dangerStrong,
+                                                    )
+                                                }
+                                            } else {
+                                                Text(
+                                                    text = KettuStrings.tf("%lld tools exposed", srv.tools.size),
+                                                    style = KettuType.facts,
+                                                    color = colors.ink3,
+                                                )
+                                            }
                                         }
                                         KettuTag(
                                             text = if (srv.running) KettuStrings.t("Running") else KettuStrings.t("Idle"),
@@ -1571,12 +1584,23 @@ private fun PublishedTabContent(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(text = draft.manifest.name, style = KettuType.rowTitle, color = colors.ink)
-                            Text(
-                                text = draft.error ?: "${kindLabel(draft.manifest.kind)} · v${draft.manifest.version}",
-                                style = KettuType.facts,
-                                color = if (draft.refused) colors.dangerStrong else colors.ink3,
-                                maxLines = 2,
-                            )
+                            if (draft.error != null) {
+                                SelectionContainer {
+                                    Text(
+                                        text = draft.error!!,
+                                        style = KettuType.facts,
+                                        color = if (draft.refused) colors.dangerStrong else colors.ink3,
+                                        maxLines = 2,
+                                    )
+                                }
+                            } else {
+                                Text(
+                                    text = "${kindLabel(draft.manifest.kind)} · v${draft.manifest.version}",
+                                    style = KettuType.facts,
+                                    color = if (draft.refused) colors.dangerStrong else colors.ink3,
+                                    maxLines = 2,
+                                )
+                            }
                         }
                         KettuButton(
                             text = KettuStrings.t("Discard"),
@@ -1744,7 +1768,9 @@ private fun MineListingManageSheet(
                                 color = colors.ink3,
                             )
                             ver.effectiveRefusal?.let { ref ->
-                                Text(text = ref.reason, style = KettuType.facts, color = colors.dangerStrong)
+                                SelectionContainer {
+                                    Text(text = ref.reason, style = KettuType.facts, color = colors.dangerStrong)
+                                }
                             }
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -2876,15 +2902,17 @@ fun WorkflowDetailScreen(
                     if (entry.approval == WorkflowApproval.PENDING || entry.approval == WorkflowApproval.CHANGED) {
                         item {
                             KettuCard(modifier = Modifier.fillMaxWidth(), borderColor = colors.warning.copy(alpha = 0.35f)) {
-                                Text(
-                                    text = if (entry.approval == WorkflowApproval.CHANGED) {
-                                        KettuStrings.t("This workflow changed since you last approved it.")
-                                    } else {
-                                        KettuStrings.t("Review the steps below before letting agents run this workflow.")
-                                    },
-                                    style = KettuType.facts,
-                                    color = colors.ink2,
-                                )
+                                SelectionContainer {
+                                    Text(
+                                        text = if (entry.approval == WorkflowApproval.CHANGED) {
+                                            KettuStrings.t("This workflow changed since you last approved it.")
+                                        } else {
+                                            KettuStrings.t("Review the steps below before letting agents run this workflow.")
+                                        },
+                                        style = KettuType.facts,
+                                        color = colors.ink2,
+                                    )
+                                }
                                 Spacer(Modifier.height(10.dp))
                                 KettuButton(
                                     text = if (busy) KettuStrings.t("Approving…") else KettuStrings.t("Approve & enable"),
@@ -2917,14 +2945,18 @@ fun WorkflowDetailScreen(
                             KettuSectionHeader(title = KettuStrings.t("Validation issues"), count = entry.problems.size)
                             Spacer(Modifier.height(4.dp))
                             KettuCard(modifier = Modifier.fillMaxWidth(), borderColor = colors.dangerBorder) {
-                                entry.problems.forEachIndexed { idx, p ->
-                                    if (idx > 0) {
-                                        Spacer(Modifier.height(6.dp))
-                                        MarketCardDivider(startIndent = 0.dp)
-                                        Spacer(Modifier.height(6.dp))
+                                SelectionContainer {
+                                    Column {
+                                        entry.problems.forEachIndexed { idx, p ->
+                                            if (idx > 0) {
+                                                Spacer(Modifier.height(6.dp))
+                                                MarketCardDivider(startIndent = 0.dp)
+                                                Spacer(Modifier.height(6.dp))
+                                            }
+                                            Text(text = p.at, style = KettuType.code, color = colors.dangerStrong)
+                                            Text(text = p.message, style = KettuType.facts, color = colors.ink2)
+                                        }
                                     }
-                                    Text(text = p.at, style = KettuType.code, color = colors.dangerStrong)
-                                    Text(text = p.message, style = KettuType.facts, color = colors.ink2)
                                 }
                             }
                         }
@@ -3515,7 +3547,9 @@ private fun MarketBanner(text: String, tone: String = "danger") {
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         KettuIconView(icon = KettuIcon.AlertCircle, size = 17.dp, tint = fg)
-        Text(text = text, style = KettuType.facts, color = fg, modifier = Modifier.weight(1f))
+        SelectionContainer(modifier = Modifier.weight(1f)) {
+            Text(text = text, style = KettuType.facts, color = fg)
+        }
     }
 }
 

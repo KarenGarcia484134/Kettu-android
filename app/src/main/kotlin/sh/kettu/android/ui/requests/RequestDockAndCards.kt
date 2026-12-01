@@ -31,6 +31,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Surface
@@ -1341,11 +1342,13 @@ private fun ElicitationRequestBody(
                     Text(elicitation.message, style = KettuType.facts, color = colors.ink2)
                 }
                 RequestCodePreviewBox(text = elicitation.url, maxLines = 3)
-                Text(
-                    text = KettuStrings.t("Only open links from MCP servers you trust."),
-                    style = KettuType.tag,
-                    color = colors.warning,
-                )
+                SelectionContainer {
+                    Text(
+                        text = KettuStrings.t("Only open links from MCP servers you trust."),
+                        style = KettuType.tag,
+                        color = colors.warning,
+                    )
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1932,11 +1935,13 @@ private fun SettingsChangeRequestBody(
                         )
                     }
                     if (!item.warning.isNullOrBlank()) {
-                        Text(
-                            text = item.warning!!,
-                            style = KettuType.tag,
-                            color = colors.warning,
-                        )
+                        SelectionContainer {
+                            Text(
+                                text = item.warning!!,
+                                style = KettuType.tag,
+                                color = colors.warning,
+                            )
+                        }
                     }
                 }
             }
@@ -2390,13 +2395,15 @@ private fun RequestCodePreviewBox(text: String, maxLines: Int = 4) {
             .border(0.5.dp, colors.lineSubtle, RoundedCornerShape(10.dp))
             .padding(horizontal = 10.dp, vertical = 8.dp),
     ) {
-        Text(
-            text = text,
-            style = KettuType.code,
-            color = colors.threadInk,
-            maxLines = maxLines,
-            overflow = TextOverflow.Ellipsis,
-        )
+        SelectionContainer {
+            Text(
+                text = text,
+                style = KettuType.code,
+                color = colors.threadInk,
+                maxLines = maxLines,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 

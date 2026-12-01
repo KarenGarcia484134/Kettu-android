@@ -21,6 +21,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -495,25 +496,28 @@ private fun BotPluginChannelCard(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     KettuIconView(icon = KettuIcon.AlertCircle, size = 15.dp, tint = colors.warning)
-                    Text(
-                        text = KettuStrings.tf(
-                            "Missing plugin settings: %@",
-                            channel.missingRequiredSettings.joinToString(", "),
-                        ),
-                        style = KettuType.tag,
-                        color = colors.warning,
-                        modifier = Modifier.weight(1f),
-                    )
+                    SelectionContainer(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = KettuStrings.tf(
+                                "Missing plugin settings: %@",
+                                channel.missingRequiredSettings.joinToString(", "),
+                            ),
+                            style = KettuType.tag,
+                            color = colors.warning,
+                        )
+                    }
                 }
             }
 
             // Live runtime error detail
             if (!channel.detail.isNullOrBlank()) {
-                Text(
-                    text = channel.detail!!,
-                    style = KettuType.tag,
-                    color = if (channel.state == BotChannelConnectionState.ERROR) colors.danger else colors.ink3,
-                )
+                SelectionContainer {
+                    Text(
+                        text = channel.detail!!,
+                        style = KettuType.tag,
+                        color = if (channel.state == BotChannelConnectionState.ERROR) colors.danger else colors.ink3,
+                    )
+                }
             }
 
             HorizontalDivider(thickness = 0.5.dp, color = colors.lineSubtle)
@@ -719,16 +723,17 @@ private fun BotPluginChannelCard(
                         size = 14.dp,
                         tint = if (testResult.ok) colors.success else colors.danger,
                     )
-                    Text(
-                        text = if (testResult.ok) {
-                            testResult.label?.takeIf { it.isNotBlank() } ?: KettuStrings.t("Connection verified")
-                        } else {
-                            testResult.error?.takeIf { it.isNotBlank() } ?: KettuStrings.t("Connection test failed")
-                        },
-                        style = KettuType.tag,
-                        color = if (testResult.ok) colors.success else colors.danger,
-                        modifier = Modifier.weight(1f),
-                    )
+                    SelectionContainer(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (testResult.ok) {
+                                testResult.label?.takeIf { it.isNotBlank() } ?: KettuStrings.t("Connection verified")
+                            } else {
+                                testResult.error?.takeIf { it.isNotBlank() } ?: KettuStrings.t("Connection test failed")
+                            },
+                            style = KettuType.tag,
+                            color = if (testResult.ok) colors.success else colors.danger,
+                        )
+                    }
                 }
             }
 

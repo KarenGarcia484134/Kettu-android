@@ -24,6 +24,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -835,11 +836,13 @@ fun ProjectIconPickerSheet(
                         )
                     }
                     if (!emojiError.isNullOrBlank()) {
-                        Text(
-                            text = emojiError!!,
-                            style = KettuType.tag,
-                            color = colors.dangerStrong,
-                        )
+                        SelectionContainer {
+                            Text(
+                                text = emojiError!!,
+                                style = KettuType.tag,
+                                color = colors.dangerStrong,
+                            )
+                        }
                     }
                 }
 
@@ -898,11 +901,13 @@ fun ProjectIconPickerSheet(
             }
 
             if (!online) {
-                Text(
-                    text = KettuStrings.t("This computer is offline."),
-                    style = KettuType.facts,
-                    color = colors.warning,
-                )
+                SelectionContainer {
+                    Text(
+                        text = KettuStrings.t("This computer is offline."),
+                        style = KettuType.facts,
+                        color = colors.warning,
+                    )
+                }
             }
 
             if (!saveError.isNullOrBlank()) {
@@ -914,11 +919,13 @@ fun ProjectIconPickerSheet(
                         .border(0.5.dp, colors.dangerBorder, RoundedCornerShape(10.dp))
                         .padding(horizontal = 12.dp, vertical = 9.dp),
                 ) {
-                    Text(
-                        text = saveError!!,
-                        style = KettuType.facts,
-                        color = colors.dangerStrong,
-                    )
+                    SelectionContainer {
+                        Text(
+                            text = saveError!!,
+                            style = KettuType.facts,
+                            color = colors.dangerStrong,
+                        )
+                    }
                 }
             }
 

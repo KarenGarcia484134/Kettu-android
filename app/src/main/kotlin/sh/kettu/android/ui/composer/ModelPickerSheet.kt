@@ -27,6 +27,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -1669,17 +1670,19 @@ private fun PromptCacheSection(info: PromptCacheInfoPresentation) {
                     tint = colors.warning,
                     modifier = Modifier.padding(top = 2.dp),
                 )
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(
-                        text = dropNotice.title,
-                        style = KettuType.facts.copy(fontWeight = FontWeight.Medium),
-                        color = colors.warning,
-                    )
-                    Text(
-                        text = dropNotice.detail,
-                        style = KettuType.tag,
-                        color = colors.ink2,
-                    )
+                SelectionContainer(modifier = Modifier.weight(1f)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = dropNotice.title,
+                            style = KettuType.facts.copy(fontWeight = FontWeight.Medium),
+                            color = colors.warning,
+                        )
+                        Text(
+                            text = dropNotice.detail,
+                            style = KettuType.tag,
+                            color = colors.ink2,
+                        )
+                    }
                 }
             }
         }

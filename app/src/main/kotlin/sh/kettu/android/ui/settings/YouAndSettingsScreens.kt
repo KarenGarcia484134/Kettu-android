@@ -41,6 +41,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.GenericShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Slider
@@ -1939,12 +1940,13 @@ private fun AccountSettingsSubScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
-                                    Text(
-                                        text = loadError ?: KettuStrings.t("Couldn't load the devices."),
-                                        style = KettuType.facts,
-                                        color = colors.ink3,
-                                        modifier = Modifier.weight(1f),
-                                    )
+                                    SelectionContainer(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = loadError ?: KettuStrings.t("Couldn't load the devices."),
+                                            style = KettuType.facts,
+                                            color = colors.ink3,
+                                        )
+                                    }
                                     KettuButton(
                                         text = KettuStrings.t("Try again"),
                                         style = KettuButtonStyle.Subtle,
@@ -2918,20 +2920,24 @@ private fun NotificationsSettingsSubScreen(
                                 KettuIconView(icon = KettuIcon.BellOff, size = 18.dp, tint = colors.fox)
                             }
                             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text(
-                                    text = KettuStrings.t("Notifications are off for Kettu"),
-                                    style = KettuType.rowTitle.copy(fontWeight = FontWeight.SemiBold),
-                                    color = colors.ink,
-                                )
-                                Text(
-                                    text = if (KettuStrings.isChinese()) {
-                                        "系统当前未授予通知权限，电脑无法在智能体等待你批准或完成任务时提醒这台设备。"
-                                    } else {
-                                        "Your computers can't alert this device when an agent needs your approval. Allow notifications in Android settings."
-                                    },
-                                    style = KettuType.facts,
-                                    color = colors.ink2,
-                                )
+                                SelectionContainer {
+                                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Text(
+                                            text = KettuStrings.t("Notifications are off for Kettu"),
+                                            style = KettuType.rowTitle.copy(fontWeight = FontWeight.SemiBold),
+                                            color = colors.ink,
+                                        )
+                                        Text(
+                                            text = if (KettuStrings.isChinese()) {
+                                                "系统当前未授予通知权限，电脑无法在智能体等待你批准或完成任务时提醒这台设备。"
+                                            } else {
+                                                "Your computers can't alert this device when an agent needs your approval. Allow notifications in Android settings."
+                                            },
+                                            style = KettuType.facts,
+                                            color = colors.ink2,
+                                        )
+                                    }
+                                }
                                 Spacer(Modifier.height(6.dp))
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -3864,20 +3870,24 @@ private fun SecuritySettingsSubScreen(
                         ) {
                             KettuIconView(icon = KettuIcon.Alert, size = 20.dp, tint = colors.warning)
                             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text(
-                                    text = if (KettuStrings.isChinese()) "尚未设置系统生物识别或锁屏密码" else "No biometric or screen lock set up",
-                                    style = KettuType.rowTitle,
-                                    color = colors.ink,
-                                )
-                                Text(
-                                    text = if (KettuStrings.isChinese()) {
-                                        "前往 Android 系统安全设置录入指纹、人脸或锁屏密码后，即可启用 Kettu 应用锁。"
-                                    } else {
-                                        "Enroll fingerprint, face unlock, or a device PIN in Android settings to enable Kettu app lock."
-                                    },
-                                    style = KettuType.facts,
-                                    color = colors.ink2,
-                                )
+                                SelectionContainer {
+                                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Text(
+                                            text = if (KettuStrings.isChinese()) "尚未设置系统生物识别或锁屏密码" else "No biometric or screen lock set up",
+                                            style = KettuType.rowTitle,
+                                            color = colors.ink,
+                                        )
+                                        Text(
+                                            text = if (KettuStrings.isChinese()) {
+                                                "前往 Android 系统安全设置录入指纹、人脸或锁屏密码后，即可启用 Kettu 应用锁。"
+                                            } else {
+                                                "Enroll fingerprint, face unlock, or a device PIN in Android settings to enable Kettu app lock."
+                                            },
+                                            style = KettuType.facts,
+                                            color = colors.ink2,
+                                        )
+                                    }
+                                }
                                 KettuButton(
                                     text = if (KettuStrings.isChinese()) "打开系统安全设置" else "Open security settings",
                                     icon = KettuIcon.External,

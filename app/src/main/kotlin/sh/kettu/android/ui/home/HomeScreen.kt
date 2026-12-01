@@ -31,6 +31,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -2834,17 +2835,19 @@ private fun RestartingHostBanner(
             modifier = Modifier.fillMaxWidth(),
         ) {
             ConnectionStatusDot(state = HostLinkVisual.Reconnecting, size = 8.dp)
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    text = KettuStrings.tf("%@ is restarting to install an update.", hostState.name),
-                    style = KettuType.facts.copy(fontWeight = FontWeight.SemiBold),
-                    color = colors.primaryInk,
-                )
-                Text(
-                    text = KettuStrings.t("This device will reconnect automatically once it finishes."),
-                    style = KettuType.facts,
-                    color = colors.ink2,
-                )
+            SelectionContainer(modifier = Modifier.weight(1f)) {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = KettuStrings.tf("%@ is restarting to install an update.", hostState.name),
+                        style = KettuType.facts.copy(fontWeight = FontWeight.SemiBold),
+                        color = colors.primaryInk,
+                    )
+                    Text(
+                        text = KettuStrings.t("This device will reconnect automatically once it finishes."),
+                        style = KettuType.facts,
+                        color = colors.ink2,
+                    )
+                }
             }
             KettuIconView(icon = KettuIcon.ChevronRight, size = 16.dp, tint = colors.primaryInk)
         }
@@ -2882,12 +2885,13 @@ private fun OfflineHostBanner(
             modifier = Modifier.fillMaxWidth(),
         ) {
             ConnectionStatusDot(state = hostState.linkVisual, size = 8.dp)
-            Text(
-                text = detailText,
-                style = KettuType.facts,
-                color = colors.ink2,
-                modifier = Modifier.weight(1f),
-            )
+            SelectionContainer(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = detailText,
+                    style = KettuType.facts,
+                    color = colors.ink2,
+                )
+            }
             if (onRetry != null) {
                 KettuButton(
                     text = KettuStrings.t("Retry"),

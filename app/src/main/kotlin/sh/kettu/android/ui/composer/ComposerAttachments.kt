@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -872,14 +873,15 @@ private fun AttachmentErrorNotice(
         horizontalArrangement = Arrangement.spacedBy(7.dp),
     ) {
         KettuIconView(icon = KettuIcon.AlertCircle, size = 14.dp, tint = colors.dangerStrong)
-        Text(
-            text = message,
-            style = KettuType.tag,
-            color = colors.dangerStrong,
-            maxLines = 3,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
-        )
+        SelectionContainer(modifier = Modifier.weight(1f)) {
+            Text(
+                text = message,
+                style = KettuType.tag,
+                color = colors.dangerStrong,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
         Box(
             modifier = Modifier
                 .size(26.dp)

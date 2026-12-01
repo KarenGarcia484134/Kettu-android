@@ -33,6 +33,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -854,12 +855,13 @@ fun UsageTabScreen(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
                                 KettuIconView(KettuIcon.AlertCircle, size = 16.dp, tint = colors.dangerStrong)
-                                Text(
-                                    text = loadError.orEmpty(),
-                                    style = KettuType.facts,
-                                    color = colors.danger,
-                                    modifier = Modifier.weight(1f),
-                                )
+                                SelectionContainer(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = loadError.orEmpty(),
+                                        style = KettuType.facts,
+                                        color = colors.danger,
+                                    )
+                                }
                                 Text(
                                     text = trU(isZh, "Retry", "重试"),
                                     style = KettuType.buttonSmall,
@@ -3122,11 +3124,13 @@ fun PlanLimitsDetailScreen(
                             }
 
                             if (!resets.error.isNullOrBlank()) {
-                                Text(
-                                    text = resets.error!!,
-                                    style = KettuType.facts,
-                                    color = colors.danger,
-                                )
+                                SelectionContainer {
+                                    Text(
+                                        text = resets.error!!,
+                                        style = KettuType.facts,
+                                        color = colors.danger,
+                                    )
+                                }
                             }
 
                             val each = resets.each.orEmpty()

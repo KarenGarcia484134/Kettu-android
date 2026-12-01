@@ -30,6 +30,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -1052,13 +1053,25 @@ internal fun UnsentMessagesStrip(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    Text(
-                        text = failure ?: KettuStrings.t("Sends when it is back"),
-                        style = KettuType.tag,
-                        color = if (failure == null) colors.ink3 else colors.dangerStrong,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    if (failure != null) {
+                        SelectionContainer {
+                            Text(
+                                text = failure,
+                                style = KettuType.tag,
+                                color = colors.dangerStrong,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = KettuStrings.t("Sends when it is back"),
+                            style = KettuType.tag,
+                            color = colors.ink3,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
                 val actionLabel = when {
                     failure != null -> KettuStrings.t("Retry")
