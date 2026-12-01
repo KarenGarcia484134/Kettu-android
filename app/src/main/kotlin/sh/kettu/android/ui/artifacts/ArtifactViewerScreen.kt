@@ -47,6 +47,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
@@ -840,12 +841,13 @@ fun ArtifactViewerScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text(
-                        text = KettuStrings.tf("Showing v%lld of %lld", shownVersion, headVersion),
-                        style = KettuType.facts.copy(fontWeight = FontWeight.Medium),
-                        color = colors.warning,
-                        modifier = Modifier.weight(1f),
-                    )
+                    SelectionContainer(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = KettuStrings.tf("Showing v%lld of %lld", shownVersion, headVersion),
+                            style = KettuType.facts.copy(fontWeight = FontWeight.Medium),
+                            color = colors.warning,
+                        )
+                    }
                     Text(
                         text = KettuStrings.t("Restore"),
                         style = KettuType.buttonSmall,
@@ -905,12 +907,19 @@ fun ArtifactViewerScreen(
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         KettuIconView(icon = KettuIcon.Alert, size = 30.dp, tint = colors.dangerStrong)
-                        Text(
-                            text = KettuStrings.t("Could not open this artifact"),
-                            style = KettuType.navTitle,
-                            color = colors.ink,
-                        )
-                        Text(text = errorText.orEmpty(), style = KettuType.facts, color = colors.ink3)
+                        SelectionContainer {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Text(
+                                    text = KettuStrings.t("Could not open this artifact"),
+                                    style = KettuType.navTitle,
+                                    color = colors.ink,
+                                )
+                                Text(text = errorText.orEmpty(), style = KettuType.facts, color = colors.ink3)
+                            }
+                        }
                         KettuButton(
                             text = KettuStrings.t("Retry"),
                             style = KettuButtonStyle.Subtle,

@@ -133,31 +133,40 @@ class HostCache {
         loaded = true
     }
 
-    /** 仅替换会话摘要列表（保留已知的 Workflow 步骤会话），用于部分 RPC 成功时增量刷新。 */
-    fun loadSessions(sessions: List<SessionSummary>) {
-        // 主机普通列表不包含 Workflow 步骤会话，刷新时保留已知步骤会话，随任务一起清理
+    /** Replaces the listed sessions (keeping known workflow step sessions). */
+    fun loadSessions(
+        sessions: List<SessionSummary>,
+        clearPrepared: Boolean = true,
+    ) {
+        // Keep known workflow step sessions because the host's main session list omits them.
         val steps = _summaries.filterValues { it.origin == SessionOrigin.TASK }
         _summaries.clear()
         for ((id, step) in steps) _summaries[id] = step
         for (session in sessions) {
             _summaries[session.id] = listed(session)
         }
-        prepared = null
+        if (clearPrepared) prepared = null
         loaded = true
     }
 
+    /** Clears the connection-bound prepared session summary (for example on disconnect or adoption). */
+    fun clearPrepared() {
+        prepared = null
+    }
+
     /**
-     * 应用主机 `sessions.list` 增量同步结果（支持 `session-list-delta`）：
-     * - [full] 为 true 时全量替换普通会话列表（保留 Workflow 步骤会话）；
-     * - [full] 为 false 时仅删除 [removed] 并按 [changed] 执行 upsert。
+     * Applies a `sessions.list` delta response (`session-list-delta`):
+     * - when [full] is true, replaces regular sessions while preserving workflow step sessions;
+     * - when [full] is false, removes [removed] and upserts [changed].
      */
     fun applySessionsDelta(
         full: Boolean,
         changed: List<SessionSummary>,
         removed: List<String>,
+        clearPreparedOnFull: Boolean = true,
     ) {
         if (full) {
-            loadSessions(changed)
+            loadSessions(changed, clearPrepared = clearPreparedOnFull)
             return
         }
         for (sessionId in removed) {

@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.LinearProgressIndicator
@@ -315,12 +316,13 @@ fun AppUpdateDialogHost(updater: AppUpdateController) {
                                 .padding(12.dp),
                         ) {
                             KettuIconView(icon = KettuIcon.AlertCircle, size = 18.dp, tint = colors.dangerStrong)
-                            Text(
-                                text = s.message,
-                                style = KettuType.facts,
-                                color = colors.dangerStrong,
-                                modifier = Modifier.weight(1f),
-                            )
+                            SelectionContainer(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = s.message,
+                                    style = KettuType.facts,
+                                    color = colors.dangerStrong,
+                                )
+                            }
                         }
                         Row(
                             modifier = Modifier.fillMaxWidth(),

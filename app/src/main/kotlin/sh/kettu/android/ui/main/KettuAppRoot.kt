@@ -36,6 +36,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -383,11 +384,13 @@ fun KettuAppRoot(
                     )
                 },
                 text = {
-                    Text(
-                        text = errState.actionError.orEmpty(),
-                        style = KettuType.body,
-                        color = colors.ink2,
-                    )
+                    SelectionContainer {
+                        Text(
+                            text = errState.actionError.orEmpty(),
+                            style = KettuType.body,
+                            color = colors.ink2,
+                        )
+                    }
                 },
                 confirmButton = {
                     TextButton(onClick = { errHost.clearActionError() }) {
@@ -1507,17 +1510,19 @@ private fun CrashReportBanner(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             KettuIconView(icon = KettuIcon.AlertCircle, size = 18.dp, tint = colors.warning)
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = KettuStrings.t("Kettu closed unexpectedly last time"),
-                    style = KettuType.buttonSmall.copy(fontWeight = FontWeight.SemiBold),
-                    color = colors.ink,
-                )
-                Text(
-                    text = KettuStrings.t("Send the diagnostic log to help fix it."),
-                    style = KettuType.tag,
-                    color = colors.ink3,
-                )
+            SelectionContainer(modifier = Modifier.weight(1f)) {
+                Column {
+                    Text(
+                        text = KettuStrings.t("Kettu closed unexpectedly last time"),
+                        style = KettuType.buttonSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = colors.ink,
+                    )
+                    Text(
+                        text = KettuStrings.t("Send the diagnostic log to help fix it."),
+                        style = KettuType.tag,
+                        color = colors.ink3,
+                    )
+                }
             }
             KettuButton(
                 text = KettuStrings.t("Report"),

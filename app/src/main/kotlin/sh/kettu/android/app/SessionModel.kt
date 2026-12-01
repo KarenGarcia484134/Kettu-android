@@ -12,8 +12,12 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import sh.kettu.android.system.Traces
+import sh.kettu.android.ui.composer.formatAttachmentBatchError
+import sh.kettu.android.ui.composer.planAttachmentBatch
 import sh.kettu.android.ui.session.createImageThumbnailDataUrl
 import sh.kettu.kit.client.addAttachment
 import sh.kettu.kit.client.context
@@ -31,11 +35,13 @@ import sh.kettu.kit.model.ConfigValue
 import sh.kettu.kit.model.ContentRef
 import sh.kettu.kit.model.ContextBreakdown
 import sh.kettu.kit.model.HostEventMessage
+import sh.kettu.kit.model.LastRequest
 import sh.kettu.kit.model.OptimisticSendTracker
 import sh.kettu.kit.model.OutputSpeed
 import sh.kettu.kit.model.PatchBatch
 import sh.kettu.kit.model.PastedText
 import sh.kettu.kit.model.PlanEntry
+import sh.kettu.kit.model.PromptCacheDrop
 import sh.kettu.kit.model.QueuedPrompt
 import sh.kettu.kit.model.ReplyAnnotation
 import sh.kettu.kit.model.RewoundView
@@ -53,6 +59,7 @@ import sh.kettu.kit.model.ToolTimes
 import sh.kettu.kit.model.UnsentMessage
 import sh.kettu.kit.model.UserContent
 import sh.kettu.kit.model.WorkflowSuggestion
+import sh.kettu.kit.model.applyConfigOptionPick
 import sh.kettu.kit.model.showing
 
 /** 单个会话页完整可观察状态快照。 */
@@ -80,6 +87,8 @@ data class SessionUiState(
     val attachments: List<Attachment> = emptyList(),
     /** Pictures and files being read and added on the host for the draft. */
     val uploading: Int = 0,
+    /** Validation or upload errors from the latest attachment batch. */
+    val attachmentErrors: List<String> = emptyList(),
     val pendingFiles: List<String> = emptyList(),
     val annotations: List<ReplyAnnotation> = emptyList(),
     val unsent: List<UnsentMessage> = emptyList(),
@@ -129,6 +138,14 @@ data class SessionUiState(
     /** 当前输出速率统计。 */
     val outputSpeed: OutputSpeed?
         get() = sessionView?.speed
+
+    /** Latest main-thread model request reported by the host, used for real cache hit rate. */
+    val lastRequest: LastRequest?
+        get() = sessionView?.lastRequest
+
+    /** Ephemeral prompt cache hit drop observed after the latest completed turn, if any. */
+    val cacheDrop: PromptCacheDrop?
+        get() = sessionView?.cacheDrop
 
     /** 侧聊视图。 */
     val sideChat: SideChatView?
@@ -223,6 +240,8 @@ class SessionModel(
     private var patchFlushJob: Job? = null
     private var lastPatchFlushMs: Long = 0L
     private var lastAttachEarlyMs: Long = 0L
+    /** Serializes `sessions.setConfigOption` calls so model switches settle before speed/effort updates. */
+    private val configOptionMutex = Mutex()
     /** 本地乐观发送气泡状态追踪器，等待主机真实回声原位无感替换。 */
     private val optimistic = OptimisticSendTracker()
     /** 客户端观测的工具调用执行起止时间追踪器，用于运行中卡片实时耗时展示。 */
@@ -552,14 +571,78 @@ class SessionModel(
         editDraft { it.copy(pasted = it.pasted.filterNot { p -> p.id == id }) }
     }
 
+    /** Dismisses any visible attachment validation or upload error notice in the composer. */
+    fun dismissAttachmentErrors() {
+        _state.update { it.copy(attachmentErrors = emptyList()) }
+    }
+
     /** Reads a picked picture or file and adds it on the host for the next message. */
     fun attach(load: suspend () -> Triple<ByteArray, String, String>, onAdded: () -> Unit = {}) {
-        _state.update { it.copy(uploading = it.uploading + 1) }
+        attachBatch(listOf(load), onAdded = onAdded)
+    }
+
+    /**
+     * Reads and uploads a batch of multi-selected pictures or files sequentially, enforcing the
+     * per-message attachment limit and preserving valid items when part of the batch fails.
+     */
+    fun attachBatch(
+        loads: List<suspend () -> Triple<ByteArray, String, String>>,
+        onAdded: () -> Unit = {},
+    ) {
+        if (loads.isEmpty()) return
+        if (!host.isOnline) {
+            val offlineMsg = KettuStrings.t("Host is offline")
+            _state.update { it.copy(attachmentErrors = listOf(offlineMsg)) }
+            host.reportActionError(offlineMsg)
+            return
+        }
+        val cur = _state.value
+        val plan = planAttachmentBatch(
+            picked = loads,
+            existingCount = cur.attachments.size,
+            uploadingCount = cur.uploading,
+        )
+        val initialErrors = listOfNotNull(plan.limitMessage)
+        if (plan.accepted.isEmpty()) {
+            if (initialErrors.isNotEmpty()) {
+                _state.update { it.copy(attachmentErrors = initialErrors) }
+                host.reportActionError(formatAttachmentBatchError(initialErrors))
+            }
+            return
+        }
+        _state.update {
+            it.copy(
+                uploading = it.uploading + plan.accepted.size,
+                attachmentErrors = initialErrors,
+            )
+        }
         scope.launch {
+            var left = plan.accepted.size
+            var addedCount = 0
+            val errors = initialErrors.toMutableList()
             try {
-                if (upload(load)) onAdded()
+                for (load in plan.accepted) {
+                    val failure = uploadReturningError(load)
+                    if (failure == null) {
+                        addedCount += 1
+                    } else {
+                        errors += failure
+                    }
+                    left -= 1
+                    _state.update { it.copy(uploading = (it.uploading - 1).coerceAtLeast(0)) }
+                }
             } finally {
-                _state.update { it.copy(uploading = (it.uploading - 1).coerceAtLeast(0)) }
+                if (left > 0) {
+                    _state.update { it.copy(uploading = (it.uploading - left).coerceAtLeast(0)) }
+                }
+            }
+            if (addedCount > 0) {
+                onAdded()
+            }
+            if (errors.isNotEmpty()) {
+                val distinctErrors = errors.distinct()
+                _state.update { it.copy(attachmentErrors = distinctErrors) }
+                host.reportActionError(formatAttachmentBatchError(distinctErrors))
             }
         }
     }
@@ -567,23 +650,49 @@ class SessionModel(
     /** Adds what another app shared, one file at a time so only one is held in memory. */
     fun attachShared(loads: List<suspend () -> Triple<ByteArray, String, String>>) {
         if (loads.isEmpty()) return
-        _state.update { it.copy(uploading = it.uploading + loads.size) }
+        val cur = _state.value
+        val plan = planAttachmentBatch(
+            picked = loads,
+            existingCount = cur.attachments.size,
+            uploadingCount = cur.uploading,
+        )
+        val initialErrors = listOfNotNull(plan.limitMessage)
+        if (plan.accepted.isEmpty()) {
+            if (initialErrors.isNotEmpty()) {
+                _state.update { it.copy(attachmentErrors = initialErrors) }
+                host.reportActionError(formatAttachmentBatchError(initialErrors))
+            }
+            return
+        }
+        _state.update {
+            it.copy(
+                uploading = it.uploading + plan.accepted.size,
+                attachmentErrors = initialErrors,
+            )
+        }
         scope.launch {
-            var left = loads.size
+            var left = plan.accepted.size
+            val errors = initialErrors.toMutableList()
             try {
-                for (load in loads) {
-                    upload(load)
-                    left--
+                for (load in plan.accepted) {
+                    val failure = uploadReturningError(load)
+                    if (failure != null) errors += failure
+                    left -= 1
                     _state.update { it.copy(uploading = (it.uploading - 1).coerceAtLeast(0)) }
                 }
             } finally {
                 if (left > 0) _state.update { it.copy(uploading = (it.uploading - left).coerceAtLeast(0)) }
             }
+            if (errors.isNotEmpty()) {
+                val distinctErrors = errors.distinct()
+                _state.update { it.copy(attachmentErrors = distinctErrors) }
+                host.reportActionError(formatAttachmentBatchError(distinctErrors))
+            }
         }
     }
 
-    /** Adds one file on the host for the next message; a failure is reported and gives false. */
-    private suspend fun upload(load: suspend () -> Triple<ByteArray, String, String>): Boolean =
+    /** Uploads one attachment on the host; returns null on success or a user-facing error message. */
+    private suspend fun uploadReturningError(load: suspend () -> Triple<ByteArray, String, String>): String? =
         try {
             val (bytes, mimeType, name) = load()
             val thumb = if (host.dispatcher == Dispatchers.Unconfined) {
@@ -593,12 +702,11 @@ class SessionModel(
             }
             val record = host.client.addAttachment(bytes = bytes, mimeType = mimeType, name = name, thumb = thumb)
             editDraft { it.copy(attachments = it.attachments + record) }
-            true
+            null
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
-            host.reportActionError(e.message ?: KettuStrings.t("Failed to upload attachment"))
-            false
+            e.message?.takeIf { it.isNotBlank() } ?: KettuStrings.t("Failed to upload attachment")
         }
 
     fun removeAttachment(id: String) {
@@ -681,6 +789,7 @@ class SessionModel(
                 draft = "",
                 pasted = emptyList(),
                 attachments = emptyList(),
+                attachmentErrors = emptyList(),
                 annotations = emptyList(),
                 pendingFiles = emptyList(),
                 replyInsteadMode = false,
@@ -965,37 +1074,58 @@ class SessionModel(
     }
 
     fun setConfigOption(optionId: String, value: ConfigValue) {
-        _state.update { it.copy(pendingConfigPicks = it.pendingConfigPicks + (optionId to value)) }
+        val agentId = _state.value.sessionView?.agentId ?: _state.value.summary?.agentId
+        val agentLevels = agentId?.let { id ->
+            host.state.value.agentOptions.firstOrNull { it.agentId == id }?.levels
+        }.orEmpty()
+        _state.update { cur ->
+            val nextPending = applyConfigOptionPick(
+                picks = cur.pendingConfigPicks,
+                options = cur.configOptions,
+                levels = agentLevels,
+                optionId = optionId,
+                value = value,
+            )
+            cur.copy(pendingConfigPicks = nextPending)
+        }
         scope.launch {
-            runCatching {
-                host.client.setConfigOption(ref.sessionId, optionId, value)
-                val snap = host.client.snapshot(ref.sessionId)
-                val next = runOffMain(Dispatchers.Default) { ThreadState.fromSnapshot(snap) }
-                discardPendingPatches()
-                optimistic.onSnapshotLoaded(next, host.ownDeviceId)
-                toolTimes.observe(next, nowMs())
-                _state.update { cur ->
-                    val nextPending = if (cur.pendingConfigPicks[optionId] == value) {
-                        cur.pendingConfigPicks - optionId
-                    } else {
-                        cur.pendingConfigPicks
+            configOptionMutex.withLock {
+                runCatching {
+                    host.client.setConfigOption(ref.sessionId, optionId, value)
+                    val snap = host.client.snapshot(ref.sessionId)
+                    val next = runOffMain(Dispatchers.Default) { ThreadState.fromSnapshot(snap) }
+                    discardPendingPatches()
+                    optimistic.onSnapshotLoaded(next, host.ownDeviceId)
+                    toolTimes.observe(next, nowMs())
+                    _state.update { cur ->
+                        val nextConfig = next.session.config
+                        val isModelSwitch = nextConfig.any {
+                            it.id == optionId && it.category == ConfigOption.Category.MODEL && !it.isBoolean
+                        }
+                        val nextPending = cur.pendingConfigPicks.filter { (key, pendingVal) ->
+                            if (key == optionId && pendingVal == value) return@filter false
+                            val updatedOpt = nextConfig.firstOrNull { it.id == key }
+                            if (updatedOpt != null && updatedOpt.value == pendingVal) return@filter false
+                            if (isModelSwitch && updatedOpt == null) return@filter false
+                            true
+                        }
+                        cur.withThread(next).copy(
+                            summary = host.sessionSummary(ref.sessionId) ?: cur.summary,
+                            pendingConfigPicks = nextPending,
+                        )
                     }
-                    cur.withThread(next).copy(
-                        summary = host.sessionSummary(ref.sessionId) ?: cur.summary,
-                        pendingConfigPicks = nextPending,
-                    )
-                }
-                host.cacheThread(next)
-            }.onFailure { err ->
-                _state.update { cur ->
-                    val nextPending = if (cur.pendingConfigPicks[optionId] == value) {
-                        cur.pendingConfigPicks - optionId
-                    } else {
-                        cur.pendingConfigPicks
+                    host.cacheThread(next)
+                }.onFailure { err ->
+                    _state.update { cur ->
+                        val nextPending = if (cur.pendingConfigPicks[optionId] == value) {
+                            cur.pendingConfigPicks - optionId
+                        } else {
+                            cur.pendingConfigPicks
+                        }
+                        cur.copy(pendingConfigPicks = nextPending)
                     }
-                    cur.copy(pendingConfigPicks = nextPending)
+                    host.reportActionError(err.message)
                 }
-                host.reportActionError(err.message)
             }
         }
     }

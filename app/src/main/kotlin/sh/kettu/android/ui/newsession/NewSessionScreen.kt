@@ -33,12 +33,14 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -228,11 +230,44 @@ fun NewSessionScreen(
     var gitStatus by remember(selectedHostId, selectedProjectPath) { mutableStateOf<GitStatus?>(null) }
     var loadingBranches by remember { mutableStateOf(false) }
 
-    // Agent 选项覆盖（模型、模式、推理档位、布尔开关）
-    val optionPicks = remember(selectedHostId, selectedAgentId) { mutableStateMapOf<String, ConfigValue>() }
-    val activeOptions = remember(selectedHostState?.agentOptions, selectedAgentId, optionPicks.toMap()) {
-        val agentOpts = selectedHostState?.agentOptions?.firstOrNull { it.agentId == selectedAgentId }
-        agentOpts?.startConfig(optionPicks.toMap()).orEmpty()
+    // Prepared-session lifecycle & option overrides (model, permission mode, reasoning effort, speed tier)
+    val preparedController = remember(scope) { NewSessionPreparedSessionController(scope) }
+    val preparedState by preparedController.state.collectAsState()
+    val startKey = newSessionStartKey(selectedHost?.id, selectedAgentId, selectedProjectPath)
+    LaunchedEffect(
+        selectedHost,
+        selectedAgentId,
+        selectedProjectPath,
+        isOnline,
+        selectedHostState?.connectionEpoch,
+    ) {
+        preparedController.syncTarget(
+            host = selectedHost,
+            agentId = selectedAgentId,
+            projectPath = selectedProjectPath,
+            isOnline = isOnline,
+            connectionEpoch = selectedHostState?.connectionEpoch ?: 0L,
+        )
+    }
+    DisposableEffect(preparedController) {
+        onDispose { preparedController.dispose() }
+    }
+    val activeOptions = remember(
+        selectedHostState?.prepared,
+        selectedHostState?.agentOptions,
+        selectedAgentId,
+        preparedState.preparedForKey,
+        preparedState.optionPicks,
+        startKey,
+    ) {
+        resolveNewSessionOptions(
+            prepared = selectedHostState?.prepared,
+            preparedForKey = preparedState.preparedForKey,
+            expectedKey = startKey,
+            agentId = selectedAgentId,
+            agentOptions = selectedHostState?.agentOptions.orEmpty(),
+            picks = preparedState.optionPicks,
+        )
     }
 
     // Workflow 模式状态
@@ -430,7 +465,20 @@ fun NewSessionScreen(
         submitting = true
         errorText = null
         scope.launch {
-            val startOpts = activeOptions.startValues(optionPicks.toMap())
+            preparedController.awaitSettled()
+            val latestPrep = preparedController.state.value
+            val latestHostState = h.state.value
+            val latestKey = newSessionStartKey(h.id, agentId, selectedProjectPath)
+            val latestOptions = resolveNewSessionOptions(
+                prepared = latestHostState.prepared,
+                preparedForKey = latestPrep.preparedForKey,
+                expectedKey = latestKey,
+                agentId = agentId,
+                agentOptions = latestHostState.agentOptions,
+                picks = latestPrep.optionPicks,
+            )
+            val startOpts = latestOptions.startValues(latestPrep.optionPicks)
+            val preparedId = latestPrep.matchedPreparedId(latestKey)
             if (composeKind == ComposeKind.Workflow) {
                 val wf = selectedWorkflow
                 val path = selectedProjectPath
@@ -491,9 +539,13 @@ fun NewSessionScreen(
                         projectPath = targetProjectPath,
                         options = startOpts,
                         prompt = content,
+                        preparedId = preparedId,
                         worktree = wt,
                     )
                 }.onSuccess { created ->
+                    if (preparedId != null && created.id == preparedId) {
+                        preparedController.markAdopted(h, created.id)
+                    }
                     withContext(Dispatchers.IO) { files.forEach { it.discard(appContext) } }
                     h.refreshAll()
                     submitting = false
@@ -977,12 +1029,13 @@ fun NewSessionScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     KettuIconView(icon = KettuIcon.AlertCircle, size = 15.dp, tint = colors.dangerStrong)
-                    Text(
-                        text = errorText!!,
-                        style = KettuType.facts,
-                        color = colors.dangerStrong,
-                        modifier = Modifier.weight(1f),
-                    )
+                    SelectionContainer(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = errorText!!,
+                            style = KettuType.facts,
+                            color = colors.dangerStrong,
+                        )
+                    }
                 }
             }
 
@@ -1318,7 +1371,7 @@ fun NewSessionScreen(
         }
     }
 
-    // 模型、权限模式与推理强度 BottomSheet
+    // Model, permission mode, reasoning effort, and speed tier options sheet
     if (showOptionsSheet && activeOptions.isNotEmpty()) {
         ModalBottomSheet(
             onDismissRequest = { showOptionsSheet = false },
@@ -1326,14 +1379,19 @@ fun NewSessionScreen(
             containerColor = colors.card,
         ) {
             AgentOptionsSheetContent(
+                agentId = selectedAgentId,
                 options = activeOptions,
+                isOnline = isOnline,
+                loadingOptions = preparedState.isRefreshingOptions,
                 onPick = { optId, value ->
                     val opt = activeOptions.firstOrNull { it.id == optId }
                     val choice = opt?.choices?.firstOrNull { it.value == (value as? ConfigValue.Text)?.value }
                     if (opt?.category == ConfigOption.Category.MODE && choice != null) {
-                        scope.pickMode(app.lock, choice, (opt.value as? ConfigValue.Text)?.value) { optionPicks[optId] = value }
+                        scope.pickMode(app.lock, choice, (opt.value as? ConfigValue.Text)?.value) {
+                            preparedController.pickOption(selectedHost, selectedAgentId, optId, value)
+                        }
                     } else {
-                        optionPicks[optId] = value
+                        preparedController.pickOption(selectedHost, selectedAgentId, optId, value)
                     }
                 },
                 onDone = { showOptionsSheet = false },
@@ -1826,11 +1884,13 @@ private fun WorktreeSheetContent(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     KettuIconView(icon = KettuIcon.Alert, size = 15.dp, tint = colors.warning)
-                    Text(
-                        text = KettuStrings.tf("%lld uncommitted changes in the local folder won't be copied to the worktree.", uncommitted),
-                        style = KettuType.facts,
-                        color = colors.warning,
-                    )
+                    SelectionContainer(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = KettuStrings.tf("%lld uncommitted changes in the local folder won't be copied to the worktree.", uncommitted),
+                            style = KettuType.facts,
+                            color = colors.warning,
+                        )
+                    }
                 }
             }
 
@@ -1890,11 +1950,13 @@ private fun WorktreeSheetContent(
                     }
                 }
                 if (validationError != null) {
-                    Text(
-                        text = KettuStrings.tf("Invalid branch name: %@", validationError),
-                        style = KettuType.tag,
-                        color = colors.dangerStrong,
-                    )
+                    SelectionContainer {
+                        Text(
+                            text = KettuStrings.tf("Invalid branch name: %@", validationError),
+                            style = KettuType.tag,
+                            color = colors.dangerStrong,
+                        )
+                    }
                 }
             }
 
@@ -2020,14 +2082,26 @@ private fun WorktreeSheetContent(
     }
 }
 
-/** 模型 / 权限模式 / 推理档位选项 Sheet（含五格 ModelRating 展示）。 */
+/** Session options sheet for model, permission mode, reasoning effort, and speed / service-tier settings. */
 @Composable
 private fun AgentOptionsSheetContent(
+    agentId: String?,
     options: List<ConfigOption>,
+    isOnline: Boolean,
+    loadingOptions: Boolean,
     onPick: (String, ConfigValue) -> Unit,
     onDone: () -> Unit,
 ) {
     val colors = Palette.colors
+    val orderedOptions = remember(options) { orderNewSessionOptionsForSheet(options) }
+    val showCodexSpeedNotice = remember(agentId, options, isOnline, loadingOptions) {
+        shouldShowCodexSpeedUnavailableNotice(
+            agentId = agentId,
+            options = options,
+            isOnline = isOnline,
+            loadingOptions = loadingOptions,
+        )
+    }
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -2049,7 +2123,27 @@ private fun AgentOptionsSheetContent(
             verticalArrangement = Arrangement.spacedBy(14.dp),
             contentPadding = PaddingValues(bottom = 16.dp),
         ) {
-            items(options, key = { it.id }) { opt ->
+            if (loadingOptions) {
+                item(key = "__loading_model_options") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(13.dp),
+                            strokeWidth = 1.8.dp,
+                            color = colors.control,
+                        )
+                        Text(
+                            text = KettuStrings.t("Checking options for this model…"),
+                            style = KettuType.facts,
+                            color = colors.ink3,
+                        )
+                    }
+                }
+            }
+            items(orderedOptions, key = { it.id }) { opt ->
                 if (opt.isBoolean) {
                     val checked = (opt.value as? ConfigValue.Bool)?.value == true
                     Row(
@@ -2187,6 +2281,24 @@ private fun AgentOptionsSheetContent(
                                 }
                             }
                         }
+                    }
+                }
+            }
+            if (showCodexSpeedNotice) {
+                item(key = "__codex_speed_unavailable") {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = KettuStrings.t("Speed"),
+                            style = KettuType.section,
+                            color = colors.ink3,
+                        )
+                        Text(
+                            text = KettuStrings.t(
+                                "Not available for this model. Switch to a Codex model that supports speed tiers, or update Kettu on your computer.",
+                            ),
+                            style = KettuType.facts,
+                            color = colors.ink3,
+                        )
                     }
                 }
             }

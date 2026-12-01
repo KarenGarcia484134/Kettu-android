@@ -4,8 +4,10 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.Assertions.assertArrayEquals
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
@@ -103,6 +105,72 @@ class DiagnosticBundleTest {
         val fullEntries = unzipEntries(full)
         assertEquals(setOf("device.json", "android.log", "crash.txt"), fullEntries.keys)
         assertEquals("java.lang.IllegalStateException\n", fullEntries.getValue("crash.txt").toString(Charsets.UTF_8))
+    }
+
+    @Test
+    fun `packDiagnosticBundle packages screenshots under screenshots directory and enforces limits`(@TempDir tempDir: Path) {
+        val logFile = File(tempDir.toFile(), "app.log").apply { writeText("12:00:00 [ui] opened\n") }
+        val facts = mapOf("app" to "0.0.16 (16)", "system" to "Android 15 (API 35)", "model" to "Pixel 9")
+        val pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2)
+        val jpgBytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 3, 4)
+
+        val zip = packDiagnosticBundle(
+            deviceFacts = facts,
+            logFile = logFile,
+            crashFile = null,
+            includeLog = true,
+            includeCrash = false,
+            screenshots = listOf(
+                DiagnosticScreenshot(fileExtension = "png", bytes = pngBytes),
+                DiagnosticScreenshot(fileExtension = "jpeg", bytes = jpgBytes),
+                DiagnosticScreenshot(fileExtension = "jpg", bytes = byteArrayOf()), // skipped empty
+                DiagnosticScreenshot(fileExtension = "png", bytes = byteArrayOf(5, 6)),
+                DiagnosticScreenshot(fileExtension = "jpg", bytes = byteArrayOf(7, 8)),
+                DiagnosticScreenshot(fileExtension = "jpg", bytes = byteArrayOf(9, 10)), // 5th valid truncated
+            ),
+        )
+
+        assertZipLocalHeader(zip)
+        val entries = unzipEntries(zip)
+        assertEquals(
+            setOf(
+                "device.json",
+                "android.log",
+                "screenshots/screenshot-1.png",
+                "screenshots/screenshot-2.jpg",
+                "screenshots/screenshot-3.png",
+                "screenshots/screenshot-4.jpg",
+            ),
+            entries.keys,
+        )
+        assertArrayEquals(pngBytes, entries.getValue("screenshots/screenshot-1.png"))
+        assertArrayEquals(jpgBytes, entries.getValue("screenshots/screenshot-2.jpg"))
+        assertArrayEquals(byteArrayOf(5, 6), entries.getValue("screenshots/screenshot-3.png"))
+        assertArrayEquals(byteArrayOf(7, 8), entries.getValue("screenshots/screenshot-4.jpg"))
+
+        // Every packaged path matches the backend relative-path convention.
+        for (path in entries.keys) {
+            assertFalse(path.startsWith("/"))
+            assertFalse(path.contains("\\"))
+            assertFalse(path.split("/").any { it.isEmpty() || it == "." || it == ".." })
+        }
+
+        // Oversized screenshot (> 2 MB) is rejected defensively.
+        assertThrows(IllegalArgumentException::class.java) {
+            packDiagnosticBundle(
+                deviceFacts = facts,
+                logFile = null,
+                crashFile = null,
+                includeLog = false,
+                includeCrash = false,
+                screenshots = listOf(
+                    DiagnosticScreenshot(
+                        fileExtension = "jpg",
+                        bytes = ByteArray(MAX_REPORT_SCREENSHOT_BYTES + 1) { 1 },
+                    ),
+                ),
+            )
+        }
     }
 
     @Test

@@ -31,6 +31,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -74,6 +75,8 @@ import kotlinx.coroutines.launch
 import sh.kettu.android.app.AppModel
 import sh.kettu.android.app.AppRoute
 import sh.kettu.android.app.AppSection
+import sh.kettu.android.app.BotSortMode
+import sh.kettu.android.app.HOME_DEFAULT_VISIBLE_BOTS
 import sh.kettu.android.app.HomeGroupMode
 import sh.kettu.android.app.HostManagePage
 import sh.kettu.android.app.HostModel
@@ -83,6 +86,7 @@ import sh.kettu.android.app.NewSessionTarget
 import sh.kettu.android.app.SessionAnswers
 import sh.kettu.android.app.SessionRef
 import sh.kettu.android.app.TaskRef
+import sh.kettu.android.app.selectHomeVisibleBots
 import sh.kettu.android.app.waitingRequests
 import sh.kettu.android.theme.AgentMark
 import sh.kettu.android.theme.HostSystemIcon
@@ -91,11 +95,14 @@ import sh.kettu.android.theme.KettuIconView
 import sh.kettu.android.theme.KettuType
 import sh.kettu.android.theme.LocalLanguageVersion
 import sh.kettu.android.theme.Palette
+import sh.kettu.android.ui.bots.BotActionSheet
 import sh.kettu.android.ui.bots.BotAvatarView
 import sh.kettu.android.ui.bots.BotChannelPill
+import sh.kettu.android.ui.bots.BotSortMenuButton
 import sh.kettu.android.ui.bots.BotSourceTag
 import sh.kettu.android.ui.bots.BotWorkAttributionChip
 import sh.kettu.android.ui.bots.ScopedBotItem
+import sh.kettu.android.ui.bots.buildOrderedScopedBots
 import sh.kettu.android.ui.bots.resolveBotSessionSourceLabel
 import sh.kettu.android.ui.bots.resolvedBotChannels
 import sh.kettu.android.ui.common.AlertDialog
@@ -124,7 +131,6 @@ import sh.kettu.android.ui.requests.InlinePendingRequestCard
 import sh.kettu.kit.model.BotRequest
 import sh.kettu.kit.model.BotRequestStatus
 import sh.kettu.kit.model.BotStatus
-import sh.kettu.kit.model.BotView
 import sh.kettu.kit.model.LastTurn
 import sh.kettu.kit.model.OpenRequests
 import sh.kettu.kit.model.Project
@@ -141,6 +147,9 @@ import sh.kettu.kit.model.ThreadEntry
 import sh.kettu.kit.model.ThreadRequest
 import sh.kettu.kit.model.WorkflowSuggestion
 import java.text.SimpleDateFormat
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
@@ -518,25 +527,12 @@ fun HomeScreen(
         scopedPairs.flatMap { (host, st) -> buildHostHomeTree(host, st) }
             .sortedByDescending { it.updatedAt }
     }
-    // Collect Bots across scoped hosts ordered by needsYou -> active -> recency (D7).
-    val scopedBots = remember(scopedPairs) {
-        val raw = scopedPairs.flatMap { (host, st) ->
-            st.bots.map { bot ->
-                ScopedBotItem(
-                    host = host,
-                    hostState = st,
-                    bot = bot,
-                    channels = st.botChannels,
-                )
-            }
-        }
-        val orderedIds = BotView.homeOrdered(raw.map { it.bot }).map { it.id }
-        val rank = orderedIds.withIndex().associate { it.value to it.index }
-        raw.sortedWith(
-            compareBy<ScopedBotItem> { it.bot.homePriority }
-                .thenByDescending { it.bot.needsYouCount }
-                .thenByDescending { it.bot.sortTimestamp }
-                .thenBy { rank[it.bot.id] ?: Int.MAX_VALUE },
+    // Collect Bots across scoped hosts with pinned Bots fixed at the top and sorted by user preference.
+    val scopedBots = remember(scopedPairs, ui.pinnedBots, ui.botSortMode) {
+        buildOrderedScopedBots(
+            scopedHostPairs = scopedPairs,
+            pinnedBots = ui.pinnedBots,
+            sortMode = ui.botSortMode,
         )
     }
     val needsYouNodes = remember(allNodes) { allNodes.filter { it.group == HomeGroup.NeedsYou } }
@@ -564,6 +560,7 @@ fun HomeScreen(
     var projectActionTarget by remember { mutableStateOf<Pair<HostModel, Project>?>(null) }
     var iconPickerTarget by remember { mutableStateOf<Pair<HostModel, Project>?>(null) }
     var importSessionsTarget by remember { mutableStateOf<Pair<HostModel, Project>?>(null) }
+    var botActionTarget by remember { mutableStateOf<ScopedBotItem?>(null) }
     var openedSwipeKey by remember { mutableStateOf<String?>(null) }
     val listState = rememberLazyListState()
 
@@ -753,12 +750,22 @@ fun HomeScreen(
             }
         }
 
-        // D7: Render pinned Bots section only when at least one Bot exists across scoped hosts.
+        // D7: Render Bots section only when at least one Bot exists across scoped hosts.
         if (scopedBots.isNotEmpty()) {
             item(key = "home_bots_section") {
                 HomeBotsSection(
                     bots = scopedBots,
+                    sortMode = ui.botSortMode,
+                    openedSwipeKey = openedSwipeKey,
+                    onOpenedSwipeKeyChange = { openedSwipeKey = it },
+                    onSelectSortMode = app::setBotSortMode,
                     onOpenBot = { hostId, botId -> onNavigate(AppRoute.BotChat(hostId, botId)) },
+                    onTogglePinBot = { hostId, botId -> app.togglePinBot(hostId, botId) },
+                    onLongPressBot = { item ->
+                        openedSwipeKey = null
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        botActionTarget = item
+                    },
                     onOpenAllBots = { app.setSection(AppSection.Bots) },
                 )
             }
@@ -1534,6 +1541,18 @@ fun HomeScreen(
             onOpenSession = { ref -> onNavigate(AppRoute.Session(ref)) },
         )
     }
+
+    // Long-press quick menu for Bot rows on Home (Pin/Unpin, Open chat, Pause/Resume).
+    botActionTarget?.let { target ->
+        val liveItem = scopedBots.firstOrNull { it.stableKey == target.stableKey } ?: target
+        BotActionSheet(
+            item = liveItem,
+            onDismiss = { botActionTarget = null },
+            onTogglePin = { app.togglePinBot(liveItem.host.id, liveItem.bot.id) },
+            onOpenChat = { onNavigate(AppRoute.BotChat(liveItem.host.id, liveItem.bot.id)) },
+            onTogglePaused = { liveItem.host.setBotPaused(liveItem.bot.id, !liveItem.bot.paused) },
+        )
+    }
 }
 
 // ============================================================================
@@ -2300,10 +2319,9 @@ private fun SessionParentRow(
                 }
             }
 
-            // 第二行：异常结束说明，或项目 + PR/分支 + 电脑名
-            val endingLine = remember(summary.lastTurn, isRunning) {
-                if (isRunning) null else formatAbnormalTurnLine(summary.lastTurn)
-            }
+            // Second line: abnormal turn ending, or project + PR/branch + host name.
+            LocalLanguageVersion.current
+            val endingLine = if (isRunning) null else formatAbnormalTurnLine(summary.lastTurn)
             if (endingLine != null) {
                 Text(
                     text = endingLine.first,
@@ -2937,17 +2955,19 @@ private fun RestartingHostBanner(
             modifier = Modifier.fillMaxWidth(),
         ) {
             ConnectionStatusDot(state = HostLinkVisual.Reconnecting, size = 8.dp)
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    text = KettuStrings.tf("%@ is restarting to install an update.", hostState.name),
-                    style = KettuType.facts.copy(fontWeight = FontWeight.SemiBold),
-                    color = colors.primaryInk,
-                )
-                Text(
-                    text = KettuStrings.t("This device will reconnect automatically once it finishes."),
-                    style = KettuType.facts,
-                    color = colors.ink2,
-                )
+            SelectionContainer(modifier = Modifier.weight(1f)) {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = KettuStrings.tf("%@ is restarting to install an update.", hostState.name),
+                        style = KettuType.facts.copy(fontWeight = FontWeight.SemiBold),
+                        color = colors.primaryInk,
+                    )
+                    Text(
+                        text = KettuStrings.t("This device will reconnect automatically once it finishes."),
+                        style = KettuType.facts,
+                        color = colors.ink2,
+                    )
+                }
             }
             KettuIconView(icon = KettuIcon.ChevronRight, size = 16.dp, tint = colors.primaryInk)
         }
@@ -2985,12 +3005,13 @@ private fun OfflineHostBanner(
             modifier = Modifier.fillMaxWidth(),
         ) {
             ConnectionStatusDot(state = hostState.linkVisual, size = 8.dp)
-            Text(
-                text = detailText,
-                style = KettuType.facts,
-                color = colors.ink2,
-                modifier = Modifier.weight(1f),
-            )
+            SelectionContainer(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = detailText,
+                    style = KettuType.facts,
+                    color = colors.ink2,
+                )
+            }
             if (onRetry != null) {
                 KettuButton(
                     text = KettuStrings.t("Retry"),
@@ -3107,12 +3128,58 @@ internal fun TaskSummary.toSegmentStates(): List<SegmentStepState> =
         }
     }
 
-private fun formatAbnormalTurnLine(lastTurn: LastTurn?): Pair<String, Boolean>? {
+private val RESET_SAME_DAY_FORMATTER: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("HH:mm", Locale.US)
+private val RESET_CROSS_DAY_ZH_FORMATTER: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("M月d日 HH:mm", Locale.SIMPLIFIED_CHINESE)
+private val RESET_CROSS_DAY_EN_FORMATTER: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("MMM d, HH:mm", Locale.US)
+
+/**
+ * Formats a future plan-limit reset timestamp in [zoneId] and the active app locale.
+ * Same-day resets format as `HH:mm`; cross-day resets include the localized date and `HH:mm`.
+ * Returns `null` when [resetsAtMs] is invalid or not strictly after [nowMs].
+ */
+internal fun formatLimitResetTime(
+    resetsAtMs: Double,
+    nowMs: Long = System.currentTimeMillis(),
+    zoneId: ZoneId = ZoneId.systemDefault(),
+    isChinese: Boolean = KettuStrings.isChinese(),
+): String? {
+    if (
+        !resetsAtMs.isFinite() ||
+        resetsAtMs <= 0.0 ||
+        resetsAtMs <= nowMs.toDouble() ||
+        resetsAtMs >= Long.MAX_VALUE.toDouble()
+    ) {
+        return null
+    }
+    val resetEpochMs = resetsAtMs.toLong()
+    if (resetEpochMs <= nowMs) return null
+    return runCatching {
+        val nowDate = Instant.ofEpochMilli(nowMs).atZone(zoneId).toLocalDate()
+        val target = Instant.ofEpochMilli(resetEpochMs).atZone(zoneId)
+        val formatter = when {
+            target.toLocalDate() == nowDate -> RESET_SAME_DAY_FORMATTER
+            isChinese -> RESET_CROSS_DAY_ZH_FORMATTER
+            else -> RESET_CROSS_DAY_EN_FORMATTER
+        }
+        target.format(formatter).takeIf { it.isNotBlank() }
+    }.getOrNull()
+}
+
+internal fun formatAbnormalTurnLine(
+    lastTurn: LastTurn?,
+    nowMs: Long = System.currentTimeMillis(),
+    zoneId: ZoneId = ZoneId.systemDefault(),
+): Pair<String, Boolean>? {
     if (lastTurn == null) return null
     return when (lastTurn.reason) {
         LastTurn.Reason.LIMIT -> {
-            val label = lastTurn.limit?.label ?: KettuStrings.t("Plan")
-            val reset = lastTurn.limit?.resetsAt?.let { formatRelativeClock(it) }
+            val label = lastTurn.limit?.label?.takeIf { it.isNotBlank() } ?: KettuStrings.t("Plan")
+            val reset = lastTurn.limit?.resetsAt
+                ?.let { formatLimitResetTime(it, nowMs = nowMs, zoneId = zoneId) }
+                ?.takeIf { it.isNotBlank() }
             val text = if (reset != null) {
                 KettuStrings.tf("%@ full until %@", label, reset)
             } else {
@@ -3169,16 +3236,26 @@ internal fun formatElapsedSince(startedAtMs: Double): String {
 // Pinned Bots contact section on Home (D7: hidden when total Bots == 0)
 // ============================================================================
 
-private const val HOME_MAX_PINNED_BOTS = 3
-
 @Composable
 private fun HomeBotsSection(
     bots: List<ScopedBotItem>,
+    sortMode: BotSortMode,
+    openedSwipeKey: String?,
+    onOpenedSwipeKeyChange: (String?) -> Unit,
+    onSelectSortMode: (BotSortMode) -> Unit,
     onOpenBot: (hostId: String, botId: String) -> Unit,
+    onTogglePinBot: (hostId: String, botId: String) -> Unit,
+    onLongPressBot: (ScopedBotItem) -> Unit,
     onOpenAllBots: () -> Unit,
 ) {
     val colors = Palette.colors
-    val visibleBots = remember(bots) { bots.take(HOME_MAX_PINNED_BOTS) }
+    val visibleBots = remember(bots) {
+        selectHomeVisibleBots(
+            orderedEntries = bots,
+            isPinned = { it.isPinned },
+            defaultLimit = HOME_DEFAULT_VISIBLE_BOTS,
+        )
+    }
     val shape = RoundedCornerShape(18.dp)
 
     Column(
@@ -3189,32 +3266,40 @@ private fun HomeBotsSection(
         KettuSectionHeader(
             title = KettuStrings.t("Bots"),
             count = bots.size,
-            trailing = if (bots.size > HOME_MAX_PINNED_BOTS) {
-                {
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(999.dp))
-                            .clickable(onClick = onOpenAllBots)
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        Text(
-                            text = KettuStrings.tf("All (%lld)", bots.size),
-                            style = KettuType.tag.copy(fontWeight = FontWeight.Medium),
-                            color = colors.control,
-                        )
-                        KettuIconView(icon = KettuIcon.ChevronRight, size = 13.dp, tint = colors.control)
+            trailing = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    BotSortMenuButton(
+                        sortMode = sortMode,
+                        onSelectSortMode = onSelectSortMode,
+                    )
+                    if (bots.size > visibleBots.size) {
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable(onClick = onOpenAllBots)
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = KettuStrings.tf("All (%lld)", bots.size),
+                                style = KettuType.tag.copy(fontWeight = FontWeight.Medium),
+                                color = colors.control,
+                            )
+                            KettuIconView(icon = KettuIcon.ChevronRight, size = 13.dp, tint = colors.control)
+                        }
                     }
                 }
-            } else {
-                null
             },
         )
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 12.dp)
+                .clip(shape)
                 .border(0.5.dp, colors.line, shape),
             shape = shape,
             color = colors.card,
@@ -3229,20 +3314,47 @@ private fun HomeBotsSection(
                             color = colors.lineSubtle,
                         )
                     }
-                    HomeBotContactRow(
-                        item = item,
-                        onClick = { onOpenBot(item.host.id, item.bot.id) },
-                    )
+                    val swipeKey = "home_bot_${item.stableKey}"
+                    SwipeRevealRow(
+                        itemKey = swipeKey,
+                        openedKey = openedSwipeKey,
+                        onOpenedKeyChange = onOpenedSwipeKeyChange,
+                        leadingActions = listOf(
+                            SwipeRowAction(
+                                icon = if (item.isPinned) KettuIcon.Unpin else KettuIcon.Pin,
+                                label = if (item.isPinned) KettuStrings.t("Unpin") else KettuStrings.t("Pin"),
+                                backgroundColor = colors.usageOrange,
+                                onClick = { onTogglePinBot(item.host.id, item.bot.id) },
+                            ),
+                        ),
+                        contentBackground = colors.card,
+                        idleBackground = colors.card,
+                    ) { isRevealed, close ->
+                        HomeBotContactRow(
+                            item = item,
+                            onClick = {
+                                if (isRevealed || openedSwipeKey != null) {
+                                    close()
+                                    onOpenedSwipeKeyChange(null)
+                                } else {
+                                    onOpenBot(item.host.id, item.bot.id)
+                                }
+                            },
+                            onLongClick = { onLongPressBot(item) },
+                        )
+                    }
                 }
             }
         }
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun HomeBotContactRow(
     item: ScopedBotItem,
     onClick: () -> Unit,
+    onLongClick: () -> Unit,
 ) {
     val colors = Palette.colors
     val bot = item.bot
@@ -3285,14 +3397,17 @@ private fun HomeBotContactRow(
         bot.paused -> colors.ink3
         else -> colors.ink2
     }
-    val clockMs = latestRequest?.updatedAt?.takeIf { it > 0.0 } ?: bot.sortTimestamp
+    val clockMs = item.displayTimestamp
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 64.dp)
             .alpha(if (item.hostState.linkVisual == HostLinkVisual.Offline) 0.6f else 1f)
-            .clickable(onClick = onClick)
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick,
+            )
             .padding(horizontal = 14.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -3332,6 +3447,9 @@ private fun HomeBotContactRow(
                     )
                 }
                 Spacer(Modifier.weight(1f))
+                if (item.isPinned) {
+                    KettuIconView(icon = KettuIcon.Pin, size = 12.dp, tint = colors.usageOrange)
+                }
                 if (clockMs > 0.0) {
                     Text(
                         text = formatShortAgo(clockMs),

@@ -30,6 +30,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
@@ -54,6 +55,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -64,6 +66,14 @@ import sh.kettu.android.app.KettuStrings
 import sh.kettu.android.app.YouSubPage
 import sh.kettu.android.system.AppUpdateState
 import sh.kettu.android.system.CrashReports
+import sh.kettu.android.system.MAX_REPORT_SCREENSHOTS
+import sh.kettu.android.system.ReportScreenshotAttachment
+import sh.kettu.android.system.ReportScreenshotError
+import sh.kettu.android.system.ReportScreenshotException
+import sh.kettu.android.system.formatReportScreenshotBatchNotice
+import sh.kettu.android.system.loadAndCompressReportScreenshot
+import sh.kettu.android.system.planReportScreenshotSelection
+import sh.kettu.android.system.removeReportScreenshot
 import sh.kettu.android.theme.KettuBrandIcon
 import sh.kettu.android.theme.HostSystemIcon
 import sh.kettu.android.theme.KettuIcon
@@ -74,12 +84,14 @@ import sh.kettu.android.theme.Palette
 import sh.kettu.android.ui.common.AlertDialog
 import sh.kettu.android.ui.common.ConnectionStatusDot
 import sh.kettu.android.ui.common.HostLinkVisual
+import sh.kettu.android.ui.common.ImageViewerDialog
 import sh.kettu.android.ui.common.KettuButton
 import sh.kettu.android.ui.common.KettuButtonStyle
 import sh.kettu.android.ui.common.KettuCard
 import sh.kettu.android.ui.common.KettuSegmentedControl
 import sh.kettu.android.ui.common.KettuTag
 import sh.kettu.android.ui.common.LinkConfirmationDialog
+import sh.kettu.android.ui.common.ViewerImage
 import sh.kettu.android.ui.requests.formatProblemReportFailure
 import sh.kettu.kit.account.AccountNetworkException
 import sh.kettu.kit.account.AccountNotSignedInException
@@ -1018,6 +1030,11 @@ fun PhoneReportScreen(
     var draftNote by remember { mutableStateOf<String?>(null) }
     var drafting by remember { mutableStateOf(false) }
 
+    var screenshots by remember { mutableStateOf<List<ReportScreenshotAttachment>>(emptyList()) }
+    var loadingScreenshotUris by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var screenshotNotice by remember { mutableStateOf<String?>(null) }
+    var previewScreenshotIndex by remember { mutableStateOf<Int?>(null) }
+
     var withDeviceLog by remember { mutableStateOf(true) }
     var hasCrashFile by remember { mutableStateOf(app.crashReports.hasCrashReport()) }
     var crashPreview by remember { mutableStateOf<String?>(null) }
@@ -1040,6 +1057,52 @@ fun PhoneReportScreen(
     var submittedReportId by remember { mutableStateOf<String?>(null) }
     var submittedHostReportId by remember { mutableStateOf<String?>(null) }
 
+    val screenshotPicker = rememberReportScreenshotPicker(
+        onUrisPicked = { picked ->
+            val uriByKey = picked.associateBy { it.toString() }
+            val existingKeys = screenshots.map { it.sourceUri }.toSet() + loadingScreenshotUris
+            val plan = planReportScreenshotSelection(
+                pickedUris = picked.map { it.toString() },
+                existingUris = existingKeys,
+                occupiedCount = screenshots.size + loadingScreenshotUris.size,
+            )
+            if (plan.acceptedUris.isEmpty()) {
+                screenshotNotice = formatReportScreenshotBatchNotice(plan, emptyList())
+                return@rememberReportScreenshotPicker
+            }
+            screenshotNotice = null
+            loadingScreenshotUris = loadingScreenshotUris + plan.acceptedUris
+            scope.launch {
+                val batchErrors = mutableListOf<ReportScreenshotError>()
+                for (uriKey in plan.acceptedUris) {
+                    val uri = uriByKey[uriKey] ?: Uri.parse(uriKey)
+                    try {
+                        val processed = withContext(Dispatchers.IO) {
+                            loadAndCompressReportScreenshot(context, uri)
+                        }
+                        if (screenshots.size < MAX_REPORT_SCREENSHOTS &&
+                            screenshots.none { it.sourceUri == processed.sourceUri }
+                        ) {
+                            screenshots = screenshots + processed
+                        }
+                    } catch (cancel: CancellationException) {
+                        throw cancel
+                    } catch (err: ReportScreenshotException) {
+                        batchErrors += err.error
+                    } catch (_: Throwable) {
+                        batchErrors += ReportScreenshotError.UNREADABLE
+                    } finally {
+                        loadingScreenshotUris = loadingScreenshotUris - uriKey
+                    }
+                }
+                screenshotNotice = formatReportScreenshotBatchNotice(plan, batchErrors)
+            }
+        },
+        onPickerUnavailable = { message ->
+            screenshotNotice = message
+        },
+    )
+
     // 进入时若由崩溃提醒打开则关闭横幅，并异步读取崩溃堆栈摘要
     LaunchedEffect(includeCrash) {
         if (includeCrash) app.crashReports.closeNotice()
@@ -1057,13 +1120,16 @@ fun PhoneReportScreen(
         onlineHosts.firstOrNull { it.first.id == selectedHostId } ?: onlineHosts.firstOrNull()
     }
 
-    /** 构造用于本地分享/导出的纯文本诊断摘要。 */
+    /** Builds a plain-text diagnostic summary for local sharing and clipboard export. */
     suspend fun buildExportSummary(): String = withContext(Dispatchers.IO) {
         buildString {
             appendLine("=== Kettu Android Diagnostic Report ===")
             appendLine("App: v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
             appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} / Android ${Build.VERSION.RELEASE}")
             appendLine("Signed in: $signedIn | Local mode: ${ui.localMode} | Relay: ${ui.relayEnabled}")
+            if (screenshots.isNotEmpty()) {
+                appendLine("Screenshots attached: ${screenshots.size}")
+            }
             appendLine()
             appendLine("--- Description ---")
             appendLine(description.trim().ifEmpty { "(no description)" })
@@ -1128,11 +1194,16 @@ fun PhoneReportScreen(
             }
             return
         }
+        if (!signedIn && screenshots.isNotEmpty()) {
+            errorMessage = KettuStrings.t("Sign in to Kettu under You to upload screenshots with this report.")
+            return
+        }
         sending = true
         errorMessage = null
         submittedHostReportId = null
         val hostVersions = hostPairs.mapNotNull { it.second.version }
         val hostTarget = if (useHost) chosenOnlineHost else null
+        val attachedScreenshots = screenshots.map { it.toDiagnosticScreenshot() }
         scope.launch {
             try {
                 var hostRefId: String? = null
@@ -1153,6 +1224,7 @@ fun PhoneReportScreen(
                             includeLog = withDeviceLog,
                             includeCrash = withCrash && hasCrashFile,
                             deviceFacts = CrashReports.defaultDeviceFacts(hostVersions),
+                            screenshots = attachedScreenshots,
                         )
                     }
                     val fullDesc = buildString {
@@ -1279,6 +1351,31 @@ fun PhoneReportScreen(
                 }
             }
 
+            // Optional screenshots attached via the zero-permission Android system Photo Picker
+            item(key = "report_screenshots") {
+                ReportScreenshotsSection(
+                    screenshots = screenshots,
+                    loadingCount = loadingScreenshotUris.size,
+                    noticeMessage = screenshotNotice,
+                    disabled = sending,
+                    onAddClick = {
+                        screenshotPicker.launch(screenshots.size, loadingScreenshotUris.size)
+                    },
+                    onPreviewClick = { index ->
+                        previewScreenshotIndex = index
+                    },
+                    onRemoveClick = { id ->
+                        screenshots = removeReportScreenshot(screenshots, id)
+                        screenshotNotice = null
+                        val activePreview = previewScreenshotIndex
+                        if (activePreview != null && activePreview >= screenshots.size) {
+                            previewScreenshotIndex = screenshots.lastIndex.takeIf { it >= 0 }
+                        }
+                    },
+                    onDismissNotice = { screenshotNotice = null },
+                )
+            }
+
             // 2. 本机日志与崩溃报告附件卡片
             item(key = "report_local_attachments") {
                 SettingsGroupSection(
@@ -1351,17 +1448,19 @@ fun PhoneReportScreen(
                                 )
                             }
                             AnimatedVisibility(visible = crashExpanded) {
-                                Text(
-                                    text = crashPreview.orEmpty(),
-                                    style = KettuType.code.copy(fontSize = 11.5.sp, lineHeight = 16.sp),
-                                    color = colors.ink2,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(colors.codeBlock)
-                                        .border(0.5.dp, colors.line, RoundedCornerShape(10.dp))
-                                        .padding(10.dp),
-                                )
+                                SelectionContainer {
+                                    Text(
+                                        text = crashPreview.orEmpty(),
+                                        style = KettuType.code.copy(fontSize = 11.5.sp, lineHeight = 16.sp),
+                                        color = colors.ink2,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(colors.codeBlock)
+                                            .border(0.5.dp, colors.line, RoundedCornerShape(10.dp))
+                                            .padding(10.dp),
+                                    )
+                                }
                             }
                         }
                     }
@@ -1481,11 +1580,13 @@ fun PhoneReportScreen(
                         cornerRadius = 12.dp,
                         padding = PaddingValues(12.dp),
                     ) {
-                        Text(
-                            text = errorMessage!!,
-                            style = KettuType.facts,
-                            color = colors.dangerStrong,
-                        )
+                        SelectionContainer {
+                            Text(
+                                text = errorMessage!!,
+                                style = KettuType.facts,
+                                color = colors.dangerStrong,
+                            )
+                        }
                     }
                 }
             }
@@ -1501,7 +1602,7 @@ fun PhoneReportScreen(
                         },
                         icon = if (sending) null else KettuIcon.Send,
                         style = KettuButtonStyle.Primary,
-                        enabled = !sending && description.isNotBlank(),
+                        enabled = !sending && loadingScreenshotUris.isEmpty() && description.isNotBlank(),
                         onClick = { submitProblemReport() },
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -1551,6 +1652,26 @@ fun PhoneReportScreen(
                 }
             }
         }
+    }
+
+    val activePreviewIndex = previewScreenshotIndex
+    if (activePreviewIndex != null && screenshots.isNotEmpty()) {
+        val viewerImages = remember(screenshots, langVersion) {
+            screenshots.mapIndexed { index, shot ->
+                ViewerImage(
+                    mimeType = shot.mimeType,
+                    bytes = shot.bytes,
+                    title = KettuStrings.tf("Screenshot %lld", index + 1),
+                    previewBytes = shot.thumbnailBytes,
+                    load = { shot.bytes },
+                )
+            }
+        }
+        ImageViewerDialog(
+            images = viewerImages,
+            startIndex = activePreviewIndex.coerceIn(0, viewerImages.lastIndex),
+            onDismiss = { previewScreenshotIndex = null },
+        )
     }
 }
 

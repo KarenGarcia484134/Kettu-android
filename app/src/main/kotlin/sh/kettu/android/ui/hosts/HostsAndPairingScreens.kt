@@ -57,6 +57,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -123,6 +124,7 @@ import sh.kettu.android.app.AppRoute
 import sh.kettu.android.app.HostModel
 import sh.kettu.android.app.HostUpdateBadge
 import sh.kettu.android.app.KettuStrings
+import sh.kettu.android.system.AppUpdateState
 import sh.kettu.android.theme.HostSystemIcon
 import sh.kettu.android.theme.KettuIcon
 import sh.kettu.android.theme.KettuIconView
@@ -131,6 +133,7 @@ import sh.kettu.android.theme.LocalLanguageVersion
 import sh.kettu.android.theme.Palette
 import sh.kettu.android.ui.common.AttentionCountBadge
 import sh.kettu.android.ui.common.ConnectionStatusDot
+import sh.kettu.android.ui.common.DotMatrix
 import sh.kettu.android.ui.common.HostLinkVisual
 import sh.kettu.android.ui.common.KettuButton
 import sh.kettu.android.ui.common.KettuButtonStyle
@@ -143,6 +146,7 @@ import sh.kettu.android.ui.common.LocalAppLocked
 import sh.kettu.android.ui.common.ModalBottomSheet
 import sh.kettu.android.ui.settings.localizedNotice
 import sh.kettu.kit.account.AccountStatus
+import sh.kettu.kit.model.FleetOverallPhase
 import sh.kettu.kit.model.HostLoad
 import sh.kettu.kit.model.LoadLevel
 import sh.kettu.kit.remote.AccountComputer
@@ -428,23 +432,22 @@ internal fun HostBanner(
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         KettuIconView(icon = icon, size = 18.dp, tint = fg)
-        Column(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
-        ) {
-            if (!title.isNullOrBlank()) {
-                Text(
-                    text = title,
-                    style = KettuType.facts.copy(fontWeight = FontWeight.SemiBold),
-                    color = fg,
-                )
-            }
-            if (text.isNotBlank()) {
-                Text(
-                    text = text,
-                    style = KettuType.facts,
-                    color = if (title.isNullOrBlank()) fg else colors.ink2,
-                )
+        SelectionContainer(modifier = Modifier.weight(1f)) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                if (!title.isNullOrBlank()) {
+                    Text(
+                        text = title,
+                        style = KettuType.facts.copy(fontWeight = FontWeight.SemiBold),
+                        color = fg,
+                    )
+                }
+                if (text.isNotBlank()) {
+                    Text(
+                        text = text,
+                        style = KettuType.facts,
+                        color = if (title.isNullOrBlank()) fg else colors.ink2,
+                    )
+                }
             }
         }
         if (!actionLabel.isNullOrBlank() && onAction != null) {
@@ -585,6 +588,7 @@ internal fun openExternalUrl(context: Context, url: String) {
 // 1. HostsListScreen：电脑主机总览列表（含实时负载条与多账号折叠隔离区）
 // ============================================================================
 
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
 fun HostsListScreen(
     app: AppModel,
@@ -597,6 +601,8 @@ fun HostsListScreen(
     val accountStatus by app.account.status.collectAsState()
     val knownHosts by app.knownHostStore.hostsFlow.collectAsState()
     val regionSnapshot by app.regionSnapshot.collectAsState()
+    val fleetState by app.fleetUpdates.state.collectAsState()
+    val localUpdateState by app.updater.state.collectAsState()
     val colors = Palette.colors
 
     val currentAccountId = (accountStatus as? AccountStatus.SignedIn)?.account?.profile?.id
@@ -604,6 +610,11 @@ fun HostsListScreen(
         app.knownHostStore.accountGroups(currentAccountId)
     }
     var otherAccountsExpanded by remember { mutableStateOf(false) }
+    var showFleetUpdateSheet by remember { mutableStateOf(false) }
+
+    LaunchedEffect(ui.hosts) {
+        app.fleetUpdates.bind(ui.hosts)
+    }
 
     // 分别拆分在线/连接中主机与离线/失败主机，对齐 iOS HostsView
     val onlineHosts = ui.hosts.filter { h ->
@@ -615,6 +626,16 @@ fun HostsListScreen(
         visual == HostLinkVisual.Offline || visual == HostLinkVisual.Failed
     }
 
+    val fleetSummary = app.fleetUpdates.summary(hosts = ui.hosts, controllerState = fleetState)
+    val hasLocalAndroidUpdate = localUpdateState is AppUpdateState.Available ||
+        localUpdateState is AppUpdateState.ReadyToInstall ||
+        localUpdateState is AppUpdateState.NeedsInstallPermission
+    val showFleetBanner = ui.hosts.isNotEmpty() && (
+        fleetSummary.overallPhase != FleetOverallPhase.Idle ||
+            fleetSummary.primaryHosts.isNotEmpty() ||
+            hasLocalAndroidUpdate
+        )
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -625,11 +646,32 @@ fun HostsListScreen(
             title = KettuStrings.t("Computers"),
             onBack = onBack,
             trailing = {
-                HostTopBarIconButton(
-                    icon = KettuIcon.Plus,
-                    onClick = { onNavigate(AppRoute.AddComputer) },
-                    contentDescription = KettuStrings.t("Add a computer"),
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    if (onlineHosts.isNotEmpty()) {
+                        if (fleetState.checkingAll) {
+                            Box(
+                                modifier = Modifier.size(36.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                DotMatrix(size = 15.dp, color = colors.ink3)
+                            }
+                        } else {
+                            HostTopBarIconButton(
+                                icon = KettuIcon.Refresh,
+                                onClick = { app.fleetUpdates.checkAll(ui.hosts) },
+                                contentDescription = KettuStrings.t("Check all updates"),
+                            )
+                        }
+                    }
+                    HostTopBarIconButton(
+                        icon = KettuIcon.Plus,
+                        onClick = { onNavigate(AppRoute.AddComputer) },
+                        contentDescription = KettuStrings.t("Add a computer"),
+                    )
+                }
             },
         )
 
@@ -638,6 +680,20 @@ fun HostsListScreen(
             contentPadding = PaddingValues(top = 12.dp, bottom = 32.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            if (showFleetBanner) {
+                item(key = "fleet_update_banner") {
+                    FleetUpdateBanner(
+                        summary = fleetSummary,
+                        localUpdateState = localUpdateState,
+                        onOpen = { showFleetUpdateSheet = true },
+                        onUpdateAll = {
+                            showFleetUpdateSheet = true
+                            app.fleetUpdates.startUpdateAll(ui.hosts)
+                        },
+                        modifier = Modifier.padding(horizontal = 16.dp),
+                    )
+                }
+            }
             if (ui.hosts.isEmpty()) {
                 item {
                     KettuCard(
@@ -869,6 +925,20 @@ fun HostsListScreen(
                     )
                 }
             }
+        }
+    }
+
+    if (showFleetUpdateSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showFleetUpdateSheet = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = colors.card,
+        ) {
+            FleetUpdateSheetContent(
+                app = app,
+                hosts = ui.hosts,
+                onDismiss = { showFleetUpdateSheet = false },
+            )
         }
     }
 }
@@ -1392,11 +1462,13 @@ fun AddComputerScreen(
                                     tone = "warn",
                                 )
                             } else if (pasteText.isNotBlank() && parsedPreview == null) {
-                                Text(
-                                    text = KettuStrings.t("Not a valid Kettu pairing link or code"),
-                                    style = KettuType.facts,
-                                    color = colors.dangerStrong,
-                                )
+                                SelectionContainer {
+                                    Text(
+                                        text = KettuStrings.t("Not a valid Kettu pairing link or code"),
+                                        style = KettuType.facts,
+                                        color = colors.dangerStrong,
+                                    )
+                                }
                             } else if (parsedPreview != null) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
@@ -2537,19 +2609,21 @@ fun PairingScreen(
                                     )
                                 }
                             } else if (isOwnRelayLink) {
-                                Text(
-                                    text = if (KettuStrings.isChinese()) "这是自建中继链接，非配对码" else "Relay setup link, not pairing code",
-                                    style = KettuType.facts,
-                                    color = colors.warning,
-                                    modifier = Modifier.weight(1f),
-                                )
+                                SelectionContainer(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = if (KettuStrings.isChinese()) "这是自建中继链接，非配对码" else "Relay setup link, not pairing code",
+                                        style = KettuType.facts,
+                                        color = colors.warning,
+                                    )
+                                }
                             } else if (rawCode.isNotBlank()) {
-                                Text(
-                                    text = KettuStrings.t("Unrecognized format"),
-                                    style = KettuType.facts,
-                                    color = colors.dangerStrong,
-                                    modifier = Modifier.weight(1f),
-                                )
+                                SelectionContainer(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = KettuStrings.t("Unrecognized format"),
+                                        style = KettuType.facts,
+                                        color = colors.dangerStrong,
+                                    )
+                                }
                             } else {
                                 Spacer(Modifier.width(1.dp))
                             }

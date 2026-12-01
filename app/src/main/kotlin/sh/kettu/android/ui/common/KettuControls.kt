@@ -35,6 +35,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -62,6 +63,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -678,6 +680,8 @@ fun KettuButton(
     enabled: Boolean = true,
     compact: Boolean = false,
     loading: Boolean = false,
+    maxLines: Int = 1,
+    textAlign: TextAlign = TextAlign.Center,
 ) {
     val colors = Palette.colors
     val bg = when (style) {
@@ -701,6 +705,7 @@ fun KettuButton(
     val shape = RoundedCornerShape(if (compact) 8.dp else 12.dp)
     val interactive = enabled && !loading
     val effectiveAlpha = if (enabled) 1f else 0.45f
+    val allowMultiLine = maxLines > 1
 
     Surface(
         modifier = modifier
@@ -716,7 +721,7 @@ fun KettuButton(
                 horizontal = if (compact) 11.dp else 16.dp,
                 vertical = if (compact) 6.dp else 10.dp,
             ),
-            horizontalArrangement = Arrangement.Center,
+            horizontalArrangement = if (textAlign == TextAlign.Start) Arrangement.Start else Arrangement.Center,
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (loading) {
@@ -738,8 +743,10 @@ fun KettuButton(
                 text = text,
                 style = if (compact) KettuType.buttonSmall else KettuType.button,
                 color = fg.copy(alpha = effectiveAlpha),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+                textAlign = textAlign,
+                softWrap = allowMultiLine,
+                maxLines = maxLines,
+                overflow = if (allowMultiLine) TextOverflow.Clip else TextOverflow.Ellipsis,
             )
         }
     }
@@ -960,14 +967,15 @@ fun KettuToastBar(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text(
-                text = toast.message,
-                style = KettuType.buttonSmall,
-                color = colors.toastInk,
-                modifier = Modifier.weight(1f),
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
+            SelectionContainer(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = toast.message,
+                    style = KettuType.buttonSmall,
+                    color = colors.toastInk,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
             if (toast.actionLabel != null && toast.onAction != null) {
                 Text(
                     text = toast.actionLabel,
@@ -1005,11 +1013,13 @@ fun LinkConfirmationDialog(
             )
         },
         text = {
-            Text(
-                text = url,
-                style = KettuType.code,
-                color = colors.ink2,
-            )
+            SelectionContainer {
+                Text(
+                    text = url,
+                    style = KettuType.code,
+                    color = colors.ink2,
+                )
+            }
         },
         confirmButton = {
             TextButton(onClick = onConfirm) {

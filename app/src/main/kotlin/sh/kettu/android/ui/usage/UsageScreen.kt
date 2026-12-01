@@ -33,6 +33,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -573,7 +574,7 @@ fun UsageTabScreen(
         cal.dayTotals(heatSummary, heatStarts, selectedAgentFilter)
     }
     val heatLevels = remember(heatDayTotals, metric, usageScope) {
-        UsageCalendar.heatLevels(heatDayTotals.map { metric.value(it.parts, usageScope) ?: it.total.toDouble() })
+        computeHeatLevels(heatDayTotals, metric, usageScope)
     }
     val streaks = remember(heatDayTotals, heatRange, todayMs) {
         cal.streaks(heatDayTotals, heatRange, todayMs)
@@ -906,12 +907,13 @@ fun UsageTabScreen(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
                                 KettuIconView(KettuIcon.AlertCircle, size = 16.dp, tint = colors.dangerStrong)
-                                Text(
-                                    text = loadError.orEmpty(),
-                                    style = KettuType.facts,
-                                    color = colors.danger,
-                                    modifier = Modifier.weight(1f),
-                                )
+                                SelectionContainer(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = loadError.orEmpty(),
+                                        style = KettuType.facts,
+                                        color = colors.danger,
+                                    )
+                                }
                                 Text(
                                     text = trU(isZh, "Retry", "重试"),
                                     style = KettuType.buttonSmall,
@@ -923,11 +925,12 @@ fun UsageTabScreen(
                     }
                 }
 
-                // 3. 概览四指标卡片 + 五类 Token 比例构成色条
+                // 3. Overview metrics card and token composition bar
                 item(key = "overview_figures") {
                     OverviewMetricsCard(
                         figures = figures,
                         rangeTotal = rangeTotal,
+                        hasAgentFilter = selectedAgentFilter != null,
                         scope = usageScope,
                         loading = loading && figures.tokens == 0L,
                         isZh = isZh,
@@ -935,7 +938,7 @@ fun UsageTabScreen(
                     )
                 }
 
-                // 4. 可触摸交互的自定义 Canvas 堆叠柱状趋势图
+                // 4. Interactive stacked trend chart
                 item(key = "trend_chart") {
                     InteractiveTrendChartCard(
                         bars = trendSeries.bars,
@@ -957,7 +960,7 @@ fun UsageTabScreen(
                     )
                 }
 
-                // 5. 按 Agent 明细排行（带自定义 Canvas 环形占比图）
+                // 5. Breakdown by agent with donut chart
                 if (agentRows.isNotEmpty()) {
                     item(key = "breakdown_agents") {
                         AgentBreakdownCard(
@@ -965,13 +968,14 @@ fun UsageTabScreen(
                             agentNameMap = agentNameMap,
                             metric = metric,
                             scope = usageScope,
+                            hasUnpricedTokens = figures.parts.unpricedTokens > 0,
                             isZh = isZh,
                             modifier = Modifier.padding(horizontal = 16.dp),
                         )
                     }
                 }
 
-                // 6. 按模型明细排行
+                // 6. Breakdown by model
                 if (modelRows.isNotEmpty()) {
                     item(key = "breakdown_models") {
                         RankedBreakdownCard(
@@ -981,6 +985,7 @@ fun UsageTabScreen(
                             onToggleExpand = { expandModels = !expandModels },
                             metric = metric,
                             scope = usageScope,
+                            hasUnpricedTokens = figures.parts.unpricedTokens > 0,
                             isZh = isZh,
                             emptyName = trU(isZh, "Unknown model", "未知模型"),
                             modifier = Modifier.padding(horizontal = 16.dp),
@@ -988,7 +993,7 @@ fun UsageTabScreen(
                     }
                 }
 
-                // 7. 按项目明细排行
+                // 7. Breakdown by project
                 if (projectRows.isNotEmpty()) {
                     item(key = "breakdown_projects") {
                         RankedBreakdownCard(
@@ -998,6 +1003,7 @@ fun UsageTabScreen(
                             onToggleExpand = { expandProjects = !expandProjects },
                             metric = metric,
                             scope = usageScope,
+                            hasUnpricedTokens = figures.parts.unpricedTokens > 0,
                             isZh = isZh,
                             emptyName = trU(isZh, "No project", "无项目"),
                             modifier = Modifier.padding(horizontal = 16.dp),
@@ -1005,7 +1011,7 @@ fun UsageTabScreen(
                     }
                 }
 
-                // 8. 24 小时活跃时段分布柱图
+                // 8. Time-of-day distribution chart
                 item(key = "time_of_day") {
                     TimeOfDayChartCard(
                         values = hourValues,
@@ -1014,12 +1020,13 @@ fun UsageTabScreen(
                         onSelectHour = { selectedHour = it },
                         metric = metric,
                         scope = usageScope,
+                        hasUsageTokens = figures.tokens > 0,
                         isZh = isZh,
                         modifier = Modifier.padding(horizontal = 16.dp),
                     )
                 }
 
-                // 9. 全年 53 周 × 7 天四档活跃度热力图
+                // 9. Year activity heatmap
                 item(key = "heatmap") {
                     YearActivityHeatmapCard(
                         days = heatDayTotals,
@@ -1029,9 +1036,33 @@ fun UsageTabScreen(
                         selectedDay = selectedHeatDay,
                         onSelectDay = { selectedHeatDay = it },
                         agentNameMap = agentNameMap,
+                        metric = metric,
+                        scope = usageScope,
                         isZh = isZh,
                         modifier = Modifier.padding(horizontal = 16.dp),
                     )
+                }
+
+                // 10. Estimated API pricing footnote in cost mode
+                if (metric == UsageMetric.COST && (figures.tokens > 0 || agentRows.isNotEmpty())) {
+                    item(key = "cost_estimate_footnote") {
+                        val note = if (summary.pricesAsOf.isNotBlank()) {
+                            KettuStrings.tf(
+                                "Costs are estimates at API prices of %@; on a subscription they are not what you pay.",
+                                summary.pricesAsOf,
+                            )
+                        } else {
+                            KettuStrings.t("Cost is estimated at API prices.")
+                        }
+                        Text(
+                            text = note,
+                            style = KettuType.tag,
+                            color = colors.ink3,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 20.dp),
+                        )
+                    }
                 }
             }
         }
@@ -1426,6 +1457,7 @@ private fun CompactWindowLine(
 private fun OverviewMetricsCard(
     figures: sh.kettu.kit.model.UsageFigures,
     rangeTotal: UsageTotal,
+    hasAgentFilter: Boolean,
     scope: UsageScope,
     loading: Boolean,
     isZh: Boolean,
@@ -1433,9 +1465,19 @@ private fun OverviewMetricsCard(
 ) {
     val colors = Palette.colors
     val parts = figures.parts
-    val costVal = parts.cost ?: rangeTotal.cost
+    val costVal = resolveOverviewCost(
+        partsCost = parts.cost,
+        figuresTokens = figures.tokens,
+        rangeTotalCost = rangeTotal.cost,
+        hasAgentFilter = hasAgentFilter,
+        scope = scope,
+    )
     val cacheSaved = max(parts.cacheSaved, rangeTotal.cacheSaved)
-    val totalTokens = if (figures.tokens > 0) figures.tokens else rangeTotal.total
+    val totalTokens = if (figures.tokens > 0 || hasAgentFilter || scope == UsageScope.KETTU) {
+        figures.tokens
+    } else {
+        rangeTotal.total
+    }
     val turnsCount = max(parts.turns, rangeTotal.turns)
     val reqsCount = max(parts.requests, rangeTotal.requests)
     val cachePct = figures.cacheShare?.let { "${(it * 100.0).roundToInt()}%" } ?: "—"
@@ -1457,20 +1499,25 @@ private fun OverviewMetricsCard(
                 }
             }
 
-            // 2 × 2 指标格
+            // 2 x 2 metrics grid
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 MetricTile(
-                    label = trU(isZh, "Total cost", "总费用"),
-                    value = costVal?.let { formatUsd(it) } ?: "—",
+                    label = KettuStrings.t("Cost estimate"),
+                    value = when {
+                        costVal != null -> formatUsd(costVal)
+                        totalTokens > 0 -> KettuStrings.t("Unpriced")
+                        else -> "—"
+                    },
                     sub = when {
+                        costVal == null -> null
                         cacheSaved >= 0.01 -> trU(isZh, "Saved ${formatUsd(cacheSaved)}", "缓存省 ${formatUsd(cacheSaved)}")
                         parts.unpricedTokens > 0 -> trU(isZh, "Partly unpriced", "含未定价模型")
                         else -> null
                     },
-                    subColor = if (cacheSaved >= 0.01) colors.success else colors.ink3,
+                    subColor = if (costVal != null && cacheSaved >= 0.01) colors.success else colors.ink3,
                     modifier = Modifier.weight(1f),
                 )
                 MetricTile(
@@ -1807,24 +1854,35 @@ private fun InteractiveTrendChartCard(
                     }
                 }
             } else {
+                val showCostMetrics = metric != UsageMetric.COST || figures.priced
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    val avgText = figures.average?.let {
-                        trU(isZh, "Avg ${formatMetricValue(it, metric, scope)}/day", "日均 ${formatMetricValue(it, metric, scope)}")
-                    } ?: trU(isZh, "Touch or drag bars to inspect", "点击或滑动柱条查看每日明细")
-                    Text(text = avgText, style = KettuType.facts, color = colors.ink3)
-                    figures.peak?.let { pk ->
-                        Text(
-                            text = trU(
-                                isZh,
-                                "Peak ${formatMetricValue(pk.total, metric, scope)}",
-                                "峰值 ${formatMetricValue(pk.total, metric, scope)}",
-                            ),
-                            style = KettuType.facts,
-                            color = colors.ink2,
+                    val avgText = if (showCostMetrics && figures.average != null) {
+                        trU(
+                            isZh,
+                            "Avg ${formatMetricValue(figures.average!!, metric, scope)}/day",
+                            "日均 ${formatMetricValue(figures.average!!, metric, scope)}",
                         )
+                    } else if (metric == UsageMetric.COST && figures.tokens > 0 && !figures.priced) {
+                        KettuStrings.t("No cost in this range.")
+                    } else {
+                        trU(isZh, "Touch or drag bars to inspect", "点击或滑动柱条查看每日明细")
+                    }
+                    Text(text = avgText, style = KettuType.facts, color = colors.ink3)
+                    if (showCostMetrics) {
+                        figures.peak?.let { pk ->
+                            Text(
+                                text = trU(
+                                    isZh,
+                                    "Peak ${formatMetricValue(pk.total, metric, scope)}",
+                                    "峰值 ${formatMetricValue(pk.total, metric, scope)}",
+                                ),
+                                style = KettuType.facts,
+                                color = colors.ink2,
+                            )
+                        }
                     }
                 }
             }
@@ -1837,7 +1895,11 @@ private fun InteractiveTrendChartCard(
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
-                        text = trU(isZh, "No activity in this range", "所选时间范围内暂无用量记录"),
+                        text = if (metric == UsageMetric.COST && figures.tokens > 0) {
+                            KettuStrings.t("No cost in this range.")
+                        } else {
+                            trU(isZh, "No activity in this range", "所选时间范围内暂无用量记录")
+                        },
                         style = KettuType.facts,
                         color = colors.ink3,
                     )
@@ -2056,63 +2118,86 @@ private fun AgentBreakdownCard(
     agentNameMap: Map<String, String>,
     metric: UsageMetric,
     scope: UsageScope,
+    hasUnpricedTokens: Boolean,
     isZh: Boolean,
     modifier: Modifier = Modifier,
 ) {
     val colors = Palette.colors
-    val isCostMetric = metric.kind(scope) == UsageMetric.Kind.COST
-    val rowMeasure: (BreakdownRow) -> Double = { row ->
-        if (isCostMetric) row.value ?: 0.0 else row.value ?: row.total.toDouble()
+    val metrics = remember(rows, metric, scope, hasUnpricedTokens) {
+        computeBreakdownMetrics(
+            rows = rows,
+            metric = metric,
+            scope = scope,
+            hasUnpricedTokensInScope = hasUnpricedTokens,
+        )
     }
-    val totalVal = remember(rows, isCostMetric) { rows.sumOf(rowMeasure) }
+    val donutSlices = remember(metrics) { computeDonutSlices(metrics) }
 
     KettuCard(modifier = modifier.fillMaxWidth()) {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text(
-                text = trU(isZh, "By agent", "按 Agent 分布"),
-                style = KettuType.rowTitle,
-                color = colors.ink,
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = trU(isZh, "By agent", "按 Agent 分布"),
+                    style = KettuType.rowTitle,
+                    color = colors.ink,
+                )
+                KettuTag(
+                    text = formatMetricBadgeLabel(metric, scope),
+                    color = colors.ink2,
+                    background = colors.subtle,
+                    borderColor = colors.line,
+                )
+            }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                // 自定义 Canvas 环形图
+                // Donut chart drawn strictly from priced, positive-value slices.
                 Canvas(modifier = Modifier.size(88.dp)) {
                     val strokeW = 13.dp.toPx()
                     val inset = strokeW / 2f
                     val arcSize = Size(size.width - strokeW, size.height - strokeW)
+                    drawArc(
+                        color = colors.subtle,
+                        startAngle = 0f,
+                        sweepAngle = 360f,
+                        useCenter = false,
+                        topLeft = Offset(inset, inset),
+                        size = arcSize,
+                        style = Stroke(width = strokeW, cap = StrokeCap.Butt),
+                    )
                     var startAngle = -90f
-                    if (totalVal > 0.0) {
-                        rows.forEachIndexed { idx, row ->
-                            val v = rowMeasure(row)
-                            val sweep = ((v / totalVal) * 360.0).toFloat()
-                            if (sweep > 0.5f) {
-                                drawArc(
-                                    color = colors.chartSeries[idx % colors.chartSeries.size],
-                                    startAngle = startAngle,
-                                    sweepAngle = (sweep - 2f).coerceAtLeast(1f),
-                                    useCenter = false,
-                                    topLeft = Offset(inset, inset),
-                                    size = arcSize,
-                                    style = Stroke(width = strokeW, cap = StrokeCap.Butt),
-                                )
-                            }
-                            startAngle += sweep
+                    val singleSlice = donutSlices.size == 1
+                    donutSlices.forEach { slice ->
+                        val sweep = slice.sweepDegrees
+                        if (sweep > 0.5f) {
+                            drawArc(
+                                color = colors.chartSeries[slice.rowIndex % colors.chartSeries.size],
+                                startAngle = startAngle,
+                                sweepAngle = if (singleSlice) 360f else (sweep - 2f).coerceAtLeast(1f),
+                                useCenter = false,
+                                topLeft = Offset(inset, inset),
+                                size = arcSize,
+                                style = Stroke(width = strokeW, cap = StrokeCap.Butt),
+                            )
                         }
+                        startAngle += sweep
                     }
                 }
 
-                // 右侧排行明细行
+                // Breakdown rows ranked by the active metric.
                 Column(
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    rows.forEachIndexed { idx, row ->
-                        val v = rowMeasure(row)
-                        val ratio = if (totalVal > 0.0) (v / totalVal).toFloat().coerceIn(0f, 1f) else 0f
+                    metrics.entries.forEachIndexed { idx, entry ->
+                        val row = entry.row
                         val barColor = colors.chartSeries[idx % colors.chartSeries.size]
                         Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                             Row(
@@ -2130,13 +2215,11 @@ private fun AgentBreakdownCard(
                                     modifier = Modifier.weight(1f),
                                 )
                                 Text(
-                                    text = when {
-                                        row.value != null -> formatMetricValue(row.value!!, metric, scope)
-                                        isCostMetric -> trU(isZh, "Unpriced", "无价格")
-                                        else -> formatCompactNumber(row.total.toDouble())
-                                    },
-                                    style = KettuType.facts.copy(fontWeight = FontWeight.SemiBold),
-                                    color = if (isCostMetric && row.value == null) colors.ink3 else colors.ink,
+                                    text = formatBreakdownPrimaryValue(entry, metric, scope),
+                                    style = KettuType.facts.copy(
+                                        fontWeight = if (entry.isUnpriced) FontWeight.Medium else FontWeight.SemiBold,
+                                    ),
+                                    color = if (entry.isUnpriced) colors.ink3 else colors.ink,
                                 )
                             }
                             Row(
@@ -2151,20 +2234,18 @@ private fun AgentBreakdownCard(
                                         .clip(RoundedCornerShape(999.dp))
                                         .background(colors.subtle),
                                 ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth(if (v <= 0.0) 0f else ratio.coerceAtLeast(0.02f))
-                                            .fillMaxHeight()
-                                            .clip(RoundedCornerShape(999.dp))
-                                            .background(barColor),
-                                    )
+                                    if (!entry.isUnpriced && entry.barRelativeToTotal > 0f) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth(entry.barRelativeToTotal.coerceAtLeast(0.02f))
+                                                .fillMaxHeight()
+                                                .clip(RoundedCornerShape(999.dp))
+                                                .background(barColor),
+                                        )
+                                    }
                                 }
                                 Text(
-                                    text = if (isCostMetric && row.value == null) {
-                                        "— · ${formatCompactNumber(row.total.toDouble())}"
-                                    } else {
-                                        "${(ratio * 100f).roundToInt()}% · ${formatCompactNumber(row.total.toDouble())}"
-                                    },
+                                    text = formatBreakdownAgentMeta(entry, metrics.kind),
                                     style = KettuType.tag,
                                     color = colors.ink3,
                                 )
@@ -2173,6 +2254,8 @@ private fun AgentBreakdownCard(
                     }
                 }
             }
+
+            BreakdownCoverageNotice(metrics = metrics)
         }
     }
 }
@@ -2185,19 +2268,22 @@ private fun RankedBreakdownCard(
     onToggleExpand: () -> Unit,
     metric: UsageMetric,
     scope: UsageScope,
+    hasUnpricedTokens: Boolean,
     isZh: Boolean,
     emptyName: String,
     modifier: Modifier = Modifier,
 ) {
     val colors = Palette.colors
     val folded = remember(rows) { UsageCalendar.fold(rows) }
-    val displayRows = if (expanded) rows else folded.rows
-    val isCostMetric = metric.kind(scope) == UsageMetric.Kind.COST
-    val rowMeasure: (BreakdownRow) -> Double = { row ->
-        if (isCostMetric) row.value ?: 0.0 else row.value ?: row.total.toDouble()
+    val metrics = remember(rows, metric, scope, hasUnpricedTokens) {
+        computeBreakdownMetrics(
+            rows = rows,
+            metric = metric,
+            scope = scope,
+            hasUnpricedTokensInScope = hasUnpricedTokens,
+        )
     }
-    val totalVal = remember(rows, isCostMetric) { rows.sumOf(rowMeasure) }
-    val maxVal = remember(rows, isCostMetric) { rows.maxOfOrNull(rowMeasure) ?: 0.0 }
+    val displayEntries = if (expanded) metrics.entries else metrics.entries.take(folded.rows.size)
 
     KettuCard(modifier = modifier.fillMaxWidth()) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -2208,16 +2294,14 @@ private fun RankedBreakdownCard(
             ) {
                 Text(text = title, style = KettuType.rowTitle, color = colors.ink)
                 Text(
-                    text = "${rows.size}",
+                    text = "${formatMetricBadgeLabel(metric, scope)} · ${rows.size}",
                     style = KettuType.facts,
                     color = colors.ink3,
                 )
             }
 
-            displayRows.forEachIndexed { idx, row ->
-                val v = rowMeasure(row)
-                val barRatio = if (v <= 0.0 || maxVal <= 0.0) 0f else (v / maxVal).toFloat().coerceIn(0.02f, 1f)
-                val sharePct = if (totalVal > 0.0) ((v / totalVal) * 100.0).roundToInt() else 0
+            displayEntries.forEachIndexed { idx, entry ->
+                val row = entry.row
                 val barColor = colors.share[idx % colors.share.size]
                 val displayLabel = row.name?.takeIf { it.isNotBlank() } ?: emptyName
 
@@ -2235,19 +2319,16 @@ private fun RankedBreakdownCard(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f),
                         )
-                        val primaryText = when {
-                            row.value != null -> formatMetricValue(row.value!!, metric, scope)
-                            isCostMetric -> trU(isZh, "Unpriced", "无价格")
-                            else -> formatCompactNumber(row.total.toDouble())
-                        }
                         Text(
-                            text = primaryText,
-                            style = KettuType.facts.copy(fontWeight = FontWeight.SemiBold),
-                            color = if (isCostMetric && row.value == null) colors.ink3 else colors.ink,
+                            text = formatBreakdownPrimaryValue(entry, metric, scope),
+                            style = KettuType.facts.copy(
+                                fontWeight = if (entry.isUnpriced) FontWeight.Medium else FontWeight.SemiBold,
+                            ),
+                            color = if (entry.isUnpriced) colors.ink3 else colors.ink,
                         )
-                        if (metric != UsageMetric.TOKENS) {
+                        if (metrics.kind != UsageMetric.Kind.TOKENS) {
                             Text(
-                                text = formatCompactNumber(row.total.toDouble()),
+                                text = "${formatCompactNumber(row.total.toDouble())} tokens",
                                 style = KettuType.tag,
                                 color = colors.ink3,
                             )
@@ -2266,26 +2347,28 @@ private fun RankedBreakdownCard(
                                 .clip(RoundedCornerShape(999.dp))
                                 .background(colors.subtle),
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth(barRatio)
-                                    .fillMaxHeight()
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .background(barColor),
-                            )
+                            if (!entry.isUnpriced && entry.barRelativeToMax > 0f) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth(entry.barRelativeToMax.coerceAtLeast(0.02f))
+                                        .fillMaxHeight()
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(barColor),
+                                )
+                            }
                         }
                         Text(
-                            text = if (isCostMetric && row.value == null) "—" else "$sharePct%",
+                            text = formatBreakdownShare(entry.share),
                             style = KettuType.tag,
                             color = colors.ink3,
-                            modifier = Modifier.width(34.dp),
+                            modifier = Modifier.width(40.dp),
                             textAlign = TextAlign.End,
                         )
                     }
                 }
             }
 
-            // 其余折叠项与展开/收起按钮
+            // Folded remainder row and expand/collapse toggle.
             val rest = folded.rest
             if (rest != null) {
                 Row(
@@ -2308,18 +2391,34 @@ private fun RankedBreakdownCard(
                     )
                     if (!expanded) {
                         Text(
-                            text = when {
-                                rest.value != null -> formatMetricValue(rest.value!!, metric, scope)
-                                isCostMetric -> trU(isZh, "Unpriced", "无价格")
-                                else -> formatCompactNumber(rest.total.toDouble())
-                            },
+                            text = formatBreakdownRestValue(rest, metric, scope),
                             style = KettuType.facts,
                             color = colors.ink3,
                         )
                     }
                 }
             }
+
+            BreakdownCoverageNotice(metrics = metrics)
         }
+    }
+}
+
+@Composable
+private fun BreakdownCoverageNotice(metrics: BreakdownCardMetrics) {
+    val note = when {
+        metrics.hasNoCostData ->
+            KettuStrings.t("No pricing data for these items. Switch to Tokens to compare shares.")
+        metrics.hasPartialCostCoverage ->
+            KettuStrings.t("Shares reflect known estimated cost only; unpriced usage is excluded.")
+        else -> null
+    }
+    if (note != null) {
+        Text(
+            text = note,
+            style = KettuType.tag,
+            color = Palette.colors.ink3,
+        )
     }
 }
 
@@ -2335,6 +2434,7 @@ private fun TimeOfDayChartCard(
     onSelectHour: (Int?) -> Unit,
     metric: UsageMetric,
     scope: UsageScope,
+    hasUsageTokens: Boolean,
     isZh: Boolean,
     modifier: Modifier = Modifier,
 ) {
@@ -2388,6 +2488,13 @@ private fun TimeOfDayChartCard(
                         color = colors.control,
                         modifier = Modifier.clickable { onSelectHour(null) },
                     )
+                } else {
+                    KettuTag(
+                        text = formatMetricBadgeLabel(metric, scope),
+                        color = colors.ink2,
+                        background = colors.subtle,
+                        borderColor = colors.line,
+                    )
                 }
             }
 
@@ -2399,7 +2506,11 @@ private fun TimeOfDayChartCard(
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
-                        text = trU(isZh, "No hourly distribution yet", "暂无时段分布数据"),
+                        text = if (metric == UsageMetric.COST && hasUsageTokens) {
+                            KettuStrings.t("No cost in this range.")
+                        } else {
+                            trU(isZh, "No hourly distribution yet", "暂无时段分布数据")
+                        },
                         style = KettuType.facts,
                         color = colors.ink3,
                     )
@@ -2495,6 +2606,8 @@ private fun YearActivityHeatmapCard(
     selectedDay: DayTotal?,
     onSelectDay: (DayTotal?) -> Unit,
     agentNameMap: Map<String, String>,
+    metric: UsageMetric,
+    scope: UsageScope,
     isZh: Boolean,
     modifier: Modifier = Modifier,
 ) {
@@ -2615,7 +2728,12 @@ private fun YearActivityHeatmapCard(
                             modifier = Modifier.clickable { onSelectDay(null) },
                         )
                     }
-                    val costPart = selectedDay.parts.cost?.let { " · ${formatUsd(it)}" }.orEmpty()
+                    val costPart = when {
+                        selectedDay.parts.cost != null -> " · ${formatUsd(selectedDay.parts.cost!!)}"
+                        metric.kind(scope) == UsageMetric.Kind.COST && selectedDay.total > 0 ->
+                            " · ${KettuStrings.t("Unpriced")}"
+                        else -> ""
+                    }
                     Text(
                         text = if (selectedDay.total > 0) {
                             "${formatCompactNumber(selectedDay.total.toDouble())} tokens$costPart"
@@ -3103,11 +3221,13 @@ fun PlanLimitsDetailScreen(
                             }
 
                             if (!resets.error.isNullOrBlank()) {
-                                Text(
-                                    text = resets.error!!,
-                                    style = KettuType.facts,
-                                    color = colors.danger,
-                                )
+                                SelectionContainer {
+                                    Text(
+                                        text = resets.error!!,
+                                        style = KettuType.facts,
+                                        color = colors.danger,
+                                    )
+                                }
                             }
 
                             val each = resets.each.orEmpty()
@@ -3939,7 +4059,7 @@ private fun buildUsageSubtitle(
     return parts.joinToString(" · ")
 }
 
-private fun formatUsd(amount: Double): String = when {
+internal fun formatUsd(amount: Double): String = when {
     amount == 0.0 -> "$0.00"
     amount < 0.01 -> "<$0.01"
     amount < 100.0 -> "$%.2f".format(Locale.US, amount)
@@ -3957,7 +4077,7 @@ private fun formatCurrency(amount: Double, currency: String): String {
     }
 }
 
-private fun formatCompactNumber(n: Double): String = when {
+internal fun formatCompactNumber(n: Double): String = when {
     n >= 1_000_000_000.0 -> "%.2fB".format(Locale.US, n / 1_000_000_000.0)
     n >= 1_000_000.0 -> "%.1fM".format(Locale.US, n / 1_000_000.0)
     n >= 10_000.0 -> "%.1fK".format(Locale.US, n / 1_000.0)
@@ -3965,9 +4085,10 @@ private fun formatCompactNumber(n: Double): String = when {
     else -> n.roundToInt().toString()
 }
 
-private fun formatInteger(n: Long): String = "%,d".format(Locale.US, n)
+internal fun formatInteger(n: Int): String = "%,d".format(Locale.US, n)
+internal fun formatInteger(n: Long): String = "%,d".format(Locale.US, n)
 
-private fun formatMetricValue(value: Double, metric: UsageMetric, scope: UsageScope): String =
+internal fun formatMetricValue(value: Double, metric: UsageMetric, scope: UsageScope): String =
     when (metric.kind(scope)) {
         UsageMetric.Kind.COST -> formatUsd(value)
         UsageMetric.Kind.TOKENS -> formatCompactNumber(value)

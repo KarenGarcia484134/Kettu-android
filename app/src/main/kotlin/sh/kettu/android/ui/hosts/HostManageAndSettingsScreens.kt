@@ -31,6 +31,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -2438,13 +2439,15 @@ private fun OwnRelayStatusRow(
                         .clip(CircleShape)
                         .background(dotColor),
                 )
-                Text(
-                    text = statusLine,
-                    style = KettuType.facts,
-                    color = if (dotColor == colors.ok) colors.ink3 else dotColor,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                SelectionContainer {
+                    Text(
+                        text = statusLine,
+                        style = KettuType.facts,
+                        color = if (dotColor == colors.ok) colors.ink3 else dotColor,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
         if (showRetry) {
@@ -6371,11 +6374,13 @@ fun HostSettingsScreen(
                     KettuSectionHeader(title = KettuStrings.t("Danger zone"))
                     Spacer(Modifier.height(4.dp))
                     KettuCard(modifier = Modifier.fillMaxWidth(), borderColor = colors.dangerBorder) {
-                        Text(
-                            text = KettuStrings.t("Permanently remove every Kettu session record from this computer. Project files on disk are not touched."),
-                            style = KettuType.facts,
-                            color = colors.ink2,
-                        )
+                        SelectionContainer {
+                            Text(
+                                text = KettuStrings.t("Permanently remove every Kettu session record from this computer. Project files on disk are not touched."),
+                                style = KettuType.facts,
+                                color = colors.ink2,
+                            )
+                        }
                         Spacer(Modifier.height(10.dp))
                         KettuButton(
                             text = KettuStrings.t("Delete all sessions on this computer"),

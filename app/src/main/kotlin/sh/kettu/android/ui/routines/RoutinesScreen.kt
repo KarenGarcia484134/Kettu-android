@@ -35,6 +35,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -680,11 +681,13 @@ fun RoutinesTabScreen(
                                             verticalAlignment = Alignment.Top,
                                         ) {
                                             KettuIconView(KettuIcon.Alert, size = 16.dp, tint = colors.warning)
-                                            Text(
-                                                text = problem.reason,
-                                                style = KettuType.facts,
-                                                color = colors.warning,
-                                            )
+                                            SelectionContainer(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = problem.reason,
+                                                    style = KettuType.facts,
+                                                    color = colors.warning,
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -706,12 +709,13 @@ fun RoutinesTabScreen(
                                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                                         ) {
                                             KettuIconView(KettuIcon.AlertCircle, size = 16.dp, tint = colors.dangerStrong)
-                                            Text(
-                                                text = errMsg,
-                                                style = KettuType.facts,
-                                                color = colors.danger,
-                                                modifier = Modifier.weight(1f),
-                                            )
+                                            SelectionContainer(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = errMsg,
+                                                    style = KettuType.facts,
+                                                    color = colors.danger,
+                                                )
+                                            }
                                             Text(
                                                 text = tr(isZh, "Retry", "重试"),
                                                 style = KettuType.buttonSmall,
@@ -1701,7 +1705,9 @@ fun RoutineDetailScreen(
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             KettuIconView(KettuIcon.AlertCircle, size = 28.dp, tint = colors.dangerStrong)
-                            Text(text = loadError.orEmpty(), style = KettuType.body, color = colors.ink)
+                            SelectionContainer {
+                                Text(text = loadError.orEmpty(), style = KettuType.body, color = colors.ink)
+                            }
                             KettuButton(text = tr(isZh, "Go back", "返回"), onClick = onBack)
                         }
                     }
@@ -2317,18 +2323,20 @@ private fun RoutineRunRowCard(
         // 输出摘要或错误信息
         val errMsg = run.error?.message ?: run.reason?.takeIf { run.status.isFailed || run.status == RunStatus.Skipped }
         if (!errMsg.isNullOrBlank()) {
-            Text(
-                text = errMsg,
-                style = KettuType.facts,
-                color = if (run.status.isFailed) colors.danger else colors.ink3,
-                maxLines = 3,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(if (run.status.isFailed) colors.dangerTint else colors.subtle)
-                    .padding(horizontal = 10.dp, vertical = 7.dp),
-            )
+            SelectionContainer(modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    text = errMsg,
+                    style = KettuType.facts,
+                    color = if (run.status.isFailed) colors.danger else colors.ink3,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (run.status.isFailed) colors.dangerTint else colors.subtle)
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                )
+            }
         } else if (!run.output.isNullOrBlank()) {
             Text(
                 text = run.output!!.trim(),
@@ -2534,7 +2542,9 @@ fun NewRoutineScreen(
                     backgroundColor = colors.dangerTint,
                     borderColor = colors.dangerBorder,
                 ) {
-                    Text(text = submitError.orEmpty(), style = KettuType.facts, color = colors.danger)
+                    SelectionContainer {
+                        Text(text = submitError.orEmpty(), style = KettuType.facts, color = colors.danger)
+                    }
                 }
             }
 
@@ -2563,11 +2573,13 @@ fun NewRoutineScreen(
                         onClick = { showHostPicker = true },
                     )
                     if (selectedHost != null && !selectedHost.isOnline) {
-                        Text(
-                            text = tr(isZh, "This computer is offline. Choose an online computer to create a routine.", "当前电脑离线，请切换至在线电脑。"),
-                            style = KettuType.facts,
-                            color = colors.warning,
-                        )
+                        SelectionContainer {
+                            Text(
+                                text = tr(isZh, "This computer is offline. Choose an online computer to create a routine.", "当前电脑离线，请切换至在线电脑。"),
+                                style = KettuType.facts,
+                                color = colors.warning,
+                            )
+                        }
                     }
                     HorizontalDivider(thickness = 0.5.dp, color = colors.lineSubtle)
 
@@ -3147,11 +3159,13 @@ private fun ScheduleEditorCard(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     KettuIconView(KettuIcon.AlertCircle, size = 15.dp, tint = colors.dangerStrong)
-                    Text(
-                        text = describeScheduleProblem(problem, isZh),
-                        style = KettuType.facts,
-                        color = colors.danger,
-                    )
+                    SelectionContainer(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = describeScheduleProblem(problem, isZh),
+                            style = KettuType.facts,
+                            color = colors.danger,
+                        )
+                    }
                 }
             }
 

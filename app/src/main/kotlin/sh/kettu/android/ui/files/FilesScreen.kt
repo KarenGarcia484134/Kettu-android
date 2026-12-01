@@ -341,8 +341,15 @@ fun FilesPanelScreen(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         KettuIconView(icon = KettuIcon.Alert, size = 32.dp, tint = colors.faint)
-                        Text(text = KettuStrings.t("Couldn't list the files"), style = KettuType.navTitle, color = colors.ink)
-                        Text(text = loadError.orEmpty(), style = KettuType.facts, color = colors.ink3)
+                        SelectionContainer {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(text = KettuStrings.t("Couldn't list the files"), style = KettuType.navTitle, color = colors.ink)
+                                Text(text = loadError.orEmpty(), style = KettuType.facts, color = colors.ink3)
+                            }
+                        }
                         KettuButton(
                             text = KettuStrings.t("Try again"),
                             compact = true,
@@ -370,7 +377,9 @@ fun FilesPanelScreen(
                     }
                     searchError != null -> {
                         Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-                            Text(text = searchError.orEmpty(), style = KettuType.facts, color = colors.dangerStrong)
+                            SelectionContainer {
+                                Text(text = searchError.orEmpty(), style = KettuType.facts, color = colors.dangerStrong)
+                            }
                         }
                     }
                     contentMatches.isEmpty() -> {
@@ -815,7 +824,9 @@ fun FileViewerScreen(
                 Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         KettuIconView(icon = KettuIcon.Alert, size = 32.dp, tint = colors.faint)
-                        Text(text = errorText.orEmpty(), style = KettuType.body, color = colors.ink3)
+                        SelectionContainer {
+                            Text(text = errorText.orEmpty(), style = KettuType.body, color = colors.ink3)
+                        }
                         KettuButton(text = KettuStrings.t("Try again"), compact = true, onClick = { scope.launch { loadFile() } })
                     }
                 }
@@ -888,12 +899,19 @@ fun FileViewerScreen(
                 Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         KettuIconView(icon = KettuIcon.AlertCircle, size = 32.dp, tint = colors.warning)
-                        Text(text = KettuStrings.t("File is too large to preview"), style = KettuType.navTitle, color = colors.ink)
-                        Text(
-                            text = KettuStrings.tf("%@ (limit %@)", formatByteSize(large.size), formatByteSize(large.limit)),
-                            style = KettuType.facts,
-                            color = colors.ink3,
-                        )
+                        SelectionContainer {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(text = KettuStrings.t("File is too large to preview"), style = KettuType.navTitle, color = colors.ink)
+                                Text(
+                                    text = KettuStrings.tf("%@ (limit %@)", formatByteSize(large.size), formatByteSize(large.limit)),
+                                    style = KettuType.facts,
+                                    color = colors.ink3,
+                                )
+                            }
+                        }
                     }
                 }
             }

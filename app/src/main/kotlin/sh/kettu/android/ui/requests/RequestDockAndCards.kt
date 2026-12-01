@@ -14,6 +14,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -31,6 +32,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Surface
@@ -56,6 +58,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -153,14 +156,15 @@ fun RequestDock(
                 .padding(horizontal = 14.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            // 顶部标题栏：图标 + 一句话标题 + 分页器 / 倒计时 / Reply instead
+            // Header row: icon, full wrapped headline, and pager / countdown / Reply instead.
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
+                verticalAlignment = Alignment.Top,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Box(
                     modifier = Modifier
+                        .padding(top = 1.dp)
                         .size(24.dp)
                         .clip(RoundedCornerShape(7.dp))
                         .background(colors.attTint),
@@ -176,8 +180,7 @@ fun RequestDock(
                     text = requestHeadline(current),
                     style = KettuType.rowTitle.copy(fontSize = 15.sp),
                     color = colors.ink,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                    softWrap = true,
                     modifier = Modifier.weight(1f),
                 )
 
@@ -309,16 +312,21 @@ fun InlinePendingRequestCard(
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Row(
-            verticalAlignment = Alignment.CenterVertically,
+            verticalAlignment = Alignment.Top,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            KettuIconView(icon = requestIcon(request), size = 15.dp, tint = colors.attDot)
+            KettuIconView(
+                icon = requestIcon(request),
+                size = 15.dp,
+                tint = colors.attDot,
+                modifier = Modifier.padding(top = 2.dp),
+            )
             Text(
                 text = requestHeadline(request),
                 style = KettuType.buttonSmall,
                 color = colors.ink,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
+                softWrap = true,
+                modifier = Modifier.weight(1f),
             )
         }
         if (answersOnCard(request)) {
@@ -405,7 +413,7 @@ private fun RequestInteractiveContent(
 }
 
 // ----------------------------------------------------------------------------
-// 1. Permission：工具权限审批（支持命令/路径/Diff 预览 + 全量 options + 附言拒绝）
+// 1. Permission: readable target command/path/diff preview and full-width options
 // ----------------------------------------------------------------------------
 
 @Composable
@@ -423,24 +431,23 @@ private fun PermissionRequestBody(
     val firstDiff = remember(tool) {
         tool.content.firstOrNull { it is ToolContent.Diff } as? ToolContent.Diff
     }
-    val subject = remember(tool) { permissionSubjectText(tool) }
+    val presentation = remember(tool) { buildPermissionRequestPresentation(tool) }
+    val orderedOptions = remember(options) { orderPermissionOptions(options) }
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        // 文件变更 Diff 预览或命令/路径预览框
-        if (firstDiff != null) {
-            val diff = remember(firstDiff) { LineDiff.compute(firstDiff.oldText, firstDiff.newText) }
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Text(
-                    text = firstDiff.path.substringAfterLast('/'),
-                    style = KettuType.code.copy(fontWeight = FontWeight.Medium),
-                    color = colors.ink,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
-                )
+        // Clarify what kind of permission is being requested above the target preview.
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            KettuTag(
+                text = KettuStrings.t(presentation.actionTagKey),
+                color = colors.att,
+                background = colors.attTint,
+            )
+            if (firstDiff != null) {
+                val diff = remember(firstDiff) { LineDiff.compute(firstDiff.oldText, firstDiff.newText) }
                 if (diff.insertions > 0) {
                     Text("+${diff.insertions}", style = KettuType.code.copy(fontSize = 12.sp), color = colors.added)
                 }
@@ -448,17 +455,34 @@ private fun PermissionRequestBody(
                     Text("−${diff.deletions}", style = KettuType.code.copy(fontSize = 12.sp), color = colors.removed)
                 }
             }
+        }
+
+        // File diff preview or full wrapped command/path preview box (selectable and expandable).
+        if (firstDiff != null) {
+            val diff = remember(firstDiff) { LineDiff.compute(firstDiff.oldText, firstDiff.newText) }
+            SelectionContainer {
+                Text(
+                    text = firstDiff.path,
+                    style = KettuType.code.copy(fontWeight = FontWeight.Medium),
+                    color = colors.ink,
+                    softWrap = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
             CompactDiffPreview(diff = diff, maxLines = if (compact) 6 else 10)
-        } else if (subject.isNotBlank()) {
-            RequestCodePreviewBox(text = subject, maxLines = if (compact) 3 else 5)
+        } else if (!presentation.targetText.isNullOrBlank()) {
+            RequestCodePreviewBox(
+                text = presentation.targetText,
+                maxLines = if (compact) 4 else 6,
+            )
         }
 
-        // 工具原因描述
-        if (!tool.description.isNullOrBlank()) {
-            RequestReasonQuote(tool.description!!)
+        // Tool reason or context description (selectable and expandable when long).
+        if (!presentation.reason.isNullOrBlank()) {
+            RequestReasonQuote(presentation.reason)
         }
 
-        // 附言拒绝输入模式
+        // Reject-with-note input flow.
         if (noteMode) {
             RequestTextInputBox(
                 value = noteText,
@@ -466,147 +490,84 @@ private fun PermissionRequestBody(
                 placeholder = KettuStrings.t("Tell the agent what to do instead…"),
                 singleLine = false,
             )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                KettuButton(
-                    text = KettuStrings.t("Back"),
-                    onClick = { noteMode = false },
-                    style = KettuButtonStyle.Subtle,
-                    modifier = Modifier.weight(1f),
-                    compact = compact,
-                )
-                KettuButton(
-                    text = KettuStrings.t("Send feedback"),
-                    onClick = {
-                        val rejectOpt = options.firstOrNull { it.note == true }
-                            ?: options.firstOrNull { it.kind == PermissionKind.REJECT_ONCE }
-                            ?: options.firstOrNull { !it.kind.allows }
-                        val decision = rejectOpt?.kind?.rawValue ?: "reject_once"
-                        val payload = buildMap<String, Any?> {
-                            if (rejectOpt != null) put("optionId", rejectOpt.id)
-                            put("note", noteText.trim())
-                        }
-                        onAnswer(decision, payload)
-                    },
-                    style = KettuButtonStyle.Danger,
-                    icon = KettuIcon.Send,
-                    enabled = noteText.isNotBlank(),
-                    modifier = Modifier.weight(1.5f),
-                    compact = compact,
-                )
-            }
+            AdaptiveRequestActionBar(
+                compact = compact,
+                secondaryText = KettuStrings.t("Back"),
+                onSecondaryClick = { noteMode = false },
+                primaryText = KettuStrings.t("Send feedback"),
+                primaryStyle = KettuButtonStyle.Danger,
+                primaryIcon = KettuIcon.Send,
+                primaryEnabled = noteText.isNotBlank(),
+                onPrimaryClick = {
+                    val rejectOpt = options.firstOrNull { it.note == true }
+                        ?: options.firstOrNull { it.kind == PermissionKind.REJECT_ONCE }
+                        ?: options.firstOrNull { !it.kind.allows }
+                    val decision = rejectOpt?.kind?.rawValue ?: "reject_once"
+                    val payload = buildMap<String, Any?> {
+                        if (rejectOpt != null) put("optionId", rejectOpt.id)
+                        put("note", noteText.trim())
+                    }
+                    onAnswer(decision, payload)
+                },
+            )
         } else {
-            // 渲染主机下发的所有 options 按钮（推荐项或首个 ALLOW_ONCE 主蓝高亮）
-            val preferredOpt = options.firstOrNull { it.preferred == true }
-                ?: options.firstOrNull { it.kind == PermissionKind.ALLOW_ONCE }
-                ?: options.firstOrNull { it.kind.allows }
-            val secondaryOpts = options.filter { it.id != preferredOpt?.id }
-
-            if (options.isEmpty()) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    KettuButton(
-                        text = KettuStrings.t("Reject"),
-                        onClick = { onAnswer("reject_once", emptyMap()) },
-                        style = KettuButtonStyle.Subtle,
-                        icon = KettuIcon.Close,
-                        modifier = Modifier.weight(1f),
-                        compact = compact,
-                    )
-                    KettuButton(
-                        text = KettuStrings.t("Allow"),
-                        onClick = { onAnswer("allow_once", emptyMap()) },
-                        style = KettuButtonStyle.Primary,
-                        icon = KettuIcon.Check,
-                        modifier = Modifier.weight(1.5f),
-                        compact = compact,
-                    )
-                }
-            } else if (compact) {
-                // Home 卡片紧凑布局：拒绝与主允许并排
-                val declineOpt = secondaryOpts.firstOrNull { !it.kind.allows }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    if (declineOpt != null) {
-                        KettuButton(
-                            text = declineOpt.name,
-                            onClick = {
-                                onAnswer(declineOpt.kind.rawValue, mapOf("optionId" to declineOpt.id))
-                            },
-                            style = KettuButtonStyle.Subtle,
-                            icon = KettuIcon.Close,
-                            modifier = Modifier.weight(1f),
-                            compact = true,
-                        )
-                    }
-                    if (preferredOpt != null) {
-                        KettuButton(
-                            text = preferredOpt.name,
-                            onClick = {
-                                onAnswer(preferredOpt.kind.rawValue, mapOf("optionId" to preferredOpt.id))
-                            },
-                            style = KettuButtonStyle.Primary,
-                            icon = KettuIcon.Check,
-                            modifier = Modifier.weight(1.5f),
-                            compact = true,
-                        )
-                    }
-                }
+            if (orderedOptions.isEmpty()) {
+                AdaptiveRequestActionBar(
+                    compact = compact,
+                    secondaryText = KettuStrings.t("Reject"),
+                    secondaryStyle = KettuButtonStyle.Danger,
+                    secondaryIcon = KettuIcon.Close,
+                    onSecondaryClick = { onAnswer("reject_once", emptyMap()) },
+                    primaryText = KettuStrings.t("Allow"),
+                    primaryStyle = KettuButtonStyle.Primary,
+                    primaryIcon = KettuIcon.Check,
+                    onPrimaryClick = { onAnswer("allow_once", emptyMap()) },
+                )
             } else {
-                // 会话底部停靠区：主推荐项通栏 + 其余所有选项 + 附言拒绝入口
-                if (preferredOpt != null) {
-                    KettuButton(
-                        text = preferredOpt.name,
-                        onClick = {
-                            onAnswer(preferredOpt.kind.rawValue, mapOf("optionId" to preferredOpt.id))
-                        },
-                        style = KettuButtonStyle.Primary,
-                        icon = KettuIcon.Check,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+                // Render every protocol-provided permission option as a full-width multi-line button
+                // so narrow phone screens never clip scope labels or descriptions.
+                val listModifier = if (orderedOptions.size > 4) {
+                    Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = if (compact) 220.dp else 280.dp)
+                        .verticalScroll(rememberScrollState())
+                } else {
+                    Modifier.fillMaxWidth()
                 }
-                if (secondaryOpts.isNotEmpty()) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        secondaryOpts.forEach { opt ->
-                            val isReject = !opt.kind.allows
-                            KettuButton(
-                                text = opt.name,
-                                onClick = {
-                                    onAnswer(opt.kind.rawValue, mapOf("optionId" to opt.id))
-                                },
-                                style = if (isReject) KettuButtonStyle.Subtle else KettuButtonStyle.Subtle,
-                                icon = if (isReject) KettuIcon.Close else KettuIcon.CheckDouble,
-                                modifier = Modifier.weight(1f),
-                                compact = secondaryOpts.size >= 3,
-                            )
-                        }
+                Column(
+                    modifier = listModifier,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    orderedOptions.forEach { ordered ->
+                        val opt = ordered.option
+                        PermissionActionCardButton(
+                            label = opt.name,
+                            description = opt.description,
+                            role = ordered.role,
+                            onClick = {
+                                onAnswer(opt.kind.rawValue, mapOf("optionId" to opt.id))
+                            },
+                        )
                     }
                 }
-                // 展开输入附言拒绝
-                Row(
-                    modifier = Modifier
-                        .align(Alignment.End)
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable { noteMode = true }
-                        .padding(horizontal = 6.dp, vertical = 3.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    KettuIconView(icon = KettuIcon.Edit, size = 13.dp, tint = colors.ink3)
-                    Text(
-                        text = KettuStrings.t("Reject with note…"),
-                        style = KettuType.facts,
-                        color = colors.ink3,
-                    )
+                if (!compact) {
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.End)
+                            .heightIn(min = 36.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { noteMode = true }
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        KettuIconView(icon = KettuIcon.Edit, size = 13.dp, tint = colors.ink3)
+                        Text(
+                            text = KettuStrings.t("Reject with note…"),
+                            style = KettuType.facts,
+                            color = colors.ink3,
+                        )
+                    }
                 }
             }
         }
@@ -716,12 +677,16 @@ private fun QuestionsRequestBody(
             }
         }
 
-        // 问题正文与操作提示
-        Text(
-            text = q.question,
-            style = KettuType.body.copy(fontWeight = FontWeight.Medium),
-            color = colors.ink,
-        )
+        // Question prompt and selection hint.
+        SelectionContainer {
+            Text(
+                text = q.question,
+                style = KettuType.body.copy(fontWeight = FontWeight.Medium),
+                color = colors.ink,
+                softWrap = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
         Text(
             text = when {
                 q.secret -> KettuStrings.t("Type your answer") + " · " + KettuStrings.t("Stays hidden as you type")
@@ -733,7 +698,7 @@ private fun QuestionsRequestBody(
             color = colors.ink3,
         )
 
-        // 密文或自由输入视图 / 选项列表视图
+        // Secret / free-text input view vs. full-width stacked selectable option cards.
         if (q.secret || writingCustom || q.options.isEmpty()) {
             val currentText = textMap[safeStep].orEmpty()
             RequestTextInputBox(
@@ -764,9 +729,10 @@ private fun QuestionsRequestBody(
             if (writingCustom && q.options.isNotEmpty() && !q.secret) {
                 Row(
                     modifier = Modifier
+                        .heightIn(min = 36.dp)
                         .clip(RoundedCornerShape(8.dp))
                         .clickable { writingCustom = false }
-                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                        .padding(horizontal = 6.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
@@ -779,90 +745,66 @@ private fun QuestionsRequestBody(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = if (compact) 210.dp else 260.dp)
+                    .heightIn(max = if (compact) 260.dp else 340.dp)
                     .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 q.options.forEachIndexed { optIdx, choice ->
                     val isSelected = optIdx in currentSet
-                    val (cleanLabel, recommended) = splitRecommendedLabel(choice.label)
-                    val shape = RoundedCornerShape(10.dp)
+                    val (cleanLabel, recommended) = splitRecommendedOptionLabel(choice.label)
+                    SelectableOptionCard(
+                        title = cleanLabel,
+                        description = choice.description,
+                        selected = isSelected,
+                        multiSelect = q.multiSelect,
+                        recommended = recommended,
+                        onClick = {
+                            val next = if (q.multiSelect) {
+                                if (isSelected) currentSet - optIdx else currentSet + optIdx
+                            } else {
+                                setOf(optIdx)
+                            }
+                            selectedMap[safeStep] = next
+                            if (!q.multiSelect) textMap.remove(safeStep)
+                        },
+                    )
+                }
+
+                // Custom free-text option card ("Something else…").
+                if (q.allowsText) {
+                    val typed = textMap[safeStep].orEmpty()
+                    val hasTyped = typed.isNotBlank()
+                    val shape = RoundedCornerShape(12.dp)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .heightIn(min = 44.dp)
                             .clip(shape)
-                            .background(if (isSelected) colors.controlTint else Color.Transparent)
-                            .clickable {
-                                val next = if (q.multiSelect) {
-                                    if (isSelected) currentSet - optIdx else currentSet + optIdx
-                                } else {
-                                    setOf(optIdx)
-                                }
-                                selectedMap[safeStep] = next
-                                if (!q.multiSelect) textMap.remove(safeStep)
-                            }
-                            .padding(horizontal = 10.dp, vertical = 9.dp),
+                            .background(if (hasTyped) colors.attTint else colors.card)
+                            .border(
+                                width = if (hasTyped) 1.25.dp else 0.75.dp,
+                                color = if (hasTyped) colors.fox else colors.line,
+                                shape = shape,
+                            )
+                            .clickable { writingCustom = true }
+                            .padding(horizontal = 12.dp, vertical = 11.dp),
                         verticalAlignment = Alignment.Top,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        ChoiceIndicator(multi = q.multiSelect, selected = isSelected)
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Text(
-                                    text = cleanLabel,
-                                    style = KettuType.body.copy(fontSize = 15.sp, fontWeight = if (isSelected) FontWeight.Medium else FontWeight.Normal),
-                                    color = colors.ink,
-                                )
-                                if (recommended) {
-                                    KettuTag(
-                                        text = KettuStrings.t("Recommended"),
-                                        color = colors.att,
-                                        background = colors.attTint,
-                                    )
-                                }
-                            }
-                            if (!choice.description.isNullOrBlank()) {
-                                Text(
-                                    text = choice.description!!,
-                                    style = KettuType.facts,
-                                    color = colors.ink2,
-                                )
-                            }
-                        }
-                    }
-                }
-
-                // 允许自由输入
-                if (q.allowsText) {
-                    val typed = textMap[safeStep].orEmpty()
-                    val shape = RoundedCornerShape(10.dp)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(shape)
-                            .background(if (typed.isNotBlank()) colors.controlTint else Color.Transparent)
-                            .then(
-                                if (typed.isBlank()) {
-                                    Modifier.border(0.5.dp, colors.line, shape)
-                                } else {
-                                    Modifier
-                                },
-                            )
-                            .clickable { writingCustom = true }
-                            .padding(horizontal = 10.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        KettuIconView(icon = KettuIcon.Edit, size = 16.dp, tint = colors.ink3)
+                        KettuIconView(
+                            icon = KettuIcon.Edit,
+                            size = 16.dp,
+                            tint = if (hasTyped) colors.att else colors.ink3,
+                            modifier = Modifier.padding(top = 2.dp),
+                        )
                         Text(
                             text = typed.ifBlank { KettuStrings.t("Something else…") },
-                            style = KettuType.body.copy(fontSize = 15.sp),
-                            color = if (typed.isBlank()) colors.faint else colors.ink,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
+                            style = KettuType.body.copy(
+                                fontSize = 15.sp,
+                                fontWeight = if (hasTyped) FontWeight.Medium else FontWeight.Normal,
+                            ),
+                            color = if (hasTyped) colors.ink else colors.faint,
+                            softWrap = true,
                             modifier = Modifier.weight(1f),
                         )
                     }
@@ -870,48 +812,31 @@ private fun QuestionsRequestBody(
             }
         }
 
-        // 底部导航与提交按钮
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            if (safeStep > 0) {
-                KettuButton(
-                    text = KettuStrings.t("Back"),
-                    onClick = { stepIndex = (safeStep - 1).coerceAtLeast(0) },
-                    style = KettuButtonStyle.Subtle,
-                    icon = KettuIcon.ArrowLeft,
-                    modifier = Modifier.weight(1f),
-                    compact = compact,
-                )
-            } else {
-                KettuButton(
-                    text = KettuStrings.t("Skip"),
-                    onClick = {
-                        selectedMap.remove(safeStep)
-                        textMap.remove(safeStep)
-                        if (isLast) submitAll() else stepIndex = safeStep + 1
-                    },
-                    style = KettuButtonStyle.Subtle,
-                    modifier = Modifier.weight(1f),
-                    compact = compact,
-                )
-            }
-            KettuButton(
-                text = when {
-                    !isLast -> KettuStrings.t("Next")
-                    questions.size == 1 -> KettuStrings.t("Submit")
-                    answeredCount > 0 -> KettuStrings.tf("Submit %d answers", answeredCount)
-                    else -> KettuStrings.t("Submit")
-                },
-                onClick = { if (isLast) submitAll() else stepIndex = safeStep + 1 },
-                style = KettuButtonStyle.Primary,
-                icon = if (isLast) KettuIcon.Check else KettuIcon.ArrowRight,
-                enabled = !isLast || answeredCount > 0,
-                modifier = Modifier.weight(1.5f),
-                compact = compact,
-            )
+        // Bottom step navigation and submit bar.
+        val primaryLabel = when {
+            !isLast -> KettuStrings.t("Next")
+            questions.size == 1 -> KettuStrings.t("Submit")
+            answeredCount > 0 -> KettuStrings.tf("Submit %d answers", answeredCount)
+            else -> KettuStrings.t("Submit")
         }
+        AdaptiveRequestActionBar(
+            compact = compact,
+            secondaryText = if (safeStep > 0) KettuStrings.t("Back") else KettuStrings.t("Skip"),
+            secondaryIcon = if (safeStep > 0) KettuIcon.ArrowLeft else null,
+            onSecondaryClick = {
+                if (safeStep > 0) {
+                    stepIndex = (safeStep - 1).coerceAtLeast(0)
+                } else {
+                    selectedMap.remove(safeStep)
+                    textMap.remove(safeStep)
+                    if (isLast) submitAll() else stepIndex = safeStep + 1
+                }
+            },
+            primaryText = primaryLabel,
+            primaryIcon = if (isLast) KettuIcon.Check else KettuIcon.ArrowRight,
+            primaryEnabled = !isLast || answeredCount > 0,
+            onPrimaryClick = { if (isLast) submitAll() else stepIndex = safeStep + 1 },
+        )
     }
 }
 
@@ -959,11 +884,11 @@ private fun PlanApprovalRequestBody(
             )
         }
 
-        // 计划正文或变化 Diff 预览框
+        // Plan markdown or diff preview box.
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(max = if (compact) 160.dp else 230.dp)
+                .heightIn(max = if (compact) 160.dp else 240.dp)
                 .clip(RoundedCornerShape(12.dp))
                 .background(colors.planPaper)
                 .border(0.5.dp, colors.line, RoundedCornerShape(12.dp))
@@ -974,39 +899,41 @@ private fun PlanApprovalRequestBody(
                 val lines = remember(plan.previous, plan.markdown) {
                     PlanDiff.lines(plan.previous.orEmpty(), plan.markdown)
                 }
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    lines.forEach { item ->
-                        when (item) {
-                            is PlanLine.Same -> {
-                                Text(
-                                    text = KettuStrings.tf("%lld lines unchanged", item.count),
-                                    style = KettuType.facts,
-                                    color = colors.faint,
-                                )
-                            }
-                            is PlanLine.Removed -> {
-                                Text(
-                                    text = "− ${item.text}",
-                                    style = KettuType.facts,
-                                    color = colors.removed,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(4.dp))
-                                        .background(colors.diffDel)
-                                        .padding(horizontal = 6.dp, vertical = 2.dp),
-                                )
-                            }
-                            is PlanLine.Added -> {
-                                Text(
-                                    text = "+ ${item.text}",
-                                    style = KettuType.facts,
-                                    color = colors.added,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(4.dp))
-                                        .background(colors.diffAdd)
-                                        .padding(horizontal = 6.dp, vertical = 2.dp),
-                                )
+                SelectionContainer {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        lines.forEach { item ->
+                            when (item) {
+                                is PlanLine.Same -> {
+                                    Text(
+                                        text = KettuStrings.tf("%lld lines unchanged", item.count),
+                                        style = KettuType.facts,
+                                        color = colors.faint,
+                                    )
+                                }
+                                is PlanLine.Removed -> {
+                                    Text(
+                                        text = "− ${item.text}",
+                                        style = KettuType.facts,
+                                        color = colors.removed,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .background(colors.diffDel)
+                                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                                    )
+                                }
+                                is PlanLine.Added -> {
+                                    Text(
+                                        text = "+ ${item.text}",
+                                        style = KettuType.facts,
+                                        color = colors.added,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .background(colors.diffAdd)
+                                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                                    )
+                                }
                             }
                         }
                     }
@@ -1023,86 +950,88 @@ private fun PlanApprovalRequestBody(
                 placeholder = KettuStrings.t("What should change?"),
                 singleLine = false,
             )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                KettuButton(
-                    text = KettuStrings.t("Back"),
-                    onClick = { writingFeedback = false },
-                    style = KettuButtonStyle.Subtle,
-                    modifier = Modifier.weight(1f),
-                    compact = compact,
-                )
-                KettuButton(
-                    text = KettuStrings.t("Send feedback"),
-                    onClick = {
-                        val payload = buildMap<String, Any?> {
-                            if (noteOpt != null) put("optionId", noteOpt.id)
-                            put("note", feedbackText.trim())
-                        }
-                        onAnswer(noteOpt?.kind?.rawValue ?: "reject_once", payload)
-                    },
-                    style = KettuButtonStyle.Primary,
-                    icon = KettuIcon.Send,
-                    enabled = feedbackText.isNotBlank(),
-                    modifier = Modifier.weight(1.5f),
-                    compact = compact,
-                )
-            }
+            AdaptiveRequestActionBar(
+                compact = compact,
+                secondaryText = KettuStrings.t("Back"),
+                onSecondaryClick = { writingFeedback = false },
+                primaryText = KettuStrings.t("Send feedback"),
+                primaryStyle = KettuButtonStyle.Primary,
+                primaryIcon = KettuIcon.Send,
+                primaryEnabled = feedbackText.isNotBlank(),
+                onPrimaryClick = {
+                    val payload = buildMap<String, Any?> {
+                        if (noteOpt != null) put("optionId", noteOpt.id)
+                        put("note", feedbackText.trim())
+                    }
+                    onAnswer(noteOpt?.kind?.rawValue ?: "reject_once", payload)
+                },
+            )
         } else {
-            // 模式分段选择（存在多种批准模式时显示）
-            if (!compact && buildModes.size > 1) {
-                KettuSegmentedControl(
-                    options = buildModes.map { it.id to it.name },
-                    selected = selectedModeId,
-                    onSelect = { selectedModeId = it },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                val chosenMode = buildModes.firstOrNull { it.id == selectedModeId }
-                if (!chosenMode?.description.isNullOrBlank()) {
-                    Text(
-                        text = chosenMode!!.description!!,
-                        style = KettuType.facts,
-                        color = colors.ink2,
-                    )
+            // Render multiple plan execution/approval modes as full-width stacked selectable cards
+            // instead of a cramped horizontal segmented bar so every mode title and description is readable.
+            if (buildModes.size > 1) {
+                val modesModifier = if (buildModes.size > 3 || compact) {
+                    Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = if (compact) 180.dp else 240.dp)
+                        .verticalScroll(rememberScrollState())
+                } else {
+                    Modifier.fillMaxWidth()
+                }
+                Column(
+                    modifier = modesModifier,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    buildModes.forEach { mode ->
+                        val (cleanLabel, labelRecommended) = splitRecommendedOptionLabel(mode.name)
+                        SelectableOptionCard(
+                            title = cleanLabel,
+                            description = mode.description,
+                            selected = mode.id == selectedModeId,
+                            multiSelect = false,
+                            recommended = labelRecommended || mode.preferred == true,
+                            onClick = { selectedModeId = mode.id },
+                        )
+                    }
                 }
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                if (compact && onOpenSession != null) {
-                    KettuButton(
-                        text = KettuStrings.t("View plan"),
-                        onClick = onOpenSession,
-                        style = KettuButtonStyle.Subtle,
-                        icon = KettuIcon.Plan,
-                        modifier = Modifier.weight(1f),
-                        compact = true,
-                    )
-                } else if (noteOpt != null) {
-                    KettuButton(
-                        text = KettuStrings.t("Keep planning…"),
-                        onClick = { writingFeedback = true },
-                        style = KettuButtonStyle.Subtle,
-                        icon = KettuIcon.Edit,
-                        modifier = Modifier.weight(1f),
-                        compact = compact,
-                    )
-                }
-                val activeMode = buildModes.firstOrNull { it.id == selectedModeId } ?: buildModes.firstOrNull()
+            val activeMode = buildModes.firstOrNull { it.id == selectedModeId } ?: buildModes.firstOrNull()
+            val approveLabel = if (compact) KettuStrings.t("Approve") else KettuStrings.t("Start building")
+            val onApprove = {
+                val payload = if (activeMode != null) mapOf("optionId" to activeMode.id) else emptyMap()
+                onAnswer(activeMode?.kind?.rawValue ?: "allow_once", payload)
+            }
+            if (compact && onOpenSession != null) {
+                AdaptiveRequestActionBar(
+                    compact = true,
+                    secondaryText = KettuStrings.t("View plan"),
+                    secondaryIcon = KettuIcon.Plan,
+                    onSecondaryClick = onOpenSession,
+                    primaryText = approveLabel,
+                    primaryIcon = KettuIcon.Check,
+                    onPrimaryClick = onApprove,
+                )
+            } else if (noteOpt != null) {
+                AdaptiveRequestActionBar(
+                    compact = compact,
+                    secondaryText = KettuStrings.t("Keep planning…"),
+                    secondaryIcon = KettuIcon.Edit,
+                    onSecondaryClick = { writingFeedback = true },
+                    primaryText = approveLabel,
+                    primaryIcon = KettuIcon.Check,
+                    onPrimaryClick = onApprove,
+                )
+            } else {
                 KettuButton(
-                    text = if (compact) KettuStrings.t("Approve") else KettuStrings.t("Start building"),
-                    onClick = {
-                        val payload = if (activeMode != null) mapOf("optionId" to activeMode.id) else emptyMap()
-                        onAnswer(activeMode?.kind?.rawValue ?: "allow_once", payload)
-                    },
+                    text = approveLabel,
+                    onClick = onApprove,
                     style = KettuButtonStyle.Primary,
                     icon = KettuIcon.Check,
-                    modifier = Modifier.weight(1.4f),
-                    compact = compact,
+                    maxLines = Int.MAX_VALUE,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 44.dp),
                 )
             }
         }
@@ -1240,35 +1169,86 @@ private fun ElicitationRequestBody(
                                     }
                                 }
                                 is FormField.Kind.Choice -> {
-                                    FlowRow(
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                                    ) {
-                                        k.choices.forEach { ch ->
-                                            val sel = textValues[field.key] == ch.value
-                                            SelectableFormChip(
-                                                label = ch.label,
-                                                selected = sel,
-                                                onClick = { textValues[field.key] = ch.value },
-                                            )
+                                    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                                        val stackChoices = shouldStackSegmentedChoices(
+                                            labels = k.choices.map { it.label },
+                                            availableWidthDp = maxWidth.value,
+                                        )
+                                        if (stackChoices) {
+                                            Column(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                            ) {
+                                                k.choices.forEach { ch ->
+                                                    SelectableOptionCard(
+                                                        title = ch.label,
+                                                        description = null,
+                                                        selected = textValues[field.key] == ch.value,
+                                                        multiSelect = false,
+                                                        recommended = false,
+                                                        onClick = { textValues[field.key] = ch.value },
+                                                    )
+                                                }
+                                            }
+                                        } else {
+                                            FlowRow(
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                            ) {
+                                                k.choices.forEach { ch ->
+                                                    val sel = textValues[field.key] == ch.value
+                                                    SelectableFormChip(
+                                                        label = ch.label,
+                                                        selected = sel,
+                                                        onClick = { textValues[field.key] = ch.value },
+                                                    )
+                                                }
+                                            }
                                         }
                                     }
                                 }
                                 is FormField.Kind.Choices -> {
                                     val cur = multiValues[field.key].orEmpty()
-                                    FlowRow(
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                                    ) {
-                                        k.choices.forEach { ch ->
-                                            val sel = ch.value in cur
-                                            SelectableFormChip(
-                                                label = ch.label,
-                                                selected = sel,
-                                                onClick = {
-                                                    multiValues[field.key] = if (sel) cur - ch.value else cur + ch.value
-                                                },
-                                            )
+                                    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                                        val stackChoices = shouldStackSegmentedChoices(
+                                            labels = k.choices.map { it.label },
+                                            availableWidthDp = maxWidth.value,
+                                        )
+                                        if (stackChoices) {
+                                            Column(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                            ) {
+                                                k.choices.forEach { ch ->
+                                                    val sel = ch.value in cur
+                                                    SelectableOptionCard(
+                                                        title = ch.label,
+                                                        description = null,
+                                                        selected = sel,
+                                                        multiSelect = true,
+                                                        recommended = false,
+                                                        onClick = {
+                                                            multiValues[field.key] = if (sel) cur - ch.value else cur + ch.value
+                                                        },
+                                                    )
+                                                }
+                                            }
+                                        } else {
+                                            FlowRow(
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                            ) {
+                                                k.choices.forEach { ch ->
+                                                    val sel = ch.value in cur
+                                                    SelectableFormChip(
+                                                        label = ch.label,
+                                                        selected = sel,
+                                                        onClick = {
+                                                            multiValues[field.key] = if (sel) cur - ch.value else cur + ch.value
+                                                        },
+                                                    )
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -1341,11 +1321,13 @@ private fun ElicitationRequestBody(
                     Text(elicitation.message, style = KettuType.facts, color = colors.ink2)
                 }
                 RequestCodePreviewBox(text = elicitation.url, maxLines = 3)
-                Text(
-                    text = KettuStrings.t("Only open links from MCP servers you trust."),
-                    style = KettuType.tag,
-                    color = colors.warning,
-                )
+                SelectionContainer {
+                    Text(
+                        text = KettuStrings.t("Only open links from MCP servers you trust."),
+                        style = KettuType.tag,
+                        color = colors.warning,
+                    )
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1932,11 +1914,13 @@ private fun SettingsChangeRequestBody(
                         )
                     }
                     if (!item.warning.isNullOrBlank()) {
-                        Text(
-                            text = item.warning!!,
-                            style = KettuType.tag,
-                            color = colors.warning,
-                        )
+                        SelectionContainer {
+                            Text(
+                                text = item.warning!!,
+                                style = KettuType.tag,
+                                color = colors.warning,
+                            )
+                        }
                     }
                 }
             }
@@ -2279,6 +2263,267 @@ private fun RequestCountdownChip(expiresAtMs: Double, isSettings: Boolean) {
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun SelectableOptionCard(
+    title: String,
+    description: String?,
+    selected: Boolean,
+    multiSelect: Boolean,
+    recommended: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+) {
+    val colors = Palette.colors
+    val shape = RoundedCornerShape(12.dp)
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 44.dp)
+            .clip(shape)
+            .background(if (selected) colors.attTint else colors.card)
+            .border(
+                width = if (selected) 1.25.dp else 0.75.dp,
+                color = if (selected) colors.fox else colors.line,
+                shape = shape,
+            )
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.Top,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        ChoiceIndicator(multi = multiSelect, selected = selected)
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            if (recommended) {
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = title,
+                        style = KettuType.body.copy(
+                            fontSize = 15.sp,
+                            lineHeight = 21.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                        ),
+                        color = colors.ink,
+                        softWrap = true,
+                    )
+                    KettuTag(
+                        text = KettuStrings.t("Recommended"),
+                        color = colors.att,
+                        background = if (selected) colors.card else colors.attTint,
+                    )
+                }
+            } else {
+                Text(
+                    text = title,
+                    style = KettuType.body.copy(
+                        fontSize = 15.sp,
+                        lineHeight = 21.sp,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                    ),
+                    color = colors.ink,
+                    softWrap = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            if (!description.isNullOrBlank()) {
+                Text(
+                    text = description,
+                    style = KettuType.facts.copy(lineHeight = 19.sp),
+                    color = colors.ink2,
+                    softWrap = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PermissionActionCardButton(
+    label: String,
+    description: String?,
+    role: PermissionActionRole,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = Palette.colors
+    val shape = RoundedCornerShape(12.dp)
+    val bg = when (role) {
+        PermissionActionRole.Primary -> colors.primaryBg
+        PermissionActionRole.Secondary -> colors.subtle
+        PermissionActionRole.Destructive -> colors.dangerTint
+    }
+    val border = when (role) {
+        PermissionActionRole.Primary -> BorderStroke(1.dp, colors.control.copy(alpha = 0.28f))
+        PermissionActionRole.Secondary -> BorderStroke(0.75.dp, colors.lineStrong)
+        PermissionActionRole.Destructive -> BorderStroke(0.85.dp, colors.dangerBorder)
+    }
+    val titleColor = when (role) {
+        PermissionActionRole.Primary -> colors.primaryInk
+        PermissionActionRole.Secondary -> colors.ink
+        PermissionActionRole.Destructive -> colors.dangerStrong
+    }
+    val descColor = when (role) {
+        PermissionActionRole.Primary -> colors.primaryInk.copy(alpha = 0.85f)
+        PermissionActionRole.Secondary -> colors.ink2
+        PermissionActionRole.Destructive -> colors.danger.copy(alpha = 0.9f)
+    }
+    val icon = when (role) {
+        PermissionActionRole.Primary -> KettuIcon.Check
+        PermissionActionRole.Secondary -> KettuIcon.CheckDouble
+        PermissionActionRole.Destructive -> KettuIcon.Close
+    }
+    val iconTint = when (role) {
+        PermissionActionRole.Primary -> colors.primaryInk
+        PermissionActionRole.Secondary -> colors.ok
+        PermissionActionRole.Destructive -> colors.dangerStrong
+    }
+
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 44.dp)
+            .clip(shape)
+            .clickable(onClick = onClick),
+        shape = shape,
+        color = bg,
+        border = border,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 11.dp),
+            verticalAlignment = Alignment.Top,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            KettuIconView(
+                icon = icon,
+                size = 18.dp,
+                tint = iconTint,
+                modifier = Modifier.padding(top = 1.dp),
+            )
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                Text(
+                    text = label,
+                    style = KettuType.button.copy(
+                        fontWeight = if (role == PermissionActionRole.Primary) FontWeight.SemiBold else FontWeight.Medium,
+                    ),
+                    color = titleColor,
+                    textAlign = TextAlign.Start,
+                    softWrap = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (!description.isNullOrBlank()) {
+                    Text(
+                        text = description,
+                        style = KettuType.facts,
+                        color = descColor,
+                        textAlign = TextAlign.Start,
+                        softWrap = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Renders a primary/secondary action pair horizontally when both labels are short, or stacks
+ * them vertically at full width with multi-line wrapping whenever labels would risk clipping.
+ */
+@Composable
+private fun AdaptiveRequestActionBar(
+    compact: Boolean,
+    secondaryText: String,
+    onSecondaryClick: () -> Unit,
+    primaryText: String,
+    onPrimaryClick: () -> Unit,
+    secondaryStyle: KettuButtonStyle = KettuButtonStyle.Subtle,
+    secondaryIcon: KettuIcon? = null,
+    secondaryEnabled: Boolean = true,
+    primaryStyle: KettuButtonStyle = KettuButtonStyle.Primary,
+    primaryIcon: KettuIcon? = null,
+    primaryEnabled: Boolean = true,
+) {
+    val stack = shouldStackActionsVertically(
+        labels = listOf(secondaryText, primaryText),
+        compact = compact,
+    )
+    if (stack) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            KettuButton(
+                text = primaryText,
+                onClick = onPrimaryClick,
+                style = primaryStyle,
+                icon = primaryIcon,
+                enabled = primaryEnabled,
+                compact = false,
+                maxLines = Int.MAX_VALUE,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 44.dp),
+            )
+            KettuButton(
+                text = secondaryText,
+                onClick = onSecondaryClick,
+                style = secondaryStyle,
+                icon = secondaryIcon,
+                enabled = secondaryEnabled,
+                compact = false,
+                maxLines = Int.MAX_VALUE,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 44.dp),
+            )
+        }
+    } else {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            KettuButton(
+                text = secondaryText,
+                onClick = onSecondaryClick,
+                style = secondaryStyle,
+                icon = secondaryIcon,
+                enabled = secondaryEnabled,
+                compact = false,
+                maxLines = Int.MAX_VALUE,
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 44.dp),
+            )
+            KettuButton(
+                text = primaryText,
+                onClick = onPrimaryClick,
+                style = primaryStyle,
+                icon = primaryIcon,
+                enabled = primaryEnabled,
+                compact = false,
+                maxLines = Int.MAX_VALUE,
+                modifier = Modifier
+                    .weight(1.35f)
+                    .heightIn(min = 44.dp),
+            )
+        }
+    }
+}
+
 @Composable
 private fun ThreeChoiceActionBar(
     compact: Boolean,
@@ -2291,52 +2536,82 @@ private fun ThreeChoiceActionBar(
     onAnswer: (String, Map<String, Any?>) -> Unit,
 ) {
     if (compact) {
-        Row(
+        AdaptiveRequestActionBar(
+            compact = true,
+            secondaryText = declineLabel,
+            secondaryStyle = KettuButtonStyle.Danger,
+            secondaryIcon = KettuIcon.Close,
+            onSecondaryClick = { onAnswer(declineDecision, emptyMap()) },
+            primaryText = primaryLabel,
+            primaryStyle = KettuButtonStyle.Primary,
+            primaryIcon = KettuIcon.Check,
+            onPrimaryClick = { onAnswer(primaryDecision, emptyMap()) },
+        )
+    } else {
+        Column(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             KettuButton(
-                text = declineLabel,
-                onClick = { onAnswer(declineDecision, emptyMap()) },
-                style = KettuButtonStyle.Subtle,
-                modifier = Modifier.weight(1f),
-                compact = true,
-            )
-            KettuButton(
                 text = primaryLabel,
                 onClick = { onAnswer(primaryDecision, emptyMap()) },
                 style = KettuButtonStyle.Primary,
                 icon = KettuIcon.Check,
-                modifier = Modifier.weight(1.5f),
-                compact = true,
+                maxLines = Int.MAX_VALUE,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 44.dp),
             )
-        }
-    } else {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            KettuButton(
-                text = primaryLabel,
-                onClick = { onAnswer(primaryDecision, emptyMap()) },
-                style = KettuButtonStyle.Primary,
-                icon = KettuIcon.Check,
-                modifier = Modifier.fillMaxWidth(),
+            val stackSecondaryRow = shouldStackActionsVertically(
+                labels = listOf(secondaryLabel, declineLabel),
+                compact = false,
             )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
+            if (stackSecondaryRow) {
                 KettuButton(
                     text = secondaryLabel,
                     onClick = { onAnswer(secondaryDecision, emptyMap()) },
                     style = KettuButtonStyle.Subtle,
-                    modifier = Modifier.weight(1f),
+                    icon = KettuIcon.CheckDouble,
+                    maxLines = Int.MAX_VALUE,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 44.dp),
                 )
                 KettuButton(
                     text = declineLabel,
                     onClick = { onAnswer(declineDecision, emptyMap()) },
-                    style = KettuButtonStyle.Subtle,
+                    style = KettuButtonStyle.Danger,
                     icon = KettuIcon.Close,
-                    modifier = Modifier.weight(1f),
+                    maxLines = Int.MAX_VALUE,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 44.dp),
                 )
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    KettuButton(
+                        text = secondaryLabel,
+                        onClick = { onAnswer(secondaryDecision, emptyMap()) },
+                        style = KettuButtonStyle.Subtle,
+                        maxLines = Int.MAX_VALUE,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 44.dp),
+                    )
+                    KettuButton(
+                        text = declineLabel,
+                        onClick = { onAnswer(declineDecision, emptyMap()) },
+                        style = KettuButtonStyle.Danger,
+                        icon = KettuIcon.Close,
+                        maxLines = Int.MAX_VALUE,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 44.dp),
+                    )
+                }
             }
         }
     }
@@ -2356,71 +2631,156 @@ private fun RequestResourceRow(
             .clip(RoundedCornerShape(12.dp))
             .background(colors.subtle)
             .padding(horizontal = 11.dp, vertical = 9.dp),
-        verticalAlignment = Alignment.CenterVertically,
+        verticalAlignment = Alignment.Top,
         horizontalArrangement = Arrangement.spacedBy(9.dp),
     ) {
-        KettuIconView(icon = icon, size = 16.dp, tint = colors.ink2)
-        Text(
-            text = title,
-            style = if (mono) KettuType.code else KettuType.facts.copy(fontSize = 14.5.sp, fontWeight = FontWeight.Medium),
-            color = colors.ink,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
+        KettuIconView(
+            icon = icon,
+            size = 16.dp,
+            tint = colors.ink2,
+            modifier = Modifier.padding(top = 2.dp),
         )
-        if (!subtitle.isNullOrBlank()) {
-            Text(
-                text = subtitle,
-                style = KettuType.tag,
-                color = colors.ink3,
-                maxLines = 1,
-            )
+        SelectionContainer(modifier = Modifier.weight(1f)) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = title,
+                    style = if (mono) KettuType.code else KettuType.facts.copy(fontSize = 14.5.sp, fontWeight = FontWeight.Medium),
+                    color = colors.ink,
+                    softWrap = true,
+                )
+                if (!subtitle.isNullOrBlank()) {
+                    Text(
+                        text = subtitle,
+                        style = KettuType.tag,
+                        color = colors.ink3,
+                        softWrap = true,
+                    )
+                }
+            }
         }
     }
 }
 
 @Composable
-private fun RequestCodePreviewBox(text: String, maxLines: Int = 4) {
+internal fun RequestCodePreviewBox(text: String, maxLines: Int = 4) {
     val colors = Palette.colors
-    Box(
+    val trimmed = remember(text) { text.trim() }
+    val expandable = remember(trimmed, maxLines) {
+        shouldOfferPreviewExpansion(trimmed, collapsedMaxLines = maxLines)
+    }
+    var expanded by remember(trimmed) { mutableStateOf(false) }
+
+    Column(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(10.dp))
             .background(colors.codeBlock)
             .border(0.5.dp, colors.lineSubtle, RoundedCornerShape(10.dp))
             .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Text(
-            text = text,
-            style = KettuType.code,
-            color = colors.threadInk,
-            maxLines = maxLines,
-            overflow = TextOverflow.Ellipsis,
-        )
+        val textContainerModifier = if (expanded) {
+            Modifier
+                .fillMaxWidth()
+                .heightIn(max = 240.dp)
+                .verticalScroll(rememberScrollState())
+        } else {
+            Modifier.fillMaxWidth()
+        }
+        Box(modifier = textContainerModifier) {
+            SelectionContainer {
+                Text(
+                    text = trimmed,
+                    style = KettuType.code,
+                    color = colors.threadInk,
+                    softWrap = true,
+                    maxLines = if (expanded) Int.MAX_VALUE else maxLines,
+                    overflow = if (expanded) TextOverflow.Clip else TextOverflow.Ellipsis,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+        if (expandable) {
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable { expanded = !expanded }
+                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                KettuIconView(
+                    icon = if (expanded) KettuIcon.ChevronUp else KettuIcon.ChevronDown,
+                    size = 12.dp,
+                    tint = colors.control,
+                )
+                Text(
+                    text = if (expanded) KettuStrings.t("Show less") else KettuStrings.t("Show more"),
+                    style = KettuType.tag.copy(fontWeight = FontWeight.SemiBold),
+                    color = colors.control,
+                )
+            }
+        }
     }
 }
 
 @Composable
 private fun RequestReasonQuote(reason: String) {
     val colors = Palette.colors
-    Row(
+    val trimmed = remember(reason) { reason.trim() }
+    val collapsedLines = 4
+    val expandable = remember(trimmed) {
+        shouldOfferPreviewExpansion(trimmed, collapsedMaxLines = collapsedLines, charsPerLine = 38)
+    }
+    var expanded by remember(trimmed) { mutableStateOf(false) }
+
+    Column(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        Box(
-            modifier = Modifier
-                .width(2.dp)
-                .heightIn(min = 18.dp)
-                .background(colors.lineStrong, RoundedCornerShape(1.dp)),
-        )
-        Text(
-            text = reason,
-            style = KettuType.facts,
-            color = colors.threadMuted,
-            maxLines = 4,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(2.dp)
+                    .heightIn(min = 18.dp)
+                    .background(colors.lineStrong, RoundedCornerShape(1.dp)),
+            )
+            SelectionContainer(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = trimmed,
+                    style = KettuType.facts,
+                    color = colors.threadMuted,
+                    softWrap = true,
+                    maxLines = if (expanded) Int.MAX_VALUE else collapsedLines,
+                    overflow = if (expanded) TextOverflow.Clip else TextOverflow.Ellipsis,
+                )
+            }
+        }
+        if (expandable) {
+            Row(
+                modifier = Modifier
+                    .padding(start = 10.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable { expanded = !expanded }
+                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                KettuIconView(
+                    icon = if (expanded) KettuIcon.ChevronUp else KettuIcon.ChevronDown,
+                    size = 12.dp,
+                    tint = colors.control,
+                )
+                Text(
+                    text = if (expanded) KettuStrings.t("Show less") else KettuStrings.t("Show more"),
+                    style = KettuType.tag.copy(fontWeight = FontWeight.SemiBold),
+                    color = colors.control,
+                )
+            }
+        }
     }
 }
 
@@ -2439,27 +2799,28 @@ private fun RequestKeyValueList(
     ) {
         rows.take(maxVisible).forEachIndexed { idx, (name, target) ->
             if (idx > 0) HorizontalDivider(color = colors.line, thickness = 0.5.dp)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(
-                    text = name,
-                    style = KettuType.facts.copy(fontWeight = FontWeight.Medium),
-                    color = colors.ink,
-                    maxLines = 1,
-                )
-                Spacer(Modifier.weight(1f))
-                Text(
-                    text = target,
-                    style = KettuType.code.copy(fontSize = 12.sp),
-                    color = colors.ink3,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+            SelectionContainer {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = name,
+                        style = KettuType.facts.copy(fontWeight = FontWeight.Medium),
+                        color = colors.ink,
+                        softWrap = true,
+                    )
+                    if (target.isNotBlank()) {
+                        Text(
+                            text = target,
+                            style = KettuType.code.copy(fontSize = 12.sp),
+                            color = colors.ink3,
+                            softWrap = true,
+                        )
+                    }
+                }
             }
         }
         if (rows.size > maxVisible) {
@@ -2481,10 +2842,16 @@ internal fun CompactDiffPreview(
     modifier: Modifier = Modifier,
 ) {
     val colors = Palette.colors
-    val changed = remember(diff) {
+    val allInteresting = remember(diff) {
         val interesting = diff.lines.filter { it.kind != DiffLine.Kind.CONTEXT }
-        if (interesting.isNotEmpty()) interesting.take(maxLines) else diff.lines.take(maxLines)
+        interesting.ifEmpty { diff.lines }
     }
+    val hasMore = allInteresting.size > maxLines
+    var expanded by remember(diff) { mutableStateOf(false) }
+    val visibleLines = remember(allInteresting, maxLines, expanded) {
+        if (expanded) allInteresting else allInteresting.take(maxLines)
+    }
+
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -2493,33 +2860,68 @@ internal fun CompactDiffPreview(
             .border(0.5.dp, colors.line, RoundedCornerShape(10.dp))
             .padding(vertical = 4.dp),
     ) {
-        changed.forEach { line ->
-            val bg = when (line.kind) {
-                DiffLine.Kind.ADDED -> colors.diffAdd
-                DiffLine.Kind.REMOVED -> colors.diffDel
-                DiffLine.Kind.CONTEXT -> Color.Transparent
+        val linesModifier = if (expanded) {
+            Modifier
+                .fillMaxWidth()
+                .heightIn(max = 240.dp)
+                .verticalScroll(rememberScrollState())
+        } else {
+            Modifier.fillMaxWidth()
+        }
+        Box(modifier = linesModifier) {
+            SelectionContainer {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    visibleLines.forEach { line ->
+                        val bg = when (line.kind) {
+                            DiffLine.Kind.ADDED -> colors.diffAdd
+                            DiffLine.Kind.REMOVED -> colors.diffDel
+                            DiffLine.Kind.CONTEXT -> Color.Transparent
+                        }
+                        val fg = when (line.kind) {
+                            DiffLine.Kind.ADDED -> colors.added
+                            DiffLine.Kind.REMOVED -> colors.removed
+                            DiffLine.Kind.CONTEXT -> colors.ink2
+                        }
+                        val prefix = when (line.kind) {
+                            DiffLine.Kind.ADDED -> "+"
+                            DiffLine.Kind.REMOVED -> "−"
+                            DiffLine.Kind.CONTEXT -> " "
+                        }
+                        Text(
+                            text = "$prefix ${line.text}",
+                            style = KettuType.code.copy(fontSize = 12.sp, lineHeight = 16.sp),
+                            color = fg,
+                            softWrap = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(bg)
+                                .padding(horizontal = 8.dp, vertical = 2.dp),
+                        )
+                    }
+                }
             }
-            val fg = when (line.kind) {
-                DiffLine.Kind.ADDED -> colors.added
-                DiffLine.Kind.REMOVED -> colors.removed
-                DiffLine.Kind.CONTEXT -> colors.ink2
-            }
-            val prefix = when (line.kind) {
-                DiffLine.Kind.ADDED -> "+"
-                DiffLine.Kind.REMOVED -> "−"
-                DiffLine.Kind.CONTEXT -> " "
-            }
-            Text(
-                text = "$prefix ${line.text}",
-                style = KettuType.code.copy(fontSize = 12.sp, lineHeight = 16.sp),
-                color = fg,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+        }
+        if (hasMore) {
+            Row(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .background(bg)
-                    .padding(horizontal = 8.dp, vertical = 1.dp),
-            )
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable { expanded = !expanded }
+                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                KettuIconView(
+                    icon = if (expanded) KettuIcon.ChevronUp else KettuIcon.ChevronDown,
+                    size = 12.dp,
+                    tint = colors.control,
+                )
+                Text(
+                    text = if (expanded) KettuStrings.t("Show less") else KettuStrings.t("Show full diff"),
+                    style = KettuType.tag.copy(fontWeight = FontWeight.SemiBold),
+                    color = colors.control,
+                )
+            }
         }
     }
 }
@@ -2579,8 +2981,8 @@ private fun ChoiceIndicator(multi: Boolean, selected: Boolean) {
             .padding(top = 2.dp)
             .size(18.dp)
             .clip(shape)
-            .background(if (selected) colors.control else Color.Transparent)
-            .border(1.5.dp, if (selected) colors.control else colors.lineStrong, shape),
+            .background(if (selected) colors.fox else Color.Transparent)
+            .border(1.5.dp, if (selected) colors.fox else colors.lineStrong, shape),
         contentAlignment = Alignment.Center,
     ) {
         if (selected) {
@@ -2608,16 +3010,19 @@ private fun SelectableFormChip(
     val shape = RoundedCornerShape(999.dp)
     Box(
         modifier = Modifier
+            .heightIn(min = 36.dp)
             .clip(shape)
-            .background(if (selected) colors.primaryBg else colors.subtle)
-            .border(0.8.dp, if (selected) colors.control else colors.line, shape)
+            .background(if (selected) colors.attTint else colors.subtle)
+            .border(if (selected) 1.dp else 0.8.dp, if (selected) colors.fox else colors.line, shape)
             .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 5.dp),
+            .padding(horizontal = 12.dp, vertical = 7.dp),
+        contentAlignment = Alignment.Center,
     ) {
         Text(
             text = label,
-            style = KettuType.facts.copy(fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal),
-            color = if (selected) colors.primaryInk else colors.ink2,
+            style = KettuType.facts.copy(fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal),
+            color = if (selected) colors.ink else colors.ink2,
+            softWrap = true,
         )
     }
 }
@@ -2711,7 +3116,9 @@ private fun setupStepLabel(step: HostRequestEntry.SetupStep): String = when (ste
 }
 
 internal fun requestHeadline(request: ThreadRequest): String = when (request) {
-    is ThreadRequest.Permission -> request.tool.label?.takeIf { it.isNotBlank() } ?: request.tool.title
+    is ThreadRequest.Permission -> request.tool.label?.trim()?.takeIf { it.isNotEmpty() }
+        ?: request.tool.title.trim().takeIf { it.isNotEmpty() }
+        ?: KettuStrings.t(permissionActionTagKey(request.tool.toolKind))
     is ThreadRequest.Questions -> request.questions.firstOrNull()?.header?.takeIf { it.isNotBlank() }
         ?: KettuStrings.t("Questions")
     is ThreadRequest.PlanApproval -> KettuStrings.t("Plan ready")
@@ -2911,21 +3318,5 @@ private fun GenUiRequestBody(
                 )
             }
         }
-    }
-}
-
-private fun permissionSubjectText(tool: ToolEntry): String = when (tool.toolKind) {
-    ToolEntry.Kind.READ, ToolEntry.Kind.EDIT, ToolEntry.Kind.DELETE, ToolEntry.Kind.MOVE -> {
-        tool.locations.firstOrNull()?.path ?: tool.rawInput ?: tool.title
-    }
-    else -> tool.rawInput ?: tool.title
-}
-
-private fun splitRecommendedLabel(raw: String): Pair<String, Boolean> {
-    val suffixRegex = Regex("""\s*\(recommended\)\s*$""", RegexOption.IGNORE_CASE)
-    return if (suffixRegex.containsMatchIn(raw)) {
-        raw.replace(suffixRegex, "").trim() to true
-    } else {
-        raw to false
     }
 }

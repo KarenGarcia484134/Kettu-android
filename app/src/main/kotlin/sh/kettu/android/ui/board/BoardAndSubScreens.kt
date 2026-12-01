@@ -1126,7 +1126,9 @@ fun NewSubSessionScreen(
                 }
                 if (!errorText.isNullOrBlank()) {
                     Spacer(Modifier.height(8.dp))
-                    Text(text = errorText!!, style = KettuType.facts, color = colors.dangerStrong)
+                    SelectionContainer {
+                        Text(text = errorText!!, style = KettuType.facts, color = colors.dangerStrong)
+                    }
                 }
             }
         }
@@ -1331,7 +1333,9 @@ fun ModelRequestsPanelScreen(
                 Box(modifier = Modifier.fillMaxSize().padding(28.dp), contentAlignment = Alignment.Center) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         KettuIconView(icon = KettuIcon.Alert, size = 32.dp, tint = colors.faint)
-                        Text(text = errorText.orEmpty(), style = KettuType.body, color = colors.ink2)
+                        SelectionContainer {
+                            Text(text = errorText.orEmpty(), style = KettuType.body, color = colors.ink2)
+                        }
                         KettuButton(text = KettuStrings.t("Retry"), compact = true, onClick = { scope.launch { loadInitial() } })
                     }
                 }
@@ -1524,7 +1528,9 @@ fun ModelRequestsPanelScreen(
                     }
                     rawError != null -> {
                         Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-                            Text(text = rawError.orEmpty(), style = KettuType.body, color = colors.dangerStrong)
+                            SelectionContainer {
+                                Text(text = rawError.orEmpty(), style = KettuType.body, color = colors.dangerStrong)
+                            }
                         }
                     }
                     else -> {
@@ -1789,7 +1795,9 @@ private fun ModelRequestRowCard(
                 HorizontalDivider(thickness = 0.5.dp, color = colors.lineSubtle)
 
                 if (!request.error.isNullOrBlank()) {
-                    Text(text = request.error!!, style = KettuType.facts, color = colors.dangerStrong)
+                    SelectionContainer {
+                        Text(text = request.error!!, style = KettuType.facts, color = colors.dangerStrong)
+                    }
                 }
 
                 if (request.sent.isNotEmpty()) {

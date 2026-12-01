@@ -48,6 +48,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -1500,7 +1501,9 @@ fun SessionScreen(
                         .verticalScroll(rememberScrollState())
                         .padding(10.dp),
                 ) {
-                    Text(text = logContent, style = KettuType.code, color = colors.threadInk)
+                    SelectionContainer {
+                        Text(text = logContent, style = KettuType.code, color = colors.threadInk)
+                    }
                 }
             },
             confirmButton = {
@@ -1881,14 +1884,15 @@ private fun StatusStripBanner(
             } else {
                 KettuIconView(icon = icon, size = 14.dp, tint = fg)
             }
-            Text(
-                text = message,
-                style = KettuType.facts,
-                color = fg,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
+            SelectionContainer(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = message,
+                    style = KettuType.facts,
+                    color = fg,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
             if (actionLabel != null && onAction != null) {
                 Text(
                     text = actionLabel,
@@ -1956,8 +1960,15 @@ private fun SessionOpenFailure(message: String, onRetry: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             KettuIconView(icon = KettuIcon.Alert, size = 32.dp, tint = colors.faint)
-            Text(text = KettuStrings.t("Can't open this session"), style = KettuType.navTitle, color = colors.ink)
-            Text(text = message, style = KettuType.facts, color = colors.ink3, textAlign = TextAlign.Center)
+            SelectionContainer {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(text = KettuStrings.t("Can't open this session"), style = KettuType.navTitle, color = colors.ink)
+                    Text(text = message, style = KettuType.facts, color = colors.ink3, textAlign = TextAlign.Center)
+                }
+            }
             Spacer(Modifier.height(4.dp))
             KettuButton(text = KettuStrings.t("Try again"), onClick = onRetry)
         }
@@ -2458,29 +2469,31 @@ private fun WorktreeInspectRemoveSheet(
                 val info = inspection
                 if (info != null) {
                     val atStake = info.choice == WorktreeInspection.Choice.AT_STAKE
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(if (atStake) colors.dangerTint else colors.successTint)
-                            .padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Text(
-                            text = if (atStake) KettuStrings.t("Uncommitted or unpushed work") else KettuStrings.t("Clean to remove"),
-                            style = KettuType.facts.copy(fontWeight = FontWeight.SemiBold),
-                            color = if (atStake) colors.dangerStrong else colors.success,
-                        )
-                        Text(
-                            text = KettuStrings.tf(
-                                "Uncommitted: %lld · Unpushed: %lld · Merged: %@",
-                                info.uncommitted,
-                                info.unpushed,
-                                if (info.merged) KettuStrings.t("Yes") else KettuStrings.t("No"),
-                            ),
-                            style = KettuType.tag,
-                            color = colors.ink2,
-                        )
+                    SelectionContainer {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (atStake) colors.dangerTint else colors.successTint)
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(
+                                text = if (atStake) KettuStrings.t("Uncommitted or unpushed work") else KettuStrings.t("Clean to remove"),
+                                style = KettuType.facts.copy(fontWeight = FontWeight.SemiBold),
+                                color = if (atStake) colors.dangerStrong else colors.success,
+                            )
+                            Text(
+                                text = KettuStrings.tf(
+                                    "Uncommitted: %lld · Unpushed: %lld · Merged: %@",
+                                    info.uncommitted,
+                                    info.unpushed,
+                                    if (info.merged) KettuStrings.t("Yes") else KettuStrings.t("No"),
+                                ),
+                                style = KettuType.tag,
+                                color = colors.ink2,
+                            )
+                        }
                     }
 
                     if (info.branchExists) {
@@ -2849,7 +2862,9 @@ private fun SideChatTurnCard(
                 Text(KettuStrings.t("Answering…"), style = KettuType.tag, color = colors.ink3)
             }
         } else if (entry.status == SideChatEntry.Status.FAILED && !entry.error.isNullOrBlank()) {
-            Text(text = entry.error!!, style = KettuType.facts, color = colors.dangerStrong)
+            SelectionContainer {
+                Text(text = entry.error!!, style = KettuType.facts, color = colors.dangerStrong)
+            }
         } else if (entry.status == SideChatEntry.Status.STOPPED) {
             Text(text = KettuStrings.t("Stopped"), style = KettuType.tag, color = colors.faint)
         }

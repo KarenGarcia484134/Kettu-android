@@ -101,3 +101,41 @@ fun shownEffortLabel(
     val stop = dial.stops.firstOrNull { it.value == dial.shown }
     return if (stop != null && !stop.isDefault) stop.name.takeIf { it.isNotBlank() } else null
 }
+
+private val EFFORT_ORDER: List<String> = listOf(
+    "none",
+    "off",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+)
+
+/**
+ * Resolves the reasoning effort carried to a target model: returns [wanted] when [offered]
+ * supports it, otherwise the highest offered level below [wanted], or null when none applies.
+ */
+fun carriedEffort(offered: List<String>, wanted: String): String? {
+    if (wanted in offered) return wanted
+    val rank = EFFORT_ORDER.indexOf(wanted)
+    if (rank < 0) return null
+    var best: String? = null
+    var bestRank = -1
+    for (level in offered) {
+        val at = EFFORT_ORDER.indexOf(level)
+        if (at in 0 until rank && at > bestRank) {
+            best = level
+            bestRank = at
+        }
+    }
+    return best
+}
+
+/** Resolves [carriedEffort] against a `thought_level` select option's choices. */
+fun carriedLevel(level: ConfigOption?, wanted: String): String? {
+    val offered = if (level?.type == "select") level.choices.orEmpty().map { it.value } else emptyList()
+    return carriedEffort(offered, wanted)
+}
