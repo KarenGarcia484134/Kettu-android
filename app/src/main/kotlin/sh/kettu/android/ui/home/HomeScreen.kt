@@ -70,6 +70,8 @@ import kotlinx.coroutines.launch
 import sh.kettu.android.app.AppModel
 import sh.kettu.android.app.AppRoute
 import sh.kettu.android.app.AppSection
+import sh.kettu.android.app.BotSortMode
+import sh.kettu.android.app.HOME_DEFAULT_VISIBLE_BOTS
 import sh.kettu.android.app.HomeGroupMode
 import sh.kettu.android.app.HostManagePage
 import sh.kettu.android.app.HostModel
@@ -79,6 +81,7 @@ import sh.kettu.android.app.NewSessionTarget
 import sh.kettu.android.app.SessionAnswers
 import sh.kettu.android.app.SessionRef
 import sh.kettu.android.app.TaskRef
+import sh.kettu.android.app.selectHomeVisibleBots
 import sh.kettu.android.app.waitingRequests
 import sh.kettu.android.theme.AgentMark
 import sh.kettu.android.theme.HostSystemIcon
@@ -87,11 +90,14 @@ import sh.kettu.android.theme.KettuIconView
 import sh.kettu.android.theme.KettuType
 import sh.kettu.android.theme.LocalLanguageVersion
 import sh.kettu.android.theme.Palette
+import sh.kettu.android.ui.bots.BotActionSheet
 import sh.kettu.android.ui.bots.BotAvatarView
 import sh.kettu.android.ui.bots.BotChannelPill
+import sh.kettu.android.ui.bots.BotSortMenuButton
 import sh.kettu.android.ui.bots.BotSourceTag
 import sh.kettu.android.ui.bots.BotWorkAttributionChip
 import sh.kettu.android.ui.bots.ScopedBotItem
+import sh.kettu.android.ui.bots.buildOrderedScopedBots
 import sh.kettu.android.ui.bots.resolveBotSessionSourceLabel
 import sh.kettu.android.ui.bots.resolvedBotChannels
 import sh.kettu.android.ui.common.AlertDialog
@@ -119,7 +125,6 @@ import sh.kettu.android.ui.requests.InlinePendingRequestCard
 import sh.kettu.kit.model.BotRequest
 import sh.kettu.kit.model.BotRequestStatus
 import sh.kettu.kit.model.BotStatus
-import sh.kettu.kit.model.BotView
 import sh.kettu.kit.model.LastTurn
 import sh.kettu.kit.model.OpenRequests
 import sh.kettu.kit.model.Project
@@ -513,25 +518,12 @@ fun HomeScreen(
         scopedPairs.flatMap { (host, st) -> buildHostHomeTree(host, st) }
             .sortedByDescending { it.updatedAt }
     }
-    // Collect Bots across scoped hosts ordered by needsYou -> active -> recency (D7).
-    val scopedBots = remember(scopedPairs) {
-        val raw = scopedPairs.flatMap { (host, st) ->
-            st.bots.map { bot ->
-                ScopedBotItem(
-                    host = host,
-                    hostState = st,
-                    bot = bot,
-                    channels = st.botChannels,
-                )
-            }
-        }
-        val orderedIds = BotView.homeOrdered(raw.map { it.bot }).map { it.id }
-        val rank = orderedIds.withIndex().associate { it.value to it.index }
-        raw.sortedWith(
-            compareBy<ScopedBotItem> { it.bot.homePriority }
-                .thenByDescending { it.bot.needsYouCount }
-                .thenByDescending { it.bot.sortTimestamp }
-                .thenBy { rank[it.bot.id] ?: Int.MAX_VALUE },
+    // Collect Bots across scoped hosts with pinned Bots fixed at the top and sorted by user preference.
+    val scopedBots = remember(scopedPairs, ui.pinnedBots, ui.botSortMode) {
+        buildOrderedScopedBots(
+            scopedHostPairs = scopedPairs,
+            pinnedBots = ui.pinnedBots,
+            sortMode = ui.botSortMode,
         )
     }
     val needsYouNodes = remember(allNodes) { allNodes.filter { it.group == HomeGroup.NeedsYou } }
@@ -558,6 +550,7 @@ fun HomeScreen(
     var renameTarget by remember { mutableStateOf<Pair<HostModel, SessionSummary>?>(null) }
     var projectActionTarget by remember { mutableStateOf<Pair<HostModel, Project>?>(null) }
     var iconPickerTarget by remember { mutableStateOf<Pair<HostModel, Project>?>(null) }
+    var botActionTarget by remember { mutableStateOf<ScopedBotItem?>(null) }
     var openedSwipeKey by remember { mutableStateOf<String?>(null) }
     val listState = rememberLazyListState()
 
@@ -747,12 +740,22 @@ fun HomeScreen(
             }
         }
 
-        // D7: Render pinned Bots section only when at least one Bot exists across scoped hosts.
+        // D7: Render Bots section only when at least one Bot exists across scoped hosts.
         if (scopedBots.isNotEmpty()) {
             item(key = "home_bots_section") {
                 HomeBotsSection(
                     bots = scopedBots,
+                    sortMode = ui.botSortMode,
+                    openedSwipeKey = openedSwipeKey,
+                    onOpenedSwipeKeyChange = { openedSwipeKey = it },
+                    onSelectSortMode = app::setBotSortMode,
                     onOpenBot = { hostId, botId -> onNavigate(AppRoute.BotChat(hostId, botId)) },
+                    onTogglePinBot = { hostId, botId -> app.togglePinBot(hostId, botId) },
+                    onLongPressBot = { item ->
+                        openedSwipeKey = null
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        botActionTarget = item
+                    },
                     onOpenAllBots = { app.setSection(AppSection.Bots) },
                 )
             }
@@ -1412,6 +1415,18 @@ fun HomeScreen(
                     },
                 )
             },
+        )
+    }
+
+    // Long-press quick menu for Bot rows on Home (Pin/Unpin, Open chat, Pause/Resume).
+    botActionTarget?.let { target ->
+        val liveItem = scopedBots.firstOrNull { it.stableKey == target.stableKey } ?: target
+        BotActionSheet(
+            item = liveItem,
+            onDismiss = { botActionTarget = null },
+            onTogglePin = { app.togglePinBot(liveItem.host.id, liveItem.bot.id) },
+            onOpenChat = { onNavigate(AppRoute.BotChat(liveItem.host.id, liveItem.bot.id)) },
+            onTogglePaused = { liveItem.host.setBotPaused(liveItem.bot.id, !liveItem.bot.paused) },
         )
     }
 }
@@ -3049,16 +3064,26 @@ internal fun formatElapsedSince(startedAtMs: Double): String {
 // Pinned Bots contact section on Home (D7: hidden when total Bots == 0)
 // ============================================================================
 
-private const val HOME_MAX_PINNED_BOTS = 3
-
 @Composable
 private fun HomeBotsSection(
     bots: List<ScopedBotItem>,
+    sortMode: BotSortMode,
+    openedSwipeKey: String?,
+    onOpenedSwipeKeyChange: (String?) -> Unit,
+    onSelectSortMode: (BotSortMode) -> Unit,
     onOpenBot: (hostId: String, botId: String) -> Unit,
+    onTogglePinBot: (hostId: String, botId: String) -> Unit,
+    onLongPressBot: (ScopedBotItem) -> Unit,
     onOpenAllBots: () -> Unit,
 ) {
     val colors = Palette.colors
-    val visibleBots = remember(bots) { bots.take(HOME_MAX_PINNED_BOTS) }
+    val visibleBots = remember(bots) {
+        selectHomeVisibleBots(
+            orderedEntries = bots,
+            isPinned = { it.isPinned },
+            defaultLimit = HOME_DEFAULT_VISIBLE_BOTS,
+        )
+    }
     val shape = RoundedCornerShape(18.dp)
 
     Column(
@@ -3069,32 +3094,40 @@ private fun HomeBotsSection(
         KettuSectionHeader(
             title = KettuStrings.t("Bots"),
             count = bots.size,
-            trailing = if (bots.size > HOME_MAX_PINNED_BOTS) {
-                {
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(999.dp))
-                            .clickable(onClick = onOpenAllBots)
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        Text(
-                            text = KettuStrings.tf("All (%lld)", bots.size),
-                            style = KettuType.tag.copy(fontWeight = FontWeight.Medium),
-                            color = colors.control,
-                        )
-                        KettuIconView(icon = KettuIcon.ChevronRight, size = 13.dp, tint = colors.control)
+            trailing = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    BotSortMenuButton(
+                        sortMode = sortMode,
+                        onSelectSortMode = onSelectSortMode,
+                    )
+                    if (bots.size > visibleBots.size) {
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable(onClick = onOpenAllBots)
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = KettuStrings.tf("All (%lld)", bots.size),
+                                style = KettuType.tag.copy(fontWeight = FontWeight.Medium),
+                                color = colors.control,
+                            )
+                            KettuIconView(icon = KettuIcon.ChevronRight, size = 13.dp, tint = colors.control)
+                        }
                     }
                 }
-            } else {
-                null
             },
         )
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 12.dp)
+                .clip(shape)
                 .border(0.5.dp, colors.line, shape),
             shape = shape,
             color = colors.card,
@@ -3109,20 +3142,47 @@ private fun HomeBotsSection(
                             color = colors.lineSubtle,
                         )
                     }
-                    HomeBotContactRow(
-                        item = item,
-                        onClick = { onOpenBot(item.host.id, item.bot.id) },
-                    )
+                    val swipeKey = "home_bot_${item.stableKey}"
+                    SwipeRevealRow(
+                        itemKey = swipeKey,
+                        openedKey = openedSwipeKey,
+                        onOpenedKeyChange = onOpenedSwipeKeyChange,
+                        leadingActions = listOf(
+                            SwipeRowAction(
+                                icon = if (item.isPinned) KettuIcon.Unpin else KettuIcon.Pin,
+                                label = if (item.isPinned) KettuStrings.t("Unpin") else KettuStrings.t("Pin"),
+                                backgroundColor = colors.usageOrange,
+                                onClick = { onTogglePinBot(item.host.id, item.bot.id) },
+                            ),
+                        ),
+                        contentBackground = colors.card,
+                        idleBackground = colors.card,
+                    ) { isRevealed, close ->
+                        HomeBotContactRow(
+                            item = item,
+                            onClick = {
+                                if (isRevealed || openedSwipeKey != null) {
+                                    close()
+                                    onOpenedSwipeKeyChange(null)
+                                } else {
+                                    onOpenBot(item.host.id, item.bot.id)
+                                }
+                            },
+                            onLongClick = { onLongPressBot(item) },
+                        )
+                    }
                 }
             }
         }
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun HomeBotContactRow(
     item: ScopedBotItem,
     onClick: () -> Unit,
+    onLongClick: () -> Unit,
 ) {
     val colors = Palette.colors
     val bot = item.bot
@@ -3165,14 +3225,17 @@ private fun HomeBotContactRow(
         bot.paused -> colors.ink3
         else -> colors.ink2
     }
-    val clockMs = latestRequest?.updatedAt?.takeIf { it > 0.0 } ?: bot.sortTimestamp
+    val clockMs = item.displayTimestamp
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 64.dp)
             .alpha(if (item.hostState.linkVisual == HostLinkVisual.Offline) 0.6f else 1f)
-            .clickable(onClick = onClick)
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick,
+            )
             .padding(horizontal = 14.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -3212,6 +3275,9 @@ private fun HomeBotContactRow(
                     )
                 }
                 Spacer(Modifier.weight(1f))
+                if (item.isPinned) {
+                    KettuIconView(icon = KettuIcon.Pin, size = 12.dp, tint = colors.usageOrange)
+                }
                 if (clockMs > 0.0) {
                     Text(
                         text = formatShortAgo(clockMs),

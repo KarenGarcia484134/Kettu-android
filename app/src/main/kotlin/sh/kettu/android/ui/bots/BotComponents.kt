@@ -19,11 +19,15 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -39,6 +43,10 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -47,15 +55,19 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import sh.kettu.android.R
+import sh.kettu.android.app.BotSortMode
 import sh.kettu.android.app.HostModel
 import sh.kettu.android.app.KettuStrings
 import sh.kettu.android.theme.AgentMark
 import sh.kettu.android.theme.HostSystemIcon
 import sh.kettu.android.theme.KettuIcon
 import sh.kettu.android.theme.KettuIconView
+import sh.kettu.android.theme.KettuMonoFont
 import sh.kettu.android.theme.KettuType
 import sh.kettu.android.theme.Palette
 import sh.kettu.android.ui.common.DropdownMenu
+import sh.kettu.android.ui.common.HostLinkVisual
+import sh.kettu.android.ui.common.ModalBottomSheet
 import sh.kettu.android.ui.common.ProjectIconMark
 import sh.kettu.android.ui.common.TypingDotsCapsule
 import sh.kettu.kit.model.BotAvatar
@@ -879,5 +891,255 @@ fun BotChangeTimelineCard(
                 )
             }
         }
+    }
+}
+
+// ============================================================================
+// Shared Bot sort menu and long-press action sheet (Home and Bots screens)
+// ============================================================================
+
+/**
+ * Dropdown sort switcher for Bot lists allowing users to choose between
+ * last conversation time and status priority while keeping pinned Bots on top.
+ */
+@Composable
+fun BotSortMenuButton(
+    sortMode: BotSortMode,
+    onSelectSortMode: (BotSortMode) -> Unit,
+    circularButtonSize: Dp? = null,
+    modifier: Modifier = Modifier,
+) {
+    val colors = Palette.colors
+    var expanded by remember { mutableStateOf(false) }
+    val sortLabel = KettuStrings.t("Sort bots")
+    val highlight = sortMode != BotSortMode.LastConversation
+
+    Box(modifier = modifier) {
+        if (circularButtonSize != null) {
+            Box(
+                modifier = Modifier
+                    .size(circularButtonSize)
+                    .semantics {
+                        contentDescription = sortLabel
+                        role = Role.Button
+                    }
+                    .clip(CircleShape)
+                    .background(colors.card)
+                    .border(0.5.dp, colors.line, CircleShape)
+                    .clickable { expanded = true },
+                contentAlignment = Alignment.Center,
+            ) {
+                KettuIconView(
+                    icon = KettuIcon.Sort,
+                    size = if (circularButtonSize >= 38.dp) 16.dp else 15.dp,
+                    tint = if (highlight) colors.control else colors.ink,
+                )
+            }
+        } else {
+            Box(
+                modifier = Modifier
+                    .semantics {
+                        contentDescription = sortLabel
+                        role = Role.Button
+                    }
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable { expanded = true }
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                KettuIconView(
+                    icon = KettuIcon.Sort,
+                    size = 15.dp,
+                    tint = if (highlight) colors.control else colors.ink3,
+                )
+            }
+        }
+
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+            containerColor = colors.raised,
+        ) {
+            BotSortChoiceItem(
+                icon = KettuIcon.Clock,
+                label = KettuStrings.t("Last conversation"),
+                selected = sortMode == BotSortMode.LastConversation,
+                onClick = {
+                    onSelectSortMode(BotSortMode.LastConversation)
+                    expanded = false
+                },
+            )
+            BotSortChoiceItem(
+                icon = KettuIcon.Activity,
+                label = KettuStrings.t("Status priority"),
+                selected = sortMode == BotSortMode.StatusPriority,
+                onClick = {
+                    onSelectSortMode(BotSortMode.StatusPriority)
+                    expanded = false
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun BotSortChoiceItem(
+    icon: KettuIcon,
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    val colors = Palette.colors
+    DropdownMenuItem(
+        text = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.width(196.dp),
+            ) {
+                KettuIconView(icon = icon, size = 15.dp, tint = colors.ink2)
+                Text(
+                    text = label,
+                    style = KettuType.buttonSmall,
+                    color = colors.ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (selected) {
+                    KettuIconView(icon = KettuIcon.Check, size = 15.dp, tint = colors.control)
+                }
+            }
+        },
+        onClick = onClick,
+    )
+}
+
+/**
+ * Long-press context action sheet for a Bot row or card (Pin/Unpin, Open chat, Channels, Pause/Resume).
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun BotActionSheet(
+    item: ScopedBotItem,
+    onDismiss: () -> Unit,
+    onTogglePin: () -> Unit,
+    onOpenChat: () -> Unit,
+    onOpenChannels: (() -> Unit)? = null,
+    onTogglePaused: (() -> Unit)? = null,
+) {
+    val colors = Palette.colors
+    val bot = item.bot
+    val isOnline = item.hostState.linkVisual == HostLinkVisual.Online
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = colors.card,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                BotAvatarView(
+                    avatar = bot.avatar,
+                    name = bot.name,
+                    size = 34.dp,
+                    botId = bot.id,
+                    host = item.host,
+                    status = bot.effectiveStatus,
+                    showStatusDot = true,
+                )
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                    Text(
+                        text = bot.name,
+                        style = KettuType.navTitle,
+                        color = colors.ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (bot.handle.isNotBlank()) {
+                        Text(
+                            text = "@${bot.handle}",
+                            style = KettuType.tag.copy(fontFamily = KettuMonoFont),
+                            color = colors.ink3,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+
+            HorizontalDivider(thickness = 0.5.dp, color = colors.line)
+
+            BotSheetActionRow(
+                icon = if (item.isPinned) KettuIcon.Unpin else KettuIcon.Pin,
+                label = if (item.isPinned) KettuStrings.t("Unpin Bot") else KettuStrings.t("Pin Bot"),
+                iconTint = if (item.isPinned) colors.ink2 else colors.usageOrange,
+                onClick = {
+                    onTogglePin()
+                    onDismiss()
+                },
+            )
+            BotSheetActionRow(
+                icon = KettuIcon.Chat,
+                label = KettuStrings.t("Open chat"),
+                onClick = {
+                    onDismiss()
+                    onOpenChat()
+                },
+            )
+            if (onOpenChannels != null) {
+                BotSheetActionRow(
+                    icon = KettuIcon.Plug,
+                    label = KettuStrings.t("Channels"),
+                    onClick = {
+                        onDismiss()
+                        onOpenChannels()
+                    },
+                )
+            }
+            if (isOnline && onTogglePaused != null) {
+                BotSheetActionRow(
+                    icon = if (bot.paused) KettuIcon.Play else KettuIcon.Pause,
+                    label = if (bot.paused) KettuStrings.t("Resume Bot") else KettuStrings.t("Pause Bot"),
+                    onClick = {
+                        onTogglePaused()
+                        onDismiss()
+                    },
+                )
+            }
+            Spacer(Modifier.height(16.dp))
+        }
+    }
+}
+
+@Composable
+private fun BotSheetActionRow(
+    icon: KettuIcon,
+    label: String,
+    iconTint: Color = Palette.colors.ink2,
+    onClick: () -> Unit,
+) {
+    val colors = Palette.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 13.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        KettuIconView(icon = icon, size = 18.dp, tint = iconTint)
+        Text(text = label, style = KettuType.body, color = colors.ink)
     }
 }

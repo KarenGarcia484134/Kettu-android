@@ -1,9 +1,11 @@
 package sh.kettu.android.ui.bots
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -36,6 +38,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -43,9 +51,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import sh.kettu.android.app.AppModel
 import sh.kettu.android.app.AppRoute
+import sh.kettu.android.app.BotSortEntry
+import sh.kettu.android.app.BotSortMode
 import sh.kettu.android.app.HostModel
 import sh.kettu.android.app.HostUiState
 import sh.kettu.android.app.KettuStrings
+import sh.kettu.android.app.botPinKey
+import sh.kettu.android.app.isBotPinned
+import sh.kettu.android.app.orderBots
+import sh.kettu.android.app.resolveBotLastConversationAt
 import sh.kettu.android.theme.AgentMark
 import sh.kettu.android.theme.KettuIcon
 import sh.kettu.android.theme.KettuIconView
@@ -56,18 +70,57 @@ import sh.kettu.android.theme.Palette
 import sh.kettu.android.ui.common.HostLinkVisual
 import sh.kettu.android.ui.common.KettuCard
 import sh.kettu.android.ui.common.KettuSwitch
+import sh.kettu.android.ui.home.formatShortAgo
 import sh.kettu.android.ui.settings.SettingsTopBar
 import sh.kettu.kit.model.BotChannelView
 import sh.kettu.kit.model.BotView
 
-/** Aggregated Bot item paired with its owning Home Host state and installed plugin channels. */
+/** Aggregated Bot item paired with its owning Home Host state, channels, pin state, and activity time. */
 internal data class ScopedBotItem(
     val host: HostModel,
     val hostState: HostUiState,
     val bot: BotView,
     val channels: List<BotChannelView>,
+    val lastConversationAt: Double? = null,
+    val isPinned: Boolean = false,
 ) {
-    val stableKey: String get() = "${host.id}/${bot.id}"
+    val stableKey: String get() = botPinKey(host.id, bot.id)
+    val displayTimestamp: Double get() = lastConversationAt ?: bot.sortTimestamp
+}
+
+/**
+ * Collects Bots across scoped hosts and sorts them with pinned Bots fixed at the top,
+ * using resolved main/work session and dispatch timestamps for deterministic ordering.
+ */
+internal fun buildOrderedScopedBots(
+    scopedHostPairs: List<Pair<HostModel, HostUiState>>,
+    pinnedBots: Set<String>,
+    sortMode: BotSortMode,
+): List<ScopedBotItem> {
+    val entries = scopedHostPairs.flatMap { (host, st) ->
+        st.bots.map { bot ->
+            val lastConversationAt = resolveBotLastConversationAt(
+                bot = bot,
+                sessions = st.sessions,
+                requests = st.botRequests,
+            )
+            val pinned = isBotPinned(pinnedBots, host.id, bot.id)
+            BotSortEntry(
+                hostId = host.id,
+                bot = bot,
+                lastConversationAt = lastConversationAt,
+                payload = ScopedBotItem(
+                    host = host,
+                    hostState = st,
+                    bot = bot,
+                    channels = st.botChannels,
+                    lastConversationAt = lastConversationAt,
+                    isPinned = pinned,
+                ),
+            )
+        }
+    }
+    return orderBots(entries = entries, pinnedBotKeys = pinnedBots, sortMode = sortMode).map { it.payload }
 }
 
 /**
@@ -86,6 +139,7 @@ fun BotsListScreen(
     val langVersion = LocalLanguageVersion.current
     val appState by app.state.collectAsState()
     val colors = Palette.colors
+    val haptic = LocalHapticFeedback.current
 
     val allHostPairs = appState.hosts.map { it to it.state.collectAsState().value }
     val scopedHostPairs = remember(allHostPairs, appState.hostFilter, isTabRoot) {
@@ -94,25 +148,13 @@ fun BotsListScreen(
     }
     val multiHost = scopedHostPairs.size > 1
     var channelsSheetTarget by remember { mutableStateOf<Pair<HostModel, BotView>?>(null) }
+    var actionSheetTarget by remember { mutableStateOf<ScopedBotItem?>(null) }
 
-    val botItems = remember(scopedHostPairs) {
-        val raw = scopedHostPairs.flatMap { (host, st) ->
-            st.bots.map { bot ->
-                ScopedBotItem(
-                    host = host,
-                    hostState = st,
-                    bot = bot,
-                    channels = st.botChannels,
-                )
-            }
-        }
-        val orderedIds = BotView.homeOrdered(raw.map { it.bot }).map { it.id }
-        val rank = orderedIds.withIndex().associate { it.value to it.index }
-        raw.sortedWith(
-            compareBy<ScopedBotItem> { it.bot.homePriority }
-                .thenByDescending { it.bot.needsYouCount }
-                .thenByDescending { it.bot.sortTimestamp }
-                .thenBy { rank[it.bot.id] ?: Int.MAX_VALUE },
+    val botItems = remember(scopedHostPairs, appState.pinnedBots, appState.botSortMode) {
+        buildOrderedScopedBots(
+            scopedHostPairs = scopedHostPairs,
+            pinnedBots = appState.pinnedBots,
+            sortMode = appState.botSortMode,
         )
     }
 
@@ -165,6 +207,13 @@ fun BotsListScreen(
                         )
                     }
                 }
+                if (botItems.isNotEmpty()) {
+                    BotSortMenuButton(
+                        sortMode = appState.botSortMode,
+                        onSelectSortMode = app::setBotSortMode,
+                        circularButtonSize = 34.dp,
+                    )
+                }
                 Box(
                     modifier = Modifier
                         .size(34.dp)
@@ -183,16 +232,28 @@ fun BotsListScreen(
                 subtitle = subtitle,
                 onBack = onBack,
                 trailing = {
-                    Box(
-                        modifier = Modifier
-                            .size(38.dp)
-                            .clip(CircleShape)
-                            .background(colors.card)
-                            .border(0.5.dp, colors.line, CircleShape)
-                            .clickable(onClick = ::refreshVisibleHosts),
-                        contentAlignment = Alignment.Center,
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        KettuIconView(icon = KettuIcon.Refresh, size = 16.dp, tint = colors.ink)
+                        if (botItems.isNotEmpty()) {
+                            BotSortMenuButton(
+                                sortMode = appState.botSortMode,
+                                onSelectSortMode = app::setBotSortMode,
+                                circularButtonSize = 38.dp,
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(colors.card)
+                                .border(0.5.dp, colors.line, CircleShape)
+                                .clickable(onClick = ::refreshVisibleHosts),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            KettuIconView(icon = KettuIcon.Refresh, size = 16.dp, tint = colors.ink)
+                        }
                     }
                 },
             )
@@ -221,6 +282,14 @@ fun BotsListScreen(
                         showHostName = multiHost,
                         onOpenChat = { onNavigate(AppRoute.BotChat(item.host.id, item.bot.id)) },
                         onOpenChannels = { channelsSheetTarget = item.host to item.bot },
+                        onTogglePin = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            app.togglePinBot(item.host.id, item.bot.id)
+                        },
+                        onLongPress = {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            actionSheetTarget = item
+                        },
                         onTogglePaused = { paused ->
                             item.host.setBotPaused(item.bot.id, paused)
                         },
@@ -228,6 +297,18 @@ fun BotsListScreen(
                 }
             }
         }
+    }
+
+    actionSheetTarget?.let { target ->
+        val liveItem = botItems.firstOrNull { it.stableKey == target.stableKey } ?: target
+        BotActionSheet(
+            item = liveItem,
+            onDismiss = { actionSheetTarget = null },
+            onTogglePin = { app.togglePinBot(liveItem.host.id, liveItem.bot.id) },
+            onOpenChat = { onNavigate(AppRoute.BotChat(liveItem.host.id, liveItem.bot.id)) },
+            onOpenChannels = { channelsSheetTarget = liveItem.host to liveItem.bot },
+            onTogglePaused = { liveItem.host.setBotPaused(liveItem.bot.id, !liveItem.bot.paused) },
+        )
     }
 
     channelsSheetTarget?.let { (targetHost, targetBot) ->
@@ -241,13 +322,15 @@ fun BotsListScreen(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 private fun BotDirectoryCard(
     item: ScopedBotItem,
     showHostName: Boolean,
     onOpenChat: () -> Unit,
     onOpenChannels: () -> Unit,
+    onTogglePin: () -> Unit,
+    onLongPress: () -> Unit,
     onTogglePaused: (Boolean) -> Unit,
 ) {
     val colors = Palette.colors
@@ -266,21 +349,27 @@ private fun BotDirectoryCard(
         dailyFraction >= 0.85f -> colors.limitWarn
         else -> colors.limitOk
     }
+    val clockLabel = remember(item.displayTimestamp) {
+        if (item.displayTimestamp > 0.0) formatShortAgo(item.displayTimestamp) else ""
+    }
 
     KettuCard(
         modifier = Modifier
             .fillMaxWidth()
             .alpha(if (isOnline) 1f else 0.72f)
-            .clickable(onClick = onOpenChat),
+            .combinedClickable(
+                onClick = onOpenChat,
+                onLongClick = onLongPress,
+            ),
         cornerRadius = 16.dp,
         borderColor = if (bot.needsYouCount > 0) colors.attRing else colors.line,
         padding = PaddingValues(14.dp),
     ) {
-        // Header row: avatar, name + @handle, agent/host meta, active/pause switch
+        // Header row: avatar, name + @handle, agent/host/time meta, pin button, active/pause switch
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             BotAvatarView(
                 avatar = bot.avatar,
@@ -326,6 +415,7 @@ private fun BotDirectoryCard(
                         if (showHostName) add(item.hostState.name)
                         add(agentName)
                         if (bot.paused) add(KettuStrings.t("Paused"))
+                        if (clockLabel.isNotBlank()) add(clockLabel)
                     }
                     Text(
                         text = metaParts.joinToString(" · "),
@@ -335,6 +425,25 @@ private fun BotDirectoryCard(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
+            }
+            val pinLabel = if (item.isPinned) KettuStrings.t("Unpin Bot") else KettuStrings.t("Pin Bot")
+            Box(
+                modifier = Modifier
+                    .size(32.dp)
+                    .semantics {
+                        contentDescription = pinLabel
+                        role = Role.Button
+                    }
+                    .clip(CircleShape)
+                    .background(if (item.isPinned) colors.usageOrange.copy(alpha = 0.14f) else colors.subtle)
+                    .clickable(onClick = onTogglePin),
+                contentAlignment = Alignment.Center,
+            ) {
+                KettuIconView(
+                    icon = KettuIcon.Pin,
+                    size = 15.dp,
+                    tint = if (item.isPinned) colors.usageOrange else colors.ink3,
+                )
             }
             KettuSwitch(
                 checked = !bot.paused,

@@ -174,6 +174,11 @@ class KettuStringsTest {
                 "Files changed since go back as they were; Put back restores them" to "之后改过的文件会退回原样，放回原处可以恢复",
                 "Put back" to "放回原处",
                 "Rewound 1 turn" to "已回退 1 轮",
+                "Sort bots" to "排序 Bot",
+                "Last conversation" to "按最后对话时间",
+                "Status priority" to "按状态优先",
+                "Pin Bot" to "置顶 Bot",
+                "Unpin Bot" to "取消置顶 Bot",
             )
             for ((en, zh) in keyNewSamples) {
                 assertEquals(zh, KettuStrings.t(en), "Unexpected zh-Hans translation for key: $en")

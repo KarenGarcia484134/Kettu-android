@@ -90,6 +90,8 @@ data class AppUiState(
     val homeGroupMode: HomeGroupMode = HomeGroupMode.Status,
     val showFinishedSubAgents: Boolean = false,
     val foldedParents: Set<String> = emptySet(),
+    val pinnedBots: Set<String> = emptySet(),
+    val botSortMode: BotSortMode = BotSortMode.LastConversation,
     val localMode: Boolean = false,
     val relayEnabled: Boolean = true,
     val preferredRelay: RelayPreference = RelayPreference.Automatic,
@@ -138,6 +140,22 @@ private class KeyStoreSecretBridge(private val vault: AndroidSecureStore) : Secr
 class AppModel(val context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val prefs = context.getSharedPreferences("kettu_app_prefs", Context.MODE_PRIVATE)
+    private val botPrefsStore = BotPreferencesStore(
+        object : BotPreferencesBackend {
+            override fun readPinnedBots(): Set<String> =
+                prefs.getStringSet(KEY_PINNED_BOTS, emptySet())?.toSet() ?: emptySet()
+
+            override fun writePinnedBots(keys: Set<String>) {
+                prefs.edit().putStringSet(KEY_PINNED_BOTS, HashSet(keys)).apply()
+            }
+
+            override fun readSortMode(): String? = prefs.getString(KEY_BOT_SORT_MODE, null)
+
+            override fun writeSortMode(rawValue: String) {
+                prefs.edit().putString(KEY_BOT_SORT_MODE, rawValue).apply()
+            }
+        },
+    )
 
     val secureStore = AndroidSecureStore(context)
     private val secretBridge = KeyStoreSecretBridge(secureStore)
@@ -223,7 +241,9 @@ class AppModel(val context: Context) {
             phase = if (welcomeDone) AppPhase.Main else AppPhase.Welcome,
             homeGroupMode = if (prefs.getString("homeGroupMode", "status") == "project") HomeGroupMode.Project else HomeGroupMode.Status,
             showFinishedSubAgents = prefs.getBoolean("showFinishedSubAgents", false),
-            foldedParents = prefs.getStringSet("foldedParents", emptySet()) ?: emptySet(),
+            foldedParents = prefs.getStringSet("foldedParents", emptySet())?.toSet() ?: emptySet(),
+            pinnedBots = botPrefsStore.pinnedBots(),
+            botSortMode = botPrefsStore.sortMode(),
             localMode = prefs.getBoolean("localMode", false),
             relayEnabled = prefs.getBoolean("relayEnabled", true),
             preferredRelay = RelayPreference.fromRawValue(prefs.getString("preferredRelay", null)),
@@ -541,8 +561,27 @@ class AppModel(val context: Context) {
     fun toggleFoldParent(parentKey: String) {
         val next = _state.value.foldedParents.toMutableSet()
         if (!next.add(parentKey)) next.remove(parentKey)
-        prefs.edit().putStringSet("foldedParents", next).apply()
+        prefs.edit().putStringSet("foldedParents", HashSet(next)).apply()
         _state.update { it.copy(foldedParents = next) }
+    }
+
+    /** Toggles whether a Bot is pinned at the top of Bot lists on this device. */
+    fun togglePinBot(hostId: String, botId: String) {
+        val next = botPrefsStore.togglePin(hostId, botId)
+        _state.update { it.copy(pinnedBots = next) }
+    }
+
+    /** Explicitly pins or unpins a Bot on this device. */
+    fun setBotPinned(hostId: String, botId: String, pinned: Boolean) {
+        val next = botPrefsStore.setPinned(hostId, botId, pinned)
+        _state.update { it.copy(pinnedBots = next) }
+    }
+
+    /** Updates the Bot list sort order across Home and Bots screens. */
+    fun setBotSortMode(mode: BotSortMode) {
+        if (_state.value.botSortMode == mode) return
+        val saved = botPrefsStore.setSortMode(mode)
+        _state.update { it.copy(botSortMode = saved) }
     }
 
     fun setShowFinishedSubAgents(on: Boolean) {
@@ -833,6 +872,8 @@ class AppModel(val context: Context) {
         knownHostStore.remove(hostId)
         deviceCache.remove(hostId)
         drafts.remove(hostId)
+        val remainingPinnedBots = botPrefsStore.removeHost(hostId)
+        _state.update { it.copy(pinnedBots = remainingPinnedBots) }
         rebuildVisibleHosts()
     }
 
@@ -976,6 +1017,8 @@ class AppModel(val context: Context) {
     companion object {
         const val DEMO_HOST_ID = "demo-local-host"
         private const val ONBOARDING_STEPS = "onboardingSteps"
+        private const val KEY_PINNED_BOTS = "pinnedBots"
+        private const val KEY_BOT_SORT_MODE = "botSortMode"
         private val PAIRING_HOSTS = setOf("kettu.sh", "app.kettu.sh")
     }
 }
