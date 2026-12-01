@@ -90,6 +90,7 @@ data class AppUiState(
     val homeGroupMode: HomeGroupMode = HomeGroupMode.Status,
     val showFinishedSubAgents: Boolean = false,
     val foldedParents: Set<String> = emptySet(),
+    val collapsedHomeGroups: Set<String> = emptySet(),
     val localMode: Boolean = false,
     val relayEnabled: Boolean = true,
     val preferredRelay: RelayPreference = RelayPreference.Automatic,
@@ -223,7 +224,8 @@ class AppModel(val context: Context) {
             phase = if (welcomeDone) AppPhase.Main else AppPhase.Welcome,
             homeGroupMode = if (prefs.getString("homeGroupMode", "status") == "project") HomeGroupMode.Project else HomeGroupMode.Status,
             showFinishedSubAgents = prefs.getBoolean("showFinishedSubAgents", false),
-            foldedParents = prefs.getStringSet("foldedParents", emptySet()) ?: emptySet(),
+            foldedParents = prefs.getStringSet("foldedParents", emptySet())?.toSet() ?: emptySet(),
+            collapsedHomeGroups = prefs.getStringSet("collapsedHomeGroups", emptySet())?.toSet() ?: emptySet(),
             localMode = prefs.getBoolean("localMode", false),
             relayEnabled = prefs.getBoolean("relayEnabled", true),
             preferredRelay = RelayPreference.fromRawValue(prefs.getString("preferredRelay", null)),
@@ -545,6 +547,13 @@ class AppModel(val context: Context) {
         _state.update { it.copy(foldedParents = next) }
     }
 
+    fun toggleHomeGroup(groupKey: String) {
+        val next = _state.value.collapsedHomeGroups.toMutableSet()
+        if (!next.add(groupKey)) next.remove(groupKey)
+        prefs.edit().putStringSet("collapsedHomeGroups", next).apply()
+        _state.update { it.copy(collapsedHomeGroups = next) }
+    }
+
     fun setShowFinishedSubAgents(on: Boolean) {
         prefs.edit().putBoolean("showFinishedSubAgents", on).apply()
         _state.update { it.copy(showFinishedSubAgents = on) }
@@ -833,6 +842,12 @@ class AppModel(val context: Context) {
         knownHostStore.remove(hostId)
         deviceCache.remove(hostId)
         drafts.remove(hostId)
+        val prefix = "project:$hostId:"
+        val remainingGroups = _state.value.collapsedHomeGroups.filterNot { it.startsWith(prefix) }.toSet()
+        if (remainingGroups.size != _state.value.collapsedHomeGroups.size) {
+            prefs.edit().putStringSet("collapsedHomeGroups", remainingGroups).apply()
+            _state.update { it.copy(collapsedHomeGroups = remainingGroups) }
+        }
         rebuildVisibleHosts()
     }
 

@@ -1428,7 +1428,8 @@ fun SessionInfoSheet(
                 // 4. This session 会话 Token 汇总与元信息
                 if (usage?.tokens != null) {
                     val t = usage.tokens!!
-                    val totalIn = t.input + (t.cacheRead ?: 0) + (t.cacheWrite ?: 0)
+                    val totalIn = t.input.toLong() + (t.cacheRead ?: 0).toLong() + (t.cacheWrite ?: 0).toLong()
+                    val cacheRead = t.cacheRead?.toLong()
                     val costLabel = when {
                         usage.cost != null && agent?.account?.planTier == null ->
                             String.format(Locale.US, "$%.3f", usage.cost!!.amount)
@@ -1443,10 +1444,14 @@ fun SessionInfoSheet(
                     ) {
                         val parts = buildList {
                             add(KettuStrings.tf("%@ in", formatCompactTokenCount(totalIn)))
-                            if ((t.cacheRead ?: 0) > 0) {
-                                add(KettuStrings.tf("%@ cached", formatCompactTokenCount(t.cacheRead!!)))
+                            if (cacheRead != null && cacheRead > 0L) {
+                                add(KettuStrings.tf("%@ cached", formatCompactTokenCount(cacheRead)))
                             }
-                            add(KettuStrings.tf("%@ out", formatCompactTokenCount(t.output)))
+                            add(KettuStrings.tf("%@ out", formatCompactTokenCount(t.output.toLong())))
+                            if (cacheRead != null && totalIn > 0L) {
+                                val hitPct = ((cacheRead.toDouble() * 100.0) / totalIn.toDouble()).roundToInt().coerceIn(0, 100)
+                                add(if (KettuStrings.isChinese()) "缓存率 $hitPct%" else "Cache hit $hitPct%")
+                            }
                         }
                         Text(parts.joinToString(" · "), style = KettuType.facts, color = colors.ink2)
                         if (view != null) {
@@ -1734,10 +1739,12 @@ internal fun permissionModeIcon(value: String, name: String): KettuIcon {
     }
 }
 
-internal fun formatCompactTokenCount(count: Int): String = when {
-    count >= 1_000_000 -> String.format(Locale.US, "%.2fM", count / 1_000_000.0)
-    count >= 10_000 -> String.format(Locale.US, "%.1fk", count / 1_000.0)
-    count >= 1_000 -> String.format(Locale.US, "%.1fk", count / 1_000.0)
+internal fun formatCompactTokenCount(count: Int): String = formatCompactTokenCount(count.toLong())
+
+internal fun formatCompactTokenCount(count: Long): String = when {
+    count >= 1_000_000_000L -> String.format(Locale.US, "%.2fB", count / 1_000_000_000.0)
+    count >= 1_000_000L -> String.format(Locale.US, "%.2fM", count / 1_000_000.0)
+    count >= 1_000L -> String.format(Locale.US, "%.1fk", count / 1_000.0)
     else -> count.toString()
 }
 

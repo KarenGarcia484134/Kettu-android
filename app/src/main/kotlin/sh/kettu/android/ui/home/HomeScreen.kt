@@ -819,13 +819,22 @@ fun HomeScreen(
                         val projPath = group.path
                         val projName = group.name
                         val projectModel = group.project
+                        val projGroupKey = "project:${host.id}:$projPath"
+                        val projCollapsed = projGroupKey in ui.collapsedHomeGroups
                         item(key = "proj_${host.id}_$projPath") {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .combinedClickable(
-                                        enabled = !group.scratch && projPath.isNotEmpty(),
-                                        onClick = { onNavigate(AppRoute.Project(host.id, projPath)) },
+                                        enabled = (!group.scratch && projPath.isNotEmpty()) || group.nodes.isNotEmpty(),
+                                        onClick = {
+                                            if (!group.scratch && projPath.isNotEmpty()) {
+                                                onNavigate(AppRoute.Project(host.id, projPath))
+                                            } else {
+                                                openedSwipeKey = null
+                                                app.toggleHomeGroup(projGroupKey)
+                                            }
+                                        },
                                         onLongClick = {
                                             if (projectModel != null) {
                                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -833,10 +842,28 @@ fun HomeScreen(
                                             }
                                         },
                                     )
-                                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                                    .padding(start = 12.dp, end = 16.dp, top = 6.dp, bottom = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(26.dp)
+                                        .clip(CircleShape)
+                                        .clickable(enabled = group.nodes.isNotEmpty()) {
+                                            openedSwipeKey = null
+                                            app.toggleHomeGroup(projGroupKey)
+                                        },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    if (group.nodes.isNotEmpty()) {
+                                        KettuIconView(
+                                            icon = if (projCollapsed) KettuIcon.ChevronRight else KettuIcon.ChevronDown,
+                                            size = 13.dp,
+                                            tint = colors.ink3,
+                                        )
+                                    }
+                                }
                                 if (group.scratch) {
                                     KettuIconView(
                                         icon = KettuIcon.Chat,
@@ -851,14 +878,27 @@ fun HomeScreen(
                                         iconDefaultTint = colors.iconInk,
                                     )
                                 }
-                                Text(
-                                    text = projName,
-                                    style = KettuType.buttonSmall.copy(fontWeight = FontWeight.Medium),
-                                    color = colors.ink2,
+                                Row(
                                     modifier = Modifier.weight(1f),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text(
+                                        text = projName,
+                                        style = KettuType.buttonSmall.copy(fontWeight = FontWeight.Medium),
+                                        color = colors.ink2,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false),
+                                    )
+                                    if (group.nodes.isNotEmpty()) {
+                                        Text(
+                                            text = group.nodes.size.toString(),
+                                            style = KettuType.tag,
+                                            color = colors.ink3,
+                                        )
+                                    }
+                                }
                                 Box(
                                     modifier = Modifier
                                         .size(28.dp)
@@ -879,25 +919,27 @@ fun HomeScreen(
                                 }
                             }
                         }
-                        items(group.nodes, key = { "bp_${it.id}" }) { node ->
-                            HomeTreeNodeBlock(
-                                node = node,
-                                swipeKeyPrefix = "bp_${node.id}",
-                                openedSwipeKey = openedSwipeKey,
-                                onOpenedSwipeKeyChange = { openedSwipeKey = it },
-                                showHostTag = false,
-                                expanded = isNodeExpanded(node),
-                                showFinishedSubAgents = ui.showFinishedSubAgents,
-                                onToggleFold = { app.toggleFoldParent(node.id) },
-                                onOpenSession = { h, sid -> onNavigate(AppRoute.Session(SessionRef(h.id, sid))) },
-                                onOpenTask = { h, tid -> onNavigate(AppRoute.Task(TaskRef(h.id, tid))) },
-                                onOpenSubagents = { h, list -> subagentSheetData = h to list },
-                                onLongPressSession = { h, s -> actionTarget = h to s },
-                                onSwipePin = { h, s -> h.togglePinSession(s.id, !s.isPinned) },
-                                onSwipeToggleUnread = { h, s -> h.markSessionUnread(s.id, !s.isUnread) },
-                                onSwipeArchive = { h, s, kids -> requestArchive(h, s, kids) },
-                                onSwipeDelete = { h, s -> deleteConfirmTarget = h to s },
-                            )
+                        if (!projCollapsed) {
+                            items(group.nodes, key = { "bp_${it.id}" }) { node ->
+                                HomeTreeNodeBlock(
+                                    node = node,
+                                    swipeKeyPrefix = "bp_${node.id}",
+                                    openedSwipeKey = openedSwipeKey,
+                                    onOpenedSwipeKeyChange = { openedSwipeKey = it },
+                                    showHostTag = false,
+                                    expanded = isNodeExpanded(node),
+                                    showFinishedSubAgents = ui.showFinishedSubAgents,
+                                    onToggleFold = { app.toggleFoldParent(node.id) },
+                                    onOpenSession = { h, sid -> onNavigate(AppRoute.Session(SessionRef(h.id, sid))) },
+                                    onOpenTask = { h, tid -> onNavigate(AppRoute.Task(TaskRef(h.id, tid))) },
+                                    onOpenSubagents = { h, list -> subagentSheetData = h to list },
+                                    onLongPressSession = { h, s -> actionTarget = h to s },
+                                    onSwipePin = { h, s -> h.togglePinSession(s.id, !s.isPinned) },
+                                    onSwipeToggleUnread = { h, s -> h.markSessionUnread(s.id, !s.isUnread) },
+                                    onSwipeArchive = { h, s, kids -> requestArchive(h, s, kids) },
+                                    onSwipeDelete = { h, s -> deleteConfirmTarget = h to s },
+                                )
+                            }
                         }
                     }
                 }
@@ -913,88 +955,112 @@ fun HomeScreen(
             }
         } else {
             // 按状态分组视图：Needs you -> Running -> Recent（含 Pinned 置顶项）
+            val needsCollapsed = "status:needs_you" in ui.collapsedHomeGroups
+            val runningCollapsed = "status:running" in ui.collapsedHomeGroups
+            val recentCollapsed = "status:recent" in ui.collapsedHomeGroups
+
             if (needItems.isNotEmpty()) {
                 item(key = "sec_needs_you") {
-                    KettuSectionHeader(title = KettuStrings.t("Needs you"), count = needItems.size)
+                    KettuSectionHeader(
+                        title = KettuStrings.t("Needs you"),
+                        count = needItems.size,
+                        collapsed = needsCollapsed,
+                        onToggleCollapse = {
+                            openedSwipeKey = null
+                            app.toggleHomeGroup("status:needs_you")
+                        },
+                    )
                 }
-                item(key = "needs_you_card") {
-                    val activeId = needItems.firstOrNull { it.id == expandedNeedId }?.id ?: needItems.first().id
-                    NeedsYouAggregateCard(
-                        items = needItems,
-                        expandedId = activeId,
-                        openRequestsMap = openRequestsMap,
-                        multiHost = multiHost,
-                        onSelectItem = { expandedNeedId = it },
-                        onAnswer = { item, request, decision, payload ->
-                            item.session?.let { s ->
-                                item.host.answers.answer(s.id, request, decision, payload) {
-                                    haptic.performHapticFeedback(HapticFeedbackType.Confirm)
+                if (!needsCollapsed) {
+                    item(key = "needs_you_card") {
+                        val activeId = needItems.firstOrNull { it.id == expandedNeedId }?.id ?: needItems.first().id
+                        NeedsYouAggregateCard(
+                            items = needItems,
+                            expandedId = activeId,
+                            openRequestsMap = openRequestsMap,
+                            multiHost = multiHost,
+                            onSelectItem = { expandedNeedId = it },
+                            onAnswer = { item, request, decision, payload ->
+                                item.session?.let { s ->
+                                    item.host.answers.answer(s.id, request, decision, payload) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.Confirm)
+                                    }
                                 }
-                            }
-                        },
-                        onOpenItem = { item ->
-                            when {
-                                item.session != null && item.session.isBotMain && item.session.bot != null -> onNavigate(
-                                    AppRoute.BotChat(item.host.id, item.session.bot!!.botId),
-                                )
-                                item.session != null -> onNavigate(
-                                    AppRoute.Session(SessionRef(item.host.id, item.session.id)),
-                                )
-                                item.task != null -> onNavigate(
-                                    AppRoute.Task(TaskRef(item.host.id, item.task.id)),
-                                )
-                            }
-                        },
-                    )
-                }
-                // 存在子会话的 NeedsYou 父节点紧随卡片下方展开，保留树形上下文
-                val parentNeedNodes = needsYouNodes.filter { it.children.isNotEmpty() }
-                items(parentNeedNodes, key = { "ny_${it.id}" }) { node ->
-                    HomeTreeNodeBlock(
-                        node = node,
-                        swipeKeyPrefix = "ny_${node.id}",
-                        openedSwipeKey = openedSwipeKey,
-                        onOpenedSwipeKeyChange = { openedSwipeKey = it },
-                        showHostTag = multiHost,
-                        expanded = isNodeExpanded(node),
-                        showFinishedSubAgents = ui.showFinishedSubAgents,
-                        onToggleFold = { app.toggleFoldParent(node.id) },
-                        onOpenSession = { h, sid -> onNavigate(AppRoute.Session(SessionRef(h.id, sid))) },
-                        onOpenTask = { h, tid -> onNavigate(AppRoute.Task(TaskRef(h.id, tid))) },
-                        onOpenSubagents = { h, list -> subagentSheetData = h to list },
-                        onLongPressSession = { h, s -> actionTarget = h to s },
-                        onSwipePin = { h, s -> h.togglePinSession(s.id, !s.isPinned) },
-                        onSwipeToggleUnread = { h, s -> h.markSessionUnread(s.id, !s.isUnread) },
-                        onSwipeArchive = { h, s, kids -> requestArchive(h, s, kids) },
-                        onSwipeDelete = { h, s -> deleteConfirmTarget = h to s },
-                    )
+                            },
+                            onOpenItem = { item ->
+                                when {
+                                    item.session != null && item.session.isBotMain && item.session.bot != null -> onNavigate(
+                                        AppRoute.BotChat(item.host.id, item.session.bot!!.botId),
+                                    )
+                                    item.session != null -> onNavigate(
+                                        AppRoute.Session(SessionRef(item.host.id, item.session.id)),
+                                    )
+                                    item.task != null -> onNavigate(
+                                        AppRoute.Task(TaskRef(item.host.id, item.task.id)),
+                                    )
+                                }
+                            },
+                        )
+                    }
+                    // 存在子会话的 NeedsYou 父节点紧随卡片下方展开，保留树形上下文
+                    val parentNeedNodes = needsYouNodes.filter { it.children.isNotEmpty() }
+                    items(parentNeedNodes, key = { "ny_${it.id}" }) { node ->
+                        HomeTreeNodeBlock(
+                            node = node,
+                            swipeKeyPrefix = "ny_${node.id}",
+                            openedSwipeKey = openedSwipeKey,
+                            onOpenedSwipeKeyChange = { openedSwipeKey = it },
+                            showHostTag = multiHost,
+                            expanded = isNodeExpanded(node),
+                            showFinishedSubAgents = ui.showFinishedSubAgents,
+                            onToggleFold = { app.toggleFoldParent(node.id) },
+                            onOpenSession = { h, sid -> onNavigate(AppRoute.Session(SessionRef(h.id, sid))) },
+                            onOpenTask = { h, tid -> onNavigate(AppRoute.Task(TaskRef(h.id, tid))) },
+                            onOpenSubagents = { h, list -> subagentSheetData = h to list },
+                            onLongPressSession = { h, s -> actionTarget = h to s },
+                            onSwipePin = { h, s -> h.togglePinSession(s.id, !s.isPinned) },
+                            onSwipeToggleUnread = { h, s -> h.markSessionUnread(s.id, !s.isUnread) },
+                            onSwipeArchive = { h, s, kids -> requestArchive(h, s, kids) },
+                            onSwipeDelete = { h, s -> deleteConfirmTarget = h to s },
+                        )
+                    }
                 }
             }
 
             if (runningNodes.isNotEmpty()) {
                 item(key = "sec_running") {
                     Spacer(Modifier.height(6.dp))
-                    KettuSectionHeader(title = KettuStrings.t("Running"), count = runningNodes.size)
-                }
-                items(runningNodes, key = { "run_${it.id}" }) { node ->
-                    HomeTreeNodeBlock(
-                        node = node,
-                        swipeKeyPrefix = "run_${node.id}",
-                        openedSwipeKey = openedSwipeKey,
-                        onOpenedSwipeKeyChange = { openedSwipeKey = it },
-                        showHostTag = multiHost,
-                        expanded = isNodeExpanded(node),
-                        showFinishedSubAgents = ui.showFinishedSubAgents,
-                        onToggleFold = { app.toggleFoldParent(node.id) },
-                        onOpenSession = { h, sid -> onNavigate(AppRoute.Session(SessionRef(h.id, sid))) },
-                        onOpenTask = { h, tid -> onNavigate(AppRoute.Task(TaskRef(h.id, tid))) },
-                        onOpenSubagents = { h, list -> subagentSheetData = h to list },
-                        onLongPressSession = { h, s -> actionTarget = h to s },
-                        onSwipePin = { h, s -> h.togglePinSession(s.id, !s.isPinned) },
-                        onSwipeToggleUnread = { h, s -> h.markSessionUnread(s.id, !s.isUnread) },
-                        onSwipeArchive = { h, s, kids -> requestArchive(h, s, kids) },
-                        onSwipeDelete = { h, s -> deleteConfirmTarget = h to s },
+                    KettuSectionHeader(
+                        title = KettuStrings.t("Running"),
+                        count = runningNodes.size,
+                        collapsed = runningCollapsed,
+                        onToggleCollapse = {
+                            openedSwipeKey = null
+                            app.toggleHomeGroup("status:running")
+                        },
                     )
+                }
+                if (!runningCollapsed) {
+                    items(runningNodes, key = { "run_${it.id}" }) { node ->
+                        HomeTreeNodeBlock(
+                            node = node,
+                            swipeKeyPrefix = "run_${node.id}",
+                            openedSwipeKey = openedSwipeKey,
+                            onOpenedSwipeKeyChange = { openedSwipeKey = it },
+                            showHostTag = multiHost,
+                            expanded = isNodeExpanded(node),
+                            showFinishedSubAgents = ui.showFinishedSubAgents,
+                            onToggleFold = { app.toggleFoldParent(node.id) },
+                            onOpenSession = { h, sid -> onNavigate(AppRoute.Session(SessionRef(h.id, sid))) },
+                            onOpenTask = { h, tid -> onNavigate(AppRoute.Task(TaskRef(h.id, tid))) },
+                            onOpenSubagents = { h, list -> subagentSheetData = h to list },
+                            onLongPressSession = { h, s -> actionTarget = h to s },
+                            onSwipePin = { h, s -> h.togglePinSession(s.id, !s.isPinned) },
+                            onSwipeToggleUnread = { h, s -> h.markSessionUnread(s.id, !s.isUnread) },
+                            onSwipeArchive = { h, s, kids -> requestArchive(h, s, kids) },
+                            onSwipeDelete = { h, s -> deleteConfirmTarget = h to s },
+                        )
+                    }
                 }
             }
 
@@ -1004,6 +1070,15 @@ fun HomeScreen(
                 KettuSectionHeader(
                     title = KettuStrings.t("Recent"),
                     count = visibleRecent.size,
+                    collapsed = if (visibleRecent.isNotEmpty()) recentCollapsed else null,
+                    onToggleCollapse = if (visibleRecent.isNotEmpty()) {
+                        {
+                            openedSwipeKey = null
+                            app.toggleHomeGroup("status:recent")
+                        }
+                    } else {
+                        null
+                    },
                     trailing = {
                         HomeViewMenuButton(
                             groupMode = ui.homeGroupMode,
@@ -1021,25 +1096,27 @@ fun HomeScreen(
                     },
                 )
             }
-            items(visibleRecent, key = { "rec_${it.id}" }) { node ->
-                HomeTreeNodeBlock(
-                    node = node,
-                    swipeKeyPrefix = "rec_${node.id}",
-                    openedSwipeKey = openedSwipeKey,
-                    onOpenedSwipeKeyChange = { openedSwipeKey = it },
-                    showHostTag = multiHost,
-                    expanded = isNodeExpanded(node),
-                    showFinishedSubAgents = ui.showFinishedSubAgents,
-                    onToggleFold = { app.toggleFoldParent(node.id) },
-                    onOpenSession = { h, sid -> onNavigate(AppRoute.Session(SessionRef(h.id, sid))) },
-                    onOpenTask = { h, tid -> onNavigate(AppRoute.Task(TaskRef(h.id, tid))) },
-                    onOpenSubagents = { h, list -> subagentSheetData = h to list },
-                    onLongPressSession = { h, s -> actionTarget = h to s },
-                    onSwipePin = { h, s -> h.togglePinSession(s.id, !s.isPinned) },
-                    onSwipeToggleUnread = { h, s -> h.markSessionUnread(s.id, !s.isUnread) },
-                    onSwipeArchive = { h, s, kids -> requestArchive(h, s, kids) },
-                    onSwipeDelete = { h, s -> deleteConfirmTarget = h to s },
-                )
+            if (!recentCollapsed) {
+                items(visibleRecent, key = { "rec_${it.id}" }) { node ->
+                    HomeTreeNodeBlock(
+                        node = node,
+                        swipeKeyPrefix = "rec_${node.id}",
+                        openedSwipeKey = openedSwipeKey,
+                        onOpenedSwipeKeyChange = { openedSwipeKey = it },
+                        showHostTag = multiHost,
+                        expanded = isNodeExpanded(node),
+                        showFinishedSubAgents = ui.showFinishedSubAgents,
+                        onToggleFold = { app.toggleFoldParent(node.id) },
+                        onOpenSession = { h, sid -> onNavigate(AppRoute.Session(SessionRef(h.id, sid))) },
+                        onOpenTask = { h, tid -> onNavigate(AppRoute.Task(TaskRef(h.id, tid))) },
+                        onOpenSubagents = { h, list -> subagentSheetData = h to list },
+                        onLongPressSession = { h, s -> actionTarget = h to s },
+                        onSwipePin = { h, s -> h.togglePinSession(s.id, !s.isPinned) },
+                        onSwipeToggleUnread = { h, s -> h.markSessionUnread(s.id, !s.isUnread) },
+                        onSwipeArchive = { h, s, kids -> requestArchive(h, s, kids) },
+                        onSwipeDelete = { h, s -> deleteConfirmTarget = h to s },
+                    )
+                }
             }
         }
     }

@@ -807,6 +807,8 @@ fun KettuSectionHeader(
     title: String,
     modifier: Modifier = Modifier,
     count: Int? = null,
+    collapsed: Boolean? = null,
+    onToggleCollapse: (() -> Unit)? = null,
     trailing: (@Composable () -> Unit)? = null,
 ) {
     val colors = Palette.colors
@@ -816,12 +818,35 @@ fun KettuSectionHeader(
             .padding(horizontal = 16.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(
-            text = if (count != null) "$title  $count" else title,
-            style = KettuType.section,
-            color = colors.ink3,
-            modifier = Modifier.weight(1f),
-        )
+        if (onToggleCollapse != null && collapsed != null) {
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(onClick = onToggleCollapse)
+                    .padding(vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                KettuIconView(
+                    icon = if (collapsed) KettuIcon.ChevronRight else KettuIcon.ChevronDown,
+                    size = 13.dp,
+                    tint = colors.ink3,
+                )
+                Text(
+                    text = if (count != null) "$title  $count" else title,
+                    style = KettuType.section,
+                    color = colors.ink3,
+                )
+            }
+        } else {
+            Text(
+                text = if (count != null) "$title  $count" else title,
+                style = KettuType.section,
+                color = colors.ink3,
+                modifier = Modifier.weight(1f),
+            )
+        }
         trailing?.invoke()
     }
 }
