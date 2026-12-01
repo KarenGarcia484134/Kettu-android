@@ -440,6 +440,10 @@ class HostModel(
     /** Reference counts of screens currently claiming a prepared session per target key. */
     private val preparedClaims = HashMap<String, Int>()
 
+    /** Callback notified whenever a fresh [HostUpdateStatus] arrives, used by fleet updates. */
+    @Volatile
+    var onUpdateStatusChanged: ((HostUpdateStatus) -> Unit)? = null
+
     /** 本设备在当前主机上的稳定设备标识（由设备静态公钥派生，非远程通道时为 null）。 */
     internal val ownDeviceId: String?
         get() = deviceIdOverride ?: remote?.ownDeviceId
@@ -1335,6 +1339,9 @@ class HostModel(
                 nowMs = nowMs(),
             )
         }
+        if (latest != null) {
+            onUpdateStatusChanged?.invoke(latest)
+        }
     }
 
     /** 主动拉取一次主机更新状态并应用到状态机。 */
@@ -1498,6 +1505,7 @@ class HostModel(
 
     private fun applyUpdateStatus(status: HostUpdateStatus) {
         updateTrackerState { it.apply(status = status, nowMs = nowMs()) }
+        onUpdateStatusChanged?.invoke(status)
     }
 
     private fun updateTrackerState(transform: (HostUpdateTracker) -> HostUpdateTracker) {

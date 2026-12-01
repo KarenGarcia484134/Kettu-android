@@ -167,6 +167,7 @@ class AppModel(val context: Context) {
     val notifications = KettuNotificationManager(context)
     val crashReports = CrashReports(context)
     val updater = AppUpdateController(context)
+    val fleetUpdates = FleetUpdateController(this)
 
     val accountService = AccountService()
     val account = KettuAccount(
