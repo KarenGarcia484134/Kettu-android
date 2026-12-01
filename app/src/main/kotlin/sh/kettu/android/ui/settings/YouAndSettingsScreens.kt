@@ -55,6 +55,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -82,10 +83,15 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil.compose.AsyncImage
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import sh.kettu.android.BuildConfig
 import sh.kettu.android.R
 import sh.kettu.android.app.AppModel
@@ -126,8 +132,11 @@ import sh.kettu.kit.account.SignInFailure
 import sh.kettu.kit.account.SignedInAccount
 import sh.kettu.kit.account.SignedOutReason
 import sh.kettu.kit.client.routines
+import sh.kettu.kit.client.syncUsagePrices
+import sh.kettu.kit.client.usagePriceStatus
 import sh.kettu.kit.model.PlanLimit
 import sh.kettu.kit.model.Routine
+import sh.kettu.kit.model.UsagePriceStatus
 import sh.kettu.kit.remote.HostReach
 import sh.kettu.kit.remote.OwnRelay
 import sh.kettu.kit.remote.OwnRelayStatus
@@ -3189,6 +3198,52 @@ private fun AppearanceSettingsSubScreen(
     val _lang = LocalLanguageVersion.current
     val ui by app.state.collectAsState()
     val colors = Palette.colors
+    val isZh = KettuStrings.isChinese()
+    val priceScope = rememberCoroutineScope()
+
+    val priceTargetHosts = remember(ui.hosts, ui.hostFilter) {
+        val selected = ui.hostFilter
+        if (selected != null) ui.hosts.filter { it.id == selected } else ui.hosts
+    }
+    val priceOnlineHostIds by produceState<Set<String>>(
+        initialValue = priceTargetHosts.filter { it.isOnline }.mapTo(mutableSetOf()) { it.id },
+        key1 = priceTargetHosts,
+    ) {
+        if (priceTargetHosts.isEmpty()) {
+            value = emptySet()
+        } else {
+            combine(
+                priceTargetHosts.map { host ->
+                    host.state.map { host.id to (it.linkVisual == HostLinkVisual.Online) }
+                },
+            ) { pairs ->
+                pairs.filter { it.second }.mapTo(mutableSetOf()) { it.first }
+            }.collect { value = it }
+        }
+    }
+    val priceHost: HostModel? = remember(priceTargetHosts, priceOnlineHostIds) {
+        priceTargetHosts.firstOrNull { it.id in priceOnlineHostIds }
+            ?: priceTargetHosts.firstOrNull()
+    }
+    val priceHostOnline = priceHost != null && priceHost.id in priceOnlineHostIds
+    val priceHostState = if (priceHost != null) priceHost.state.collectAsState().value else null
+    val priceHostName = priceHostState?.name
+    val priceStatusByHost = remember { mutableStateMapOf<String, UsagePriceStatus>() }
+    val syncingHosts = remember { mutableStateMapOf<String, Boolean>() }
+    val priceStatus = priceHost?.id?.let { priceStatusByHost[it] }
+    val syncingPrices = priceHost?.id?.let { syncingHosts[it] == true } ?: false
+
+    LaunchedEffect(priceHost?.id, priceHostOnline) {
+        val h = priceHost ?: return@LaunchedEffect
+        if (!priceHostOnline) return@LaunchedEffect
+        try {
+            priceStatusByHost[h.id] = withTimeout(10_000L) { h.client.usagePriceStatus() }
+        } catch (ce: CancellationException) {
+            if (ce !is TimeoutCancellationException) throw ce
+        } catch (_: Throwable) {
+            // Keep previous status if probe fails
+        }
+    }
 
     // 7 档文字大小滑块位置（未手调时默认显示标准档 Large = index 3）
     val effectiveStepIndex = ui.textSizeStep?.index ?: TextSizeStep.Large.index
@@ -3357,15 +3412,14 @@ private fun AppearanceSettingsSubScreen(
                 }
             }
 
-            // 3.5 配额百分比显示口径（统一用量双圈图与实时配额进度条）
+            // 3.5 配额百分比显示口径 + 手动同步最新模型价格
             item(key = "usage_limit_view") {
-                val isZh = KettuStrings.isChinese()
                 SettingsGroupSection(
                     header = if (isZh) "用量与配额" else "Usage & Quota",
                     footer = if (isZh) {
-                        "统一控制「用量」双圈图与「实时配额」进度条的百分比显示方式（已用百分比或剩余百分比）。"
+                        "统一控制「用量」双圈图、「实时配额」与「账号」页的百分比显示口径；可随时从 models.dev 拉取最新公开 API 模型价格。"
                     } else {
-                        "Applies to both Usage limit rings and Quosparr live quota bars."
+                        "Applies to Usage rings, Quosparr bars, and Accounts. Sync pulls latest public API pricing from models.dev."
                     },
                 ) {
                     SettingsItemRow(
@@ -3385,6 +3439,115 @@ private fun AppearanceSettingsSubScreen(
                                 UsageLimitView.Used
                             }
                             app.setUsageLimitView(next)
+                        },
+                    )
+                    SettingsRowDivider()
+                    val hostTag = if (ui.hosts.size > 1 && !priceHostName.isNullOrBlank()) " · $priceHostName" else ""
+                    val statusSubtitle = when {
+                        priceHost == null ->
+                            if (isZh) "需要在线电脑同步" else "Requires an online computer"
+                        !priceHostOnline -> {
+                            val label = priceHostName ?: priceHost.id
+                            if (isZh) "$label 未连接" else "$label is offline"
+                        }
+                        priceStatus != null -> {
+                            val st = priceStatus!!
+                            val src = when (st.source) {
+                                "synced" -> "models.dev"
+                                "quosparr" -> "Quosparr"
+                                else -> if (isZh) "内置" else "Bundled"
+                            }
+                            if (isZh) {
+                                "${st.modelCount} 个模型 · 截至 ${st.asOf} · $src$hostTag"
+                            } else {
+                                "${st.modelCount} models · ${st.asOf} · $src$hostTag"
+                            }
+                        }
+                        else ->
+                            if (isZh) "从 models.dev 获取最新费率$hostTag" else "Fetch latest rates from models.dev$hostTag"
+                    }
+                    SettingsItemRow(
+                        title = if (isZh) "同步最新模型价格" else "Sync model prices",
+                        subtitle = statusSubtitle,
+                        icon = KettuIcon.Refresh,
+                        trailing = {
+                            if (syncingPrices) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = colors.control,
+                                )
+                            } else {
+                                Text(
+                                    text = if (isZh) "同步" else "Sync",
+                                    style = KettuType.buttonSmall,
+                                    color = if (priceHostOnline) colors.control else colors.ink3,
+                                )
+                            }
+                        },
+                        onClick = {
+                            val h = priceHost
+                            if (h == null || !priceHostOnline) {
+                                val msg = if (h != null && !priceHostName.isNullOrBlank()) {
+                                    if (isZh) "$priceHostName 当前离线，无法同步" else "$priceHostName is offline"
+                                } else {
+                                    if (isZh) "暂无在线电脑可同步" else "No online computer available"
+                                }
+                                app.showToast(msg)
+                                return@SettingsItemRow
+                            }
+                            val targetId = h.id
+                            if (syncingHosts[targetId] == true) return@SettingsItemRow
+                            val targetLabel = if (ui.hosts.size > 1 && !priceHostName.isNullOrBlank()) "[$priceHostName] " else ""
+                            syncingHosts[targetId] = true
+                            priceScope.launch {
+                                try {
+                                    val updated = withTimeout(35_000L) { h.client.syncUsagePrices() }
+                                    priceStatusByHost[targetId] = updated
+                                    app.showToast(
+                                        if (isZh) {
+                                            "${targetLabel}已同步 ${updated.modelCount} 个模型价格（截至 ${updated.asOf}）"
+                                        } else {
+                                            "${targetLabel}Synced ${updated.modelCount} model prices (${updated.asOf})"
+                                        },
+                                    )
+                                } catch (_: TimeoutCancellationException) {
+                                    val probed = try {
+                                        withTimeout(5_000L) { h.client.usagePriceStatus() }
+                                    } catch (ce: CancellationException) {
+                                        if (ce !is TimeoutCancellationException) throw ce
+                                        null
+                                    } catch (_: Throwable) {
+                                        null
+                                    }
+                                    if (probed != null) {
+                                        priceStatusByHost[targetId] = probed
+                                        app.showToast(
+                                            if (isZh) {
+                                                "${targetLabel}同步超时，当前已加载 ${probed.modelCount} 个模型价格（截至 ${probed.asOf}）"
+                                            } else {
+                                                "${targetLabel}Sync timed out; current catalog has ${probed.modelCount} models (${probed.asOf})"
+                                            },
+                                        )
+                                    } else {
+                                        app.showToast(
+                                            if (isZh) {
+                                                "${targetLabel}同步超时，结果待确认，请稍后刷新查看"
+                                            } else {
+                                                "${targetLabel}Sync timed out; result pending, check back shortly"
+                                            },
+                                        )
+                                    }
+                                } catch (ce: CancellationException) {
+                                    throw ce
+                                } catch (err: Throwable) {
+                                    app.showToast(
+                                        targetLabel + (err.message ?: if (isZh) "同步模型价格失败" else "Failed to sync prices"),
+                                    )
+                                } finally {
+                                    syncingHosts.remove(targetId)
+                                }
+                            }
                         },
                     )
                 }

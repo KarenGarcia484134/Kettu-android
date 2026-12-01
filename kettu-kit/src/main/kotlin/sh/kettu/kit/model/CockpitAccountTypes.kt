@@ -3,11 +3,77 @@ package sh.kettu.kit.model
 import kotlinx.serialization.Serializable
 
 @Serializable
+data class CockpitQuotaWindowCost(
+    val actualUsd: Double = 0.0,
+    val estimatedCapUsd: Double? = null,
+    val estimateNote: String? = null,
+    val pricedTokens: Long = 0L,
+    val windowStart: Long = 0L,
+    val windowMinutes: Int = 0,
+)
+
+@Serializable
 data class CockpitQuotaWindow(
     val id: String = "",
     val label: String = "",
     val remainingPercent: Double = 0.0,
     val resetsAt: Long? = null,
+    val cost: CockpitQuotaWindowCost? = null,
+)
+
+@Serializable
+data class CockpitAnalyticsDayPoint(
+    val day: String = "",
+    val actualUsd: Double = 0.0,
+    val tokens: Long = 0L,
+    val byPlatform: Map<String, Double> = emptyMap(),
+)
+
+@Serializable
+data class CockpitAnalyticsAccountSummary(
+    val platform: String = "codex",
+    val accountId: String = "",
+    val email: String = "",
+    val plan: String? = null,
+    val actualUsd: Double = 0.0,
+    val tokens: Long = 0L,
+    val avgFiveHourCapUsd: Double? = null,
+    val fiveHourSamples: Int = 0,
+    val avgWeeklyCapUsd: Double? = null,
+    val weeklySamples: Int = 0,
+    val latestFiveHourUsd: Double? = null,
+    val latestWeeklyUsd: Double? = null,
+)
+
+@Serializable
+data class CockpitAnalyticsWindowRecord(
+    val platform: String = "codex",
+    val accountId: String = "",
+    val email: String = "",
+    val windowId: String = "",
+    val windowKind: String = "other",
+    val windowStart: Long = 0L,
+    val resetsAt: Long = 0L,
+    val maxUsedPercent: Double = 0.0,
+    val actualUsd: Double = 0.0,
+    val estimatedCapUsd: Double? = null,
+    val tokens: Long = 0L,
+    val updatedAt: Long = 0L,
+)
+
+@Serializable
+data class CockpitAccountsAnalytics(
+    val days: Int = 30,
+    val platform: String = "all",
+    val generatedAt: Long = 0L,
+    val retentionDays: Int = 60,
+    val totalActualUsd: Double = 0.0,
+    val totalTokens: Long = 0L,
+    val avgFiveHourCapUsd: Double? = null,
+    val avgWeeklyCapUsd: Double? = null,
+    val daily: List<CockpitAnalyticsDayPoint> = emptyList(),
+    val accounts: List<CockpitAnalyticsAccountSummary> = emptyList(),
+    val recentWindows: List<CockpitAnalyticsWindowRecord> = emptyList(),
 )
 
 @Serializable

@@ -51,6 +51,7 @@ import sh.kettu.kit.model.ReportRange
 import sh.kettu.kit.model.ResetSpendCode
 import sh.kettu.kit.model.SubmittedReport
 import sh.kettu.kit.model.UpdateConfirmationAction
+import sh.kettu.kit.model.UsagePriceStatus
 import sh.kettu.kit.model.UsageScope
 import sh.kettu.kit.model.UsageStatus
 import sh.kettu.kit.model.UsageSummary
@@ -517,6 +518,10 @@ suspend fun HostClient.usageTotal(from: Double, to: Double): UsageTotal =
     })
 
 suspend fun HostClient.usageStatus(): UsageStatus = call("usage.status")
+
+suspend fun HostClient.usagePriceStatus(): UsagePriceStatus = call("usage.priceStatus")
+
+suspend fun HostClient.syncUsagePrices(): UsagePriceStatus = call("usage.syncPrices")
 
 suspend fun HostClient.syncUsage() {
     send("usage.sync")

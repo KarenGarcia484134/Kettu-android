@@ -10,8 +10,11 @@ import sh.kettu.kit.client.FixtureChannel
 import sh.kettu.kit.client.HostClient
 import sh.kettu.kit.client.RecordedRequest
 import sh.kettu.kit.client.readCockpitAccounts
+import sh.kettu.kit.client.readCockpitAccountsAnalytics
 import sh.kettu.kit.client.redeemCockpitResetCredit
 import sh.kettu.kit.client.switchCockpitAccount
+import sh.kettu.kit.client.syncUsagePrices
+import sh.kettu.kit.client.usagePriceStatus
 
 class CockpitAccountTypesTest {
     @Test
@@ -38,7 +41,7 @@ class CockpitAccountTypesTest {
                   "lastSwitchedAt": 1796008743000,
                   "quotaUpdatedAt": 1796050000000,
                   "windows": [
-                    { "id": "5h", "label": "5h", "remainingPercent": 63, "resetsAt": 1796060791000 }
+                    { "id": "5h", "label": "5h", "remainingPercent": 63, "resetsAt": 1796060791000, "cost": { "actualUsd": 4.25, "estimatedCapUsd": 11.49, "estimateNote": null, "pricedTokens": 1250000, "windowStart": 1796042791000, "windowMinutes": 300 } }
                   ],
                   "resetCredits": {
                     "availableCount": 5,
@@ -67,6 +70,40 @@ class CockpitAccountTypesTest {
         assertEquals("read", acc.resetCredits?.detailsState)
         assertEquals(listOf("cred_1", "cred_2"), acc.resetCredits?.items?.map { it.id })
         assertEquals(63.0, acc.windows.first().remainingPercent, 0.001)
+        assertEquals(4.25, acc.windows.first().cost?.actualUsd ?: 0.0, 0.001)
+        assertEquals(11.49, acc.windows.first().cost?.estimatedCapUsd ?: 0.0, 0.001)
+        assertEquals(300, acc.windows.first().cost?.windowMinutes)
+    }
+
+    @Test
+    fun `analytics and price sync RPCs decode payloads`() = runTest {
+        val channel = FixtureChannel()
+            .respondJson(
+                "cockpit.accounts.analytics",
+                """{"days":60,"platform":"codex","generatedAt":1796060791000,"retentionDays":60,"totalActualUsd":42.5,"totalTokens":15000000,"avgFiveHourCapUsd":12.4,"avgWeeklyCapUsd":96.0,"daily":[{"day":"2026-12-01","actualUsd":10.5,"tokens":3000000,"byPlatform":{"codex":10.5}}],"accounts":[{"platform":"codex","accountId":"codex_1","email":"u@example.com","plan":"team","actualUsd":42.5,"tokens":15000000,"avgFiveHourCapUsd":12.4,"fiveHourSamples":3,"avgWeeklyCapUsd":96.0,"weeklySamples":1,"latestFiveHourUsd":4.25,"latestWeeklyUsd":31.0}],"recentWindows":[]}""",
+            )
+            .respondJson(
+                "usage.priceStatus",
+                """{"asOf":"2026-12-01","modelCount":1820,"source":"synced","syncedAt":1796060790000}""",
+            )
+            .respondJson(
+                "usage.syncPrices",
+                """{"asOf":"2026-12-01","modelCount":1825,"source":"synced","syncedAt":1796060795000}""",
+            )
+        val client = HostClient(channel)
+
+        val analytics = client.readCockpitAccountsAnalytics(days = 60, platform = "codex")
+        assertEquals(60, analytics.days)
+        assertEquals(42.5, analytics.totalActualUsd, 0.001)
+        assertEquals(12.4, analytics.avgFiveHourCapUsd ?: 0.0, 0.001)
+        assertEquals(1, analytics.accounts.size)
+
+        val status = client.usagePriceStatus()
+        assertEquals(1820, status.modelCount)
+        assertEquals("synced", status.source)
+
+        val synced = client.syncUsagePrices()
+        assertEquals(1825, synced.modelCount)
     }
 
     @Test

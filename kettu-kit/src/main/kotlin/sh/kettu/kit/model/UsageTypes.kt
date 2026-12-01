@@ -332,6 +332,15 @@ data class UsageLogStatus(
     val error: String? = null,
 )
 
+/** 模型价格表元数据（用于设置页展示与手动同步反馈）。 */
+@Serializable
+data class UsagePriceStatus(
+    val asOf: String = "",
+    val modelCount: Int = 0,
+    val source: String = "bundled",
+    val syncedAt: Long? = null,
+)
+
 /** 主机用量扫描器与数据库整体状态。 */
 @Serializable
 data class UsageStatus(
