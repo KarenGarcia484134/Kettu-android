@@ -5899,6 +5899,8 @@ object KettuStrings {
         m["This commit changes no files."] = "这个提交没有更改任何文件。"
         m["This computer"] = "本机"
         m["This computer belongs to a different Kettu account."] = "这台电脑属于另一个 Kettu 账号。"
+        m["Device limit reached (%@ of %@ devices used). Remove an unused device or upgrade your plan."] = "已达到设备数量上限（已使用 %1\$@/%2\$@ 台设备）。请先移除不用的设备或升级套餐。"
+        m["Device limit reached for your Kettu account. Remove an unused device or upgrade your plan."] = "你的 Kettu 账号已达到设备数量上限。请先移除不用的设备或升级套餐。"
         m["This computer belongs to another Kettu account"] = "这台电脑属于另一个 Kettu 账号"
         m["This computer belongs to another Kettu account. Sign in with that account to use it."] = "这台电脑属于另一个 Kettu 账号，用那个账号登录后才能用。"
         m["This computer can't run mobile devices"] = "这台电脑运行不了移动设备"

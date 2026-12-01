@@ -7,6 +7,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.intOrNull
+import sh.kettu.kit.account.DaemonClientInfo
 import sh.kettu.kit.core.arr
 import sh.kettu.kit.core.bool
 import sh.kettu.kit.core.int
@@ -56,6 +57,49 @@ const val STANDBY_FEATURE: String = "standby"
 
 /** welcome 扩展特性：主机支持通道二进制字节流传输。 */
 const val BYTES_FEATURE: String = "bytes"
+
+/** welcome 扩展特性：仅 daemon 主机声明，支持经加密通道接收 `account.attach` 代签发凭证。 */
+const val ACCOUNT_ATTACH_FEATURE: String = "account-attach"
+
+/** 仅 daemon 主机在 welcome 中附带的元数据，用于判定纯自建中继豁免与账号挂载。 */
+data class WelcomeDaemon(
+    val ownRelayOnly: Boolean,
+    val clientInfo: DaemonClientInfo,
+) {
+    companion object {
+        fun fromJson(json: JsonElement?): WelcomeDaemon? {
+            val obj = json as? JsonObject ?: return null
+            val ownRelayOnly = obj.bool("ownRelayOnly") ?: return null
+            val info = obj.obj("clientInfo") ?: return null
+            if (info.str("kind") != "daemon") return null
+            val name = info.str("name")?.takeIf { it.isNotEmpty() && it.length <= 100 } ?: return null
+            val os = info.str("os")?.takeIf { it.isNotEmpty() && it.length <= 64 } ?: return null
+            val arch = info.str("arch")?.takeIf { it.isNotEmpty() && it.length <= 64 } ?: return null
+            val versionElem = info["version"]
+            val version: String? = when (versionElem) {
+                null, kotlinx.serialization.json.JsonNull -> null
+                is JsonPrimitive -> if (versionElem.isString && versionElem.content.length in 1..64) versionElem.content else return null
+                else -> return null
+            }
+            val userElem = info["user"]
+            val user: String? = when (userElem) {
+                null, kotlinx.serialization.json.JsonNull -> null
+                is JsonPrimitive -> if (userElem.isString && userElem.content.length in 1..64) userElem.content else return null
+                else -> return null
+            }
+            return WelcomeDaemon(
+                ownRelayOnly = ownRelayOnly,
+                clientInfo = DaemonClientInfo(
+                    name = name,
+                    os = os,
+                    arch = arch,
+                    version = version,
+                    user = user,
+                ),
+            )
+        }
+    }
+}
 
 /** 单个二进制上传流的最大体积（20 MiB）。 */
 const val MAX_UPLOAD_BYTES: Int = 20 * 1024 * 1024
@@ -153,10 +197,12 @@ data class Welcome(
     val terminal: Boolean,
     val addresses: List<DirectAddress>,
     val relay: HostRelay?,
+    val deviceId: String? = null,
     val deviceName: String?,
     val resume: String?,
     val resumed: Int?,
     val account: String? = null,
+    val daemon: WelcomeDaemon? = null,
 ) {
     companion object {
         /** 解析主机发来的 `welcome` JSON，不符合协议规范返回 null。 */
@@ -176,8 +222,11 @@ data class Welcome(
             val terminal = json.bool("terminal") ?: false
             val addresses = parseAddresses(json.obj("addresses") ?: (json as? JsonObject)?.get("addresses"))
             val relay = HostRelay.fromJson((json as? JsonObject)?.get("relay"))
-            val deviceName = json.obj("device")?.str("name")
+            val deviceObj = json.obj("device")
+            val deviceId = deviceObj?.str("id")?.takeIf { it.isNotEmpty() }
+            val deviceName = deviceObj?.str("name")
             val account = json.str("account")?.takeIf { isAccountId(it) }
+            val daemon = WelcomeDaemon.fromJson((json as? JsonObject)?.get("daemon"))
 
             val resumeToken: String?
             val resumedRequest: Int?
@@ -198,10 +247,12 @@ data class Welcome(
                 terminal = terminal,
                 addresses = addresses,
                 relay = relay,
+                deviceId = deviceId,
                 deviceName = deviceName,
                 resume = resumeToken,
                 resumed = resumedRequest,
                 account = account,
+                daemon = daemon,
             )
         }
 

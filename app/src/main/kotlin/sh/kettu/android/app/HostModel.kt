@@ -20,6 +20,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonObject
 import sh.kettu.android.ui.common.HostLinkVisual
+import sh.kettu.kit.account.DaemonDelegationMode
 import sh.kettu.kit.client.HostClient
 import sh.kettu.kit.client.MobileDeviceClient
 import sh.kettu.kit.client.SessionListDelta
@@ -423,6 +424,10 @@ class HostModel(
     private var refreshJob: Job? = null
     private var refreshPending = false
     private var updateAdminRefreshJob: Job? = null
+    private val daemonBackfillMutex = Mutex()
+    private var daemonBackfillJob: Job? = null
+    private var daemonBackfillAttempts = 0
+    private var daemonBackfillLimitHit = false
     private var listEventRevision = 0L
     /** 已同步到的主机 `sessions.list` 修订号（支持 `session-list-delta` 时用于增量拉取；清空/移除时重置为 null）。 */
     internal var sessionsRevision: Long? = null
@@ -687,7 +692,10 @@ class HostModel(
                     runCatching { model.flushOfflineOutbox() }
                 }
             }
+            maybeBackfillDaemonAccount()
         } else {
+            daemonBackfillJob?.cancel()
+            daemonBackfillJob = null
             stayedOnlineSinceSync = false
             preparedKey = null
             hostCache.clearPrepared()
@@ -740,11 +748,63 @@ class HostModel(
                 }
             }
         }
+        scope.launch {
+            ch.welcomeState.collect { welcome ->
+                if (welcome != null) {
+                    daemonBackfillLimitHit = false
+                    daemonBackfillAttempts = 0
+                    maybeBackfillDaemonAccount()
+                }
+            }
+        }
         // 统一消费非合流的 ChannelMessage 流（1:1 对齐 iOS HostModel.handle）：
         // 避免 StateFlow 合流吞掉静默断线未恢复重连时的 Reconnecting -> Online 过渡导致永远不刷新
         scope.launch {
             ch.messages.collect { msg ->
                 handleChannelMessage(msg)
+            }
+        }
+    }
+
+    /** 存量已配对但尚未登录账号的 daemon 在线后，后台静默以 existing 模式补登入账（超额不断连、不踢人）。 */
+    fun maybeBackfillDaemonAccount() {
+        val ch = remote ?: return
+        val currentApp = app ?: return
+        if (!isOnline || daemonBackfillLimitHit) return
+        val initialWelcome = ch.welcomeState.value ?: return
+        if (!currentApp.needsDaemonAccountAttach(initialWelcome)) return
+        if (daemonBackfillJob?.isActive == true) return
+        daemonBackfillJob = scope.launch {
+            daemonBackfillMutex.withLock {
+                val backoffsMs = longArrayOf(30_000L, 120_000L, 600_000L, 3_600_000L)
+                while (isActive && isOnline && !daemonBackfillLimitHit) {
+                    val welcome = ch.welcomeState.value ?: break
+                    if (!currentApp.needsDaemonAccountAttach(welcome)) break
+                    if (daemonBackfillAttempts > 0) {
+                        val waitMs = backoffsMs[(daemonBackfillAttempts - 1).coerceAtMost(backoffsMs.lastIndex)]
+                        delay(waitMs)
+                        if (!isActive || !isOnline || daemonBackfillLimitHit) break
+                    }
+                    val latestWelcome = ch.welcomeState.value ?: break
+                    if (!currentApp.needsDaemonAccountAttach(latestWelcome)) break
+                    when (currentApp.attachDaemonAccount(ch, latestWelcome, DaemonDelegationMode.EXISTING)) {
+                        is AppModel.DaemonAttachOutcome.Attached,
+                        is AppModel.DaemonAttachOutcome.NotNeeded,
+                        is AppModel.DaemonAttachOutcome.OtherAccount,
+                        -> {
+                            daemonBackfillAttempts = 0
+                            break
+                        }
+                        is AppModel.DaemonAttachOutcome.DeviceLimit -> {
+                            // 存量主机超额时仅停止本连接周期重试，不踢人、不断连
+                            daemonBackfillLimitHit = true
+                            break
+                        }
+                        is AppModel.DaemonAttachOutcome.Failed -> {
+                            daemonBackfillAttempts += 1
+                        }
+                    }
+                }
             }
         }
     }

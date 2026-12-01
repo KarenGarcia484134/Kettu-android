@@ -332,6 +332,19 @@ class KettuAccount(
         service.relayToken(token)
     }
 
+    /** 以当前登录账号的身份为一台未登录的 daemon 代签发独立凭证。 */
+    suspend fun delegateDaemon(
+        info: DaemonClientInfo,
+        mode: DaemonDelegationMode = DaemonDelegationMode.NEW,
+    ): DelegatedDaemon = authorized { token ->
+        service.delegateDaemon(token, info, mode, language())
+    }
+
+    /** 撤销已代签发但未成功挂载的 daemon 凭证，立即归还设备额度。 */
+    suspend fun revokeDaemon(refreshToken: String) {
+        service.revokeDaemon(refreshToken)
+    }
+
     /** 提交问题诊断报告并返回报告编号（如 `KR-XXXXXX`）。 */
     suspend fun submitReport(
         bundle: ByteArray,
