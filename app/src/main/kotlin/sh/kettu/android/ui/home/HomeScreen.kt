@@ -141,6 +141,9 @@ import sh.kettu.kit.model.ThreadEntry
 import sh.kettu.kit.model.ThreadRequest
 import sh.kettu.kit.model.WorkflowSuggestion
 import java.text.SimpleDateFormat
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
@@ -2195,10 +2198,9 @@ private fun SessionParentRow(
                 }
             }
 
-            // 第二行：异常结束说明，或项目 + PR/分支 + 电脑名
-            val endingLine = remember(summary.lastTurn, isRunning) {
-                if (isRunning) null else formatAbnormalTurnLine(summary.lastTurn)
-            }
+            // Second line: abnormal turn ending, or project + PR/branch + host name.
+            LocalLanguageVersion.current
+            val endingLine = if (isRunning) null else formatAbnormalTurnLine(summary.lastTurn)
             if (endingLine != null) {
                 Text(
                     text = endingLine.first,
@@ -3002,12 +3004,58 @@ internal fun TaskSummary.toSegmentStates(): List<SegmentStepState> =
         }
     }
 
-private fun formatAbnormalTurnLine(lastTurn: LastTurn?): Pair<String, Boolean>? {
+private val RESET_SAME_DAY_FORMATTER: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("HH:mm", Locale.US)
+private val RESET_CROSS_DAY_ZH_FORMATTER: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("M月d日 HH:mm", Locale.SIMPLIFIED_CHINESE)
+private val RESET_CROSS_DAY_EN_FORMATTER: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("MMM d, HH:mm", Locale.US)
+
+/**
+ * Formats a future plan-limit reset timestamp in [zoneId] and the active app locale.
+ * Same-day resets format as `HH:mm`; cross-day resets include the localized date and `HH:mm`.
+ * Returns `null` when [resetsAtMs] is invalid or not strictly after [nowMs].
+ */
+internal fun formatLimitResetTime(
+    resetsAtMs: Double,
+    nowMs: Long = System.currentTimeMillis(),
+    zoneId: ZoneId = ZoneId.systemDefault(),
+    isChinese: Boolean = KettuStrings.isChinese(),
+): String? {
+    if (
+        !resetsAtMs.isFinite() ||
+        resetsAtMs <= 0.0 ||
+        resetsAtMs <= nowMs.toDouble() ||
+        resetsAtMs >= Long.MAX_VALUE.toDouble()
+    ) {
+        return null
+    }
+    val resetEpochMs = resetsAtMs.toLong()
+    if (resetEpochMs <= nowMs) return null
+    return runCatching {
+        val nowDate = Instant.ofEpochMilli(nowMs).atZone(zoneId).toLocalDate()
+        val target = Instant.ofEpochMilli(resetEpochMs).atZone(zoneId)
+        val formatter = when {
+            target.toLocalDate() == nowDate -> RESET_SAME_DAY_FORMATTER
+            isChinese -> RESET_CROSS_DAY_ZH_FORMATTER
+            else -> RESET_CROSS_DAY_EN_FORMATTER
+        }
+        target.format(formatter).takeIf { it.isNotBlank() }
+    }.getOrNull()
+}
+
+internal fun formatAbnormalTurnLine(
+    lastTurn: LastTurn?,
+    nowMs: Long = System.currentTimeMillis(),
+    zoneId: ZoneId = ZoneId.systemDefault(),
+): Pair<String, Boolean>? {
     if (lastTurn == null) return null
     return when (lastTurn.reason) {
         LastTurn.Reason.LIMIT -> {
-            val label = lastTurn.limit?.label ?: KettuStrings.t("Plan")
-            val reset = lastTurn.limit?.resetsAt?.let { formatRelativeClock(it) }
+            val label = lastTurn.limit?.label?.takeIf { it.isNotBlank() } ?: KettuStrings.t("Plan")
+            val reset = lastTurn.limit?.resetsAt
+                ?.let { formatLimitResetTime(it, nowMs = nowMs, zoneId = zoneId) }
+                ?.takeIf { it.isNotBlank() }
             val text = if (reset != null) {
                 KettuStrings.tf("%@ full until %@", label, reset)
             } else {
