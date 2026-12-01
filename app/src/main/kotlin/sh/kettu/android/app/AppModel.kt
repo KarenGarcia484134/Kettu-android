@@ -16,6 +16,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -25,6 +26,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import sh.kettu.android.BuildConfig
 import sh.kettu.android.system.AndroidSecureStore
 import sh.kettu.android.system.AppIconSwitcher
@@ -45,19 +47,27 @@ import sh.kettu.android.widget.WidgetSessionsSnapshot
 import sh.kettu.android.widget.WidgetSnapshotStore
 import sh.kettu.kit.account.AccountClientInfo
 import sh.kettu.kit.account.AccountService
+import sh.kettu.kit.account.AccountServiceException
 import sh.kettu.kit.account.AccountStatus
 import sh.kettu.kit.account.AccountStore
+import sh.kettu.kit.account.DaemonDelegationMode
 import sh.kettu.kit.account.KettuAccount
 import sh.kettu.kit.account.SignInCancelledException
+import sh.kettu.kit.client.AccountAttachResult
 import sh.kettu.kit.client.BenchThread
 import sh.kettu.kit.client.FixtureChannel
+import sh.kettu.kit.client.HostClient
+import sh.kettu.kit.client.accountAttach
+import sh.kettu.kit.client.removeDevice
 import sh.kettu.kit.model.DeviceCache
 import sh.kettu.kit.model.DraftStore
 import sh.kettu.kit.model.SessionAttention
 import sh.kettu.kit.push.HostAttention
+import sh.kettu.kit.remote.ACCOUNT_ATTACH_FEATURE
 import sh.kettu.kit.remote.AccountComputer
 import sh.kettu.kit.remote.AccountHosts
 import sh.kettu.kit.remote.ClientInfo
+import sh.kettu.kit.remote.ClosingReason
 import sh.kettu.kit.remote.DeviceKeyStore
 import sh.kettu.kit.remote.DirectAddress
 import sh.kettu.kit.remote.Discovery
@@ -68,11 +78,13 @@ import sh.kettu.kit.remote.OkHttpRelaySocket
 import sh.kettu.kit.remote.OwnRelayEndpoint
 import sh.kettu.kit.remote.PairingCode
 import sh.kettu.kit.remote.PairingDevice
+import sh.kettu.kit.remote.PairingException
 import sh.kettu.kit.remote.Relay
 import sh.kettu.kit.remote.RelayPreference
 import sh.kettu.kit.remote.RelayRegionService
 import sh.kettu.kit.remote.RemoteChannel
 import sh.kettu.kit.remote.SecretStore
+import sh.kettu.kit.remote.Welcome
 import java.io.File
 
 /** 应用顶层阶段：首次引导或主界面。 */
@@ -361,7 +373,10 @@ class AppModel(val context: Context) {
         val signedIn = account.status.value is AccountStatus.SignedIn
         val active = signedIn && !_state.value.localMode && _state.value.relayEnabled
         regions.setActive(active)
-        hostModels.values.forEach { it.refreshRelayPolicy() }
+        hostModels.values.forEach {
+            it.refreshRelayPolicy()
+            it.maybeBackfillDaemonAccount()
+        }
     }
 
     private fun syncRegionsActive() {
@@ -779,6 +794,79 @@ class AppModel(val context: Context) {
         pendingOAuthCallback = null
     }
 
+    /** 为未登录 daemon 代签发并挂载账号凭证的执行结果。 */
+    internal sealed class DaemonAttachOutcome {
+        data object NotNeeded : DaemonAttachOutcome()
+        data class Attached(val accountId: String) : DaemonAttachOutcome()
+        data class DeviceLimit(val devices: Int?, val maxDevices: Int?) : DaemonAttachOutcome()
+        data object OtherAccount : DaemonAttachOutcome()
+        data class Failed(val cause: Throwable) : DaemonAttachOutcome()
+    }
+
+    /** 判断当前已登录客户端是否需要为目标未登录 daemon 代签发账号并纳入设备额度（纯自建中继豁免）。 */
+    internal fun needsDaemonAccountAttach(welcome: Welcome?): Boolean {
+        if (_state.value.localMode) return false
+        if (account.status.value !is AccountStatus.SignedIn) return false
+        if (welcome == null || welcome.account != null) return false
+        if (ACCOUNT_ATTACH_FEATURE !in welcome.features) return false
+        val daemon = welcome.daemon ?: return false
+        return !daemon.ownRelayOnly
+    }
+
+    /**
+     * 向账号服务申请独立 daemon 凭证并通过加密通道发给对端 daemon；
+     * 任一失败、并发撞车或取消场景均立即吊销已签发 refresh_token，避免僵尸设备占用额度。
+     */
+    internal suspend fun attachDaemonAccount(
+        channel: RemoteChannel,
+        welcome: Welcome,
+        mode: DaemonDelegationMode,
+    ): DaemonAttachOutcome {
+        if (!needsDaemonAccountAttach(welcome)) return DaemonAttachOutcome.NotNeeded
+        val clientInfo = welcome.daemon?.clientInfo ?: return DaemonAttachOutcome.NotNeeded
+        val delegated = try {
+            account.delegateDaemon(clientInfo, mode)
+        } catch (e: AccountServiceException) {
+            if (e.code == "device_limit") {
+                return DaemonAttachOutcome.DeviceLimit(e.devices, e.maxDevices)
+            }
+            return DaemonAttachOutcome.Failed(e)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            return DaemonAttachOutcome.Failed(e)
+        }
+
+        var keepToken = false
+        return try {
+            val result = HostClient(channel).accountAttach(delegated)
+            when (result.status) {
+                AccountAttachResult.Status.ATTACHED -> {
+                    keepToken = true
+                    channel.markDaemonAccountAttached(delegated.account.id)
+                    scope.launch { runCatching { account.check() } }
+                    DaemonAttachOutcome.Attached(delegated.account.id)
+                }
+                AccountAttachResult.Status.ALREADY_SIGNED_IN -> {
+                    result.accountId?.let { channel.markDaemonAccountAttached(it) }
+                    DaemonAttachOutcome.NotNeeded
+                }
+                AccountAttachResult.Status.OTHER_ACCOUNT -> DaemonAttachOutcome.OtherAccount
+                AccountAttachResult.Status.UNSUPPORTED -> DaemonAttachOutcome.NotNeeded
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            DaemonAttachOutcome.Failed(e)
+        } finally {
+            if (!keepToken) {
+                withContext(NonCancellable) {
+                    runCatching { account.revokeDaemon(delegated.refreshToken) }
+                }
+            }
+        }
+    }
+
     /**
      * Pairs via a scanned or pasted pairing link over Noise_IKpsk1 and adopts the established channel.
      * [onConfirming] receives the 6-digit out-of-band verification code once the handshake finishes.
@@ -793,6 +881,7 @@ class AppModel(val context: Context) {
         val suggestedName = _state.value.chosenDeviceName ?: (Build.MODEL ?: "Android")
         val pairingDevice = PairingDevice(name = suggestedName, model = Build.MODEL ?: "Android")
         val expectedHostId = KnownHost(name = "", publicKey = parsed.hostKey).id
+        val alreadyKnown = knownHostStore.hosts.any { it.id == expectedHostId }
         val ch = RemoteChannel(
             pairingCode = parsed,
             device = pairingDevice,
@@ -806,16 +895,51 @@ class AppModel(val context: Context) {
         pendingAdoptedChannels[expectedHostId] = ch
         return try {
             val paired = ch.pair(confirming = onConfirming)
-            // 若该电脑此前已配对（重新配对），用新配对通道替换旧 HostModel
-            val existing = hostModels[paired.id]
-            if (existing != null && existing.channel !== ch) {
-                pendingAdoptedChannels.remove(paired.id)
-                hostModels.remove(paired.id)?.stop()
-                hostModels[paired.id] = HostModel(paired, ch, deviceCache, this, drafts = drafts)
+            val welcome = ch.welcomeState.value
+            if (welcome != null && needsDaemonAccountAttach(welcome)) {
+                val mode = if (alreadyKnown) DaemonDelegationMode.EXISTING else DaemonDelegationMode.NEW
+                val outcome = attachDaemonAccount(ch, welcome, mode)
+                suspend fun rollbackNewPairing() {
+                    if (!alreadyKnown) {
+                        withContext(NonCancellable) {
+                            welcome.deviceId?.let { devId ->
+                                runCatching { HostClient(ch).removeDevice(devId) }
+                            }
+                            knownHostStore.remove(paired.id)
+                        }
+                    }
+                }
+                when (outcome) {
+                    is DaemonAttachOutcome.DeviceLimit -> {
+                        rollbackNewPairing()
+                        throw PairingException.DeviceLimit(outcome.devices, outcome.maxDevices)
+                    }
+                    is DaemonAttachOutcome.OtherAccount -> {
+                        rollbackNewPairing()
+                        throw PairingException.Closing(ClosingReason.OTHER_ACCOUNT)
+                    }
+                    is DaemonAttachOutcome.Failed -> {
+                        if (!alreadyKnown) {
+                            rollbackNewPairing()
+                            throw PairingException.Unreachable()
+                        }
+                    }
+                    is DaemonAttachOutcome.Attached,
+                    is DaemonAttachOutcome.NotNeeded,
+                    -> Unit
+                }
             }
-            knownHostStore.save(paired)
+            val finalPaired = ch.host
+            // 若该电脑此前已配对（重新配对），用新配对通道替换旧 HostModel
+            val existing = hostModels[finalPaired.id]
+            if (existing != null && existing.channel !== ch) {
+                pendingAdoptedChannels.remove(finalPaired.id)
+                hostModels.remove(finalPaired.id)?.stop()
+                hostModels[finalPaired.id] = HostModel(finalPaired, ch, deviceCache, this, drafts = drafts)
+            }
+            knownHostStore.save(finalPaired)
             rebuildVisibleHosts()
-            Result.success(paired)
+            Result.success(finalPaired)
         } catch (e: Throwable) {
             // Closing the channel frees the code on the computer for another try, cancelled or not.
             pendingAdoptedChannels.remove(expectedHostId, ch)

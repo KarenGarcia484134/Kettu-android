@@ -228,6 +228,7 @@ data class AccountClient(
         DAEMON("daemon"),
         IOS("ios"),
         ANDROID("android"),
+        HARMONYOS("harmonyos"),
         WEB("web");
 
         companion object {
@@ -296,13 +297,55 @@ data class TokenSet(
     val accessExpiresAtMs: Long,
 )
 
-/** 账号服务返回的结构化业务错误（携带稳定错误码、HTTP 状态码与可选 reason）。 */
+/** 账号服务返回的结构化业务错误（携带稳定错误码、HTTP 状态码与可选 reason / 设备限额详情）。 */
 class AccountServiceException(
     val code: String,
     override val message: String,
     val status: Int,
     val reason: String? = null,
+    val devices: Int? = null,
+    val maxDevices: Int? = null,
 ) : Exception(message)
+
+/** 代签发 daemon 凭证的请求模式：`NEW` 严格校验设备额度，`EXISTING` 用于存量已配对设备平滑补登。 */
+enum class DaemonDelegationMode(val rawValue: String) {
+    NEW("new"),
+    EXISTING("existing"),
+}
+
+/** daemon 随 Welcome 上报的客户端元数据，用于云端代签发独立设备凭证。 */
+data class DaemonClientInfo(
+    val name: String,
+    val os: String,
+    val arch: String,
+    val version: String?,
+    val user: String? = null,
+) {
+    /** 转为代签发接口所需的 `client_info` JSON 对象。 */
+    fun toJson(): JsonObject {
+        val entries = LinkedHashMap<String, JsonElement>()
+        entries["kind"] = JsonPrimitive("daemon")
+        entries["name"] = JsonPrimitive(name.trim().take(100).ifEmpty { "unknown" })
+        entries["os"] = JsonPrimitive(os.trim().take(40).ifEmpty { "unknown" })
+        entries["arch"] = JsonPrimitive(arch.trim().take(40).ifEmpty { "unknown" })
+        entries["version"] = version?.take(40)?.let { JsonPrimitive(it) } ?: JsonNull
+        val trimmedUser = user?.trim()?.take(40)
+        if (!trimmedUser.isNullOrEmpty()) {
+            entries["user"] = JsonPrimitive(trimmedUser)
+        }
+        return JsonObject(entries)
+    }
+}
+
+/** 云端为 daemon 代签发的独立凭证与账号快照（`POST /api/v1/me/clients/daemon`）。 */
+data class DelegatedDaemon(
+    val familyId: String,
+    val accessToken: String,
+    val refreshToken: String,
+    val accessExpiresAtMs: Long,
+    val account: AccountProfile,
+    val subscription: String,
+)
 
 /** 账号服务网络不可达或请求超时异常。 */
 class AccountNetworkException(

@@ -432,4 +432,89 @@ class PairingAndDiscoveryTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun `Discovery listed parses optional clientId and ignores empty or malformed values`() {
+        val key1 = ByteArray(32) { 0x11 }
+        val key2 = ByteArray(32) { 0x22 }
+        val key3 = ByteArray(32) { 0x33 }
+        val key4 = ByteArray(32) { 0x44 }
+        val key5 = ByteArray(32) { 0x55 }
+        val key6 = ByteArray(32) { 0x66 }
+        val key7 = ByteArray(32) { 0x77 }
+        val id1 = Relay.hostId(key1)
+        val id2 = Relay.hostId(key2)
+        val id3 = Relay.hostId(key3)
+        val id4 = Relay.hostId(key4)
+        val id5 = Relay.hostId(key5)
+        val id6 = Relay.hostId(key6)
+        val id7 = Relay.hostId(key7)
+
+        fun hostJson(id: String, key: ByteArray, name: String, clientIdJson: String? = null): String {
+            val extra = clientIdJson?.let { ""","clientId":$it""" } ?: ""
+            return """{"id":"$id","key":"${Base64Url.encode(key)}","name":"$name","platform":"win32"$extra}"""
+        }
+
+        val payload = """{"hosts":[""" + listOf(
+            hostJson(id1, key1, "company-windows", "\"fam-1\""),
+            hostJson(id2, key2, "trimmed-host", "\"  550e8400-e29b-41d4-a716-446655440000  \""),
+            hostJson(id3, key3, "legacy-host", null),
+            hostJson(id4, key4, "blank-id", "\"   \""),
+            hostJson(id5, key5, "bad-chars", "\"bad id/1\""),
+            hostJson(id6, key6, "too-long", "\"${"a".repeat(65)}\""),
+            hostJson(id7, key7, "wrong-type", "123"),
+        ).joinToString(",") + "]}"
+
+        val parsed = Discovery.listed(payload.toByteArray(Charsets.UTF_8))
+        assertNotNull(parsed)
+        parsed!!
+        assertEquals(7, parsed.size)
+        assertEquals("fam-1", parsed[0].clientId)
+        assertEquals("550e8400-e29b-41d4-a716-446655440000", parsed[1].clientId)
+        assertNull(parsed[2].clientId)
+        assertNull(parsed[3].clientId)
+        assertNull(parsed[4].clientId)
+        assertNull(parsed[5].clientId)
+        assertNull(parsed[6].clientId)
+    }
+
+    @Test
+    fun `Discovery accountHosts preserves non-null clientId when merging across relays`() = runBlocking {
+        val keyA = ByteArray(32) { 0x1a }
+        val keyB = ByteArray(32) { 0x2b }
+        val idA = Relay.hostId(keyA)
+        val idB = Relay.hostId(keyB)
+        val relay1 = "https://relay-1.example"
+        val relay2 = "https://relay-2.example"
+
+        val body1 = """{"hosts":[""" +
+            """{"id":"$idA","key":"${Base64Url.encode(keyA)}","name":"Host A","platform":"win32"},""" +
+            """{"id":"$idB","key":"${Base64Url.encode(keyB)}","name":"Host B","platform":"darwin","clientId":"fam-b"}""" +
+            """]}"""
+        val body2 = """{"hosts":[""" +
+            """{"id":"$idA","key":"${Base64Url.encode(keyA)}","name":"Host A","platform":"win32","clientId":"fam-a"},""" +
+            """{"id":"$idB","key":"${Base64Url.encode(keyB)}","name":"Host B","platform":"darwin"}""" +
+            """]}"""
+
+        val result = Discovery.accountHosts(
+            relays = listOf(relay1, relay2),
+            token = "tok",
+            pairedPublicKeys = emptySet(),
+        ) { url, _ ->
+            when (url) {
+                relay1 + Discovery.HOSTS_PATH -> 200 to body1.toByteArray(Charsets.UTF_8)
+                relay2 + Discovery.HOSTS_PATH -> 200 to body2.toByteArray(Charsets.UTF_8)
+                else -> 404 to ByteArray(0)
+            }
+        }
+
+        val listed = (result as AccountHosts.Listed).hosts
+        assertEquals(2, listed.size)
+        assertEquals(idA, listed[0].relayId)
+        assertEquals(listOf(relay1, relay2), listed[0].relays)
+        assertEquals("fam-a", listed[0].clientId)
+        assertEquals(idB, listed[1].relayId)
+        assertEquals(listOf(relay1, relay2), listed[1].relays)
+        assertEquals("fam-b", listed[1].clientId)
+    }
 }

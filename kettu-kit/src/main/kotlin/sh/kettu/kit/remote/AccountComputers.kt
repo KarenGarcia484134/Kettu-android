@@ -51,10 +51,13 @@ data class AccountComputer(
 
         /**
          * Every computer of the account once: those the relay lists, each by its relay id, then
-         * those only the account knows, matched to the relay's by name since the two keep no shared
-         * id. A listed computer is added when this device knows its key or relay id; one only the
-         * account knows, when this device knows its name. Pair comes first, then what is added, then
-         * what is on but not listed, then what is away.
+         * those only the account knows. Listed computers are matched to the account's signed-in
+         * clients by relay-verified [AccountHost.clientId] first, then by case-insensitive name
+         * for remaining listed computers, so a host with a custom device name still merges with
+         * its account client without letting name fallback steal a client claimed by another
+         * host's [AccountHost.clientId]. A listed computer is added when this device knows its key
+         * or relay id; one only the account knows, when this device knows its name. Pair comes
+         * first, then what is added, then what is on but not listed, then what is away.
          *
          * @param listed what the relay lists, the known ones included; null when it could not be asked.
          * @param clients the account's signed-in clients; those not computers and this one are left out.
@@ -69,11 +72,34 @@ data class AccountComputer(
         ): List<AccountComputer> {
             fun same(a: String, b: String) = a.equals(b, ignoreCase = true)
             val computers = clients.filter { it.isComputer && !it.current }
-            val rows = ArrayList<AccountComputer>()
+            val listedHosts = listed.orEmpty()
+            val matchedClients = arrayOfNulls<AccountClient>(listedHosts.size)
             val matched = HashSet<String>()
-            for (host in listed.orEmpty()) {
+            val computersById = HashMap<String, AccountClient>(computers.size)
+            for (client in computers) {
+                computersById.putIfAbsent(client.id, client)
+            }
+            // Pass 1: Match listed hosts with a relay-verified clientId before any name fallback.
+            for (index in listedHosts.indices) {
+                val clientId = listedHosts[index].clientId ?: continue
+                val client = computersById[clientId] ?: continue
+                if (matched.add(client.id)) {
+                    matchedClients[index] = client
+                }
+            }
+            // Pass 2: Fall back to case-insensitive name matching for remaining listed hosts.
+            for (index in listedHosts.indices) {
+                if (matchedClients[index] != null) continue
+                val host = listedHosts[index]
                 val client = computers.firstOrNull { it.id !in matched && same(it.name, host.name) }
-                if (client != null) matched.add(client.id)
+                if (client != null) {
+                    matched.add(client.id)
+                    matchedClients[index] = client
+                }
+            }
+            val rows = ArrayList<AccountComputer>()
+            for (index in listedHosts.indices) {
+                val host = listedHosts[index]
                 val knownHost = known.firstOrNull {
                     it.publicKey.contentEquals(host.publicKey) || it.relay?.id == host.relayId
                 }
@@ -82,7 +108,7 @@ data class AccountComputer(
                         id = host.relayId,
                         name = host.name,
                         platform = host.platform,
-                        client = client,
+                        client = matchedClients[index],
                         state = knownHost?.let { State.Added(it.id) } ?: State.Connect(host),
                     ),
                 )

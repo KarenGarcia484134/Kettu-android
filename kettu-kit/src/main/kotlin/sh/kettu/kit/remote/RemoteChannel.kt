@@ -305,6 +305,7 @@ class RemoteChannel private constructor(
     private val _connectionState = MutableStateFlow<ConnectionState>(ConnectionState.Connecting)
     private val _hostState = MutableStateFlow(initialHost)
     private val _reachState = MutableStateFlow<HostReach?>(null)
+    private val _welcomeState = MutableStateFlow<Welcome?>(null)
     // 桌面端 outbox 允许最多 1024 条排队 + 256 条在途回放；扩大缓冲避免突发流式补丁或重连回放时静默丢弃列表/状态消息
     private val _messages = MutableSharedFlow<ChannelMessage>(replay = 0, extraBufferCapacity = 4096)
     private val _events = MutableSharedFlow<HostEvent>(replay = 0, extraBufferCapacity = 4096)
@@ -320,6 +321,10 @@ class RemoteChannel private constructor(
     /** 当前连接路由方式流（直连 / 中继 / 未连通）。 */
     val reachState: StateFlow<HostReach?>
         get() = _reachState.asStateFlow()
+
+    /** 最近一次收到的主机 Welcome 快照（包含 daemon 元数据与能力列表）。 */
+    val welcomeState: StateFlow<Welcome?>
+        get() = _welcomeState.asStateFlow()
 
     /** 完整通道消息流（状态、事件、特性、设备名、终端权限、重同步等）。 */
     val messages: Flow<ChannelMessage>
@@ -3056,10 +3061,21 @@ class RemoteChannel private constructor(
             },
         )
         _hostState.value = _host
+        _welcomeState.value = welcome
         if (welcome.deviceName != null) {
             emitMessage(ChannelMessage.DeviceName(welcome.deviceName))
         }
         keepLocked()
+    }
+
+    /** 在本端通过 `account.attach` 成功为 daemon 挂载账号后，同步更新本地主机与 Welcome 快照。 */
+    fun markDaemonAccountAttached(accountId: String) {
+        synchronized(lock) {
+            _host = _host.copy(accountId = accountId)
+            _hostState.value = _host
+            _welcomeState.value = _welcomeState.value?.copy(account = accountId)
+            keepLocked()
+        }
     }
 
     private fun rememberAddressesLocked(addresses: List<DirectAddress>, currentDirect: DirectAddress?) {

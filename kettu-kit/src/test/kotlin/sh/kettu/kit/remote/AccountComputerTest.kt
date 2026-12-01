@@ -11,16 +11,22 @@ class AccountComputerTest {
 
     private fun key(byte: Int) = ByteArray(32) { byte.toByte() }
 
-    private fun listed(name: String, key: Int) = AccountHost(
+    private fun listed(name: String, key: Int, clientId: String? = null) = AccountHost(
         relayId = Relay.hostId(key(key)),
         publicKey = key(key),
         name = name,
         platform = "darwin",
         relays = listOf(Relay.MAIN),
+        clientId = clientId,
     )
 
-    private fun client(name: String, kind: AccountClient.Kind = AccountClient.Kind.DESKTOP, agoMs: Long?) = AccountClient(
-        id = "c-$name",
+    private fun client(
+        name: String,
+        id: String = "c-$name",
+        kind: AccountClient.Kind = AccountClient.Kind.DESKTOP,
+        agoMs: Long?,
+    ) = AccountClient(
+        id = id,
         kind = kind,
         name = name,
         os = "macOS 27.1",
@@ -108,5 +114,129 @@ class AccountComputerTest {
             nowMs = now,
         )
         assertEquals(listOf(AccountComputer.State.Offline(now - 10_000)), rows.map { it.state })
+    }
+
+    @Test
+    fun `merges an unpaired renamed host with its account client by relay-verified clientId`() {
+        val renamed = listed("company-windows", key = 1, clientId = "fam-1")
+        val accountClient = client(name = "DESKTOP-0N667TT", id = "fam-1", agoMs = 10_000)
+
+        val rows = AccountComputer.merge(
+            listed = listOf(renamed),
+            clients = listOf(accountClient),
+            known = emptyList(),
+            nowMs = now,
+        )
+
+        assertEquals(1, rows.size)
+        assertEquals(renamed.relayId, rows[0].id)
+        assertEquals("company-windows", rows[0].name)
+        assertEquals("fam-1", rows[0].client?.id)
+        assertEquals(AccountComputer.State.Connect(renamed), rows[0].state)
+    }
+
+    @Test
+    fun `merges a renamed host even when its account client would otherwise appear offline`() {
+        val renamed = listed("company-windows", key = 1, clientId = "fam-1")
+        val staleClient = client(name = "DESKTOP-0N667TT", id = "fam-1", agoMs = 3 * 86_400_000L)
+
+        val rows = AccountComputer.merge(
+            listed = listOf(renamed),
+            clients = listOf(staleClient),
+            known = emptyList(),
+            nowMs = now,
+        )
+
+        assertEquals(1, rows.size)
+        assertEquals("company-windows", rows[0].name)
+        assertEquals("fam-1", rows[0].client?.id)
+        assertEquals(AccountComputer.State.Connect(renamed), rows[0].state)
+    }
+
+    @Test
+    fun `keeps a distinct computer using the old hostname separate when renamed host matches by clientId`() {
+        val renamed = listed("company-windows", key = 1, clientId = "fam-1")
+        val renamedClient = client(name = "DESKTOP-0N667TT", id = "fam-1", agoMs = 10_000)
+        val otherComputer = client(name = "DESKTOP-0N667TT", id = "fam-2", agoMs = 20_000)
+
+        val rows = AccountComputer.merge(
+            listed = listOf(renamed),
+            clients = listOf(renamedClient, otherComputer),
+            known = emptyList(),
+            nowMs = now,
+        )
+
+        assertEquals(listOf("company-windows", "DESKTOP-0N667TT"), rows.map { it.name })
+        assertEquals(AccountComputer.State.Connect(renamed), rows[0].state)
+        assertEquals("fam-1", rows[0].client?.id)
+        assertEquals(AccountComputer.State.RemoteOff, rows[1].state)
+        assertEquals("fam-2", rows[1].client?.id)
+    }
+
+    @Test
+    fun `clientId match runs before name fallback so another listed host cannot steal a claimed client`() {
+        val legacyHost = listed("DESKTOP-0N667TT", key = 1, clientId = null)
+        val renamedHost = listed("company-windows", key = 2, clientId = "fam-1")
+        val renamedClient = client(name = "DESKTOP-0N667TT", id = "fam-1", agoMs = 10_000)
+        val legacyClient = client(name = "DESKTOP-0N667TT", id = "fam-2", agoMs = 15_000)
+
+        val rows = AccountComputer.merge(
+            listed = listOf(legacyHost, renamedHost),
+            clients = listOf(renamedClient, legacyClient),
+            known = emptyList(),
+            nowMs = now,
+        )
+
+        assertEquals(listOf("DESKTOP-0N667TT", "company-windows"), rows.map { it.name })
+        assertEquals("fam-2", rows[0].client?.id)
+        assertEquals("fam-1", rows[1].client?.id)
+
+        // Even without a second client, the legacy host must not steal fam-1 from renamedHost.
+        val singleClientRows = AccountComputer.merge(
+            listed = listOf(legacyHost, renamedHost),
+            clients = listOf(renamedClient),
+            known = emptyList(),
+            nowMs = now,
+        )
+        assertEquals(listOf("DESKTOP-0N667TT", "company-windows"), singleClientRows.map { it.name })
+        assertNull(singleClientRows[0].client)
+        assertEquals("fam-1", singleClientRows[1].client?.id)
+    }
+
+    @Test
+    fun `merges a known renamed host with its client by clientId without duplicating it`() {
+        val renamed = listed("company-windows", key = 1, clientId = "fam-1")
+        val known = KnownHost(name = "DESKTOP-0N667TT", publicKey = renamed.publicKey)
+        val accountClient = client(name = "DESKTOP-0N667TT", id = "fam-1", agoMs = 10_000)
+
+        val rows = AccountComputer.merge(
+            listed = listOf(renamed),
+            clients = listOf(accountClient),
+            known = listOf(known),
+            nowMs = now,
+        )
+
+        assertEquals(1, rows.size)
+        assertEquals("company-windows", rows[0].name)
+        assertEquals("fam-1", rows[0].client?.id)
+        assertEquals(AccountComputer.State.Added(known.id), rows[0].state)
+    }
+
+    @Test
+    fun `falls back to case-insensitive name matching when listed hosts omit clientId`() {
+        val legacyHost = listed("Mac Studio", key = 1, clientId = null)
+        val accountClient = client(name = "mac studio", id = "fam-legacy", agoMs = 10_000)
+
+        val rows = AccountComputer.merge(
+            listed = listOf(legacyHost),
+            clients = listOf(accountClient),
+            known = emptyList(),
+            nowMs = now,
+        )
+
+        assertEquals(1, rows.size)
+        assertEquals("Mac Studio", rows[0].name)
+        assertEquals("fam-legacy", rows[0].client?.id)
+        assertEquals(AccountComputer.State.Connect(legacyHost), rows[0].state)
     }
 }

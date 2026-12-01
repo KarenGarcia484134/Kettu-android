@@ -16,6 +16,7 @@ import android.util.Size as AndroidSize
 import android.view.MotionEvent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.browser.customtabs.CustomTabsIntent
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.FocusMeteringAction
@@ -1274,6 +1275,7 @@ fun AddComputerScreen(
     var pasteStatus by remember { mutableStateOf<String?>(null) }
     var pasteVerificationCode by remember { mutableStateOf<String?>(null) }
     var pasteError by remember { mutableStateOf<String?>(null) }
+    var pasteFailure by remember { mutableStateOf<Throwable?>(null) }
 
     // 外链确认弹窗
     var confirmUrl by remember { mutableStateOf<String?>(null) }
@@ -1440,6 +1442,7 @@ fun AddComputerScreen(
                                 onValueChange = {
                                     pasteText = it
                                     pasteError = null
+                                    pasteFailure = null
                                 },
                                 placeholder = "https://kettu.sh/pair#...",
                                 mono = true,
@@ -1530,7 +1533,23 @@ fun AddComputerScreen(
                                 }
                             }
                             if (!pasteError.isNullOrBlank()) {
-                                HostBanner(text = pasteError!!, tone = "danger")
+                                val pasteFix = pairingFix(pasteFailure)
+                                HostBanner(
+                                    text = pasteError!!,
+                                    tone = "danger",
+                                    actionLabel = if (pasteFix == PairingFix.ManageDevices) pasteFix.label() else null,
+                                    onAction = if (pasteFix == PairingFix.ManageDevices) {
+                                        {
+                                            val url = app.account.page("/account/devices/")
+                                            runCatching {
+                                                CustomTabsIntent.Builder().setShowTitle(true).build()
+                                                    .launchUrl(context, Uri.parse(url))
+                                            }
+                                        }
+                                    } else {
+                                        null
+                                    },
+                                )
                             }
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -1559,6 +1578,7 @@ fun AddComputerScreen(
                                             if (clip.isNotEmpty()) {
                                                 pasteText = clip
                                                 pasteError = null
+                                                pasteFailure = null
                                             }
                                         },
                                     )
@@ -1570,6 +1590,7 @@ fun AddComputerScreen(
                                         onClick = {
                                             pasteBusy = true
                                             pasteError = null
+                                            pasteFailure = null
                                             pasteVerificationCode = null
                                             pasteStatus = KettuStrings.t("Connecting…")
                                             pasteJob = scope.launch {
@@ -1585,6 +1606,7 @@ fun AddComputerScreen(
                                                     app.showToast(KettuStrings.tf("%@ is added", paired.name))
                                                     onNavigate(AppRoute.Host(paired.id))
                                                 }.onFailure { err ->
+                                                    pasteFailure = err
                                                     pasteError = describePairingError(err)
                                                 }
                                             }
@@ -2110,6 +2132,15 @@ internal fun describePairingError(error: Throwable): String = when (error) {
     is PairingException.Unreachable -> KettuStrings.t("Couldn't reach the computer. Check that both devices are on the same network or relay is on.")
     is PairingException.SignedOut -> KettuStrings.t("Sign in to your Kettu account to pair over the Kettu relay.")
     is PairingException.WrongAccount -> KettuStrings.t("This computer belongs to a different Kettu account.")
+    is PairingException.DeviceLimit -> if (error.devices != null && error.maxDevices != null) {
+        KettuStrings.tf(
+            "Device limit reached (%@ of %@ devices used). Remove an unused device or upgrade your plan.",
+            error.devices.toString(),
+            error.maxDevices.toString(),
+        )
+    } else {
+        KettuStrings.t("Device limit reached for your Kettu account. Remove an unused device or upgrade your plan.")
+    }
     is PairingException.Dropped -> KettuStrings.t("Connection dropped while waiting for confirmation.")
     is PairingException.Closing -> KettuStrings.tf("Computer declined pairing (%@).", localizedClosingReason(error.reason))
     else -> error.message ?: KettuStrings.t("Pairing failed")
@@ -2531,13 +2562,25 @@ fun PairingScreen(
                     text = errorText!!,
                     tone = "danger",
                     actionLabel = fix?.label() ?: KettuStrings.t("Retry"),
-                    onAction = if (fix != null) {
-                        { if (accountStatus !is AccountStatus.SigningIn) signInAndPair(fix == PairingFix.SwitchAccount) }
-                    } else {
-                        {
-                            errorText = null
-                            failure = null
-                            scanPaused = false
+                    onAction = when (fix) {
+                        PairingFix.ManageDevices -> {
+                            {
+                                val url = app.account.page("/account/devices/")
+                                runCatching {
+                                    CustomTabsIntent.Builder().setShowTitle(true).build()
+                                        .launchUrl(activity, Uri.parse(url))
+                                }
+                            }
+                        }
+                        PairingFix.SignIn, PairingFix.SwitchAccount -> {
+                            { if (accountStatus !is AccountStatus.SigningIn) signInAndPair(fix == PairingFix.SwitchAccount) }
+                        }
+                        null -> {
+                            {
+                                errorText = null
+                                failure = null
+                                scanPaused = false
+                            }
                         }
                     },
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
@@ -2725,9 +2768,19 @@ fun PairingScreen(
                             KettuButton(
                                 text = fix.label(),
                                 icon = KettuIcon.User,
-                                enabled = accountStatus !is AccountStatus.SigningIn,
+                                enabled = fix == PairingFix.ManageDevices || accountStatus !is AccountStatus.SigningIn,
                                 modifier = Modifier.fillMaxWidth(),
-                                onClick = { signInAndPair(fix == PairingFix.SwitchAccount) },
+                                onClick = {
+                                    if (fix == PairingFix.ManageDevices) {
+                                        val url = app.account.page("/account/devices/")
+                                        runCatching {
+                                            CustomTabsIntent.Builder().setShowTitle(true).build()
+                                                .launchUrl(activity, Uri.parse(url))
+                                        }
+                                    } else {
+                                        signInAndPair(fix == PairingFix.SwitchAccount)
+                                    }
+                                },
                             )
                             val email = (accountStatus as? AccountStatus.SignedIn)?.account?.profile?.email
                             if (fix == PairingFix.SwitchAccount) {
@@ -2773,12 +2826,13 @@ fun PairingScreen(
     }
 }
 
-/** What fixes a pairing that failed over the account: signing in, or in with the computer's account. */
-private enum class PairingFix { SignIn, SwitchAccount }
+/** What fixes a pairing that failed over the account: signing in, switching accounts, or managing device quota. */
+private enum class PairingFix { SignIn, SwitchAccount, ManageDevices }
 
 private fun pairingFix(error: Throwable?): PairingFix? = when {
     error is PairingException.SignedOut -> PairingFix.SignIn
     error is PairingException.WrongAccount -> PairingFix.SwitchAccount
+    error is PairingException.DeviceLimit -> PairingFix.ManageDevices
     error is PairingException.Closing && error.reason == ClosingReason.OTHER_ACCOUNT -> PairingFix.SwitchAccount
     else -> null
 }
@@ -2786,6 +2840,7 @@ private fun pairingFix(error: Throwable?): PairingFix? = when {
 private fun PairingFix.label(): String = when (this) {
     PairingFix.SignIn -> KettuStrings.t("Sign in to Kettu")
     PairingFix.SwitchAccount -> KettuStrings.t("Sign in with that account")
+    PairingFix.ManageDevices -> KettuStrings.t("Manage devices on kettu.sh")
 }
 
 /**

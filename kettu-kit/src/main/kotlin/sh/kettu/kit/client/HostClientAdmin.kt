@@ -8,6 +8,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.put
+import sh.kettu.kit.account.DelegatedDaemon
 import sh.kettu.kit.core.HostRpcException
 import sh.kettu.kit.core.bool
 import sh.kettu.kit.core.bytes
@@ -130,6 +131,51 @@ suspend fun HostClient.answerPairing(codeId: Int, add: Boolean, name: String) {
         put("add", add)
         put("name", name)
     })
+}
+
+/** daemon 对 `account.attach` RPC 的处理结果。 */
+data class AccountAttachResult(
+    val status: Status,
+    val accountId: String?,
+    val clientId: String?,
+) {
+    enum class Status(val rawValue: String) {
+        ATTACHED("attached"),
+        ALREADY_SIGNED_IN("already_signed_in"),
+        OTHER_ACCOUNT("other_account"),
+        UNSUPPORTED("unsupported");
+
+        companion object {
+            fun fromRaw(raw: String?): Status? = entries.firstOrNull { it.rawValue == raw }
+        }
+    }
+}
+
+/** 经端到端加密通道为未登录的 daemon 挂载代签发账号凭证。 */
+suspend fun HostClient.accountAttach(delegated: DelegatedDaemon): AccountAttachResult {
+    val result = channel.request(
+        "account.attach",
+        buildJsonObject {
+            put(
+                "account",
+                buildJsonObject {
+                    put("id", delegated.account.id)
+                    put("email", delegated.account.email)
+                    put("name", delegated.account.name?.let { JsonPrimitive(it) } ?: JsonNull)
+                    put("avatarUrl", delegated.account.avatarUrl?.let { JsonPrimitive(it) } ?: JsonNull)
+                },
+            )
+            put("subscription", delegated.subscription)
+            put("refreshToken", delegated.refreshToken)
+        },
+    ) as? JsonObject
+    val status = AccountAttachResult.Status.fromRaw(result?.str("status"))
+        ?: throw HostRpcException("internal", "Invalid account.attach result")
+    return AccountAttachResult(
+        status = status,
+        accountId = result?.str("accountId"),
+        clientId = result?.str("clientId"),
+    )
 }
 
 suspend fun HostClient.renameDevice(id: String, name: String) {

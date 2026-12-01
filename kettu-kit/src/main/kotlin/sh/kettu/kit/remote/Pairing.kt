@@ -266,6 +266,10 @@ sealed class PairingException(message: String) : Exception(message) {
 
     /** 当前登录账号与主机账号不一致。 */
     class WrongAccount : PairingException("当前登录的账号与目标主机不一致")
+
+    /** 账号设备数已达套餐上限，无法接入新的 daemon。 */
+    class DeviceLimit(val devices: Int? = null, val maxDevices: Int? = null) :
+        PairingException("账号设备数已达上限")
 }
 
 /**
@@ -289,29 +293,35 @@ object Discovery {
     /** 单次查询最多接受的主机条目数。 */
     const val MAX_LISTED: Int = 64
 
+    /** Maximum length of a relay-verified account client id (`token_family.id`). */
+    private const val MAX_CLIENT_ID: Int = 64
+
     private val CODE_CONTEXT: ByteArray = "kettu-pair-code/1".toByteArray(Charsets.UTF_8)
     private val MULTI_CODE_CONTEXT: ByteArray = "kettu-pair-code-multi/1".toByteArray(Charsets.UTF_8)
     private val strictJson = Json { ignoreUnknownKeys = true; isLenient = false }
 
-    /** 中继单次 `GET /v1/hosts` 返回的一台主机记录。 */
+    /** A single host entry returned by the relay's `GET /v1/hosts` endpoint. */
     data class ListedHost(
         val id: String,
         val publicKey: ByteArray,
         val name: String,
         val platform: String,
+        val clientId: String? = null,
     ) {
         override fun equals(other: Any?): Boolean =
             this === other || (other is ListedHost &&
                 id == other.id &&
                 publicKey.contentEquals(other.publicKey) &&
                 name == other.name &&
-                platform == other.platform)
+                platform == other.platform &&
+                clientId == other.clientId)
 
         override fun hashCode(): Int {
             var r = id.hashCode()
             r = 31 * r + publicKey.contentHashCode()
             r = 31 * r + name.hashCode()
             r = 31 * r + platform.hashCode()
+            r = 31 * r + (clientId?.hashCode() ?: 0)
             return r
         }
     }
@@ -397,13 +407,15 @@ object Discovery {
             val key = Base64Url.decode(keyText)?.takeIf { it.size == 32 } ?: return null
             val name = obj.str("name")?.takeIf { isProfileName(it) } ?: return null
             val platform = obj.str("platform")?.takeIf { isPlatform(it) } ?: return null
-            out.add(ListedHost(id = id, publicKey = key, name = name, platform = platform))
+            val clientId = parseClientId(obj.str("clientId"))
+            out.add(ListedHost(id = id, publicKey = key, name = name, platform = platform, clientId = clientId))
         }
         return out
     }
 
     /**
-     * 向所有可用中继并发请求 `GET /v1/hosts`，过滤掉本机已配对主机，并合并同一台主机所在的全部中继地址。
+     * Queries `GET /v1/hosts` across all available relays concurrently, filters out paired hosts,
+     * and merges relay origins and optional relay-verified client ids per host id.
      */
     suspend fun accountHosts(
         relays: List<String>,
@@ -438,8 +450,10 @@ object Discovery {
                 if (keyHex in pairedPublicKeys) continue
                 val existing = byId[host.id]
                 if (existing != null) {
-                    if (origin !in existing.relays) {
-                        byId[host.id] = existing.copy(relays = existing.relays + origin)
+                    val nextRelays = if (origin !in existing.relays) existing.relays + origin else existing.relays
+                    val nextClientId = existing.clientId ?: host.clientId
+                    if (nextRelays !== existing.relays || nextClientId != existing.clientId) {
+                        byId[host.id] = existing.copy(relays = nextRelays, clientId = nextClientId)
                     }
                 } else {
                     byId[host.id] = AccountHost(
@@ -448,6 +462,7 @@ object Discovery {
                         name = host.name,
                         platform = host.platform,
                         relays = listOf(origin),
+                        clientId = host.clientId,
                     )
                 }
             }
@@ -485,6 +500,17 @@ object Discovery {
             (ch in 'a'..'z') || (ch in '0'..'9') || ch == '_' || ch == '-'
         }
 
+    /** Accepts trimmed non-empty token-family-safe client ids and ignores empty or malformed values. */
+    private fun parseClientId(raw: String?): String? {
+        val trimmed = raw?.trim() ?: return null
+        if (trimmed.isEmpty() || trimmed.length > MAX_CLIENT_ID) return null
+        return trimmed.takeIf { id ->
+            id.all { ch ->
+                (ch in 'A'..'Z') || (ch in 'a'..'z') || (ch in '0'..'9') || ch == '_' || ch == '-'
+            }
+        }
+    }
+
     @Volatile
     private var defaultHttpClientInitialized: Boolean = false
 
@@ -515,13 +541,15 @@ object Discovery {
     }
 }
 
-/** 可发起同账号发现配对的在线电脑。 */
+/** An online computer of the same account available for discovery pairing. */
 data class AccountHost(
     val relayId: String,
     val publicKey: ByteArray,
     val name: String,
     val platform: String,
     val relays: List<String>,
+    /** Optional relay-verified account client id (`token_family.id`) for deduplicating renamed hosts. */
+    val clientId: String? = null,
 ) {
     val id: String
         get() = relayId
@@ -532,7 +560,8 @@ data class AccountHost(
             publicKey.contentEquals(other.publicKey) &&
             name == other.name &&
             platform == other.platform &&
-            relays == other.relays)
+            relays == other.relays &&
+            clientId == other.clientId)
 
     override fun hashCode(): Int {
         var r = relayId.hashCode()
@@ -540,6 +569,7 @@ data class AccountHost(
         r = 31 * r + name.hashCode()
         r = 31 * r + platform.hashCode()
         r = 31 * r + relays.hashCode()
+        r = 31 * r + (clientId?.hashCode() ?: 0)
         return r
     }
 }
