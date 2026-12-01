@@ -1,10 +1,6 @@
 package sh.kettu.android.ui.composer
 
-import android.content.Context
 import android.net.Uri
-import android.provider.OpenableColumns
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -108,9 +104,6 @@ import sh.kettu.kit.model.OutputSpeed
 import sh.kettu.kit.model.PastedText
 import sh.kettu.kit.model.PathFilter
 import sh.kettu.kit.model.SessionUsage
-import sh.kettu.kit.remote.MAX_UPLOAD_BYTES
-import java.io.ByteArrayOutputStream
-import java.io.InputStream
 import sh.kettu.kit.model.QueuePresentationState
 import sh.kettu.kit.model.ReplyAnnotation
 import sh.kettu.kit.model.SlashCommand
@@ -218,25 +211,26 @@ fun ComposerTray(
         }
     }
 
-    // 相册选图与文件选择器
-    fun uploadPickedUri(uri: Uri, fallbackMime: String) {
-        if (!isOnline) {
-            host.reportActionError(KettuStrings.t("Host is offline"))
-            return
-        }
+    // Multi-select photo library and document pickers
+    fun uploadPickedUris(uris: List<Uri>, mode: AttachmentPickMode) {
+        if (uris.isEmpty()) return
         val appContext = context.applicationContext
-        sessionModel.attach(
-            load = { withContext(Dispatchers.IO) { readUriAttachment(appContext, uri, fallbackMime) } },
+        val loads: List<suspend () -> Triple<ByteArray, String, String>> = uris.map { uri ->
+            suspend {
+                withContext(Dispatchers.IO) { readUriAttachment(appContext, uri, mode) }
+            }
+        }
+        sessionModel.attachBatch(
+            loads = loads,
             onAdded = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove) },
         )
     }
 
-    val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        if (uri != null) uploadPickedUri(uri, "image/png")
-    }
-    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        if (uri != null) uploadPickedUri(uri, "application/octet-stream")
-    }
+    val attachmentPickers = rememberMultiAttachmentPickers(
+        onImagesPicked = { uris -> uploadPickedUris(uris, AttachmentPickMode.IMAGE) },
+        onFilesPicked = { uris -> uploadPickedUris(uris, AttachmentPickMode.FILE) },
+        onLauncherUnavailable = { msg -> host.reportActionError(msg) },
+    )
 
     // 解析当前草稿是否触发内联斜杠命令或 @ 提及补全
     val draft = sessionState.draft
@@ -460,14 +454,21 @@ fun ComposerTray(
                 .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            // 7.1 批注引用芯片、附加文件芯片、已上传附件芯片、超长粘贴收纳块
-            val hasAttachmentsStrip = sessionState.annotations.isNotEmpty() ||
-                sessionState.pendingFiles.isNotEmpty() ||
-                sessionState.attachments.isNotEmpty() ||
-                sessionState.pasted.isNotEmpty() ||
-                uploading
+            // 7.1 Selected image thumbnails, file cards, upload progress, and attachment errors
+            ComposerAttachmentCardsStrip(
+                attachments = sessionState.attachments,
+                uploadingCount = sessionState.uploading,
+                errors = sessionState.attachmentErrors,
+                onRemoveAttachment = { sessionModel.removeAttachment(it) },
+                onDismissErrors = { sessionModel.dismissAttachmentErrors() },
+            )
 
-            if (hasAttachmentsStrip) {
+            // 7.1b Annotations, collapsed long pastes, and mentioned project files
+            val hasSecondaryChips = sessionState.annotations.isNotEmpty() ||
+                sessionState.pendingFiles.isNotEmpty() ||
+                sessionState.pasted.isNotEmpty()
+
+            if (hasSecondaryChips) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -488,32 +489,12 @@ fun ComposerTray(
                             onRemove = { sessionModel.removePaste(block.id) },
                         )
                     }
-                    sessionState.attachments.forEach { att ->
-                        AttachmentChip(
-                            icon = if (att.mimeType?.startsWith("image/") == true) KettuIcon.Image else KettuIcon.Attach,
-                            label = att.name,
-                            onRemove = { sessionModel.removeAttachment(att.id) },
-                        )
-                    }
                     sessionState.pendingFiles.forEach { path ->
                         AttachmentChip(
                             icon = KettuIcon.File,
                             label = path.substringAfterLast('/'),
                             onRemove = { sessionModel.removeSharedFile(path) },
                         )
-                    }
-                    if (uploading) {
-                        Row(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(colors.subtle)
-                                .padding(horizontal = 10.dp, vertical = 5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        ) {
-                            KettuIconView(icon = KettuIcon.Clock, size = 12.dp, tint = colors.ink3)
-                            Text(KettuStrings.t("Uploading…"), style = KettuType.tag, color = colors.ink3)
-                        }
                     }
                 }
             }
@@ -896,6 +877,7 @@ fun ComposerTray(
             host = host,
             options = options,
             running = isRunning,
+            isOnline = isOnline,
             onSetOption = { optId, value -> sessionModel.setConfigOption(optId, value) },
             onSwitchAgent = { targetId -> sessionModel.stageAgentSwitch(targetId) },
             onDismiss = { showModelPicker = false },
@@ -935,11 +917,11 @@ fun ComposerTray(
             hasProjectFolder = projectFolder.isNotBlank(),
             onPickImage = {
                 showPlusSheet = false
-                imagePicker.launch("image/*")
+                attachmentPickers.pickImages()
             },
             onPickFile = {
                 showPlusSheet = false
-                filePicker.launch("*/*")
+                attachmentPickers.pickFiles()
             },
             onMentionProjectFile = {
                 showPlusSheet = false
@@ -1020,7 +1002,7 @@ fun ComposerTray(
  * each with why: Retry sends one again, tapping it puts it back in the box to change it.
  */
 @Composable
-private fun UnsentMessagesStrip(
+internal fun UnsentMessagesStrip(
     messages: List<UnsentMessage>,
     isOnline: Boolean,
     onSendNow: () -> Unit,
@@ -1501,7 +1483,7 @@ internal fun formatModelAccessibilityLabel(
  * effort or Ultracode suffix, and trailing chevron.
  */
 @Composable
-private fun ModelComposerPill(
+internal fun ModelComposerPill(
     agentId: String,
     modelName: String,
     activeSpeed: ActiveSpeed?,
@@ -1509,6 +1491,7 @@ private fun ModelComposerPill(
     ultracodeOn: Boolean,
     compactSpeed: Boolean,
     onClick: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val colors = Palette.colors
     val a11yLabel = formatModelAccessibilityLabel(
@@ -1517,7 +1500,7 @@ private fun ModelComposerPill(
         effortLabel = if (ultracodeOn) "Ultracode" else effortLabel,
     )
     Row(
-        modifier = Modifier
+        modifier = modifier
             .height(30.dp)
             .clip(RoundedCornerShape(999.dp))
             .background(colors.subtle)
@@ -1616,7 +1599,7 @@ internal fun SpeedTierIndicator(
  * subcomposes and places [compact] (matching SwiftUI's horizontal `ViewThatFits`).
  */
 @Composable
-private fun HorizontalFitOrCompact(
+internal fun HorizontalFitOrCompact(
     availableWidth: Dp,
     modifier: Modifier = Modifier,
     full: @Composable () -> Unit,
@@ -2151,13 +2134,13 @@ private fun ComposerPlusSheet(
             PlusSheetActionRow(
                 icon = KettuIcon.Image,
                 title = KettuStrings.t("Photo library"),
-                subtitle = KettuStrings.t("Attach an image from this device"),
+                subtitle = KettuStrings.t("Attach photos from this device"),
                 onClick = onPickImage,
             )
             PlusSheetActionRow(
                 icon = KettuIcon.Attach,
-                title = KettuStrings.t("Choose file"),
-                subtitle = KettuStrings.t("Upload a file to the host"),
+                title = KettuStrings.t("Choose files"),
+                subtitle = KettuStrings.t("Upload files to the host"),
                 onClick = onPickFile,
             )
             if (hasProjectFolder) {
@@ -2201,7 +2184,7 @@ private fun ComposerPlusSheet(
 }
 
 @Composable
-private fun PlusSheetActionRow(
+internal fun PlusSheetActionRow(
     icon: KettuIcon,
     title: String,
     subtitle: String,
@@ -2585,139 +2568,4 @@ private fun extractInsertedSegment(previous: String, incoming: String): String {
     }
     val end = (incoming.length - suffix).coerceAtLeast(prefix)
     return incoming.substring(prefix, end)
-}
-
-private fun readUriAttachment(
-    context: Context,
-    uri: Uri,
-    fallbackMime: String,
-): Triple<ByteArray, String, String> {
-    val resolver = context.contentResolver
-    var name = uri.lastPathSegment?.substringAfterLast('/') ?: "attachment"
-    runCatching {
-        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
-            if (cursor.moveToFirst()) {
-                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (idx >= 0) {
-                    cursor.getString(idx)?.takeIf { it.isNotBlank() }?.let { name = it }
-                }
-            }
-        }
-    }
-    val bytes = resolver.openInputStream(uri)?.use { readBoundedBytes(it, MAX_UPLOAD_BYTES) }
-        ?: throw IllegalStateException("Cannot read selected file")
-    if (bytes.isEmpty()) {
-        throw IllegalStateException("Selected file is empty.")
-    }
-    val mime = resolveAttachmentMimeType(
-        bytes = bytes,
-        reportedMime = resolver.getType(uri),
-        fileName = name,
-        fallbackMime = fallbackMime,
-    )
-    return Triple(bytes, mime, name)
-}
-
-/** Reads up to [maxBytes] from [input], throwing before buffering unbounded data in memory. */
-internal fun readBoundedBytes(input: InputStream, maxBytes: Int): ByteArray {
-    val out = ByteArrayOutputStream()
-    val buffer = ByteArray(16 * 1024)
-    var total = 0
-    while (true) {
-        val read = input.read(buffer)
-        if (read < 0) break
-        total += read
-        if (total > maxBytes) {
-            throw IllegalStateException("Attachment exceeds the 20 MB limit.")
-        }
-        out.write(buffer, 0, read)
-    }
-    return out.toByteArray()
-}
-
-/**
- * Resolves the attachment MIME type using magic bytes for model-supported image formats
- * (PNG, JPEG, GIF, WebP), falling back to [reportedMime], file extension, and [fallbackMime].
- */
-internal fun resolveAttachmentMimeType(
-    bytes: ByteArray,
-    reportedMime: String?,
-    fileName: String,
-    fallbackMime: String,
-): String {
-    val sniffedImage = sniffImageMimeType(bytes)
-    val normalizedReported = reportedMime?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
-    val genericReported = normalizedReported == null ||
-        normalizedReported == "application/octet-stream" ||
-        normalizedReported == "*/*" ||
-        normalizedReported.endsWith("/*")
-
-    if (sniffedImage != null && (genericReported || normalizedReported.startsWith("image/"))) {
-        return sniffedImage
-    }
-    if (!genericReported) {
-        return normalizedReported!!
-    }
-    val byExtension = when (fileName.substringAfterLast('.', "").lowercase()) {
-        "png" -> "image/png"
-        "jpg", "jpeg" -> "image/jpeg"
-        "gif" -> "image/gif"
-        "webp" -> "image/webp"
-        "pdf" -> "application/pdf"
-        "txt", "log" -> "text/plain"
-        "md", "markdown" -> "text/markdown"
-        "json" -> "application/json"
-        "csv" -> "text/csv"
-        else -> null
-    }
-    return byExtension ?: fallbackMime
-}
-
-private fun sniffImageMimeType(bytes: ByteArray): String? {
-    // PNG: 89 50 4E 47 0D 0A 1A 0A
-    if (bytes.size >= 8 &&
-        bytes[0] == 0x89.toByte() &&
-        bytes[1] == 0x50.toByte() &&
-        bytes[2] == 0x4E.toByte() &&
-        bytes[3] == 0x47.toByte() &&
-        bytes[4] == 0x0D.toByte() &&
-        bytes[5] == 0x0A.toByte() &&
-        bytes[6] == 0x1A.toByte() &&
-        bytes[7] == 0x0A.toByte()
-    ) {
-        return "image/png"
-    }
-    // JPEG: FF D8 FF
-    if (bytes.size >= 3 &&
-        bytes[0] == 0xFF.toByte() &&
-        bytes[1] == 0xD8.toByte() &&
-        bytes[2] == 0xFF.toByte()
-    ) {
-        return "image/jpeg"
-    }
-    // GIF: GIF87a / GIF89a
-    if (bytes.size >= 6 &&
-        bytes[0] == 'G'.code.toByte() &&
-        bytes[1] == 'I'.code.toByte() &&
-        bytes[2] == 'F'.code.toByte() &&
-        bytes[3] == '8'.code.toByte() &&
-        (bytes[4] == '7'.code.toByte() || bytes[4] == '9'.code.toByte()) &&
-        bytes[5] == 'a'.code.toByte()
-    ) {
-        return "image/gif"
-    }
-    // WebP: RIFF....WEBP
-    if (bytes.size >= 12 &&
-        bytes[0] == 'R'.code.toByte() &&
-        bytes[1] == 'I'.code.toByte() &&
-        bytes[2] == 'F'.code.toByte() &&
-        bytes[3] == 'F'.code.toByte() &&
-        bytes[8] == 'W'.code.toByte() &&
-        bytes[9] == 'E'.code.toByte() &&
-        bytes[10] == 'B'.code.toByte() &&
-        bytes[11] == 'P'.code.toByte()
-    ) {
-        return "image/webp"
-    }
-    return null
 }

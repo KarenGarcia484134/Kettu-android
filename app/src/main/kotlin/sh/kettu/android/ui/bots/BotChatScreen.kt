@@ -8,11 +8,15 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -30,10 +34,12 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Surface
@@ -52,27 +58,37 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import sh.kettu.android.app.AppModel
 import sh.kettu.android.app.AppRoute
+import sh.kettu.android.app.BotComposerController
 import sh.kettu.android.app.HostModel
 import sh.kettu.android.app.KettuStrings
 import sh.kettu.android.app.SessionAnswers
 import sh.kettu.android.app.SessionRef
+import sh.kettu.android.app.resolveBotActiveModelLabel
+import sh.kettu.android.app.resolveBotComposerOptions
 import sh.kettu.android.app.waitingRequests
 import sh.kettu.android.theme.KettuIcon
 import sh.kettu.android.theme.KettuIconView
@@ -83,6 +99,7 @@ import sh.kettu.android.theme.Palette
 import sh.kettu.android.ui.common.AttentionCountBadge
 import sh.kettu.android.ui.common.AttentionDot
 import sh.kettu.android.ui.common.DotMatrix
+import sh.kettu.android.ui.common.DropdownMenu
 import sh.kettu.android.ui.common.HostLinkVisual
 import sh.kettu.android.ui.common.ImageViewerDialog
 import sh.kettu.android.ui.common.KettuButton
@@ -91,7 +108,18 @@ import sh.kettu.android.ui.common.LinkConfirmationDialog
 import sh.kettu.android.ui.common.ModalBottomSheet
 import sh.kettu.android.ui.common.ViewerImage
 import sh.kettu.android.ui.common.bottomSafeWithImePadding
+import sh.kettu.android.ui.common.rememberBottomCornerMetrics
 import sh.kettu.android.ui.common.shareImage
+import sh.kettu.android.ui.composer.AttachmentPickMode
+import sh.kettu.android.ui.composer.ComposerAttachmentCardsStrip
+import sh.kettu.android.ui.composer.HorizontalFitOrCompact
+import sh.kettu.android.ui.composer.ModelComposerPill
+import sh.kettu.android.ui.composer.ModelPickerSheet
+import sh.kettu.android.ui.composer.PlusSheetActionRow
+import sh.kettu.android.ui.composer.QueuedPromptsStrip
+import sh.kettu.android.ui.composer.UnsentMessagesStrip
+import sh.kettu.android.ui.composer.readUriAttachment
+import sh.kettu.android.ui.composer.rememberMultiAttachmentPickers
 import sh.kettu.android.ui.genui.GenUiTimelineCard
 import sh.kettu.android.ui.requests.RequestDock
 import sh.kettu.android.ui.session.AgentReplyBlock
@@ -119,6 +147,8 @@ import sh.kettu.android.ui.session.loadConversationImageBytes
 import sh.kettu.android.ui.session.relativeToProject
 import sh.kettu.kit.client.undoMemory
 import sh.kettu.kit.client.undoSettingsChange
+import sh.kettu.kit.model.ActiveSpeed
+import sh.kettu.kit.model.Attachment
 import sh.kettu.kit.model.BotChannelView
 import sh.kettu.kit.model.BotDispatchEntry
 import sh.kettu.kit.model.BotRequest
@@ -126,11 +156,19 @@ import sh.kettu.kit.model.BotRequestSourceKind
 import sh.kettu.kit.model.BotRequestStatus
 import sh.kettu.kit.model.BotStatus
 import sh.kettu.kit.model.BotView
+import sh.kettu.kit.model.ConfigOption
+import sh.kettu.kit.model.ConfigValue
 import sh.kettu.kit.model.OpenRequests
 import sh.kettu.kit.model.ProjectIcon
+import sh.kettu.kit.model.QueuePresentationState
+import sh.kettu.kit.model.QueuedPrompt
 import sh.kettu.kit.model.ThreadEntry
 import sh.kettu.kit.model.ThreadRequest
 import sh.kettu.kit.model.ToolEntry
+import sh.kettu.kit.model.UnsentMessage
+import sh.kettu.kit.model.activeSpeed
+import sh.kettu.kit.model.shownEffortLabel
+import sh.kettu.kit.model.switches
 
 /** Pending work-session approval surfaced in the BotChatScreen bottom thumb-zone dock. */
 private data class BotWorkApprovalItem(
@@ -285,12 +323,91 @@ fun BotChatScreen(
     }
 
     var approvalIndex by remember(bot.id) { mutableIntStateOf(0) }
-    var draftText by remember(bot.id) { mutableStateOf("") }
-    var sendingMain by remember(bot.id) { mutableStateOf(false) }
     var showWorkSheet by remember(bot.id) { mutableStateOf(false) }
     var showChannelsSheet by remember(bot.id) { mutableStateOf(false) }
+    var showPlusSheet by remember(bot.id) { mutableStateOf(false) }
+    var showModelPicker by remember(bot.id) { mutableStateOf(false) }
+    var loadingModelOptions by remember(bot.id) { mutableStateOf(false) }
     var pendingExternalUrl by remember { mutableStateOf<String?>(null) }
     var viewingImages by remember { mutableStateOf<Pair<List<ViewerImage>, Int>?>(null) }
+
+    // Pre-session composer controller (used before bot.mainSessionId exists).
+    val botComposer = remember(host.id, bot.id) { BotComposerController(botId = bot.id, host = host) }
+    DisposableEffect(botComposer) {
+        onDispose { botComposer.dispose() }
+    }
+    val preSessionState by botComposer.state.collectAsState()
+
+    val hasMainSession = sessionModel != null && sessionState != null
+    val activeDraft = if (hasMainSession) sessionState!!.draft else preSessionState.draft
+    val activeAttachments = if (hasMainSession) sessionState!!.attachments else preSessionState.attachments
+    val activeUploading = if (hasMainSession) sessionState!!.uploading else preSessionState.uploading
+    val activeAttachmentErrors = if (hasMainSession) sessionState!!.attachmentErrors else preSessionState.attachmentErrors
+    val hasDraftPayload = if (hasMainSession) sessionState!!.hasDraftPayload else preSessionState.hasPayload
+
+    val activeAgentId = sessionState?.sessionView?.agentId ?: sessionState?.summary?.agentId ?: bot.agentId
+    val activeAgentDisplayName = remember(activeAgentId, hostState.agents) {
+        hostState.agents.firstOrNull { it.id == activeAgentId }?.name
+    }
+    val resolvedModelOptions = remember(
+        bot,
+        sessionState?.configOptions,
+        hostState.agentOptions,
+        preSessionState.preSessionPicks,
+    ) {
+        resolveBotComposerOptions(
+            bot = bot,
+            sessionOptions = sessionState?.configOptions.orEmpty(),
+            agentOptions = hostState.agentOptions,
+            preSessionPicks = preSessionState.preSessionPicks,
+        )
+    }
+    val activeModelLabel = remember(bot, resolvedModelOptions, activeAgentDisplayName) {
+        resolveBotActiveModelLabel(
+            bot = bot,
+            options = resolvedModelOptions,
+            agentDisplayName = activeAgentDisplayName,
+        )
+    }
+    val activeSpeed = remember(resolvedModelOptions) { resolvedModelOptions.activeSpeed() }
+    val effortOption = remember(resolvedModelOptions) {
+        resolvedModelOptions.firstOrNull { it.category == ConfigOption.Category.THOUGHT_LEVEL && !it.isBoolean }
+    }
+    val ultracodeOn = remember(resolvedModelOptions) {
+        resolvedModelOptions.switches().any {
+            it.id.contains("ultra", ignoreCase = true) && (it.value as? ConfigValue.Bool)?.value == true
+        }
+    }
+    val effortLabel = if (ultracodeOn) null else effortOption?.let(::shownEffortLabel)
+
+    var queuePresentation by remember(bot.id, mainSessionId) {
+        mutableStateOf(QueuePresentationState(expanded = false))
+    }
+    LaunchedEffect(sessionState?.queuedPrompts?.size ?: 0) {
+        queuePresentation = queuePresentation.onQueueSizeChanged(sessionState?.queuedPrompts?.size ?: 0)
+    }
+
+    fun uploadPickedUris(uris: List<Uri>, mode: AttachmentPickMode) {
+        if (uris.isEmpty()) return
+        val appContext = context.applicationContext
+        val loads: List<suspend () -> Triple<ByteArray, String, String>> = uris.map { uri ->
+            suspend {
+                withContext(Dispatchers.IO) { readUriAttachment(appContext, uri, mode) }
+            }
+        }
+        val onAdded = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove) }
+        if (sessionModel != null) {
+            sessionModel.attachBatch(loads = loads, onAdded = onAdded)
+        } else {
+            botComposer.attachBatch(loads = loads, onAdded = onAdded)
+        }
+    }
+
+    val attachmentPickers = rememberMultiAttachmentPickers(
+        onImagesPicked = { uris -> uploadPickedUris(uris, AttachmentPickMode.IMAGE) },
+        onFilesPicked = { uris -> uploadPickedUris(uris, AttachmentPickMode.FILE) },
+        onLauncherUnavailable = { msg -> app.showToast(msg) },
+    )
 
     val expandedTools = remember(host.id, mainSessionId) { mutableStateMapOf<String, ToolEntry>() }
     var loadingToolIds by remember(host.id, mainSessionId) { mutableStateOf<Set<String>>(emptySet()) }
@@ -321,30 +438,36 @@ fun BotChatScreen(
         }
     }
 
-    fun sendBotMessage() {
-        val text = draftText.trim()
-        if (text.isEmpty() || sendingMain) return
-        if (!host.isOnline) {
-            app.showToast(KettuStrings.t("Computer is offline"))
-            return
-        }
-        sendingMain = true
-        draftText = ""
-        scope.launch {
-            host.sendBotMain(bot.id, text)
-                .onSuccess {
+    fun sendBotMessage(steerNow: Boolean = false) {
+        if (!hasDraftPayload || activeUploading > 0 || preSessionState.sending) return
+        if (sessionModel != null) {
+            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            sessionModel.send(steerNow = steerNow)
+        } else {
+            botComposer.sendFirstMessage(
+                onSuccess = {
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                }
-                .onFailure { err ->
-                    draftText = text
-                    app.showToast(err.message ?: KettuStrings.t("Failed to send message"))
-                }
-            sendingMain = false
+                },
+                onFailure = { msg ->
+                    app.showToast(msg)
+                },
+            )
+        }
+    }
+
+    fun openModelPicker() {
+        showModelPicker = true
+        if (resolvedModelOptions.isEmpty() && host.isOnline && !loadingModelOptions) {
+            loadingModelOptions = true
+            scope.launch {
+                host.refreshAgentOptions()
+                loadingModelOptions = false
+            }
         }
     }
 
     val mainPendingRequests = sessionState?.pendingRequests.orEmpty()
-    val isMainRunning = sessionState?.isRunning == true || sendingMain
+    val isMainRunning = sessionState?.isRunning == true || preSessionState.sending
 
     Column(
         modifier = Modifier
@@ -780,19 +903,123 @@ fun BotChatScreen(
         } else {
             BotComposerBar(
                 botName = bot.name,
-                text = draftText,
-                onTextChange = { draftText = it },
-                sending = sendingMain,
+                agentId = activeAgentId,
+                modelLabel = activeModelLabel,
+                activeSpeed = activeSpeed,
+                effortLabel = effortLabel,
+                ultracodeOn = ultracodeOn,
+                text = activeDraft,
+                onTextChange = { incoming ->
+                    if (sessionModel != null) {
+                        sessionModel.updateDraft(incoming)
+                    } else {
+                        botComposer.updateDraft(incoming)
+                    }
+                },
+                attachments = activeAttachments,
+                uploadingCount = activeUploading,
+                attachmentErrors = activeAttachmentErrors,
+                onRemoveAttachment = { attId ->
+                    if (sessionModel != null) {
+                        sessionModel.removeAttachment(attId)
+                    } else {
+                        botComposer.removeAttachment(attId)
+                    }
+                },
+                onDismissAttachmentErrors = {
+                    if (sessionModel != null) {
+                        sessionModel.dismissAttachmentErrors()
+                    } else {
+                        botComposer.dismissAttachmentErrors()
+                    }
+                },
+                hasMainSession = hasMainSession,
+                hasDraftPayload = hasDraftPayload,
+                sending = preSessionState.sending,
                 isRunning = isMainRunning,
                 isOnline = host.isOnline,
-                onSend = ::sendBotMessage,
+                replyInsteadBanner = sessionState?.replyInsteadMode == true && mainPendingRequests.isNotEmpty(),
+                onBackToRequestCard = { sessionModel?.setReplyInstead(false) },
+                unsentMessages = sessionState?.unsent.orEmpty(),
+                onSendUnsentNow = { sessionModel?.flushOfflineOutbox() },
+                onRetryUnsent = { sessionModel?.retryUnsent(it) },
+                onEditUnsent = { sessionModel?.editUnsent(it) },
+                onRemoveUnsent = { sessionModel?.removeUnsent(it) },
+                queuedPrompts = sessionState?.queuedPrompts.orEmpty(),
+                queuePaused = sessionState?.sessionView?.queuePaused == true,
+                queueExpanded = queuePresentation.expanded,
+                sendingQueuedPromptId = sessionState?.sendingQueuedPromptId,
+                ownDeviceName = hostState.deviceName,
+                sessionTitleLookup = { sid -> host.sessionSummary(sid)?.title },
+                onToggleQueueExpanded = { queuePresentation = queuePresentation.toggle() },
+                onCollapseQueue = { queuePresentation = queuePresentation.collapse() },
+                onResumeQueue = { sessionModel?.resumeQueue() },
+                onSendQueuedNow = { sessionModel?.sendQueuedNow(it) },
+                onEditQueuedPrompt = { sessionModel?.editQueuedPrompt(it) },
+                onRemoveQueuedPrompt = { sessionModel?.removeQueuedPrompt(it) },
+                onOpenAttachMenu = {
+                    if (!host.isOnline) {
+                        app.showToast(KettuStrings.t("Computer is offline"))
+                    } else {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        showPlusSheet = true
+                    }
+                },
+                onOpenModelPicker = ::openModelPicker,
+                onSend = { steerNow -> sendBotMessage(steerNow = steerNow) },
                 onStop = {
-                    mainSessionId?.let { sid ->
-                        scope.launch { runCatching { host.client.cancel(sid) } }
+                    if (sessionModel != null) {
+                        sessionModel.stopTurn()
+                    } else {
+                        mainSessionId?.let { sid ->
+                            scope.launch { runCatching { host.client.cancel(sid) } }
+                        }
                     }
                 },
             )
         }
+    }
+
+    // Attachment plus sheet
+    if (showPlusSheet) {
+        BotAttachmentPlusSheet(
+            onPickImages = {
+                showPlusSheet = false
+                attachmentPickers.pickImages()
+            },
+            onPickFiles = {
+                showPlusSheet = false
+                attachmentPickers.pickFiles()
+            },
+            onDismiss = { showPlusSheet = false },
+        )
+    }
+
+    // Model picker sheet (scoped to this Bot conversation; never mutates global Bot settings)
+    if (showModelPicker) {
+        ModelPickerSheet(
+            agentId = activeAgentId,
+            host = host,
+            options = resolvedModelOptions,
+            running = isMainRunning,
+            isOnline = host.isOnline,
+            loading = loadingModelOptions,
+            footerNote = KettuStrings.t("Applies to this conversation only"),
+            onSetOption = { optId, value ->
+                if (sessionModel != null) {
+                    sessionModel.setConfigOption(optId, value)
+                } else {
+                    botComposer.pickPreSessionOption(
+                        optionId = optId,
+                        value = value,
+                        agentId = activeAgentId,
+                        agentOptions = hostState.agentOptions,
+                    )
+                }
+            },
+            onSwitchAgent = null,
+            onDismiss = { showModelPicker = false },
+        )
     }
 
     // Work ledger bottom sheet
@@ -1262,71 +1489,258 @@ private fun BotWorkApprovalDock(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun BotComposerBar(
     botName: String,
+    agentId: String,
+    modelLabel: String,
+    activeSpeed: ActiveSpeed?,
+    effortLabel: String?,
+    ultracodeOn: Boolean,
     text: String,
     onTextChange: (String) -> Unit,
+    attachments: List<Attachment>,
+    uploadingCount: Int,
+    attachmentErrors: List<String>,
+    onRemoveAttachment: (String) -> Unit,
+    onDismissAttachmentErrors: () -> Unit,
+    hasMainSession: Boolean,
+    hasDraftPayload: Boolean,
     sending: Boolean,
     isRunning: Boolean,
     isOnline: Boolean,
-    onSend: () -> Unit,
+    replyInsteadBanner: Boolean,
+    onBackToRequestCard: () -> Unit,
+    unsentMessages: List<UnsentMessage>,
+    onSendUnsentNow: () -> Unit,
+    onRetryUnsent: (String) -> Unit,
+    onEditUnsent: (String) -> Unit,
+    onRemoveUnsent: (String) -> Unit,
+    queuedPrompts: List<QueuedPrompt>,
+    queuePaused: Boolean,
+    queueExpanded: Boolean,
+    sendingQueuedPromptId: String?,
+    ownDeviceName: String?,
+    sessionTitleLookup: (String) -> String?,
+    onToggleQueueExpanded: () -> Unit,
+    onCollapseQueue: () -> Unit,
+    onResumeQueue: () -> Unit,
+    onSendQueuedNow: (String) -> Unit,
+    onEditQueuedPrompt: (QueuedPrompt) -> Unit,
+    onRemoveQueuedPrompt: (QueuedPrompt) -> Unit,
+    onOpenAttachMenu: () -> Unit,
+    onOpenModelPicker: () -> Unit,
+    onSend: (steerNow: Boolean) -> Unit,
     onStop: () -> Unit,
 ) {
     val colors = Palette.colors
-    val cardShape = RoundedCornerShape(20.dp)
-    val canSend = text.isNotBlank() && isOnline && !sending
+    val haptic = LocalHapticFeedback.current
+    val cornerMetrics = rememberBottomCornerMetrics(minBottomWhenNoNavBar = 14.dp, baseHorizontal = 18.dp)
+    var showSteerMenu by remember { mutableStateOf(false) }
+
+    val uploading = uploadingCount > 0
+    val canSendIdle = hasDraftPayload && !uploading && !sending && (isOnline || hasMainSession)
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .background(colors.tray)
-            .bottomSafeWithImePadding(minBottomWhenNoNavBar = 10.dp)
-            .padding(horizontal = 12.dp, vertical = 8.dp),
+            .bottomSafeWithImePadding(minBottomWhenNoNavBar = 14.dp),
     ) {
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = cardShape,
-            color = colors.composerCard,
-            border = BorderStroke(0.5.dp, colors.line),
+        HorizontalDivider(color = colors.line, thickness = 0.5.dp)
+
+        // 1. Reply-instead banner to jump back to an active main-thread request card
+        AnimatedVisibility(
+            visible = replyInsteadBanner,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut(),
         ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 14.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
-                verticalAlignment = Alignment.Bottom,
+                    .background(colors.attTint)
+                    .clickable(onClick = onBackToRequestCard)
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 34.dp, max = 120.dp)
-                        .padding(vertical = 6.dp),
-                    contentAlignment = Alignment.CenterStart,
-                ) {
-                    if (text.isEmpty()) {
-                        Text(
-                            text = KettuStrings.tf("Message %@…", botName),
-                            style = KettuType.body,
-                            color = colors.faint,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                KettuIconView(icon = KettuIcon.Reply, size = 14.dp, tint = colors.att)
+                Text(
+                    text = KettuStrings.t("Replying instead of answering request"),
+                    style = KettuType.facts.copy(fontWeight = FontWeight.Medium),
+                    color = colors.att,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = KettuStrings.t("Back to card"),
+                    style = KettuType.facts.copy(fontWeight = FontWeight.SemiBold),
+                    color = colors.control,
+                )
+            }
+        }
+
+        // 2. Offline unsent outbox strip (when backing main session exists)
+        AnimatedVisibility(
+            visible = unsentMessages.isNotEmpty(),
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut(),
+        ) {
+            UnsentMessagesStrip(
+                messages = unsentMessages,
+                isOnline = isOnline,
+                onSendNow = onSendUnsentNow,
+                onRetry = onRetryUnsent,
+                onEdit = onEditUnsent,
+                onRemove = onRemoveUnsent,
+            )
+        }
+
+        // 3. Running turn queue strip (when backing main session has queued prompts)
+        AnimatedVisibility(
+            visible = queuedPrompts.isNotEmpty(),
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut(),
+        ) {
+            QueuedPromptsStrip(
+                prompts = queuedPrompts,
+                paused = queuePaused,
+                isRunning = isRunning,
+                expanded = queueExpanded,
+                imeVisible = cornerMetrics.imeVisible,
+                sendingPromptId = sendingQueuedPromptId,
+                ownDeviceName = ownDeviceName,
+                sessionTitleLookup = sessionTitleLookup,
+                onToggleExpanded = onToggleQueueExpanded,
+                onCollapse = onCollapseQueue,
+                onResumeQueue = onResumeQueue,
+                onSendNow = onSendQueuedNow,
+                onEditPrompt = onEditQueuedPrompt,
+                onRemovePrompt = onRemoveQueuedPrompt,
+            )
+        }
+
+        // 4. Rounded composer card matching the regular session ComposerTray tokens
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp)
+                .padding(top = 8.dp, bottom = 6.dp)
+                .clip(RoundedCornerShape(18.dp))
+                .background(colors.composerCard)
+                .border(0.5.dp, colors.line, RoundedCornerShape(18.dp))
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            // 4.1 Selected image thumbnails, file cards, upload progress, and validation errors
+            ComposerAttachmentCardsStrip(
+                attachments = attachments,
+                uploadingCount = uploadingCount,
+                errors = attachmentErrors,
+                onRemoveAttachment = onRemoveAttachment,
+                onDismissErrors = onDismissAttachmentErrors,
+            )
+
+            // 4.2 Adaptive multi-line text field
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 26.dp, max = 148.dp),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                if (text.isEmpty()) {
+                    val hint = when {
+                        !isOnline && hasMainSession -> KettuStrings.t("Offline — messages queue until reconnected")
+                        !isOnline -> KettuStrings.t("Computer is offline")
+                        isRunning && hasMainSession -> KettuStrings.t("Queue a follow-up…")
+                        else -> KettuStrings.tf("Message %@…", botName)
                     }
-                    BasicTextField(
-                        value = text,
-                        onValueChange = onTextChange,
-                        textStyle = KettuType.body.copy(color = colors.ink),
-                        cursorBrush = SolidColor(colors.control),
-                        maxLines = 5,
-                        modifier = Modifier.fillMaxWidth(),
+                    Text(
+                        text = hint,
+                        style = KettuType.body,
+                        color = colors.faint,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
+                BasicTextField(
+                    value = text,
+                    onValueChange = onTextChange,
+                    textStyle = KettuType.body.copy(color = colors.ink),
+                    cursorBrush = SolidColor(colors.control),
+                    maxLines = 6,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
 
+            // 4.3 Bottom control row: + attachment button, model selector pill, send/queue/stop buttons
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                // Leading + button (48dp touch target)
+                val addLabel = KettuStrings.t("Add attachments")
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .alpha(if (isOnline) 1f else 0.45f)
+                        .semantics {
+                            contentDescription = addLabel
+                            role = Role.Button
+                        }
+                        .clip(CircleShape)
+                        .clickable(onClick = onOpenAttachMenu),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .background(colors.subtle),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        KettuIconView(icon = KettuIcon.Plus, size = 16.dp, tint = colors.ink2)
+                    }
+                }
+
+                // Middle model selector pill (reusing regular session ModelComposerPill)
+                val pillsScroll = rememberScrollState()
+                BoxWithConstraints(modifier = Modifier.weight(1f)) {
+                    val availableWidth = maxWidth
+                    val pillContent: @Composable (Boolean) -> Unit = { compactSpeed ->
+                        ModelComposerPill(
+                            agentId = agentId,
+                            modelName = modelLabel,
+                            activeSpeed = activeSpeed,
+                            effortLabel = effortLabel,
+                            ultracodeOn = ultracodeOn,
+                            compactSpeed = compactSpeed,
+                            onClick = onOpenModelPicker,
+                            modifier = Modifier.alpha(if (isOnline) 1f else 0.6f),
+                        )
+                    }
+                    if (activeSpeed?.isSelect == true) {
+                        HorizontalFitOrCompact(
+                            availableWidth = availableWidth,
+                            modifier = Modifier.horizontalScroll(pillsScroll),
+                            full = { pillContent(false) },
+                            compact = { pillContent(true) },
+                        )
+                    } else {
+                        Box(modifier = Modifier.horizontalScroll(pillsScroll)) {
+                            pillContent(false)
+                        }
+                    }
+                }
+
+                // Trailing action controls: sending spinner, running queue/stop, or idle send
                 when {
                     sending -> {
                         Box(
-                            modifier = Modifier.size(34.dp),
+                            modifier = Modifier.size(48.dp),
                             contentAlignment = Alignment.Center,
                         ) {
                             CircularProgressIndicator(
@@ -1336,32 +1750,199 @@ private fun BotComposerBar(
                             )
                         }
                     }
-                    isRunning && text.isBlank() -> {
+                    isRunning -> {
+                        if (hasDraftPayload && !uploading && hasMainSession) {
+                            val queueLabel = KettuStrings.t("Queue next")
+                            Box {
+                                Box(
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .semantics {
+                                            contentDescription = queueLabel
+                                            role = Role.Button
+                                        }
+                                        .clip(CircleShape)
+                                        .combinedClickable(
+                                            onClick = {
+                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                onSend(false)
+                                            },
+                                            onLongClick = {
+                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                showSteerMenu = true
+                                            },
+                                        ),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(34.dp)
+                                            .clip(CircleShape)
+                                            .background(colors.control),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        KettuIconView(icon = KettuIcon.Queue, size = 16.dp, tint = Color.White)
+                                    }
+                                }
+                                DropdownMenu(
+                                    expanded = showSteerMenu,
+                                    onDismissRequest = { showSteerMenu = false },
+                                    modifier = Modifier.background(colors.raised),
+                                ) {
+                                    DropdownMenuItem(
+                                        text = {
+                                            Column {
+                                                Text(
+                                                    text = KettuStrings.t("Queue next"),
+                                                    style = KettuType.body.copy(fontSize = 15.sp, fontWeight = FontWeight.Medium),
+                                                    color = colors.ink,
+                                                )
+                                                Text(
+                                                    text = KettuStrings.t("Send after current turn finishes"),
+                                                    style = KettuType.tag,
+                                                    color = colors.ink3,
+                                                )
+                                            }
+                                        },
+                                        leadingIcon = { KettuIconView(icon = KettuIcon.Queue, size = 16.dp, tint = colors.control) },
+                                        onClick = {
+                                            showSteerMenu = false
+                                            onSend(false)
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = {
+                                            Column {
+                                                Text(
+                                                    text = KettuStrings.t("Steer now"),
+                                                    style = KettuType.body.copy(fontSize = 15.sp, fontWeight = FontWeight.Medium),
+                                                    color = colors.fox,
+                                                )
+                                                Text(
+                                                    text = KettuStrings.t("Interrupt and redirect this turn"),
+                                                    style = KettuType.tag,
+                                                    color = colors.ink3,
+                                                )
+                                            }
+                                        },
+                                        leadingIcon = { KettuIconView(icon = KettuIcon.Bolt, size = 16.dp, tint = colors.fox) },
+                                        onClick = {
+                                            showSteerMenu = false
+                                            onSend(true)
+                                        },
+                                    )
+                                }
+                            }
+                        }
+
+                        val stopLabel = KettuStrings.t("Stop")
                         Box(
                             modifier = Modifier
-                                .size(34.dp)
+                                .size(48.dp)
+                                .semantics {
+                                    contentDescription = stopLabel
+                                    role = Role.Button
+                                }
                                 .clip(CircleShape)
-                                .background(colors.inkFill)
-                                .clickable(onClick = onStop),
+                                .clickable {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    onStop()
+                                },
                             contentAlignment = Alignment.Center,
                         ) {
-                            KettuIconView(icon = KettuIcon.Stop, size = 14.dp, tint = colors.onFill)
+                            Box(
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .clip(CircleShape)
+                                    .background(colors.dangerStrong),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(11.dp)
+                                        .clip(RoundedCornerShape(2.5.dp))
+                                        .background(Color.White),
+                                )
+                            }
                         }
                     }
                     else -> {
+                        val sendLabel = KettuStrings.t("Send")
                         Box(
                             modifier = Modifier
-                                .size(34.dp)
+                                .size(48.dp)
+                                .semantics {
+                                    contentDescription = sendLabel
+                                    role = Role.Button
+                                }
                                 .clip(CircleShape)
-                                .background(if (canSend) colors.control else colors.lineStrong)
-                                .clickable(enabled = canSend, onClick = onSend),
+                                .clickable(enabled = canSendIdle) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onSend(false)
+                                },
                             contentAlignment = Alignment.Center,
                         ) {
-                            KettuIconView(icon = KettuIcon.ArrowUp, size = 17.dp, tint = Color.White)
+                            Box(
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .clip(CircleShape)
+                                    .background(if (canSendIdle) colors.control else colors.subtle),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                KettuIconView(
+                                    icon = KettuIcon.ArrowUp,
+                                    size = 18.dp,
+                                    tint = if (canSendIdle) Color.White else colors.disabled,
+                                )
+                            }
                         }
                     }
                 }
             }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun BotAttachmentPlusSheet(
+    onPickImages: () -> Unit,
+    onPickFiles: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = Palette.colors
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = colors.raised,
+        shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp)
+                .padding(bottom = 26.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = KettuStrings.t("Add to message"),
+                style = KettuType.section,
+                color = colors.ink3,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            )
+            PlusSheetActionRow(
+                icon = KettuIcon.Image,
+                title = KettuStrings.t("Photo library"),
+                subtitle = KettuStrings.t("Attach photos from this device"),
+                onClick = onPickImages,
+            )
+            PlusSheetActionRow(
+                icon = KettuIcon.Attach,
+                title = KettuStrings.t("Choose files"),
+                subtitle = KettuStrings.t("Upload files to the host"),
+                onClick = onPickFiles,
+            )
         }
     }
 }

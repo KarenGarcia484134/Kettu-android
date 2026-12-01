@@ -86,6 +86,7 @@ import sh.kettu.kit.model.ThreadEntry
 import sh.kettu.kit.model.ThreadRequest
 import sh.kettu.kit.model.ThreadState
 import sh.kettu.kit.model.UpdateConfirmationAction
+import sh.kettu.kit.model.UserContent
 import sh.kettu.kit.model.filterActiveUserSessions
 import sh.kettu.kit.model.filterArchivedSessions
 import sh.kettu.kit.model.filterVisibleSessions
@@ -1473,10 +1474,24 @@ class HostModel(
         return url
     }
 
-    /** Sends a prompt to a Bot's isolated main conversation and updates cached Bot state. */
-    suspend fun sendBotMain(botId: String, text: String): Result<BotSendMainResult> =
+    /** Refreshes cached agent configuration options from the host when online. */
+    suspend fun refreshAgentOptions(): Result<List<AgentOptions>> =
         runCatching {
-            val result = client.sendBotMain(botId = botId, text = text)
+            val options = client.agentOptions()
+            hostCache.loadAgentOptions(options)
+            publishCache()
+            persistLists()
+            options
+        }
+
+    /** Sends a prompt (and optional attachment content blocks) to a Bot's isolated main conversation. */
+    suspend fun sendBotMain(
+        botId: String,
+        text: String,
+        content: List<UserContent>? = null,
+    ): Result<BotSendMainResult> =
+        runCatching {
+            val result = client.sendBotMain(botId = botId, text = text, content = content)
             hostCache.apply(HostEventMessage.BotChanged(result.bot))
             publishCache()
             persistLists()

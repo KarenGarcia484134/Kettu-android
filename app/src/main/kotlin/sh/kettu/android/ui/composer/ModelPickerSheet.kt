@@ -28,6 +28,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
@@ -134,8 +135,11 @@ fun ModelPickerSheet(
     options: List<ConfigOption>,
     running: Boolean,
     onSetOption: (String, ConfigValue) -> Unit,
-    onSwitchAgent: (String) -> Unit,
+    onSwitchAgent: ((String) -> Unit)? = null,
     onDismiss: () -> Unit,
+    isOnline: Boolean = true,
+    loading: Boolean = false,
+    footerNote: String? = null,
 ) {
     val colors = Palette.colors
     val haptic = LocalHapticFeedback.current
@@ -223,14 +227,64 @@ fun ModelPickerSheet(
                 when (currentLevel) {
                     ModelPickerLevel.Main -> {
                         val hasAnyRating = shownModels.any { ModelRating.ofRow(it) != null }
-                        val modelLocked = modelOption?.idleOnly == true && running
+                        val modelLocked = !isOnline || (modelOption?.idleOnly == true && running)
+                        val effortDial = remember(effortOption) { effortOption?.let { dialStops(it) } }
+                        val effortStops = effortDial?.stops.orEmpty()
+                        val hasControls = shownModels.isNotEmpty() ||
+                            effortStops.isNotEmpty() ||
+                            modelConfigSelects.isNotEmpty() ||
+                            switchOptions.isNotEmpty() ||
+                            onSwitchAgent != null
 
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .verticalScroll(rememberScrollState()),
                         ) {
-                            // 模型区表头：MODEL + SPEED / QUALITY / COST
+                            if (!hasControls) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 20.dp, vertical = 28.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    if (loading && isOnline) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(20.dp),
+                                            strokeWidth = 2.dp,
+                                            color = colors.control,
+                                        )
+                                        Text(
+                                            text = KettuStrings.t("Loading models…"),
+                                            style = KettuType.facts,
+                                            color = colors.ink3,
+                                            textAlign = TextAlign.Center,
+                                        )
+                                    } else {
+                                        Text(
+                                            text = if (!isOnline) {
+                                                KettuStrings.t("Computer is offline")
+                                            } else {
+                                                KettuStrings.t("No selectable models are available yet.")
+                                            },
+                                            style = KettuType.body.copy(fontWeight = FontWeight.Medium),
+                                            color = colors.ink,
+                                            textAlign = TextAlign.Center,
+                                        )
+                                        if (!isOnline) {
+                                            Text(
+                                                text = KettuStrings.t("Reconnect to switch models."),
+                                                style = KettuType.facts,
+                                                color = colors.ink3,
+                                                textAlign = TextAlign.Center,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Model table header: MODEL + SPEED / QUALITY / COST
                             if (modelOption != null && shownModels.isNotEmpty()) {
                                 Row(
                                     modifier = Modifier
@@ -257,7 +311,7 @@ fun ModelPickerSheet(
                                     }
                                 }
 
-                                // 推荐/常用模型列表
+                                // Recommended models list
                                 shownModels.forEach { choice ->
                                     val chosen = currentModelValue == choice.value
                                     DesktopModelRow(
@@ -267,7 +321,9 @@ fun ModelPickerSheet(
                                         rated = hasAnyRating,
                                         locked = modelLocked,
                                         onClick = {
-                                            if (modelLocked) {
+                                            if (!isOnline) {
+                                                footHint = KettuStrings.t("Computer is offline")
+                                            } else if (modelLocked) {
                                                 footHint = KettuStrings.t("Changes between turns")
                                             } else {
                                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -278,7 +334,7 @@ fun ModelPickerSheet(
                                     )
                                 }
 
-                                // More models 二级入口
+                                // More models drill-down entry
                                 if (moreModels.isNotEmpty()) {
                                     Row(
                                         modifier = Modifier
@@ -310,9 +366,11 @@ fun ModelPickerSheet(
                             }
 
                             // Effort, model-config selects (e.g. Speed tiers), switches, and Switch agent
-                            val effortDial = remember(effortOption) { effortOption?.let { dialStops(it) } }
-                            val effortStops = effortDial?.stops.orEmpty()
-                            if (effortStops.isNotEmpty() || modelConfigSelects.isNotEmpty() || switchOptions.isNotEmpty() || hostState.agents.size > 1) {
+                            val hasSettingsSection = effortStops.isNotEmpty() ||
+                                modelConfigSelects.isNotEmpty() ||
+                                switchOptions.isNotEmpty() ||
+                                onSwitchAgent != null
+                            if (shownModels.isNotEmpty() && hasSettingsSection) {
                                 HorizontalDivider(
                                     color = colors.lineSubtle,
                                     thickness = 0.5.dp,
@@ -322,7 +380,7 @@ fun ModelPickerSheet(
 
                             // Effort segmented control with normalized stop labels
                             if (effortOption != null && effortStops.isNotEmpty()) {
-                                val effortLocked = effortOption.idleOnly == true && running
+                                val effortLocked = !isOnline || (effortOption.idleOnly == true && running)
                                 val effortSelected = effortDial?.shown.orEmpty()
                                 Column(
                                     modifier = Modifier
@@ -340,7 +398,9 @@ fun ModelPickerSheet(
                                         options = effortStops.map { it.value to it.name },
                                         selected = effortSelected,
                                         onSelect = { nextVal ->
-                                            if (effortLocked) {
+                                            if (!isOnline) {
+                                                footHint = KettuStrings.t("Computer is offline")
+                                            } else if (effortLocked) {
                                                 footHint = KettuStrings.t("Changes between turns")
                                             } else {
                                                 footHint = KettuStrings.t("Higher thinks longer, uses more of your plan")
@@ -357,11 +417,15 @@ fun ModelPickerSheet(
                             modelConfigSelects.forEach { selectOpt ->
                                 val choices = selectOpt.choices.orEmpty()
                                 if (choices.isEmpty()) return@forEach
-                                val locked = selectOpt.idleOnly == true && running
+                                val locked = !isOnline || (selectOpt.idleOnly == true && running)
                                 val selectedValue = selectOpt.stringValue.orEmpty()
                                 val currentChoice = selectOpt.activeChoice
                                 val choiceHint = currentChoice?.description?.takeIf { it.isNotBlank() }
-                                val lockedMessage = KettuStrings.t("Changes between turns")
+                                val lockedMessage = if (!isOnline) {
+                                    KettuStrings.t("Computer is offline")
+                                } else {
+                                    KettuStrings.t("Changes between turns")
+                                }
                                 Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -431,11 +495,11 @@ fun ModelPickerSheet(
                                 }
                             }
 
-                            // Fast mode / Ultracode 等布尔开关条
+                            // Boolean switches such as Fast mode / Ultracode
                             switchOptions.forEach { opt ->
                                 val checked = (opt.value as? ConfigValue.Bool)?.value == true
                                 val isUltra = opt.id.contains("ultra", ignoreCase = true)
-                                val locked = opt.idleOnly == true && running
+                                val locked = !isOnline || (opt.idleOnly == true && running)
                                 val icon = when {
                                     isUltra -> KettuIcon.Workflow
                                     opt.isFast -> KettuIcon.Bolt
@@ -447,7 +511,9 @@ fun ModelPickerSheet(
                                         .alpha(if (locked) 0.45f else 1f)
                                         .clip(RoundedCornerShape(13.dp))
                                         .clickable {
-                                            if (locked) {
+                                            if (!isOnline) {
+                                                footHint = KettuStrings.t("Computer is offline")
+                                            } else if (locked) {
                                                 footHint = KettuStrings.t("Changes between turns")
                                             } else {
                                                 footHint = opt.description ?: opt.name
@@ -484,37 +550,44 @@ fun ModelPickerSheet(
                                 }
                             }
 
-                            // 最底部「Switch agent…」入口
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .alpha(if (running) 0.45f else 1f)
-                                    .clip(RoundedCornerShape(13.dp))
-                                    .clickable {
-                                        if (running) {
-                                            footHint = KettuStrings.t("Switch between turns")
-                                        } else {
-                                            searchQuery = ""
-                                            footHint = null
-                                            level = ModelPickerLevel.Agents
+                            // Switch agent entry (shown only when caller supports agent handoff)
+                            if (onSwitchAgent != null) {
+                                val switchLocked = !isOnline || running
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .alpha(if (switchLocked) 0.45f else 1f)
+                                        .clip(RoundedCornerShape(13.dp))
+                                        .clickable {
+                                            if (!isOnline) {
+                                                footHint = KettuStrings.t("Computer is offline")
+                                            } else if (running) {
+                                                footHint = KettuStrings.t("Switch between turns")
+                                            } else {
+                                                searchQuery = ""
+                                                footHint = null
+                                                level = ModelPickerLevel.Agents
+                                            }
                                         }
-                                    }
-                                    .padding(horizontal = 12.dp, vertical = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            ) {
-                                KettuIconView(icon = KettuIcon.Relay, size = 19.dp, tint = colors.iconInk)
-                                Text(
-                                    text = KettuStrings.t("Switch agent…"),
-                                    style = KettuType.body,
-                                    color = colors.ink,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                KettuIconView(icon = KettuIcon.ChevronRight, size = 14.dp, tint = colors.faint)
+                                        .padding(horizontal = 12.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    KettuIconView(icon = KettuIcon.Relay, size = 19.dp, tint = colors.iconInk)
+                                    Text(
+                                        text = KettuStrings.t("Switch agent…"),
+                                        style = KettuType.body,
+                                        color = colors.ink,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    KettuIconView(icon = KettuIcon.ChevronRight, size = 14.dp, tint = colors.faint)
+                                }
                             }
 
-                            // 底部说明脚注
+                            // Footer hint line
                             val footerLine = footHint
+                                ?: if (!isOnline && hasControls) KettuStrings.t("Reconnect to switch models.") else null
+                                ?: footerNote
                                 ?: activeChoice?.let { splitModelChoice(it).second ?: it.name }
                                 ?: ""
                             if (footerLine.isNotBlank()) {
@@ -536,13 +609,14 @@ fun ModelPickerSheet(
                     }
 
                     ModelPickerLevel.More -> {
-                        val filtered = remember(moreModels, searchQuery) {
+                        val filtered = remember(allChoices, moreModels, searchQuery) {
                             val q = searchQuery.trim()
                             if (q.isEmpty()) moreModels
-                            else moreModels.filter {
+                            else allChoices.filter {
                                 it.name.contains(q, ignoreCase = true) ||
                                     it.value.contains(q, ignoreCase = true) ||
-                                    it.group?.contains(q, ignoreCase = true) == true
+                                    it.group?.contains(q, ignoreCase = true) == true ||
+                                    it.description?.contains(q, ignoreCase = true) == true
                             }
                         }
                         val grouped = remember(filtered) {
@@ -554,6 +628,7 @@ fun ModelPickerSheet(
                             }
                             map.entries.toList()
                         }
+                        val moreLocked = !isOnline || (modelOption?.idleOnly == true && running)
 
                         Column(modifier = Modifier.fillMaxWidth()) {
                             PickerSubLevelHeader(
@@ -561,7 +636,7 @@ fun ModelPickerSheet(
                                 trailing = if (searchQuery.isBlank()) {
                                     moreModels.size.toString()
                                 } else {
-                                    "${filtered.size} / ${moreModels.size}"
+                                    "${filtered.size} / ${allChoices.size}"
                                 },
                                 onBack = {
                                     searchQuery = ""
@@ -617,9 +692,10 @@ fun ModelPickerSheet(
                                             Row(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
+                                                    .alpha(if (moreLocked) 0.45f else 1f)
                                                     .clip(RoundedCornerShape(13.dp))
                                                     .background(if (chosen) colors.selected else Color.Transparent)
-                                                    .clickable(enabled = !(modelOption?.idleOnly == true && running)) {
+                                                    .clickable(enabled = !moreLocked) {
                                                         if (modelOption != null) {
                                                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                                             onSetOption(modelOption.id, ConfigValue.Text(choice.value))
@@ -723,7 +799,7 @@ fun ModelPickerSheet(
                                             .clickable {
                                                 if (!isCurrent) {
                                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                    onSwitchAgent(item.id)
+                                                    onSwitchAgent?.invoke(item.id)
                                                 }
                                                 onDismiss()
                                             }
