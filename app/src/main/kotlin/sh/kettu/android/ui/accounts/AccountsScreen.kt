@@ -57,6 +57,7 @@ import kotlinx.coroutines.launch
 import sh.kettu.android.app.AppModel
 import sh.kettu.android.app.HostModel
 import sh.kettu.android.app.KettuStrings
+import sh.kettu.android.app.UsageLimitView
 import sh.kettu.android.theme.AgentMark
 import sh.kettu.android.theme.KettuIcon
 import sh.kettu.android.theme.KettuIconView
@@ -66,6 +67,7 @@ import sh.kettu.android.theme.Palette
 import sh.kettu.android.ui.common.KettuButton
 import sh.kettu.android.ui.common.KettuButtonStyle
 import sh.kettu.android.ui.common.KettuCard
+import sh.kettu.android.ui.common.UsageLimitViewToggle
 import sh.kettu.kit.client.readCockpitAccounts
 import sh.kettu.kit.client.redeemCockpitResetCredit
 import sh.kettu.kit.client.switchCockpitAccount
@@ -113,6 +115,13 @@ private fun toneForRemaining(percent: Int): QuotaTone = when {
     percent <= 15 -> QuotaTone.BAD
     percent <= 35 -> QuotaTone.WARN
     else -> QuotaTone.OK
+}
+
+/** 先按已用百分比取整再派生剩余百分比，与用量双圈图及实时配额口径保持一致。 */
+private fun normalizedQuota(remainingPercent: Double): Pair<Int, Int>? {
+    if (!remainingPercent.isFinite()) return null
+    val used = (100.0 - remainingPercent).roundToInt().coerceIn(0, 100)
+    return used to (100 - used)
 }
 
 @Composable
@@ -325,7 +334,7 @@ fun AccountsTabScreen(app: AppModel) {
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
                         text = tr(isZh, "Accounts", "账号"),
                         style = KettuType.pageTitle,
@@ -354,16 +363,27 @@ fun AccountsTabScreen(app: AppModel) {
                         }
                     }
                 }
-                KettuButton(
-                    text = if (refreshingPlatform) tr(isZh, "Refreshing...", "刷新中…") else tr(isZh, "Refresh", "刷新"),
-                    icon = KettuIcon.Refresh,
-                    style = KettuButtonStyle.Subtle,
-                    enabled = hostOnline && !refreshingPlatform && snapshot?.available == true,
-                    onClick = {
-                        val host = activeHost ?: return@KettuButton
-                        scope.launch { fetchAccounts(host, refresh = true, platform = selectedPlatform) }
-                    },
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    UsageLimitViewToggle(
+                        selected = appUi.usageLimitView,
+                        isZh = isZh,
+                        onSelect = { app.setUsageLimitView(it) },
+                    )
+                    KettuButton(
+                        text = if (refreshingPlatform) tr(isZh, "Refreshing...", "刷新中…") else tr(isZh, "Refresh", "刷新"),
+                        icon = KettuIcon.Refresh,
+                        style = KettuButtonStyle.Subtle,
+                        compact = true,
+                        enabled = hostOnline && !refreshingPlatform && snapshot?.available == true,
+                        onClick = {
+                            val host = activeHost ?: return@KettuButton
+                            scope.launch { fetchAccounts(host, refresh = true, platform = selectedPlatform) }
+                        },
+                    )
+                }
             }
         }
 
@@ -535,12 +555,14 @@ fun AccountsTabScreen(app: AppModel) {
                 }
             }
         } else {
+            val showUsed = appUi.usageLimitView == UsageLimitView.Used
             items(visibleAccounts, key = { "${it.platform}:${it.id}" }) { card ->
                 val cardKey = "${card.platform}:${card.id}"
                 AccountCardItem(
                     card = card,
                     nowMs = nowMs,
                     isZh = isZh,
+                    showUsed = showUsed,
                     refreshing = refreshingAccountId == card.id,
                     switching = switchingKey == cardKey,
                     anySwitching = switchingKey != null,
@@ -647,6 +669,7 @@ private fun AccountCardItem(
     card: CockpitAccountCard,
     nowMs: Long,
     isZh: Boolean,
+    showUsed: Boolean,
     refreshing: Boolean,
     switching: Boolean,
     anySwitching: Boolean,
@@ -867,8 +890,9 @@ private fun AccountCardItem(
             } else {
                 Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
                     card.windows.forEach { win ->
-                        val pct = win.remainingPercent.roundToInt().coerceIn(0, 100)
-                        val tone = toneForRemaining(pct)
+                        val norm = normalizedQuota(win.remainingPercent)
+                        val shown = norm?.let { if (showUsed) it.first else it.second }
+                        val tone = norm?.let { toneForRemaining(it.second) } ?: QuotaTone.OK
                         val resetMs = win.resetsAt
                         val cd = resetMs?.let { formatCountdown(it, nowMs) }
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -883,25 +907,27 @@ private fun AccountCardItem(
                                     color = colors.ink,
                                 )
                                 Text(
-                                    text = "$pct%",
+                                    text = shown?.let { "$it%" } ?: "—",
                                     style = KettuType.facts.copy(fontWeight = FontWeight.SemiBold),
                                     color = toneTextColor(tone),
                                 )
                             }
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(6.dp)
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .background(colors.subtle),
-                            ) {
+                            if (shown != null) {
                                 Box(
                                     modifier = Modifier
-                                        .fillMaxHeight()
-                                        .fillMaxWidth(pct / 100f)
+                                        .fillMaxWidth()
+                                        .height(6.dp)
                                         .clip(RoundedCornerShape(999.dp))
-                                        .background(toneBarColor(tone)),
-                                )
+                                        .background(colors.subtle),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxHeight()
+                                            .fillMaxWidth(shown / 100f)
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .background(toneBarColor(tone)),
+                                    )
+                                }
                             }
                             if (resetMs != null) {
                                 val resetLabel = if (cd != null) {
