@@ -179,10 +179,26 @@ class KettuStringsTest {
                 "Status priority" to "按状态优先",
                 "Pin Bot" to "置顶 Bot",
                 "Unpin Bot" to "取消置顶 Bot",
+                "Screenshots" to "截图",
+                "Add screenshots" to "添加截图",
+                "Processing screenshot…" to "正在处理截图…",
+                "Couldn't read the selected image." to "无法读取所选图片。",
+                "The selected image is corrupted or unsupported." to "所选图片已损坏或格式不受支持。",
+                "The selected image is too large to compress under 2 MB." to "所选图片过大，无法压缩至 2 MB 以内。",
+                "Not enough memory to process the selected image." to "内存不足，无法处理所选图片。",
+                "No photo picker is available on this device." to "这台设备上没有可用的系统图片选择器。",
+                "Tap a thumbnail to preview before sending. Compressed screenshots are uploaded alongside logs." to "发送前可轻点缩略图预览检查。上传时会将压缩后的截图随日志一并发送。",
             )
             for ((en, zh) in keyNewSamples) {
                 assertEquals(zh, KettuStrings.t(en), "Unexpected zh-Hans translation for key: $en")
             }
+
+            assertEquals("最多可附带 4 张截图", KettuStrings.tf("Up to %lld screenshots", 4))
+            assertEquals("每份报告最多可附带 4 张截图。", KettuStrings.tf("Up to %lld screenshots per report.", 4))
+            assertEquals("仅添加了前 2 张截图（上限 4 张）。", KettuStrings.tf("Only the first %lld screenshots were added (limit %lld).", 2, 4))
+            assertEquals("截图 1", KettuStrings.tf("Screenshot %lld", 1))
+            assertEquals("移除截图 2", KettuStrings.tf("Remove screenshot %lld", 2))
+            assertEquals("预览截图 3", KettuStrings.tf("Preview screenshot %lld", 3))
 
             assertEquals("1.2k tokens，耗时 3.5 秒", KettuStrings.tf("%@ tokens in %@ s", "1.2k", "3.5"))
             assertEquals("@kettu/demo · 累计 42 次（本周 7 次）", KettuStrings.tf("@%@/%@ · %lld total (%lld this week)", "kettu", "demo", 42, 7))

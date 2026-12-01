@@ -499,12 +499,14 @@ class CrashReports(context: Context) {
         includeLog: Boolean = true,
         includeCrash: Boolean = false,
         deviceFacts: Map<String, String> = defaultDeviceFacts(),
+        screenshots: List<DiagnosticScreenshot> = emptyList(),
     ): ByteArray = packDiagnosticBundle(
         deviceFacts = deviceFacts,
         logFile = logFile,
         crashFile = crashFile,
         includeLog = includeLog,
         includeCrash = includeCrash,
+        screenshots = screenshots,
     )
 
     companion object {
@@ -528,7 +530,8 @@ class CrashReports(context: Context) {
 /**
  * Packs an Android diagnostic report archive in memory.
  * Always writes `device.json` so the ZIP begins with a local file header (`PK\x03\x04`)
- * and passes `/api/v1/reports` validation even when no log or crash file exists yet.
+ * and passes `/api/v1/reports` validation even when no log, crash, or screenshot exists.
+ * Screenshots are written under `screenshots/screenshot-<n>.<ext>` (at most 4, each `<= 2 MB`).
  */
 internal fun packDiagnosticBundle(
     deviceFacts: Map<String, String>,
@@ -536,7 +539,17 @@ internal fun packDiagnosticBundle(
     crashFile: File?,
     includeLog: Boolean,
     includeCrash: Boolean,
+    screenshots: List<DiagnosticScreenshot> = emptyList(),
 ): ByteArray {
+    val validScreenshots = screenshots
+        .filter { it.bytes.isNotEmpty() }
+        .take(MAX_REPORT_SCREENSHOTS)
+    for (shot in validScreenshots) {
+        require(shot.bytes.size <= MAX_REPORT_SCREENSHOT_BYTES) {
+            "Screenshot attachment exceeds $MAX_REPORT_SCREENSHOT_BYTES bytes (${shot.bytes.size})"
+        }
+    }
+
     val out = ByteArrayOutputStream()
     ZipOutputStream(out).use { zos ->
         val deviceJson = buildJsonObject {
@@ -556,6 +569,11 @@ internal fun packDiagnosticBundle(
         if (includeCrash && crashFile != null && crashFile.exists()) {
             zos.putNextEntry(ZipEntry("crash.txt"))
             zos.write(crashFile.readBytes())
+            zos.closeEntry()
+        }
+        validScreenshots.forEachIndexed { index, shot ->
+            zos.putNextEntry(ZipEntry(reportScreenshotEntryPath(index, shot.fileExtension)))
+            zos.write(shot.bytes)
             zos.closeEntry()
         }
     }
