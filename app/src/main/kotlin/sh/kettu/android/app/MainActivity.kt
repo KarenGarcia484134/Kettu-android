@@ -1,6 +1,8 @@
 package sh.kettu.android.app
 
+import android.content.ComponentCallbacks
 import android.content.Intent
+import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.compose.setContent
@@ -26,6 +28,8 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
@@ -49,6 +53,7 @@ import sh.kettu.android.theme.KettuTheme
 import sh.kettu.android.theme.KettuType
 import sh.kettu.android.theme.Palette
 import sh.kettu.android.theme.SystemBarsFollowTheme
+import sh.kettu.android.theme.SystemDarkThemeTracker
 import sh.kettu.android.ui.common.AppOrientationLock
 import sh.kettu.android.ui.common.LocalAppLocked
 import sh.kettu.android.ui.settings.createSecureScreenObserver
@@ -69,10 +74,36 @@ class MainActivity : AppCompatActivity() {
 
     private val secureScreen by lazy { createSecureScreenObserver(this) }
 
+    /**
+     * Tracks the OS dark/light mode explicitly because `MainActivity` handles `uiMode` in
+     * `android:configChanges`; Compose's `LocalConfiguration` can miss `uiMode` transitions that
+     * occur while the activity is stopped in the background.
+     */
+    private var systemDarkTheme by mutableStateOf(false)
+    private lateinit var systemDarkTracker: SystemDarkThemeTracker
+
+    private val appConfigCallbacks = object : ComponentCallbacks {
+        override fun onConfigurationChanged(newConfig: Configuration) {
+            if (::systemDarkTracker.isInitialized) {
+                val next = systemDarkTracker.onApplicationConfig(newConfig.uiMode)
+                if (systemDarkTheme != next) systemDarkTheme = next
+            }
+        }
+
+        @Deprecated("Required by ComponentCallbacks")
+        override fun onLowMemory() = Unit
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         Traces.section(Traces.START_ACTIVITY) {
             installSplashScreen()
             super.onCreate(savedInstanceState)
+            systemDarkTracker = SystemDarkThemeTracker(
+                initialActivityUiMode = resources.configuration.uiMode,
+                initialApplicationUiMode = applicationContext.resources.configuration.uiMode,
+            )
+            systemDarkTheme = systemDarkTracker.isDark
+            application.registerComponentCallbacks(appConfigCallbacks)
             // 手机默认锁定竖屏，仅在查看器内动态放开横屏；平板自由旋转（对齐 iOS OrientationLock）
             AppOrientationLock.apply(this)
             enableEdgeToEdge()
@@ -98,6 +129,7 @@ class MainActivity : AppCompatActivity() {
                 textSizeStep = ui.textSizeStep,
                 languageVersion = ui.languageVersion,
                 appIcon = ui.appIcon,
+                systemDarkTheme = systemDarkTheme,
             ) {
                 SystemBarsFollowTheme(this@MainActivity)
                 // The benches find views by their test tags.
@@ -114,6 +146,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
+        syncSystemDarkTheme()
         secureScreen.start()
         appModel.lock.attach(this)
         appModel.onActivityStarted()
@@ -121,8 +154,40 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        syncSystemDarkTheme()
         secureScreen.sync()
         appModel.onActivityResumed()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            syncSystemDarkTheme()
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (::systemDarkTracker.isInitialized) {
+            val next = systemDarkTracker.onActivityConfig(newConfig.uiMode)
+            if (systemDarkTheme != next) systemDarkTheme = next
+        }
+    }
+
+    override fun onDestroy() {
+        application.unregisterComponentCallbacks(appConfigCallbacks)
+        super.onDestroy()
+    }
+
+    private fun syncSystemDarkTheme() {
+        if (!::systemDarkTracker.isInitialized) return
+        val next = systemDarkTracker.reconcile(
+            activityUiMode = resources.configuration.uiMode,
+            applicationUiMode = applicationContext.resources.configuration.uiMode,
+        )
+        if (systemDarkTheme != next) {
+            systemDarkTheme = next
+        }
     }
 
     override fun onUserLeaveHint() {

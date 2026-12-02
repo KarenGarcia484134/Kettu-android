@@ -91,10 +91,11 @@ fun KettuTheme(
     textSizeStep: TextSizeStep? = null,
     languageVersion: Int = 0,
     appIcon: KettuAppIcon = KettuAppIcon.Default,
+    systemDarkTheme: Boolean = isSystemInDarkTheme(),
     content: @Composable () -> Unit,
 ) {
     val isDark = when (appearance) {
-        AppearanceMode.System -> isSystemInDarkTheme()
+        AppearanceMode.System -> systemDarkTheme
         AppearanceMode.Light -> false
         AppearanceMode.Dark -> true
     }
