@@ -433,11 +433,99 @@ private fun matchMarkdownLink(text: String, openBracket: Int): LinkMatch? {
     }
     val label = text.substring(openBracket + 1, closeBracket)
     if (label.contains('\n')) return null
-    val closeParen = text.indexOf(')', closeBracket + 2)
-    if (closeParen <= closeBracket + 2) return null
-    val url = text.substring(closeBracket + 2, closeParen)
-    if (url.contains('\n')) return null
-    return LinkMatch(label = label, url = url, endExclusive = closeParen + 1)
+
+    var pos = closeBracket + 2
+    while (pos < len && (text[pos] == ' ' || text[pos] == '\t')) pos++
+    if (pos >= len) return null
+
+    if (text[pos] == '<') {
+        val closeAngle = text.indexOf('>', pos + 1)
+        if (closeAngle <= pos + 1) return null
+        val url = text.substring(pos + 1, closeAngle).trim()
+        if (url.isEmpty() || '\n' in url) return null
+        val closeParen = findClosingLinkParenAfterDestination(text, closeAngle + 1) ?: return null
+        return LinkMatch(label = label, url = url, endExclusive = closeParen + 1)
+    }
+
+    var parenDepth = 0
+    var quoteChar: Char? = null
+    var j = pos
+    while (j < len) {
+        val c = text[j]
+        if (c == '\n') return null
+        if (quoteChar != null) {
+            if (c == '\\' && j + 1 < len) {
+                j += 2
+                continue
+            }
+            if (c == quoteChar) {
+                quoteChar = null
+            }
+            j += 1
+            continue
+        }
+        when (c) {
+            '(' -> parenDepth += 1
+            ')' -> {
+                if (parenDepth == 0) {
+                    val rawDest = text.substring(pos, j).trim()
+                    val url = stripOptionalLinkTitle(rawDest)
+                    if (url.isEmpty()) return null
+                    return LinkMatch(label = label, url = url, endExclusive = j + 1)
+                }
+                parenDepth -= 1
+            }
+            '"', '\'' -> {
+                if (j > pos && text[j - 1].isWhitespace()) {
+                    quoteChar = c
+                }
+            }
+        }
+        j += 1
+    }
+    return null
+}
+
+private fun findClosingLinkParenAfterDestination(text: String, startIndex: Int): Int? {
+    val len = text.length
+    var j = startIndex
+    while (j < len && (text[j] == ' ' || text[j] == '\t')) j++
+    if (j >= len) return null
+    if (text[j] == ')') return j
+    if (text[j] == '"' || text[j] == '\'') {
+        val quote = text[j]
+        j += 1
+        while (j < len) {
+            val c = text[j]
+            if (c == '\n') return null
+            if (c == '\\' && j + 1 < len) {
+                j += 2
+                continue
+            }
+            if (c == quote) {
+                j += 1
+                break
+            }
+            j += 1
+        }
+        while (j < len && (text[j] == ' ' || text[j] == '\t')) j++
+        if (j < len && text[j] == ')') return j
+    }
+    return null
+}
+
+private fun stripOptionalLinkTitle(rawDest: String): String {
+    if (rawDest.length < 4) return rawDest
+    val quote = rawDest.last()
+    if (quote != '"' && quote != '\'') return rawDest
+    var i = rawDest.lastIndex - 1
+    while (i > 0) {
+        if (rawDest[i] == quote && !isEscapedAt(rawDest, i) && rawDest[i - 1].isWhitespace()) {
+            return rawDest.substring(0, i).trimEnd()
+        }
+        i -= 1
+    }
+    return rawDest
 }
 
 private fun findBareUrlEnd(text: String, startIndex: Int): Int {

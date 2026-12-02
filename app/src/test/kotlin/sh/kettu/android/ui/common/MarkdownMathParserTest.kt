@@ -343,4 +343,22 @@ class MarkdownMathParserTest {
         val replaced = "## Replaced\r\n\r\nNew body"
         assertEquals(parseMarkdownBlocks(replaced), parser.parse(replaced))
     }
+
+    @Test
+    fun `parses local file links with angle brackets, balanced parentheses, and optional titles`() {
+        assertEquals(
+            listOf(
+                InlineMdNode.Text("See "),
+                InlineMdNode.Link("README.md", "file:///home/alice/My Notes/README.md"),
+                InlineMdNode.Text(" and "),
+                InlineMdNode.Link("helper", "src/foo(1).kt#L10-L20"),
+                InlineMdNode.Text(" plus "),
+                InlineMdNode.Link("Kettu", "https://kettu.sh"),
+            ),
+            parseInlineMarkdown(
+                "See [README.md](<file:///home/alice/My Notes/README.md>) and " +
+                    "[helper](src/foo(1).kt#L10-L20) plus [Kettu](https://kettu.sh \"Kettu Home\")",
+            ),
+        )
+    }
 }

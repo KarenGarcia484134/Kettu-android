@@ -11,7 +11,7 @@
 
 <p>
   <a href="https://github.com/KettuAI/android/releases/latest"><img src="https://img.shields.io/github/v/release/KettuAI/android?include_prereleases&label=%E7%89%88%E6%9C%AC&style=flat-square&labelColor=3f3f46&color=fa5615" alt="最新版本"></a>
-  <a href="https://github.com/KettuAI/android/releases"><img src="https://img.shields.io/github/downloads/KettuAI/android/total?label=%E4%B8%8B%E8%BD%BD%E9%87%8F&style=flat-square&labelColor=3f3f46&color=15803d" alt="总下载量"></a>
+  <a href="https://github.com/KettuAI/android/releases"><img src="https://img.shields.io/endpoint?url=https%3A%2F%2Fdownload.kettu.sh%2Fbadges%2Fandroid-downloads.json&label=%E4%B8%8B%E8%BD%BD%E9%87%8F&style=flat-square&labelColor=3f3f46&color=15803d" alt="总下载量"></a>
   <a href="#安装"><img src="https://img.shields.io/badge/%E5%B9%B3%E5%8F%B0-Android%208.0%2B-2563eb?style=flat-square&labelColor=3f3f46" alt="Android 8.0+"></a>
   <a href="./docs/development.md"><img src="https://img.shields.io/badge/%E6%8A%80%E6%9C%AF%E6%A0%88-Kotlin%20%7C%20Compose-0f766e?style=flat-square&labelColor=3f3f46" alt="Kotlin 与 Jetpack Compose"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-AGPL--3.0-71717a?style=flat-square&labelColor=3f3f46" alt="AGPL-3.0 开源许可证"></a>

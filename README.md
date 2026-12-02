@@ -11,7 +11,7 @@
 
 <p>
   <a href="https://github.com/KettuAI/android/releases/latest"><img src="https://img.shields.io/github/v/release/KettuAI/android?include_prereleases&label=release&style=flat-square&labelColor=3f3f46&color=fa5615" alt="Latest release"></a>
-  <a href="https://github.com/KettuAI/android/releases"><img src="https://img.shields.io/github/downloads/KettuAI/android/total?label=downloads&style=flat-square&labelColor=3f3f46&color=15803d" alt="Downloads"></a>
+  <a href="https://github.com/KettuAI/android/releases"><img src="https://img.shields.io/endpoint?url=https%3A%2F%2Fdownload.kettu.sh%2Fbadges%2Fandroid-downloads.json&label=downloads&style=flat-square&labelColor=3f3f46&color=15803d" alt="Downloads"></a>
   <a href="#install"><img src="https://img.shields.io/badge/platform-Android%208.0%2B-2563eb?style=flat-square&labelColor=3f3f46" alt="Android 8.0+"></a>
   <a href="./docs/development.md"><img src="https://img.shields.io/badge/built%20with-Kotlin%20%7C%20Compose-0f766e?style=flat-square&labelColor=3f3f46" alt="Built with Kotlin and Jetpack Compose"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-71717a?style=flat-square&labelColor=3f3f46" alt="AGPL-3.0 License"></a>

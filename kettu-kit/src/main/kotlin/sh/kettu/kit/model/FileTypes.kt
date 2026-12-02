@@ -276,7 +276,7 @@ object FilePath {
     }
 
     private fun extensionOf(path: String): String {
-        val fileName = name(path)
+        val fileName = name(path.replace('\\', '/'))
         val dot = fileName.lastIndexOf('.')
         return if (dot >= 0) fileName.substring(dot + 1).lowercase(Locale.ROOT) else ""
     }
@@ -509,6 +509,50 @@ object MediaReferences {
         var file = path.replace('\\', '/')
         while (file.startsWith("./")) file = file.removePrefix("./")
         return file
+    }
+
+    /**
+     * Ordered, deduplicated path candidates to send to `media.read` for a referenced [path].
+     *
+     * The host authorizes out-of-project media by checking whether the session's raw thread text
+     * mentions the requested path string. Trying both raw and percent-encoded/decoded forms ensures
+     * authorization succeeds without relaxing host security checks.
+     */
+    fun readCandidates(path: String): List<String> {
+        val result = ArrayList<String>(3)
+        fun appendUnique(candidate: String?) {
+            if (!candidate.isNullOrEmpty() && candidate !in result) {
+                result.add(candidate)
+            }
+        }
+        appendUnique(path)
+        if (LocalFileLink.isFileUri(path)) {
+            LocalFileLink.parseFileUriPath(path)?.let(::appendUnique)
+            if ('%' in path) {
+                val decoded = LocalFileLink.percentDecode(path)
+                if (decoded != null && '#' !in decoded && '?' !in decoded) {
+                    appendUnique(decoded)
+                }
+            } else {
+                appendUnique(LocalFileLink.encodeFileUri(path))
+            }
+        } else {
+            if ('%' in path) {
+                appendUnique(LocalFileLink.percentDecode(path))
+            } else {
+                val encoded = LocalFileLink.encodePathForMediaFallback(path)
+                if (encoded != path) {
+                    appendUnique(encoded)
+                }
+            }
+        }
+        return result
+    }
+
+    /** Extracts a user-facing file name for a media path or `file:` URI. */
+    fun displayName(path: String): String {
+        val normalized = LocalFileLink.displayPath(path).replace('\\', '/')
+        return FilePath.name(normalized)
     }
 
     private fun stripMarkdownDest(raw: String): String {

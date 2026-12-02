@@ -138,10 +138,13 @@ import sh.kettu.android.ui.common.KettuMarkdown
 import sh.kettu.android.ui.common.KettuSwitch
 import sh.kettu.android.ui.common.KettuTag
 import sh.kettu.android.ui.common.LinkConfirmationDialog
+import sh.kettu.android.ui.common.LinkTapDecision
 import sh.kettu.android.ui.common.ModalBottomSheet
 import sh.kettu.android.ui.common.PlanProgressRing
 import sh.kettu.android.ui.common.ViewerImage
 import sh.kettu.android.ui.common.bottomSafeWithImePadding
+import sh.kettu.android.ui.common.createRemoteMediaViewerImage
+import sh.kettu.android.ui.common.routeLinkTap
 import sh.kettu.android.ui.common.shareImage
 import sh.kettu.android.ui.composer.ComposerTray
 import sh.kettu.android.ui.composer.SessionInfoSheet
@@ -643,6 +646,37 @@ fun SessionScreen(
         )
     }
 
+    // Routes tapped Markdown links: project files open in FileViewer, local images open in-app,
+    // out-of-project or invalid local paths show an in-app toast, and external links confirm first.
+    fun handleMarkdownLink(url: String, closeSideChat: Boolean = false) {
+        when (val decision = routeLinkTap(rawUrl = url, projectPath = projectFolder)) {
+            is LinkTapDecision.OpenProjectFile -> {
+                if (closeSideChat) {
+                    showSideChat = false
+                    sideChatInitialQuote = null
+                }
+                onNavigate(AppRoute.FileViewer(host.id, projectFolder, decision.relativePath, decision.line))
+            }
+            is LinkTapDecision.OpenMediaImage -> {
+                val viewerImage = createRemoteMediaViewerImage(
+                    host = host,
+                    projectPath = projectFolder,
+                    path = decision.path,
+                    title = decision.title,
+                    sessionId = sessionRef.sessionId,
+                )
+                viewingImages = listOf(viewerImage) to 0
+            }
+            is LinkTapDecision.ConfirmExternalUrl -> {
+                pendingExternalUrl = decision.url
+            }
+            is LinkTapDecision.ShowNotice -> {
+                app.showToast(KettuStrings.t(decision.messageKey))
+            }
+            LinkTapDecision.Ignore -> Unit
+        }
+    }
+
     // 子会话计数（用于在面板网格展示徽标）
     val subSessionCount = remember(hostState.sessions, sessionRef.sessionId) {
         hostState.sessions.count {
@@ -976,7 +1010,7 @@ fun SessionScreen(
                                         sessionId = sessionRef.sessionId,
                                         host = host,
                                         highlightQuery = if (sessionState.findOpen) sessionState.findQuery else "",
-                                        onLinkClick = { url -> pendingExternalUrl = url },
+                                        onLinkClick = { url -> handleMarkdownLink(url) },
                                         onRunShellCommand = { command, notifyAgent ->
                                             sessionModel.runShellCommand(command, notifyAgent)
                                         },
@@ -1521,7 +1555,7 @@ fun SessionScreen(
             sessionId = sessionRef.sessionId,
             sideChat = sessionState.sideChat,
             initialQuote = sideChatInitialQuote,
-            onLinkClick = { url -> pendingExternalUrl = url },
+            onLinkClick = { url -> handleMarkdownLink(url, closeSideChat = true) },
             onDismiss = {
                 showSideChat = false
                 sideChatInitialQuote = null
