@@ -496,20 +496,107 @@ data class CardGroup(
     val windows: List<CardWindow>,
 )
 
-/** 过滤并排序用于卡片展示的限额窗口（最长周期优先，全套餐优先于单模型）。 */
-fun List<PlanLimit>.cardWindows(now: Double): List<CardWindow> {
-    val ordered = withIndex()
-        .filter { it.value.usedPercent != null }
+/** Input item for ordering plan-limit windows from outermost ring / top row downward. */
+data class PlanWindowOrderEntry<T>(
+    val item: T,
+    /** The model or model group this window scopes; null for a plan-wide window. */
+    val scope: String?,
+    /** Duration rank where larger values sit further out (outermost first); -1.0 when unknown. */
+    val length: Double,
+    /** Whether the window narrows a per-model slice of a plan window (defaults to scope != null). */
+    val perModel: Boolean = !scope.isNullOrBlank(),
+)
+
+private data class IndexedPlanWindowOrderEntry<T>(
+    val item: T,
+    val scopeKey: String?,
+    val length: Double,
+    val perModel: Boolean,
+    val index: Int,
+)
+
+/**
+ * Orders plan-limit windows for display (top-to-bottom list and outermost-to-innermost rings).
+ *
+ * When a card has no timed plan-wide base pool and contains at least one multi-window model group
+ * (such as Google Antigravity's Gemini Models and Claude and GPT models), windows are grouped in
+ * upstream first-seen model-group order with longer periods before shorter ones inside each group
+ * (e.g. Weekly before 5-hour), leaving any untimed unscoped entries (e.g. overage) at the end.
+ *
+ * Otherwise (single base-pool accounts such as Codex, Claude Code, or OpenCode), windows are
+ * ordered from longest period to shortest, with plan-wide windows outside per-model windows of
+ * the same length, preserving upstream order on ties.
+ */
+fun <T> orderPlanWindows(entries: List<PlanWindowOrderEntry<T>>): List<T> {
+    if (entries.isEmpty()) return emptyList()
+    val indexed = entries.mapIndexed { index, entry ->
+        val scopeKey = entry.scope?.trim()?.lowercase(Locale.ROOT)?.ifEmpty { null }
+        IndexedPlanWindowOrderEntry(
+            item = entry.item,
+            scopeKey = scopeKey,
+            length = entry.length,
+            perModel = entry.perModel,
+            index = index,
+        )
+    }
+
+    val scopeCounts = HashMap<String, Int>()
+    var hasBasePool = false
+    for (entry in indexed) {
+        if (entry.scopeKey != null) {
+            scopeCounts[entry.scopeKey] = (scopeCounts[entry.scopeKey] ?: 0) + 1
+        } else if (entry.length >= 0.0) {
+            hasBasePool = true
+        }
+    }
+
+    val hasMultiWindowGroup = scopeCounts.values.any { it > 1 }
+    if (!hasBasePool && hasMultiWindowGroup) {
+        val groupOrder = HashMap<String, Int>()
+        for (entry in indexed) {
+            if (entry.scopeKey != null && !groupOrder.containsKey(entry.scopeKey)) {
+                groupOrder[entry.scopeKey] = groupOrder.size
+            }
+        }
+        val unscopedRank = groupOrder.size
+        return indexed
+            .sortedWith { a, b ->
+                val ra = a.scopeKey?.let { groupOrder.getValue(it) } ?: unscopedRank
+                val rb = b.scopeKey?.let { groupOrder.getValue(it) } ?: unscopedRank
+                if (ra != rb) return@sortedWith ra.compareTo(rb)
+                if (a.length != b.length) return@sortedWith b.length.compareTo(a.length)
+                a.index.compareTo(b.index)
+            }
+            .map { it.item }
+    }
+
+    return indexed
         .sortedWith { a, b ->
-            val la = a.value.lengthMs ?: -1.0
-            val lb = b.value.lengthMs ?: -1.0
-            if (la != lb) return@sortedWith lb.compareTo(la)
-            val ma = a.value.model != null
-            val mb = b.value.model != null
-            if (ma != mb) return@sortedWith if (!ma) -1 else 1
+            if (a.length != b.length) return@sortedWith b.length.compareTo(a.length)
+            val pa = if (a.perModel) 1 else 0
+            val pb = if (b.perModel) 1 else 0
+            if (pa != pb) return@sortedWith pa.compareTo(pb)
             a.index.compareTo(b.index)
         }
-    return ordered.map { (_, limit) ->
+        .map { it.item }
+}
+
+/**
+ * Filters and orders plan-limit windows for display using [orderPlanWindows], resetting expired
+ * windows to 0% / [PlanLimitLevel.OK].
+ */
+fun List<PlanLimit>.cardWindows(now: Double): List<CardWindow> {
+    val ordered = orderPlanWindows(
+        filter { it.usedPercent != null }.map { limit ->
+            PlanWindowOrderEntry(
+                item = limit,
+                scope = limit.scope,
+                length = limit.lengthMs ?: -1.0,
+                perModel = limit.model != null,
+            )
+        },
+    )
+    return ordered.map { limit ->
         val stale = limit.isStale(now)
         CardWindow(
             limit = limit,
@@ -520,22 +607,77 @@ fun List<PlanLimit>.cardWindows(now: Double): List<CardWindow> {
     }
 }
 
-/** 将窗口按全套餐/单模型分组，供套餐卡片分层展示。 */
+/**
+ * Groups ordered plan-limit windows by normalized scope. When a timed plan-wide base pool exists,
+ * the plan-wide group leads; otherwise groups follow [cardWindows] order so multi-window model
+ * pools keep upstream group order with any trailing untimed unscoped entries (e.g. overage) last.
+ */
 fun List<PlanLimit>.cardGroups(now: Double): List<CardGroup> {
     val windows = cardWindows(now)
-    val ordered = windows.filter { it.limit.model == null } + windows.filter { it.limit.model != null }
-    val groups = mutableListOf<Pair<String?, MutableList<CardWindow>>>()
+    if (windows.isEmpty()) return emptyList()
+
+    val firstSeenScope = HashMap<String, String>()
+    for (limit in this) {
+        if (limit.usedPercent == null) continue
+        val display = limit.scope ?: continue
+        val key = display.trim().lowercase(Locale.ROOT)
+        if (key.isEmpty()) continue
+        firstSeenScope.putIfAbsent(key, display)
+    }
+
+    val hasTimedBasePool = windows.any { it.limit.scope == null && (it.limit.lengthMs ?: -1.0) >= 0.0 }
+    val ordered = if (hasTimedBasePool) {
+        windows.filter { it.limit.scope == null } + windows.filter { it.limit.scope != null }
+    } else {
+        windows
+    }
+
+    data class GroupBucket(
+        val key: String?,
+        val displayScope: String?,
+        val windows: MutableList<CardWindow>,
+    )
+
+    val groups = mutableListOf<GroupBucket>()
     for (window in ordered) {
-        val scope = window.limit.scope
-        val existing = groups.firstOrNull { it.first == scope }
+        val rawScope = window.limit.scope
+        val key = rawScope?.trim()?.lowercase(Locale.ROOT)?.ifEmpty { null }
+        val existing = groups.firstOrNull { it.key == key }
         if (existing != null) {
-            existing.second.add(window)
+            existing.windows.add(window)
         } else {
-            groups.add(scope to mutableListOf(window))
+            val displayScope = key?.let { firstSeenScope[it] } ?: rawScope
+            groups.add(GroupBucket(key, displayScope, mutableListOf(window)))
         }
     }
-    return groups.map { (scope, list) -> CardGroup(scope, list) }
+    return groups.map { CardGroup(it.displayScope, it.windows) }
 }
+
+/** Returns true when these groups contain a timed plan-wide base pool (`scope == null` with a known period). */
+fun List<CardGroup>.hasTimedBasePool(): Boolean = any { group ->
+    group.scope == null && group.windows.any { (it.limit.lengthMs ?: -1.0) >= 0.0 }
+}
+
+/**
+ * Returns true when these groups represent a multi-group model pool without a timed plan-wide
+ * base pool (such as Google Antigravity's Gemini and Claude and GPT pools).
+ */
+fun List<CardGroup>.isModelGroupPool(): Boolean =
+    !hasTimedBasePool() && count { it.scope != null } > 1
+
+/**
+ * Returns true when any scoped model group owns multiple windows (for example Weekly and 5-hour
+ * limits for the same model group).
+ */
+fun List<CardGroup>.hasMultiWindowModelGroups(): Boolean =
+    any { it.scope != null && it.windows.size > 1 }
+
+/**
+ * Returns true when UI surfaces should present windows as titled model groups rather than a
+ * single primary base pool with flat per-model slices.
+ */
+fun List<CardGroup>.usesModelGroupPresentation(): Boolean =
+    isModelGroupPool() || hasMultiWindowModelGroups()
 
 /** 返回最紧张的窗口（已耗尽者优先，否则百分比最高者）。 */
 fun List<PlanLimit>.tightest(now: Double): CardWindow? =

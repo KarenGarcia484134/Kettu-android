@@ -72,6 +72,7 @@ import sh.kettu.android.theme.KettuIcon
 import sh.kettu.android.theme.KettuIconView
 import sh.kettu.android.theme.KettuType
 import sh.kettu.android.theme.Palette
+import sh.kettu.android.ui.common.ImageViewerDialog
 import sh.kettu.android.ui.common.KettuButton
 import sh.kettu.android.ui.common.KettuButtonStyle
 import sh.kettu.android.ui.common.KettuCard
@@ -79,6 +80,11 @@ import sh.kettu.android.ui.common.KettuMarkdown
 import sh.kettu.android.ui.common.KettuSegmentedControl
 import sh.kettu.android.ui.common.KettuTag
 import sh.kettu.android.ui.common.LinkConfirmationDialog
+import sh.kettu.android.ui.common.LinkTapDecision
+import sh.kettu.android.ui.common.ViewerImage
+import sh.kettu.android.ui.common.createRemoteMediaViewerImage
+import sh.kettu.android.ui.common.routeLinkTap
+import sh.kettu.android.ui.common.shareImage
 import sh.kettu.android.ui.main.SecondaryTopBar
 import sh.kettu.kit.client.fileDiff
 import sh.kettu.kit.client.files
@@ -661,8 +667,41 @@ fun FileViewerScreen(
         val lower = filePath.lowercase(Locale.ROOT)
         lower.endsWith(".md") || lower.endsWith(".markdown") || lower.endsWith(".mdx")
     }
-    var previewMarkdown by remember(filePath) { mutableStateOf(isMarkdown && initialLine == null) }
+    var previewMarkdown by remember(filePath, initialLine) { mutableStateOf(isMarkdown && initialLine == null) }
     var pendingExternalUrl by remember { mutableStateOf<String?>(null) }
+    var viewingImages by remember(host.id, projectPath, filePath) { mutableStateOf<Pair<List<ViewerImage>, Int>?>(null) }
+
+    fun handlePreviewLink(url: String) {
+        when (
+            val decision = routeLinkTap(
+                rawUrl = url,
+                projectPath = projectPath,
+                relativeToFile = filePath,
+                allowOutOfProjectMedia = false,
+            )
+        ) {
+            is LinkTapDecision.OpenProjectFile -> {
+                onNavigate(AppRoute.FileViewer(host.id, projectPath, decision.relativePath, decision.line))
+            }
+            is LinkTapDecision.OpenMediaImage -> {
+                val viewerImage = createRemoteMediaViewerImage(
+                    host = host,
+                    projectPath = projectPath,
+                    path = decision.path,
+                    title = decision.title,
+                    sessionId = null,
+                )
+                viewingImages = listOf(viewerImage) to 0
+            }
+            is LinkTapDecision.ConfirmExternalUrl -> {
+                pendingExternalUrl = decision.url
+            }
+            is LinkTapDecision.ShowNotice -> {
+                app.showToast(KettuStrings.t(decision.messageKey))
+            }
+            LinkTapDecision.Ignore -> Unit
+        }
+    }
 
     suspend fun loadFile() {
         loading = true
@@ -842,7 +881,7 @@ fun FileViewerScreen(
                     ) {
                         KettuMarkdown(
                             markdown = loadedText,
-                            onLinkClick = { url -> pendingExternalUrl = url },
+                            onLinkClick = ::handlePreviewLink,
                         )
                     }
                 } else {
@@ -923,13 +962,28 @@ fun FileViewerScreen(
         }
     }
 
+    val gallery = viewingImages
+    if (gallery != null) {
+        ImageViewerDialog(
+            images = gallery.first,
+            startIndex = gallery.second,
+            title = KettuStrings.t("Image"),
+            onShare = { bytes, mimeType -> scope.launch { shareImage(context, bytes, mimeType) } },
+            onDismiss = { viewingImages = null },
+        )
+    }
+
     if (pendingExternalUrl != null) {
         val url = pendingExternalUrl!!
         LinkConfirmationDialog(
             url = url,
             onConfirm = {
                 pendingExternalUrl = null
-                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+                runCatching {
+                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                }.onFailure {
+                    app.showToast(KettuStrings.t("Cannot open link"))
+                }
             },
             onDismiss = { pendingExternalUrl = null },
         )

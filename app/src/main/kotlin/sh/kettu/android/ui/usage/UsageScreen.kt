@@ -17,6 +17,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -65,6 +66,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.async
@@ -131,12 +133,15 @@ import sh.kettu.kit.model.UsageSummary
 import sh.kettu.kit.model.UsageTotal
 import sh.kettu.kit.model.cardGroups
 import sh.kettu.kit.model.cardWindows
+import sh.kettu.kit.model.hasMultiWindowModelGroups
+import sh.kettu.kit.model.hasTimedBasePool
 import sh.kettu.kit.model.isStale
 import sh.kettu.kit.model.listedAgents
 import sh.kettu.kit.model.planName
 import sh.kettu.kit.model.planTier
 import sh.kettu.kit.model.resetsSoon
 import sh.kettu.kit.model.total
+import sh.kettu.kit.model.usesModelGroupPresentation
 import java.time.DayOfWeek
 import java.time.Instant
 import java.time.LocalDate
@@ -1097,7 +1102,7 @@ private fun PlanLimitsGrid(
         val pairable = mutableListOf<PlanCardItem>()
         cards.forEach { c ->
             val groups = c.limits.cardGroups(nowMs)
-            if (cards.size == 1 || groups.size > 1) {
+            if (shouldPlanCardSpanFullWidth(groups, cards.size)) {
                 fullWidth.add(c)
             } else {
                 pairable.add(c)
@@ -1163,10 +1168,8 @@ private fun PlanLimitCardView(
 ) {
     val colors = Palette.colors
     val groups = remember(card.limits, nowMs) { card.limits.cardGroups(nowMs) }
-    val primaryGroup = groups.firstOrNull()
-    val extraGroups = groups.drop(1)
-    val ratios = remember(primaryGroup) {
-        primaryGroup?.windows?.map { it.percent / 100f }.orEmpty()
+    val bodyLayout = remember(groups, isWide, isZh) {
+        buildPlanLimitCardBodyLayout(groups = groups, isWide = isWide, isZh = isZh)
     }
     val hasReached = remember(groups) { groups.any { g -> g.windows.any { it.reached } } }
 
@@ -1176,7 +1179,7 @@ private fun PlanLimitCardView(
         padding = PaddingValues(12.dp),
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            // 卡片头部：AgentMark + 账号名 + 套餐等级胶囊
+            // Card header: AgentMark + account title + plan tier badge
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -1211,10 +1214,72 @@ private fun PlanLimitCardView(
                 }
             }
 
-            // 中部限额环与窗口行
-            if (primaryGroup != null) {
-                if (isWide && extraGroups.isNotEmpty()) {
-                    // 通栏多模型分组：左半主套餐 + 右半单模型窗口
+            // Middle section: limit rings and window rows
+            when (bodyLayout) {
+                PlanLimitCardBodyLayout.Empty -> Unit
+                is PlanLimitCardBodyLayout.ModelGroups -> {
+                    if (bodyLayout.twoColumnRows) {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            bodyLayout.sections.chunked(2).forEachIndexed { rowIdx, rowSections ->
+                                if (rowIdx > 0) {
+                                    HorizontalDivider(color = colors.lineSubtle, thickness = 0.5.dp)
+                                }
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(IntrinsicSize.Min),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    verticalAlignment = Alignment.Top,
+                                ) {
+                                    PlanCardModelGroupCell(
+                                        section = rowSections[0],
+                                        nowMs = nowMs,
+                                        isZh = isZh,
+                                        ringSize = 38.dp,
+                                        ringStroke = 3.8.dp,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    if (rowSections.size > 1) {
+                                        Box(
+                                            modifier = Modifier
+                                                .width(0.5.dp)
+                                                .fillMaxHeight()
+                                                .background(colors.line),
+                                        )
+                                        PlanCardModelGroupCell(
+                                            section = rowSections[1],
+                                            nowMs = nowMs,
+                                            isZh = isZh,
+                                            ringSize = 38.dp,
+                                            ringStroke = 3.8.dp,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                    } else {
+                                        Spacer(modifier = Modifier.weight(1f))
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            bodyLayout.sections.forEachIndexed { idx, section ->
+                                if (idx > 0) {
+                                    HorizontalDivider(color = colors.lineSubtle, thickness = 0.5.dp)
+                                }
+                                PlanCardModelGroupCell(
+                                    section = section,
+                                    nowMs = nowMs,
+                                    isZh = isZh,
+                                    ringSize = if (isWide) 42.dp else 34.dp,
+                                    ringStroke = if (isWide) 4.2.dp else 3.4.dp,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                        }
+                    }
+                }
+                is PlanLimitCardBodyLayout.BasePoolWithExtras -> {
+                    // Wide card with a plan-wide base pool on the left and per-model slices on the right
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -1225,12 +1290,16 @@ private fun PlanLimitCardView(
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            ConcentricLimitRings(ratios = ratios, size = 44.dp, strokeWidth = 4.5.dp)
+                            ConcentricLimitRings(
+                                ratios = bodyLayout.primaryRatios,
+                                size = 44.dp,
+                                strokeWidth = 4.5.dp,
+                            )
                             Column(
                                 modifier = Modifier.weight(1f),
                                 verticalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
-                                primaryGroup.windows.forEach { w ->
+                                bodyLayout.primaryGroup.windows.forEach { w ->
                                     CompactWindowLine(w, nowMs, isZh)
                                 }
                             }
@@ -1245,21 +1314,22 @@ private fun PlanLimitCardView(
                             modifier = Modifier.weight(1f),
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            extraGroups.take(2).forEach { grp ->
+                            bodyLayout.extraGroups.forEach { grp ->
                                 grp.windows.take(2).forEach { w ->
                                     CompactWindowLine(w, nowMs, isZh, prefix = grp.scope)
                                 }
                             }
                         }
                     }
-                } else {
+                }
+                is PlanLimitCardBodyLayout.SinglePool -> {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         ConcentricLimitRings(
-                            ratios = ratios,
+                            ratios = bodyLayout.primaryRatios,
                             size = if (isWide) 46.dp else 38.dp,
                             strokeWidth = if (isWide) 4.5.dp else 3.8.dp,
                         )
@@ -1267,7 +1337,7 @@ private fun PlanLimitCardView(
                             modifier = Modifier.weight(1f),
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            primaryGroup.windows.take(2).forEach { w ->
+                            bodyLayout.visibleWindows.forEach { w ->
                                 CompactWindowLine(w, nowMs, isZh)
                             }
                         }
@@ -1324,6 +1394,166 @@ private fun PlanLimitCardView(
                         )
                     }
                     KettuIconView(KettuIcon.ChevronRight, size = 12.dp, tint = colors.primaryInk)
+                }
+            }
+        }
+    }
+}
+
+internal data class PlanCardGroupSection(
+    val heading: String,
+    val windows: List<CardWindow>,
+    val ratios: List<Float>,
+)
+
+internal sealed interface PlanLimitCardBodyLayout {
+    data object Empty : PlanLimitCardBodyLayout
+
+    /** Symmetrical per-model-group layout (e.g. Antigravity Gemini and Claude and GPT pools). */
+    data class ModelGroups(
+        val sections: List<PlanCardGroupSection>,
+        val twoColumnRows: Boolean,
+    ) : PlanLimitCardBodyLayout
+
+    /** Plan-wide base pool on the left with per-model slices on the right (e.g. Claude Code). */
+    data class BasePoolWithExtras(
+        val primaryGroup: CardGroup,
+        val primaryRatios: List<Float>,
+        val extraGroups: List<CardGroup>,
+    ) : PlanLimitCardBodyLayout
+
+    /** Single plan-wide pool (e.g. Codex or OpenCode) in wide or narrow card layout. */
+    data class SinglePool(
+        val primaryGroup: CardGroup,
+        val primaryRatios: List<Float>,
+        val visibleWindows: List<CardWindow>,
+    ) : PlanLimitCardBodyLayout
+}
+
+/**
+ * Returns true when a plan card should span the full row width rather than pair in a 2-column
+ * grid (single card, multiple scope groups, or any multi-window model group).
+ */
+internal fun shouldPlanCardSpanFullWidth(
+    groups: List<CardGroup>,
+    totalCardCount: Int,
+): Boolean = totalCardCount == 1 || groups.size > 1 || groups.hasMultiWindowModelGroups()
+
+/**
+ * Builds the layout model for [PlanLimitCardView] so multi-group model pools (such as Google
+ * Antigravity) render every model group in upstream order with its own heading, rings, and
+ * period lines (longest-first) in both wide and narrow layouts, while single base-pool accounts
+ * keep their existing primary-pool layout unchanged.
+ */
+internal fun buildPlanLimitCardBodyLayout(
+    groups: List<CardGroup>,
+    isWide: Boolean,
+    isZh: Boolean,
+): PlanLimitCardBodyLayout {
+    if (groups.isEmpty()) return PlanLimitCardBodyLayout.Empty
+    if (groups.usesModelGroupPresentation()) {
+        val hasBasePool = groups.hasTimedBasePool()
+        val sections = groups.map { group ->
+            val heading = group.scope ?: if (hasBasePool) {
+                trU(isZh, "All models", "所有模型")
+            } else {
+                trU(isZh, "Other", "其他")
+            }
+            PlanCardGroupSection(
+                heading = heading,
+                windows = group.windows,
+                ratios = group.windows.map { it.percent / 100f },
+            )
+        }
+        return PlanLimitCardBodyLayout.ModelGroups(
+            sections = sections,
+            twoColumnRows = isWide && sections.size > 1,
+        )
+    }
+
+    val primaryGroup = groups.first()
+    val extraGroups = groups.drop(1)
+    val primaryRatios = primaryGroup.windows.map { it.percent / 100f }
+    return if (isWide && extraGroups.isNotEmpty()) {
+        PlanLimitCardBodyLayout.BasePoolWithExtras(
+            primaryGroup = primaryGroup,
+            primaryRatios = primaryRatios,
+            extraGroups = extraGroups.take(2),
+        )
+    } else {
+        PlanLimitCardBodyLayout.SinglePool(
+            primaryGroup = primaryGroup,
+            primaryRatios = primaryRatios,
+            visibleWindows = primaryGroup.windows.take(2),
+        )
+    }
+}
+
+/**
+ * Computes hero concentric ring ratios for [PlanLimitsDetailScreen]: multi-group model pools show
+ * all windows in display order (matching the composer tray and desktop rings), while single
+ * base-pool accounts show the primary pool windows.
+ */
+internal fun planDetailHeroRatios(
+    limits: List<PlanLimit>,
+    groups: List<CardGroup>,
+    nowMs: Double,
+): List<Float> = if (groups.usesModelGroupPresentation()) {
+    limits.cardWindows(nowMs).map { it.percent / 100f }
+} else {
+    groups.firstOrNull()?.windows?.map { it.percent / 100f }.orEmpty()
+}
+
+/** Computes the section header title for a group in [PlanLimitsDetailScreen]. */
+internal fun planDetailGroupHeaderTitle(
+    group: CardGroup,
+    hasTimedBasePool: Boolean,
+    isZh: Boolean,
+): String = group.scope?.let {
+    trU(isZh, "$it limits", "$it 专属窗口")
+} ?: if (hasTimedBasePool) {
+    trU(isZh, "Usage windows", "限额窗口")
+} else {
+    trU(isZh, "Other limits", "其他限额")
+}
+
+@Composable
+private fun PlanCardModelGroupCell(
+    section: PlanCardGroupSection,
+    nowMs: Double,
+    isZh: Boolean,
+    ringSize: Dp,
+    ringStroke: Dp,
+    modifier: Modifier = Modifier,
+) {
+    val colors = Palette.colors
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        Text(
+            text = section.heading,
+            style = KettuType.tag.copy(fontWeight = FontWeight.SemiBold),
+            color = colors.ink2,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            ConcentricLimitRings(
+                ratios = section.ratios,
+                size = ringSize,
+                strokeWidth = ringStroke,
+            )
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                section.windows.forEach { w ->
+                    CompactWindowLine(w, nowMs, isZh)
                 }
             }
         }
@@ -2950,8 +3180,9 @@ fun PlanLimitsDetailScreen(
             }
         } else {
             val groups = remember(card.limits, nowMs) { card.limits.cardGroups(nowMs) }
-            val heroRatios = remember(groups) {
-                groups.firstOrNull()?.windows?.map { it.percent / 100f }.orEmpty()
+            val hasTimedBasePool = remember(groups) { groups.hasTimedBasePool() }
+            val heroRatios = remember(card.limits, groups, nowMs) {
+                planDetailHeroRatios(card.limits, groups, nowMs)
             }
 
             Column(
@@ -3022,9 +3253,11 @@ fun PlanLimitsDetailScreen(
                 // 2. 完整限额窗口列表（按全套餐 / 单模型分组）
                 if (groups.isNotEmpty()) {
                     groups.forEach { group ->
-                        val headerTitle = group.scope?.let {
-                            trU(isZh, "$it limits", "$it 专属窗口")
-                        } ?: trU(isZh, "Usage windows", "限额窗口")
+                        val headerTitle = planDetailGroupHeaderTitle(
+                            group = group,
+                            hasTimedBasePool = hasTimedBasePool,
+                            isZh = isZh,
+                        )
                         KettuSectionHeader(title = headerTitle, count = group.windows.size)
 
                         KettuCard(
@@ -3995,11 +4228,17 @@ internal fun formatMetricValue(value: Double, metric: UsageMetric, scope: UsageS
         UsageMetric.Kind.REQUESTS, UsageMetric.Kind.TURNS -> formatInteger(value.roundToInt())
     }
 
-private fun shortWindowLabel(limit: PlanLimit, isZh: Boolean): String = when (limit.window) {
-    "five_hour", "rolling" -> trU(isZh, "5-hour", "5 小时")
-    "seven_day", "weekly" -> trU(isZh, "7-day", "7 天")
-    "monthly" -> trU(isZh, "Monthly", "月度")
-    "annual" -> trU(isZh, "Annual", "年度")
+internal fun shortWindowLabel(limit: PlanLimit, isZh: Boolean): String = when {
+    limit.window == "five_hour" || limit.window == "rolling" || limit.window.startsWith("five_hour_") ->
+        trU(isZh, "5-hour", "5 小时")
+    limit.window == "seven_day" || limit.window == "weekly" || limit.window.startsWith("seven_day_") ->
+        trU(isZh, "7-day", "7 天")
+    limit.window == "daily" || limit.window == "1_day" ->
+        trU(isZh, "Daily", "每日")
+    limit.window == "monthly" ->
+        trU(isZh, "Monthly", "月度")
+    limit.window == "annual" ->
+        trU(isZh, "Annual", "年度")
     else -> limit.label.substringBefore(" · ").ifBlank { limit.window }
 }
 

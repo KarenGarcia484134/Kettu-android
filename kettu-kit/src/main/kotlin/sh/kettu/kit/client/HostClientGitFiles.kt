@@ -21,6 +21,7 @@ import sh.kettu.kit.model.GitTools
 import sh.kettu.kit.model.ImportableSessions
 import sh.kettu.kit.model.IssueLookup
 import sh.kettu.kit.model.MediaRead
+import sh.kettu.kit.model.MediaReferences
 import sh.kettu.kit.model.ModelJson
 import sh.kettu.kit.model.Project
 import sh.kettu.kit.model.ProjectIcon
@@ -284,6 +285,37 @@ suspend fun HostClient.readMedia(
         if (length != null) put("length", length)
     }) as? JsonObject ?: throw HostRpcException("internal", "主机对 media.read 返回了无效响应")
     return MediaRead.fromJson(result)
+}
+
+/**
+ * Queries `media.read` across ordered path candidates ([MediaReferences.readCandidates]) so
+ * out-of-project media files match the host's thread-mention check regardless of percent-encoding.
+ */
+suspend fun HostClient.readMediaWithFallback(
+    projectPath: String,
+    path: String,
+    sessionId: String? = null,
+    offset: Int? = null,
+    length: Int? = null,
+): MediaRead {
+    val candidates = MediaReferences.readCandidates(path)
+    var bestFailure: MediaRead = MediaRead.NotFound
+    for ((index, candidate) in candidates.withIndex()) {
+        val read = readMedia(
+            projectPath = projectPath,
+            path = candidate,
+            sessionId = sessionId,
+            offset = offset,
+            length = length,
+        )
+        when (read) {
+            is MediaRead.Granted -> return read
+            MediaRead.NotFound -> bestFailure = MediaRead.NotFound
+            MediaRead.Forbidden -> if (index == 0) bestFailure = MediaRead.Forbidden
+            else -> return read
+        }
+    }
+    return bestFailure
 }
 
 suspend fun HostClient.createFile(projectPath: String, path: String, folder: Boolean) {
