@@ -149,6 +149,15 @@ sealed class RelayPreference {
 
     abstract val rawValue: String
 
+    /**
+     * Normalizes global relay preferences so Settings › Connection stays strictly official-only
+     * (converting any legacy [Own] preference back to [Automatic]).
+     */
+    fun normalizeOfficialOnly(): RelayPreference = when (this) {
+        is Own -> Automatic
+        Automatic, is Official -> this
+    }
+
     companion object {
         fun fromRawValue(rawValue: String?): RelayPreference {
             val raw = rawValue?.trim()?.takeIf { it.isNotEmpty() && it != "auto" } ?: return Automatic

@@ -355,37 +355,47 @@ object RawDeflate {
         }
     }
 
+    private val DUMMY_DEFLATE_BYTE = byteArrayOf(0)
+
     /**
-     * 解压 raw deflate 字节，一旦输出超过 [limit] 立即中止并抛出 `TOO_LONG`（防御压缩炸弹）。
+     * Inflates raw deflate bytes, aborting immediately if output exceeds [limit] bytes.
+     * Supplies the single trailing dummy byte documented by `Inflater(nowrap = true)` if the
+     * native zlib implementation requests input at EOF to finalize a raw stream.
      */
     fun inflate(data: ByteArray, limit: Int): ByteArray {
         if (data.isEmpty()) {
-            throw NoiseChannel.Failure(NoiseChannel.Failure.Reason.MALFORMED_DEFLATE, message = "空的 deflate 数据")
+            throw NoiseChannel.Failure(NoiseChannel.Failure.Reason.MALFORMED_DEFLATE, message = "Empty deflate payload")
         }
         val inflater = Inflater(true)
         return try {
             inflater.setInput(data)
             val out = ByteArrayOutputStream(minOf(data.size * 2, 8192))
             val buffer = ByteArray(8192)
+            var fedDummy = false
             while (!inflater.finished()) {
                 val count = try {
                     inflater.inflate(buffer)
                 } catch (e: DataFormatException) {
-                    throw NoiseChannel.Failure(NoiseChannel.Failure.Reason.MALFORMED_DEFLATE, message = "deflate 流损坏", cause = e)
+                    throw NoiseChannel.Failure(NoiseChannel.Failure.Reason.MALFORMED_DEFLATE, message = "Corrupt deflate stream", cause = e)
                 }
                 if (count > 0) {
                     if (out.size() + count > limit) {
-                        throw NoiseChannel.Failure(NoiseChannel.Failure.Reason.TOO_LONG, message = "解压后体积超过上限")
+                        throw NoiseChannel.Failure(NoiseChannel.Failure.Reason.TOO_LONG, message = "Inflated payload exceeds limit")
                     }
                     out.write(buffer, 0, count)
-                } else {
-                    if (inflater.needsDictionary() || inflater.needsInput()) {
-                        throw NoiseChannel.Failure(NoiseChannel.Failure.Reason.MALFORMED_DEFLATE, message = "deflate 流不完整或需要字典")
+                } else if (inflater.needsDictionary()) {
+                    throw NoiseChannel.Failure(NoiseChannel.Failure.Reason.MALFORMED_DEFLATE, message = "Deflate stream requires dictionary")
+                } else if (inflater.needsInput()) {
+                    if (fedDummy || inflater.remaining > 0) {
+                        throw NoiseChannel.Failure(NoiseChannel.Failure.Reason.MALFORMED_DEFLATE, message = "Truncated deflate stream")
                     }
+                    fedDummy = true
+                    inflater.setInput(DUMMY_DEFLATE_BYTE)
                 }
             }
-            if (inflater.remaining > 0) {
-                throw NoiseChannel.Failure(NoiseChannel.Failure.Reason.MALFORMED_DEFLATE, message = "deflate 尾部存在多余字节")
+            val allowedRemaining = if (fedDummy) 1 else 0
+            if (inflater.remaining > allowedRemaining) {
+                throw NoiseChannel.Failure(NoiseChannel.Failure.Reason.MALFORMED_DEFLATE, message = "Trailing bytes after deflate stream")
             }
             out.toByteArray()
         } finally {

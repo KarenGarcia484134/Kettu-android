@@ -301,21 +301,27 @@ data class ThoughtEntry(
     val durationMs: Double? = null,
 )
 
-/** 工具调用输入过长时的摘要占位（此时 `rawInput` 为 null）。 */
+/** Digest placeholder for an oversized tool input (when `rawInput` is omitted). */
 @Serializable
 data class ToolInputDigest(
+    @Serializable(with = FlexibleIntSerializer::class)
     val size: Int,
+    @Serializable(with = FlexibleIntSerializer::class)
     val lines: Int,
 )
 
-/** 工具输出或 Diff 过长时的摘要占位。 */
+/** Digest placeholder for an oversized tool output or diff. */
 @Serializable
 data class ContentDigest(
     val of: Of,
+    @Serializable(with = FlexibleIntSerializer::class)
     val size: Int,
+    @Serializable(with = FlexibleIntSerializer::class)
     val lines: Int? = null,
     val path: String? = null,
+    @Serializable(with = FlexibleIntSerializer::class)
     val added: Int? = null,
+    @Serializable(with = FlexibleIntSerializer::class)
     val removed: Int? = null,
 ) {
     @Serializable(with = ContentDigestOfSerializer::class)
@@ -661,13 +667,14 @@ data class CompactionEntry(
     val summary: String,
 )
 
-/** 轮次结束分隔线条目。 */
+/** Turn completion divider entry. */
 @Serializable
 data class TurnEndEntry(
     val id: String,
     val stopReason: StopReason,
     val durationMs: Double,
     /** Context tokens reported when this turn ended, used for prompt cache resend estimates. */
+    @Serializable(with = FlexibleIntSerializer::class)
     val used: Int? = null,
 )
 

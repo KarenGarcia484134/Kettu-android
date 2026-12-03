@@ -35,6 +35,8 @@ data class AccountHttpRequest(
     val body: ByteArray? = null,
     val contentType: String? = null,
     val timeoutMs: Long? = null,
+    /** Optional leaf certificate SPKI SHA-256 base64url pin for bare-IP regional relays. */
+    val pin: String? = null,
 )
 
 /** 账号服务 HTTP 响应抽象。 */

@@ -3,21 +3,45 @@ package sh.kettu.android.app
 import sh.kettu.android.ui.common.HostLinkVisual
 import sh.kettu.kit.model.RelayRegionStatus
 import sh.kettu.kit.remote.HostReach
+import sh.kettu.kit.remote.HostRelayPreference
 import sh.kettu.kit.remote.OwnRelay
 import sh.kettu.kit.remote.Relay
+import sh.kettu.kit.remote.RelayPreference
 import sh.kettu.kit.remote.RelayRegionService
 import sh.kettu.kit.remote.RelayRegions
 import sh.kettu.kit.remote.RelayUse
 import java.util.Locale
 
 /**
- * Unified relay region name resolution, active-region detection, and connection summary formatting.
- * Ensures every Android screen resolves signed relay regions consistently (including pinned bare-IP
- * regional nodes) and only falls back to host/IP:port for self-hosted or truly unknown relays.
+ * Unified privacy-safe relay region resolution, global official-only preference normalization,
+ * active-region detection, and connection summary formatting across all Android screens.
+ *
+ * Official Kettu relays always render localized region names (or generic official labels) and
+ * never expose raw official hostnames, bare IP addresses, or unlocalized region identifiers.
  */
 object RelayDisplay {
 
     private val generatedNodeIdRegex = Regex("^node-[a-f0-9]{6,}$", RegexOption.IGNORE_CASE)
+    private val rawRegionCodeRegex = Regex("^[a-z]{2,4}(-[a-z0-9]{1,8})+$")
+
+    /** Visual tone for compact route pills in Computers and Connection settings. */
+    enum class RoutePillTone {
+        Success,
+        Primary,
+        Neutral,
+    }
+
+    /** Compact route badge displayed beside a computer name or route status row. */
+    data class RoutePillSpec(
+        val label: String,
+        val tone: RoutePillTone,
+    )
+
+    /** Per-host live route summary row shown in Settings › Connection › Each computer now. */
+    data class ConnectionHostRouteSummary(
+        val detail: String,
+        val pill: RoutePillSpec,
+    )
 
     /** Lightweight projection of a host's connection state used for active-region calculation. */
     data class HostConnectionEntry(
@@ -25,10 +49,12 @@ object RelayDisplay {
         val reach: HostReach?,
         val ownRelay: String? = null,
         val isOwnRelay: Boolean = false,
+        val usesKettuRelay: Boolean = true,
     )
 
-    /** Display model for one row in Connection -> Regions. */
+    /** Display model for one official region row in the Settings › Connection region picker. */
     data class ConnectionRegionRow(
+        val regionId: String,
         val origin: String,
         val name: String,
         val pin: String?,
@@ -36,7 +62,7 @@ object RelayDisplay {
         val inUse: Boolean,
     )
 
-    /** Returns the active BCP-47 language tag aligned with KettuStrings' current display locale. */
+    /** Returns the active BCP-47 language tag aligned with [KettuStrings]'s current display locale. */
     fun activeRegionLanguageTag(): String = when (KettuStrings.currentLocale) {
         "en" -> "en"
         "zh-CN", "zh-Hans", "zh" -> "zh-CN"
@@ -51,6 +77,10 @@ object RelayDisplay {
         }
     }
 
+    /** Normalizes any legacy global [RelayPreference.Own] back to [RelayPreference.Automatic]. */
+    fun normalizeGlobalOfficialPreference(preference: RelayPreference): RelayPreference =
+        preference.normalizeOfficialOnly()
+
     /** Returns whether [origin] refers to the main Kettu relay after origin normalization. */
     fun isMainRelayOrigin(origin: String, main: String = Relay.MAIN): Boolean {
         val normalizedOrigin = RelayRegions.normalizeOrigin(origin) ?: return false
@@ -59,17 +89,36 @@ object RelayDisplay {
     }
 
     /**
-     * Resolves a relay origin or region ID against the verified signed regions [snapshot] for
-     * [languageTag]. Falls back to host / `IP:port` (via [OwnRelay.name]) only when the relay is
-     * self-hosted or cannot be matched to any known Kettu region.
+     * Returns true only when [reach] routes through an owner-hosted relay rather than an official
+     * Kettu relay (including pinned bare-IP official nodes not yet cached in [snapshot]).
      */
-    fun resolveRelayRegionName(
+    fun isOwnRelayRoute(
+        reach: HostReach.Relay,
+        hostUi: HostUiState,
+        snapshot: RelayRegionService.Snapshot = RelayRegionService.Snapshot(),
+        main: String = Relay.MAIN,
+    ): Boolean {
+        if (snapshot.isKnownOrigin(reach.origin)) return false
+        if (isMainRelayOrigin(reach.origin, main)) return false
+        val normalizedReach = RelayRegions.normalizeOrigin(reach.origin) ?: reach.origin.trim()
+        val normalizedOwn = hostUi.ownRelay?.let { RelayRegions.normalizeOrigin(it) ?: it.trim() }
+        if (normalizedOwn != null && normalizedOwn == normalizedReach) return true
+        return RelayUse.isOwnReach(reach.origin, reach.region, main) &&
+            (hostUi.ownRelay != null || !hostUi.usesKettuRelay)
+    }
+
+    /**
+     * Resolves a localized display name for an official Kettu relay [origin] or region ID against
+     * the verified signed [snapshot], returning null instead of leaking raw hostnames, bare IP
+     * addresses, or unlocalized region identifiers when unknown.
+     */
+    fun resolveOfficialRegionNameOrNull(
         origin: String,
         snapshot: RelayRegionService.Snapshot,
         main: String = Relay.MAIN,
         regionHint: String? = null,
         languageTag: String = activeRegionLanguageTag(),
-    ): String {
+    ): String? {
         val trimmedOrigin = origin.trim()
         val normalizedOrigin = RelayRegions.normalizeOrigin(trimmedOrigin)
 
@@ -91,7 +140,7 @@ object RelayDisplay {
             }
             snapshot.localizedNameById(hint, languageTag)?.let { return it }
             snapshot.findRegionByDefaultName(hint)?.let { return it.localizedName(languageTag) }
-            if (isReadableRegionHint(hint)) {
+            if (isSafeOfficialRegionHint(hint)) {
                 return hint
             }
         }
@@ -102,17 +151,63 @@ object RelayDisplay {
                 snapshot.localizedNameById(short, languageTag)?.let { return it }
                 return KettuStrings.tf("Region %@", short.uppercase(Locale.US))
             }
-            return OwnRelay.name(normalizedOrigin)
         }
 
-        return OwnRelay.name(trimmedOrigin)
+        return null
     }
 
     /**
-     * Resolves the display label for one entry in Remote Access -> Relay status list.
-     * Prefers localized names from the signed [snapshot] (by region ID or normalized URL), then
-     * host-provided localized names on [region], and falls back to the raw region ID only if
-     * unknown.
+     * Resolves a localized official relay region label, never exposing raw official hostnames,
+     * bare IP addresses, or unlocalized region identifiers.
+     */
+    fun resolveOfficialRelayRegionName(
+        origin: String,
+        snapshot: RelayRegionService.Snapshot,
+        main: String = Relay.MAIN,
+        regionHint: String? = null,
+        languageTag: String = activeRegionLanguageTag(),
+    ): String = resolveOfficialRegionNameOrNull(
+        origin = origin,
+        snapshot = snapshot,
+        main = main,
+        regionHint = regionHint,
+        languageTag = languageTag,
+    ) ?: KettuStrings.t("Official relay")
+
+    /**
+     * Resolves a relay origin or region ID against the verified signed regions [snapshot] for
+     * [languageTag]. Falls back to host / `IP:port` (via [OwnRelay.name]) only for explicit
+     * owner-hosted relays; official or bare-IP entries without an own-relay context never leak.
+     */
+    fun resolveRelayRegionName(
+        origin: String,
+        snapshot: RelayRegionService.Snapshot,
+        main: String = Relay.MAIN,
+        regionHint: String? = null,
+        languageTag: String = activeRegionLanguageTag(),
+        allowOwnFallback: Boolean = false,
+    ): String {
+        resolveOfficialRegionNameOrNull(
+            origin = origin,
+            snapshot = snapshot,
+            main = main,
+            regionHint = regionHint,
+            languageTag = languageTag,
+        )?.let { return it }
+
+        if (allowOwnFallback) {
+            val trimmedOrigin = origin.trim()
+            val normalizedOrigin = RelayRegions.normalizeOrigin(trimmedOrigin)
+            return OwnRelay.name(normalizedOrigin ?: trimmedOrigin)
+        }
+        return KettuStrings.t("Official relay")
+    }
+
+    /**
+     * Resolves the display label for one entry in Remote Access -> Automatic regions.
+     * Prefers localized names from the signed [snapshot] or host-reported localized labels on
+     * [region], and falls back to `"Official relay"` rather than exposing raw node IDs, hostnames,
+     * or bare IP addresses.
      */
     fun resolveRemoteAccessRegionName(
         region: RelayRegionStatus,
@@ -132,29 +227,61 @@ object RelayDisplay {
         if (url.isNotEmpty()) {
             snapshot.localizedNameFor(url, languageTag)?.let { return it }
         }
-        if (!region.name.isNullOrBlank() || region.names.isNotEmpty()) {
-            val localized = RelayRegions.localizedName(
-                fallback = region.name ?: id,
-                names = region.names,
-                languageTag = languageTag,
-            )
-            if (localized.isNotBlank()) return localized
+        region.localizedName(languageTag)?.let { hostLocalized ->
+            if (isSafeOfficialRegionHint(hostLocalized)) {
+                return hostLocalized
+            }
         }
-        if (id.isEmpty() && url.isNotEmpty()) {
+        if (url.isNotEmpty()) {
             val normalizedUrl = RelayRegions.normalizeOrigin(url)
             val short = normalizedUrl?.let { Relay.region(it, main) }
             if (short != null) {
+                snapshot.localizedNameById(short, languageTag)?.let { return it }
                 return KettuStrings.tf("Region %@", short.uppercase(Locale.US))
             }
-            return OwnRelay.name(normalizedUrl ?: url)
         }
-        return id.ifEmpty { OwnRelay.name(url) }
+        return KettuStrings.t("Official relay")
+    }
+
+    /** Resolves an official region identifier (`"main"` or region ID) to its canonical origin when known. */
+    fun resolveOfficialOriginForId(
+        id: String,
+        snapshot: RelayRegionService.Snapshot,
+        main: String = Relay.MAIN,
+    ): String? {
+        val normalizedMain = RelayRegions.normalizeOrigin(main) ?: main
+        val trimmed = id.trim()
+        if (trimmed.isEmpty() || trimmed.equals("main", ignoreCase = true)) {
+            return normalizedMain
+        }
+        snapshot.findRegionById(trimmed)?.origin?.let { return RelayRegions.normalizeOrigin(it) ?: it }
+        snapshot.regions.firstOrNull { Relay.region(it.origin, normalizedMain)?.equals(trimmed, ignoreCase = true) == true }
+            ?.origin?.let { return RelayRegions.normalizeOrigin(it) ?: it }
+        snapshot.knownRegions.firstOrNull { Relay.region(it.origin, normalizedMain)?.equals(trimmed, ignoreCase = true) == true }
+            ?.origin?.let { return RelayRegions.normalizeOrigin(it) ?: it }
+        snapshot.names.keys.firstOrNull { Relay.region(it, normalizedMain)?.equals(trimmed, ignoreCase = true) == true }
+            ?.let { return RelayRegions.normalizeOrigin(it) ?: it }
+        return null
+    }
+
+    /** Resolves the canonical official region ID (`"main"` or region ID) for an official relay origin. */
+    fun officialRegionIdForOrigin(
+        origin: String,
+        snapshot: RelayRegionService.Snapshot,
+        main: String = Relay.MAIN,
+    ): String {
+        val normalizedMain = RelayRegions.normalizeOrigin(main) ?: main
+        val normalizedOrigin = RelayRegions.normalizeOrigin(origin) ?: origin.trim()
+        if (isMainRelayOrigin(normalizedOrigin, normalizedMain)) return "main"
+        return snapshot.findRegionByOrigin(normalizedOrigin)?.id
+            ?: Relay.region(normalizedOrigin, normalizedMain)
+            ?: "main"
     }
 
     /**
      * Collects canonical normalized origins of official Kettu relay regions currently carrying at
      * least one online host (including pinned bare-IP regions from the signed list, while strictly
-     * excluding self-hosted relays).
+     * excluding owner-hosted relays).
      */
     fun activeOfficialRelayOrigins(
         hosts: List<HostConnectionEntry>,
@@ -167,13 +294,20 @@ object RelayDisplay {
             val reach = entry.reach as? HostReach.Relay ?: continue
             val regionHint = reach.region
             val isKnownOfficial = snapshot.isKnownOrigin(reach.origin) ||
+                isMainRelayOrigin(reach.origin, main) ||
                 (
                     regionHint != null && (
                         snapshot.findRegionById(regionHint) != null ||
                             snapshot.findRegionByDefaultName(regionHint) != null
                         )
                     )
-            if (!isKnownOfficial && (RelayUse.isOwnReach(reach.origin, regionHint, main) || entry.isOwnRelay)) {
+            val normalizedReach = RelayRegions.normalizeOrigin(reach.origin) ?: reach.origin.trim()
+            val normalizedOwn = entry.ownRelay?.let { RelayRegions.normalizeOrigin(it) ?: it.trim() }
+            val matchesOwn = normalizedOwn != null && normalizedOwn == normalizedReach
+            if (!isKnownOfficial && (matchesOwn || entry.isOwnRelay || (!entry.usesKettuRelay && RelayUse.isOwnReach(reach.origin, regionHint, main)))) {
+                continue
+            }
+            if (!isKnownOfficial && RelayUse.isOwnReach(reach.origin, regionHint, main)) {
                 continue
             }
             val matched = snapshot.findRegionByOrigin(reach.origin)
@@ -192,8 +326,9 @@ object RelayDisplay {
     }
 
     /**
-     * Builds the sorted rows for Connection -> Regions: active in-use regions appear first, then
-     * standby regions ordered by lowest measured round-trip latency.
+     * Builds the sorted pure-official rows for Settings › Connection's region picker sheet:
+     * active official regions appear first, then remaining verified official regions ordered by
+     * lowest measured round-trip latency. Owner-hosted relays are strictly excluded.
      */
     fun buildConnectionRegionRows(
         snapshot: RelayRegionService.Snapshot,
@@ -203,10 +338,15 @@ object RelayDisplay {
         languageTag: String = activeRegionLanguageTag(),
     ): List<ConnectionRegionRow> {
         val normalizedMain = RelayRegions.normalizeOrigin(main) ?: main
-        val normalizedInUse = inUseOrigins.mapTo(LinkedHashSet()) { origin ->
-            snapshot.findRegionByOrigin(origin)?.origin?.let { RelayRegions.normalizeOrigin(it) ?: it }
+        val normalizedInUse = inUseOrigins.mapNotNullTo(LinkedHashSet()) { origin ->
+            val known = snapshot.findRegionByOrigin(origin)
+            val canonical = known?.origin?.let { RelayRegions.normalizeOrigin(it) ?: it }
                 ?: RelayRegions.normalizeOrigin(origin)
                 ?: origin.trim()
+            val isOfficial = known != null ||
+                isMainRelayOrigin(canonical, normalizedMain) ||
+                Relay.isTrusted(canonical, normalizedMain)
+            canonical.takeIf { it.isNotEmpty() && isOfficial }
         }
         val normalizedLiveRtts = LinkedHashMap<String, Int?>()
         for ((orig, rtt) in liveMeasuredRtts) {
@@ -217,6 +357,7 @@ object RelayDisplay {
         val base = if (snapshot.regions.isEmpty()) {
             listOf(
                 ConnectionRegionRow(
+                    regionId = "main",
                     origin = normalizedMain,
                     name = KettuStrings.t("Main relay"),
                     pin = null,
@@ -227,12 +368,14 @@ object RelayDisplay {
         } else {
             snapshot.regions.map { region ->
                 val canonical = RelayRegions.normalizeOrigin(region.origin) ?: region.origin
-                val label = if (isMainRelayOrigin(canonical, normalizedMain) || region.id.equals("main", ignoreCase = true)) {
+                val isMain = isMainRelayOrigin(canonical, normalizedMain) || region.id.equals("main", ignoreCase = true)
+                val label = if (isMain) {
                     KettuStrings.t("Main relay")
                 } else {
                     region.localizedName(languageTag)
                 }
                 ConnectionRegionRow(
+                    regionId = if (isMain) "main" else region.id,
                     origin = canonical,
                     name = label,
                     pin = region.pin,
@@ -248,8 +391,9 @@ object RelayDisplay {
             .map { orig ->
                 val known = snapshot.findRegionByOrigin(orig)
                 ConnectionRegionRow(
+                    regionId = officialRegionIdForOrigin(orig, snapshot, normalizedMain),
                     origin = orig,
-                    name = resolveRelayRegionName(
+                    name = resolveOfficialRelayRegionName(
                         origin = orig,
                         snapshot = snapshot,
                         main = normalizedMain,
@@ -269,9 +413,363 @@ object RelayDisplay {
     }
 
     /**
-     * Compact host connection label used in You -> Computers and Connection -> Each computer now.
-     * Examples: "Same network", "Relay · Shanghai" / "中继 · 上海", "Relay · Main relay" / "中继 · 主中继",
-     * or "Relay · relay.example.com" for self-hosted / unknown relays.
+     * Compact one-line summary for Settings › Connection's collapsed Official relay region row.
+     * Legacy [RelayPreference.Own] is normalized to [RelayPreference.Automatic].
+     */
+    fun formatOfficialPreferenceSummary(
+        preference: RelayPreference,
+        snapshot: RelayRegionService.Snapshot,
+        inUseOrigins: Set<String>,
+        main: String = Relay.MAIN,
+        languageTag: String = activeRegionLanguageTag(),
+    ): String {
+        val normalizedPref = normalizeGlobalOfficialPreference(preference)
+        return when (normalizedPref) {
+            RelayPreference.Automatic, is RelayPreference.Own -> {
+                val activeOrFastest = activeOrFastestOfficialOrigin(snapshot, inUseOrigins, main)
+                if (activeOrFastest != null) {
+                    val label = resolveOfficialRelayRegionName(
+                        origin = activeOrFastest,
+                        snapshot = snapshot,
+                        main = main,
+                        languageTag = languageTag,
+                    )
+                    val rtt = snapshot.roundTripFor(activeOrFastest)
+                    if (rtt != null) {
+                        KettuStrings.tf("Automatic · Current: %@ · %@", label, "$rtt ms")
+                    } else {
+                        KettuStrings.tf("Automatic · Current: %@", label)
+                    }
+                } else {
+                    KettuStrings.t("Automatic · Picks the fastest official region")
+                }
+            }
+            is RelayPreference.Official -> {
+                val origin = resolveOfficialOriginForId(normalizedPref.id, snapshot, main)
+                val label = if (normalizedPref.id.equals("main", ignoreCase = true)) {
+                    KettuStrings.t("Main relay")
+                } else if (origin != null) {
+                    resolveOfficialRelayRegionName(
+                        origin = origin,
+                        snapshot = snapshot,
+                        main = main,
+                        regionHint = normalizedPref.id,
+                        languageTag = languageTag,
+                    )
+                } else {
+                    snapshot.localizedNameById(normalizedPref.id, languageTag)
+                        ?: KettuStrings.t("Official relay")
+                }
+                val rtt = origin?.let { snapshot.roundTripFor(it) }
+                if (rtt != null) {
+                    KettuStrings.tf("Fixed: %@ · %@", label, "$rtt ms")
+                } else {
+                    KettuStrings.tf("Fixed: %@", label)
+                }
+            }
+        }
+    }
+
+    private fun activeOrFastestOfficialOrigin(
+        snapshot: RelayRegionService.Snapshot,
+        inUseOrigins: Set<String>,
+        main: String,
+    ): String? {
+        val normalizedMain = RelayRegions.normalizeOrigin(main) ?: main
+        val validActive = inUseOrigins
+            .mapNotNull { origin ->
+                val known = snapshot.findRegionByOrigin(origin)
+                val canonical = known?.origin?.let { RelayRegions.normalizeOrigin(it) ?: it }
+                    ?: RelayRegions.normalizeOrigin(origin)
+                val isOfficial = canonical != null && (
+                    known != null ||
+                        isMainRelayOrigin(canonical, normalizedMain) ||
+                        Relay.isTrusted(canonical, normalizedMain)
+                    )
+                canonical?.takeIf { isOfficial }
+            }
+            .distinct()
+            .sortedWith(
+                compareBy<String> { snapshot.roundTripFor(it) ?: Int.MAX_VALUE }
+                    .thenBy { it },
+            )
+        if (validActive.isNotEmpty()) return validActive.first()
+        val listed = snapshot.regions.map { RelayRegions.normalizeOrigin(it.origin) ?: it.origin }
+        return listed.minWithOrNull(
+            compareBy<String> { snapshot.roundTripFor(it) ?: Int.MAX_VALUE }
+                .thenBy { listed.indexOf(it) },
+        )
+    }
+
+    /**
+     * Compact host route pill displayed beside a computer's name in Computers (Frame 6).
+     * Never exposes raw official hostnames, bare IPs, or raw region IDs.
+     */
+    fun formatHostRoutePill(
+        hostUi: HostUiState,
+        snapshot: RelayRegionService.Snapshot = RelayRegionService.Snapshot(),
+        main: String = Relay.MAIN,
+        languageTag: String = activeRegionLanguageTag(),
+    ): RoutePillSpec? {
+        if (hostUi.linkVisual != HostLinkVisual.Online) return null
+        return when (val r = hostUi.reach) {
+            is HostReach.Direct -> RoutePillSpec(
+                label = KettuStrings.t("Direct"),
+                tone = RoutePillTone.Success,
+            )
+            is HostReach.Relay -> {
+                if (isOwnRelayRoute(r, hostUi, snapshot, main)) {
+                    val rtt = snapshot.ownRoundTripFor(r.origin)
+                    val label = if (rtt != null) {
+                        KettuStrings.tf("Own · %@", "$rtt ms")
+                    } else {
+                        KettuStrings.t("Own relay")
+                    }
+                    RoutePillSpec(label = label, tone = RoutePillTone.Primary)
+                } else {
+                    val regionName = resolveOfficialRegionNameOrNull(
+                        origin = r.origin,
+                        snapshot = snapshot,
+                        main = main,
+                        regionHint = r.region,
+                        languageTag = languageTag,
+                    ) ?: KettuStrings.t("Official relay")
+                    val rtt = snapshot.roundTripFor(r.origin)
+                    val label = if (rtt != null) "$regionName · $rtt ms" else regionName
+                    val tone = if (rtt != null && rtt < 80) RoutePillTone.Success else RoutePillTone.Neutral
+                    RoutePillSpec(label = label, tone = tone)
+                }
+            }
+            else -> null
+        }
+    }
+
+    /**
+     * Connection subtitle line for Computers list cards (Frame 6), appending `Dual relay` when
+     * both official and owner-hosted relays are configured.
+     */
+    fun formatHostListConnectionLine(
+        hostUi: HostUiState,
+        snapshot: RelayRegionService.Snapshot = RelayRegionService.Snapshot(),
+        main: String = Relay.MAIN,
+        languageTag: String = activeRegionLanguageTag(),
+    ): String {
+        if (hostUi.linkVisual != HostLinkVisual.Online && hostUi.isActivelyRestartingForUpdate()) {
+            return KettuStrings.t("Restarting to install update…")
+        }
+        return when (hostUi.linkVisual) {
+            HostLinkVisual.Online -> {
+                val base = when (val r = hostUi.reach) {
+                    is HostReach.Direct -> KettuStrings.t("Direct (LAN)")
+                    is HostReach.Relay -> {
+                        if (isOwnRelayRoute(r, hostUi, snapshot, main)) {
+                            if (hostUi.hasDualRelay && hostUi.relayRoutePreference == HostRelayPreference.OWN) {
+                                KettuStrings.t("Own relay · Prefer own")
+                            } else {
+                                KettuStrings.tf("Own relay · %@", OwnRelay.name(r.origin))
+                            }
+                        } else {
+                            val regionName = resolveOfficialRegionNameOrNull(
+                                origin = r.origin,
+                                snapshot = snapshot,
+                                main = main,
+                                regionHint = r.region,
+                                languageTag = languageTag,
+                            )
+                            if (regionName != null) {
+                                KettuStrings.tf("Official relay · %@", regionName)
+                            } else {
+                                KettuStrings.t("Official relay")
+                            }
+                        }
+                    }
+                    else -> KettuStrings.t("Online")
+                }
+                if (hostUi.hasDualRelay) {
+                    "$base · ${KettuStrings.t("Dual relay")}"
+                } else {
+                    base
+                }
+            }
+            HostLinkVisual.Connecting -> KettuStrings.t("Connecting…")
+            HostLinkVisual.Reconnecting -> KettuStrings.t("Reconnecting…")
+            HostLinkVisual.Failed -> hostUi.displayNotice() ?: KettuStrings.t("Couldn't connect")
+            HostLinkVisual.Offline -> hostUi.displayNotice() ?: KettuStrings.t("Offline")
+        }
+    }
+
+    /**
+     * Per-host route summary row for Settings › Connection › Each computer now (Frame 7).
+     * Clearly marks official-only hosts as paused/direct-only while own-relay hosts stay connected
+     * when the official Kettu relay toggle is switched off.
+     */
+    fun formatConnectionHostRoute(
+        hostUi: HostUiState,
+        officialRelayOn: Boolean,
+        signedIn: Boolean,
+        snapshot: RelayRegionService.Snapshot = RelayRegionService.Snapshot(),
+        main: String = Relay.MAIN,
+        languageTag: String = activeRegionLanguageTag(),
+    ): ConnectionHostRouteSummary {
+        val officialPaused = signedIn && !officialRelayOn && hostUi.usesKettuRelay && hostUi.ownRelay == null
+        if (hostUi.linkVisual != HostLinkVisual.Online && hostUi.isActivelyRestartingForUpdate()) {
+            return ConnectionHostRouteSummary(
+                detail = KettuStrings.t("Restarting to install update…"),
+                pill = RoutePillSpec(KettuStrings.t("Restarting…"), RoutePillTone.Primary),
+            )
+        }
+        return when (hostUi.linkVisual) {
+            HostLinkVisual.Online -> when (val r = hostUi.reach) {
+                is HostReach.Direct -> ConnectionHostRouteSummary(
+                    detail = KettuStrings.t("Direct (LAN)"),
+                    pill = RoutePillSpec(KettuStrings.t("Direct"), RoutePillTone.Success),
+                )
+                is HostReach.Relay -> {
+                    if (isOwnRelayRoute(r, hostUi, snapshot, main)) {
+                        val detail = if (hostUi.hasDualRelay && hostUi.relayRoutePreference == HostRelayPreference.OWN) {
+                            KettuStrings.t("Own relay · Prefer own")
+                        } else {
+                            KettuStrings.tf("Own relay · %@", OwnRelay.name(r.origin))
+                        }
+                        val rtt = snapshot.ownRoundTripFor(r.origin)
+                        val pill = if (rtt != null) {
+                            RoutePillSpec("$rtt ms", RoutePillTone.Primary)
+                        } else {
+                            RoutePillSpec(KettuStrings.t("Own relay"), RoutePillTone.Primary)
+                        }
+                        ConnectionHostRouteSummary(detail = detail, pill = pill)
+                    } else {
+                        val regionName = resolveOfficialRegionNameOrNull(
+                            origin = r.origin,
+                            snapshot = snapshot,
+                            main = main,
+                            regionHint = r.region,
+                            languageTag = languageTag,
+                        )
+                        val detail = if (regionName != null) {
+                            KettuStrings.tf("Official relay · %@", regionName)
+                        } else {
+                            KettuStrings.t("Official relay")
+                        }
+                        val rtt = snapshot.roundTripFor(r.origin)
+                        val pill = if (rtt != null) {
+                            RoutePillSpec(
+                                label = "$rtt ms",
+                                tone = if (rtt < 80) RoutePillTone.Success else RoutePillTone.Neutral,
+                            )
+                        } else {
+                            RoutePillSpec(KettuStrings.t("Official relay"), RoutePillTone.Neutral)
+                        }
+                        ConnectionHostRouteSummary(detail = detail, pill = pill)
+                    }
+                }
+                else -> ConnectionHostRouteSummary(
+                    detail = KettuStrings.t("Online"),
+                    pill = RoutePillSpec(KettuStrings.t("Online"), RoutePillTone.Success),
+                )
+            }
+            HostLinkVisual.Connecting -> ConnectionHostRouteSummary(
+                detail = KettuStrings.t("Connecting…"),
+                pill = RoutePillSpec(KettuStrings.t("Connecting"), RoutePillTone.Primary),
+            )
+            HostLinkVisual.Reconnecting -> ConnectionHostRouteSummary(
+                detail = KettuStrings.t("Reconnecting…"),
+                pill = RoutePillSpec(KettuStrings.t("Connecting"), RoutePillTone.Primary),
+            )
+            HostLinkVisual.Offline, HostLinkVisual.Failed -> {
+                if (officialPaused) {
+                    ConnectionHostRouteSummary(
+                        detail = KettuStrings.t("Official relay off (direct only)"),
+                        pill = RoutePillSpec(KettuStrings.t("Paused"), RoutePillTone.Neutral),
+                    )
+                } else {
+                    ConnectionHostRouteSummary(
+                        detail = hostUi.displayNotice() ?: KettuStrings.t("Offline"),
+                        pill = RoutePillSpec(KettuStrings.t("Offline"), RoutePillTone.Neutral),
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Current route value displayed on Computer Detail (Frame 8), using localized official region
+     * names + latency and never exposing raw official hostnames or bare IP addresses.
+     */
+    fun formatHostDetailCurrentRoute(
+        hostUi: HostUiState,
+        snapshot: RelayRegionService.Snapshot = RelayRegionService.Snapshot(),
+        main: String = Relay.MAIN,
+        languageTag: String = activeRegionLanguageTag(),
+    ): String {
+        if (hostUi.linkVisual != HostLinkVisual.Online && hostUi.isActivelyRestartingForUpdate()) {
+            return KettuStrings.t("Restarting to install update…")
+        }
+        if (hostUi.linkVisual != HostLinkVisual.Online) {
+            return when (hostUi.linkVisual) {
+                HostLinkVisual.Connecting -> KettuStrings.t("Connecting…")
+                HostLinkVisual.Reconnecting -> KettuStrings.t("Reconnecting…")
+                HostLinkVisual.Failed -> hostUi.displayNotice() ?: KettuStrings.t("Couldn't connect")
+                HostLinkVisual.Offline -> hostUi.displayNotice() ?: KettuStrings.t("Offline")
+                HostLinkVisual.Online -> KettuStrings.t("Online")
+            }
+        }
+        return when (val r = hostUi.reach) {
+            is HostReach.Direct -> KettuStrings.t("Direct (LAN)")
+            is HostReach.Relay -> {
+                if (isOwnRelayRoute(r, hostUi, snapshot, main)) {
+                    val rtt = snapshot.ownRoundTripFor(r.origin)
+                    if (rtt != null) {
+                        KettuStrings.tf("Own relay · %@", "$rtt ms")
+                    } else {
+                        KettuStrings.tf("Own relay · %@", OwnRelay.name(r.origin))
+                    }
+                } else {
+                    val regionName = resolveOfficialRegionNameOrNull(
+                        origin = r.origin,
+                        snapshot = snapshot,
+                        main = main,
+                        regionHint = r.region,
+                        languageTag = languageTag,
+                    )
+                    val rtt = snapshot.roundTripFor(r.origin)
+                    when {
+                        regionName != null && rtt != null -> KettuStrings.tf("Official relay · %@ (%@)", regionName, "$rtt ms")
+                        regionName != null -> KettuStrings.tf("Official relay · %@", regionName)
+                        else -> KettuStrings.t("Official relay")
+                    }
+                }
+            }
+            else -> KettuStrings.t("Online")
+        }
+    }
+
+    /** Available transport paths label for Computer Detail (Frame 8). */
+    fun formatHostAvailablePaths(hostUi: HostUiState): String {
+        val ownName = hostUi.ownRelayName
+        if (hostUi.hasDualRelay) {
+            return if (hostUi.ownRelayPinned) {
+                KettuStrings.t("Official relay + Own relay (pinned)")
+            } else {
+                KettuStrings.t("Official relay + Own relay")
+            }
+        }
+        if (!ownName.isNullOrBlank()) {
+            return if (hostUi.ownRelayPinned) {
+                KettuStrings.tf("Own relay · %@ (pinned)", ownName)
+            } else {
+                KettuStrings.tf("Own relay · %@", ownName)
+            }
+        }
+        if (hostUi.usesKettuRelay) {
+            return KettuStrings.t("Official Kettu relay")
+        }
+        return KettuStrings.t("Direct (LAN / VPN)")
+    }
+
+    /**
+     * Compact host connection label used in You -> Computers and compact menus.
+     * Examples: "Direct", "Official relay · Shanghai", "Own relay · relay.example.com".
      */
     fun formatHostReachShort(
         hostUi: HostUiState,
@@ -284,23 +782,24 @@ object RelayDisplay {
         }
         return when (hostUi.linkVisual) {
             HostLinkVisual.Online -> when (val r = hostUi.reach) {
-                is HostReach.Direct -> KettuStrings.t("LAN")
+                is HostReach.Direct -> KettuStrings.t("Direct")
                 is HostReach.Relay -> {
-                    val isOwnRoute = !snapshot.isKnownOrigin(r.origin) &&
-                        RelayUse.isOwnReach(r.origin, r.region, main) &&
-                        (hostUi.ownRelay != null || !hostUi.usesKettuRelay)
-                    val targetName = if (isOwnRoute) {
-                        OwnRelay.name(r.origin)
+                    if (isOwnRelayRoute(r, hostUi, snapshot, main)) {
+                        KettuStrings.tf("Own relay · %@", OwnRelay.name(r.origin))
                     } else {
-                        resolveRelayRegionName(
+                        val regionName = resolveOfficialRegionNameOrNull(
                             origin = r.origin,
                             snapshot = snapshot,
                             main = main,
                             regionHint = r.region,
                             languageTag = languageTag,
                         )
+                        if (regionName != null) {
+                            KettuStrings.tf("Official relay · %@", regionName)
+                        } else {
+                            KettuStrings.t("Official relay")
+                        }
                     }
-                    KettuStrings.tf("Relay · %@", targetName)
                 }
                 else -> KettuStrings.t("Online")
             }
@@ -312,8 +811,8 @@ object RelayDisplay {
     }
 
     /**
-     * Detailed host connection subtitle used in All Computers, Computer Dashboard, Host Switcher,
-     * Home project headers, and Remote Access device rows.
+     * Detailed host connection subtitle used in Computer Dashboard, Host Switcher, Home project
+     * headers, and Remote Access device rows.
      */
     fun formatHostReachLabel(
         hostUi: HostUiState,
@@ -325,29 +824,28 @@ object RelayDisplay {
             return KettuStrings.t("Restarting to install update…")
         }
         return when (val r = hostUi.reach) {
-            is HostReach.Direct -> KettuStrings.t("LAN")
+            is HostReach.Direct -> KettuStrings.t("Direct (LAN)")
             is HostReach.Relay -> {
-                val isOwnRoute = !snapshot.isKnownOrigin(r.origin) &&
-                    RelayUse.isOwnReach(r.origin, r.region, main) &&
-                    (hostUi.ownRelay != null || !hostUi.usesKettuRelay)
-                if (isOwnRoute) {
-                    KettuStrings.tf("Through %@", OwnRelay.name(r.origin))
-                } else if (isMainRelayOrigin(r.origin, main)) {
-                    KettuStrings.t("Kettu relay")
+                if (isOwnRelayRoute(r, hostUi, snapshot, main)) {
+                    KettuStrings.tf("Own relay · %@", OwnRelay.name(r.origin))
                 } else {
-                    val resolved = resolveRelayRegionName(
+                    val regionName = resolveOfficialRegionNameOrNull(
                         origin = r.origin,
                         snapshot = snapshot,
                         main = main,
                         regionHint = r.region,
                         languageTag = languageTag,
                     )
-                    KettuStrings.tf("Kettu relay · %@", resolved)
+                    if (regionName != null) {
+                        KettuStrings.tf("Official relay · %@", regionName)
+                    } else {
+                        KettuStrings.t("Official relay")
+                    }
                 }
             }
             is HostReach.Missed -> hostUi.displayNotice() ?: KettuStrings.t("Offline")
             null -> when (hostUi.linkVisual) {
-                HostLinkVisual.Online -> KettuStrings.t("LAN")
+                HostLinkVisual.Online -> KettuStrings.t("Direct (LAN)")
                 HostLinkVisual.Connecting -> KettuStrings.t("Connecting…")
                 HostLinkVisual.Reconnecting -> KettuStrings.t("Reconnecting…")
                 HostLinkVisual.Failed -> hostUi.displayNotice() ?: KettuStrings.t("Couldn't connect")
@@ -371,7 +869,7 @@ object RelayDisplay {
         !relayEnabled -> KettuStrings.t("Off")
         inUseOrigins.isNotEmpty() -> {
             val activeOrigin = inUseOrigins.first()
-            val regionName = resolveRelayRegionName(
+            val regionName = resolveOfficialRelayRegionName(
                 origin = activeOrigin,
                 snapshot = snapshot,
                 main = main,
@@ -383,10 +881,20 @@ object RelayDisplay {
         else -> KettuStrings.t("On")
     }
 
-    private fun isReadableRegionHint(hint: String): Boolean {
-        if (generatedNodeIdRegex.matches(hint)) return false
-        if (hint.all { it.isDigit() }) return false
-        if (RelayRegions.normalizeOrigin(hint) != null) return false
+    /**
+     * Returns true only for human-readable region names (rejecting generated node IDs, raw region
+     * codes like `sh-1` / `us-west-2`, numeric tokens, hostnames, URLs, and IPv4/IPv6 literals).
+     */
+    private fun isSafeOfficialRegionHint(hint: String): Boolean {
+        val trimmed = hint.trim()
+        if (trimmed.isEmpty()) return false
+        if (generatedNodeIdRegex.matches(trimmed)) return false
+        if (rawRegionCodeRegex.matches(trimmed)) return false
+        if (trimmed.all { it.isDigit() }) return false
+        if (trimmed.contains('.') || trimmed.contains(':') || trimmed.contains('/') || trimmed.startsWith('[')) {
+            return false
+        }
+        if (RelayRegions.normalizeOrigin(trimmed) != null) return false
         return true
     }
 }

@@ -1758,6 +1758,18 @@ private fun WelcomeStepFourPairOrDone(
                         }
                     }
                 }
+                Spacer(Modifier.height(10.dp))
+                val deviceWord = if (KettuStrings.isChinese()) "设备" else "device"
+                val joinedNames = pairedNames.joinToString(if (KettuStrings.isChinese()) "、" else ", ")
+                Text(
+                    text = KettuStrings.tf(
+                        "One-way connection: this %@ can access %@, not the other way around.",
+                        deviceWord,
+                        joinedNames,
+                    ),
+                    style = KettuType.facts,
+                    color = colors.ink3,
+                )
                 Spacer(Modifier.height(12.dp))
                 KettuButton(
                     text = KettuStrings.t("Scan a pairing code"),

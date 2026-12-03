@@ -81,6 +81,7 @@ import sh.kettu.kit.remote.PairingCode
 import sh.kettu.kit.remote.PairingDevice
 import sh.kettu.kit.remote.PairingException
 import sh.kettu.kit.remote.Relay
+import sh.kettu.kit.remote.RelayEndpoint
 import sh.kettu.kit.remote.RelayPreference
 import sh.kettu.kit.remote.RelayRegionService
 import sh.kettu.kit.remote.RemoteChannel
@@ -217,7 +218,8 @@ class AppModel(val context: Context) {
         file = File(context.filesDir, "relay_regions.json"),
         accessToken = { refused -> account.accessToken(refused) },
         exchangeRelayToken = { account.relayToken() },
-        initialPreference = RelayPreference.fromRawValue(prefs.getString("preferredRelay", null)),
+        initialPreference = RelayPreference.fromRawValue(prefs.getString("preferredRelay", null))
+            .normalizeOfficialOnly(),
     )
 
     val clientInfo: ClientInfo
@@ -279,7 +281,7 @@ class AppModel(val context: Context) {
             botSortMode = botPrefsStore.sortMode(),
             localMode = prefs.getBoolean("localMode", false),
             relayEnabled = prefs.getBoolean("relayEnabled", true),
-            preferredRelay = RelayPreference.fromRawValue(prefs.getString("preferredRelay", null)),
+            preferredRelay = loadNormalizedOfficialPreference(),
             appearance = AppearanceMode.fromKey(prefs.getString("appearance", "system")),
             textSizeStep = if (prefs.contains("textSizeStep")) TextSizeStep.fromIndex(prefs.getInt("textSizeStep", 3)) else null,
             showTabBarLabels = prefs.getBoolean("showTabBarLabels", true),
@@ -406,19 +408,19 @@ class AppModel(val context: Context) {
         }
     }
 
-    private fun rebuildVisibleHosts() {
+    private fun rebuildVisibleHosts(removedHostIds: Collection<String> = emptyList()) {
         val currentAccountId = (account.status.value as? AccountStatus.SignedIn)?.account?.profile?.id
         val groups = knownHostStore.accountGroups(currentAccountId)
         val desiredIds = groups.current.map { it.id }.toSet()
 
-        // 停止不再可见的旧主机连接
+        // Stop host channels that are no longer visible under the active account.
         val toRemove = hostModels.keys.filter { it !in desiredIds && it != demoHostId }
         for (id in toRemove) {
             pairingRequests.onHostDropped(id)
             hostModels.remove(id)?.stop()
         }
 
-        // 启动新增主机连接（优先接管刚刚配对成功的现成通道，避免断线重连和双连接竞态）
+        // Start channels for newly visible hosts, adopting freshly paired channels to avoid duplicate dials.
         for (known in groups.current) {
             if (known.id !in hostModels) {
                 val adopted = pendingAdoptedChannels.remove(known.id)
@@ -428,7 +430,7 @@ class AppModel(val context: Context) {
                     deviceKey = { deviceKeyStore.key() },
                     store = knownHostStore,
                     relay = buildRelayAccess(),
-                    // 使用 elapsedRealtime() 让 Doze 休眠时长计入主机静默超时判定
+                    // Use elapsedRealtime() so Doze sleep counts toward host silence detection.
                     nowMonotonicMs = { SystemClock.elapsedRealtime() },
                 ).apply {
                     setCellularOnly(lastCellularOnly)
@@ -445,11 +447,12 @@ class AppModel(val context: Context) {
                 otherAccountHostCount = otherCount,
             )
         }
-        syncOwnRelays()
+        syncOwnRelays((toRemove + removedHostIds).distinct())
         syncWidgetsAndLiveNotifications()
     }
 
     fun buildRelayAccess(): RemoteChannel.RelayAccess = RemoteChannel.RelayAccess(
+        main = regions.main,
         // Matches iOS AccountModel: always obtain short-lived relay tokens through regions.token()
         // instead of sending account access tokens directly to relays.
         token = { refused -> regions.token(refused) },
@@ -640,18 +643,39 @@ class AppModel(val context: Context) {
         hostModels.values.forEach { it.remote?.relayChanged() }
     }
 
-    /** Persists the user's preferred relay selection across official regions and own relays. */
+    /** Persists the user's global official relay preference, normalizing any legacy own selection. */
     fun setPreferredRelay(preference: RelayPreference) {
-        if (_state.value.preferredRelay == preference) return
-        prefs.edit().putString("preferredRelay", preference.rawValue).apply()
-        _state.update { it.copy(preferredRelay = preference) }
-        scope.launch { regions.setPreference(preference) }
+        val normalized = RelayDisplay.normalizeGlobalOfficialPreference(preference)
+        if (_state.value.preferredRelay == normalized &&
+            prefs.getString("preferredRelay", null) == normalized.rawValue
+        ) {
+            return
+        }
+        prefs.edit().putString("preferredRelay", normalized.rawValue).apply()
+        _state.update { it.copy(preferredRelay = normalized) }
+        scope.launch { regions.setPreference(normalized) }
     }
 
-    /** Registers paired host own-relay endpoints with the region service for latency probing. */
-    fun syncOwnRelays() {
+    /** Loads and normalizes the global official relay preference, migrating legacy own entries. */
+    private fun loadNormalizedOfficialPreference(): RelayPreference {
+        val stored = RelayPreference.fromRawValue(prefs.getString("preferredRelay", null))
+        val normalized = RelayDisplay.normalizeGlobalOfficialPreference(stored)
+        if (stored != normalized) {
+            prefs.edit().putString("preferredRelay", normalized.rawValue).apply()
+        }
+        return normalized
+    }
+
+    /** Clears removed hosts and registers active paired host own-relay endpoints with the region service. */
+    fun syncOwnRelays(removedHostIds: Collection<String> = emptyList()) {
         val endpoints = hostModels.values.mapNotNull { it.ownRelayEndpoint }
-        scope.launch { regions.registerOwnRelays(endpoints) }
+        val removed = removedHostIds.toList()
+        scope.launch {
+            for (id in removed) {
+                regions.removeHost(id)
+            }
+            regions.registerOwnRelays(endpoints)
+        }
     }
 
     /** Refreshes latency measurements across all official regions and known own relays. */
@@ -1030,17 +1054,59 @@ class AppModel(val context: Context) {
         )
     }
 
+    private var lastAutoHealAtMs: Long = 0L
+
     /** The account's computers the relay lists, the ones this device has among them. */
     private suspend fun accountHosts(): AccountHosts {
         if (_state.value.localMode || !_state.value.relayEnabled) return AccountHosts.Unavailable
-        val origins = (listOf(Relay.MAIN) + regions.snapshot().regions.map { it.origin }).distinct()
+        val snapshot = regions.snapshot()
+        val mainOrigin = Relay.origin(regions.main) ?: regions.main
+        val endpointsByOrigin = LinkedHashMap<String, RelayEndpoint>()
+        val mainRegion = snapshot.findRegionByOrigin(mainOrigin)
+        endpointsByOrigin[mainOrigin] = RelayEndpoint(origin = mainOrigin, pin = mainRegion?.pin)
+        for (region in snapshot.regions) {
+            val origin = Relay.origin(region.origin) ?: region.origin
+            endpointsByOrigin.putIfAbsent(origin, RelayEndpoint(origin = origin, pin = region.pin))
+        }
         val token = regions.token()
         // A region relay never gets the account's own token, only a relay token.
-        val relays = regions.allowed(origins)
-        return Discovery.accountHosts(relays = relays, token = token, pairedPublicKeys = emptySet())
+        val allowedOrigins = regions.allowed(endpointsByOrigin.keys.toList())
+        val endpoints = allowedOrigins.mapNotNull { endpointsByOrigin[it] }
+        val result = Discovery.accountHosts(endpoints = endpoints, token = token, pairedPublicKeys = emptySet())
+        if (result is AccountHosts.Listed) {
+            OfflineRelayAutoHeal.heal(
+                discovered = result.hosts,
+                knownHostStore = knownHostStore,
+                regions = regions,
+                main = mainOrigin,
+                channelFor = { hostId ->
+                    val model = hostModels[hostId]
+                    val remote = model?.remote
+                    if (remote != null) {
+                        OfflineRelayAutoHeal.handle(remote) { model.isOnline }
+                    } else {
+                        null
+                    }
+                },
+            )
+        }
+        return result
     }
 
-    /** 移除一台已配对主机并清空该主机本地离线缓存。 */
+    private fun healOfflineHostsIfNeeded() {
+        if (account.status.value !is AccountStatus.SignedIn) return
+        if (_state.value.localMode || !_state.value.relayEnabled) return
+        val hasOfflineKnown = hostModels.values.any { !it.isOnline && !it.currentKnownHost.wasRemoved }
+        if (!hasOfflineKnown) return
+        val now = SystemClock.elapsedRealtime()
+        if (lastAutoHealAtMs != 0L && (now - lastAutoHealAtMs) < OFFLINE_AUTO_HEAL_COOLDOWN_MS) return
+        lastAutoHealAtMs = now
+        scope.launch {
+            runCatching { accountHosts() }
+        }
+    }
+
+    /** Removes a paired host, clears its offline caches, and unregisters its own relay from probing. */
     fun removeHost(hostId: String) {
         pairingRequests.onHostDropped(hostId)
         hostModels.remove(hostId)?.let {
@@ -1052,7 +1118,7 @@ class AppModel(val context: Context) {
         drafts.remove(hostId)
         val remainingPinnedBots = botPrefsStore.removeHost(hostId)
         _state.update { it.copy(pinnedBots = remainingPinnedBots) }
-        rebuildVisibleHosts()
+        rebuildVisibleHosts(removedHostIds = listOf(hostId))
     }
 
     fun onEnterForeground() {
@@ -1065,6 +1131,7 @@ class AppModel(val context: Context) {
         hostModels.values.forEach { it.onEnterForeground() }
         if (account.status.value is AccountStatus.SignedIn) {
             scope.launch { account.check() }
+            healOfflineHostsIfNeeded()
         }
     }
 
@@ -1198,6 +1265,7 @@ class AppModel(val context: Context) {
         private const val ONBOARDING_STEPS = "onboardingSteps"
         private const val KEY_PINNED_BOTS = "pinnedBots"
         private const val KEY_BOT_SORT_MODE = "botSortMode"
+        private const val OFFLINE_AUTO_HEAL_COOLDOWN_MS = 60_000L
         private val PAIRING_HOSTS = setOf("kettu.sh", "app.kettu.sh")
     }
 }

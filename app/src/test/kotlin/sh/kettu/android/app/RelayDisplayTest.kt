@@ -3,6 +3,7 @@ package sh.kettu.android.app
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import sh.kettu.android.ui.common.HostLinkVisual
@@ -10,14 +11,16 @@ import sh.kettu.kit.model.RelayLink
 import sh.kettu.kit.model.RelayRegionStatus
 import sh.kettu.kit.remote.DirectAddress
 import sh.kettu.kit.remote.HostReach
+import sh.kettu.kit.remote.HostRelayPreference
 import sh.kettu.kit.remote.ListedRegion
 import sh.kettu.kit.remote.Relay
+import sh.kettu.kit.remote.RelayPreference
 import sh.kettu.kit.remote.RelayRegionService
 
 /**
- * Unit tests for unified relay region localization, active-region detection on the Connection page,
- * host connection subtitles on You / Connection / All Computers screens, and Remote Access relay
- * node labels.
+ * Unit tests for privacy-safe relay region localization, pure-official global preference
+ * normalization, active-region detection on Settings › Connection, host route pills/subtitles
+ * across Frames 6-8, and Remote Access automatic region labels.
  */
 class RelayDisplayTest {
 
@@ -71,6 +74,9 @@ class RelayDisplayTest {
                 sponsor2.origin to 38,
                 hongKong.origin to 55,
             ),
+            ownRoundTrips = mapOf(
+                "https://192.168.1.9:8443" to 16,
+            ),
             names = known.filter { it.origin != Relay.MAIN }.associate { it.origin to it.name },
             localizedNames = known.filter { it.origin != Relay.MAIN }.associate { it.origin to it.names },
             serial = 12,
@@ -110,20 +116,29 @@ class RelayDisplayTest {
     }
 
     @Test
-    fun `falls back to hostname or IP port only for self-hosted or unknown relays`() {
+    fun `never leaks raw official hostnames, bare IPs, or raw region IDs unless explicit own fallback is allowed`() {
         val snapshot = sampleSnapshot()
 
         KettuStrings.currentLocale = "zh-CN"
-        assertEquals("relay.example.com", RelayDisplay.resolveRelayRegionName("https://relay.example.com", snapshot))
-        assertEquals("198.51.100.7:8443", RelayDisplay.resolveRelayRegionName("https://198.51.100.7:8443", snapshot))
+        assertEquals("官方中继", RelayDisplay.resolveOfficialRelayRegionName("https://198.51.100.7:8443", snapshot))
+        assertEquals("官方中继", RelayDisplay.resolveOfficialRelayRegionName("https://[2001:db8::9]:8443", snapshot))
+        assertEquals("官方中继", RelayDisplay.resolveOfficialRelayRegionName("https://relay.example.com", snapshot))
+        assertEquals("官方中继", RelayDisplay.resolveOfficialRelayRegionName("node-deadbeef1234", snapshot, regionHint = "sh-9"))
         assertEquals("区域 SG", RelayDisplay.resolveRelayRegionName("https://sg.relay.kettu.sh", snapshot))
+        assertEquals(
+            "relay.example.com",
+            RelayDisplay.resolveRelayRegionName("https://relay.example.com", snapshot, allowOwnFallback = true),
+        )
 
         KettuStrings.currentLocale = "en"
+        assertEquals("Official relay", RelayDisplay.resolveOfficialRelayRegionName("https://198.51.100.7:8443", snapshot))
+        assertEquals("Official relay", RelayDisplay.resolveOfficialRelayRegionName("https://[2001:db8::9]:8443", snapshot))
+        assertEquals("Official relay", RelayDisplay.resolveOfficialRelayRegionName("node-deadbeef1234", snapshot, regionHint = "us-west-2"))
         assertEquals("Region SG", RelayDisplay.resolveRelayRegionName("https://sg.relay.kettu.sh", snapshot))
     }
 
     @Test
-    fun `marks active official regions including pinned bare-IP nodes as in use while keeping others standby`() {
+    fun `buildConnectionRegionRows keeps pure official regions only and excludes own relays`() {
         val snapshot = sampleSnapshot()
         KettuStrings.currentLocale = "zh-CN"
 
@@ -143,7 +158,7 @@ class RelayDisplayTest {
                     ownRelay = null,
                     isOwnRelay = false,
                 ),
-                // Self-hosted relay must never mark an official region in use.
+                // Self-hosted relay must never mark an official region in use or appear in picker rows.
                 RelayDisplay.HostConnectionEntry(
                     linkVisual = HostLinkVisual.Online,
                     reach = HostReach.Relay(origin = "https://192.168.1.9:8443", region = null),
@@ -166,14 +181,16 @@ class RelayDisplayTest {
             inUse,
         )
 
+        // Even if an own-relay origin is passed in inUseOrigins, buildConnectionRegionRows filters it out.
         val rows = RelayDisplay.buildConnectionRegionRows(
             snapshot = snapshot,
-            inUseOrigins = inUse,
+            inUseOrigins = inUse + "https://192.168.1.9:8443",
             liveMeasuredRtts = mapOf("https://203.0.113.80:24443/" to 19),
         )
 
-        // Active regions come first (ordered by RTT), followed by standby regions ordered by RTT.
         assertEquals(listOf("上海", "赞助节点 2", "香港", "主中继"), rows.map { it.name })
+        assertEquals(listOf("sh-1", "node-sample000002", "hk-1", "main"), rows.map { it.regionId })
+        assertTrue(rows.none { it.origin.contains("192.168.1.9") })
         assertTrue(rows[0].inUse)
         assertEquals(19, rows[0].rtt)
         assertTrue(rows[1].inUse)
@@ -183,7 +200,52 @@ class RelayDisplayTest {
     }
 
     @Test
-    fun `formats host subtitles for You Computers, Connection Each computer now, and detailed views`() {
+    fun `formatOfficialPreferenceSummary normalizes legacy global Own preference and formats region summaries`() {
+        val snapshot = sampleSnapshot()
+
+        KettuStrings.currentLocale = "en"
+        assertEquals(
+            RelayPreference.Automatic,
+            RelayDisplay.normalizeGlobalOfficialPreference(RelayPreference.Own("https://192.168.1.9:8443")),
+        )
+        assertEquals(
+            "Automatic · Current: Shanghai · 24 ms",
+            RelayDisplay.formatOfficialPreferenceSummary(
+                preference = RelayPreference.Own("https://192.168.1.9:8443"),
+                snapshot = snapshot,
+                inUseOrigins = setOf("https://203.0.113.80:24443"),
+            ),
+        )
+        assertEquals(
+            "Fixed: Hong Kong · 55 ms",
+            RelayDisplay.formatOfficialPreferenceSummary(
+                preference = RelayPreference.Official("hk-1"),
+                snapshot = snapshot,
+                inUseOrigins = emptySet(),
+            ),
+        )
+
+        KettuStrings.currentLocale = "zh-CN"
+        assertEquals(
+            "自动 · 当前：上海 · 24 ms",
+            RelayDisplay.formatOfficialPreferenceSummary(
+                preference = RelayPreference.Automatic,
+                snapshot = snapshot,
+                inUseOrigins = setOf("https://203.0.113.80:24443"),
+            ),
+        )
+        assertEquals(
+            "固定：香港 · 55 ms",
+            RelayDisplay.formatOfficialPreferenceSummary(
+                preference = RelayPreference.Official("hk-1"),
+                snapshot = snapshot,
+                inUseOrigins = emptySet(),
+            ),
+        )
+    }
+
+    @Test
+    fun `formats privacy-safe host route labels, pills, and Frame 7-8 summaries without bare IP or hostname leaks`() {
         val snapshot = sampleSnapshot()
 
         val pinnedOfficialHost = HostUiState(
@@ -214,13 +276,16 @@ class RelayDisplayTest {
             reach = HostReach.Relay(origin = "https://192.168.1.9:8443", region = null),
             ownRelay = "https://192.168.1.9:8443",
             ownRelayName = "192.168.1.9:8443",
+            ownRelayPinned = true,
+            usesKettuRelay = false,
         )
-        val unknownRelayHost = HostUiState(
+        val unknownOfficialBareIpHost = HostUiState(
             id = "h5",
             name = "Unknown Node",
             linkVisual = HostLinkVisual.Online,
             reach = HostReach.Relay(origin = "https://198.51.100.7:24443", region = null),
             ownRelay = null,
+            usesKettuRelay = true,
         )
         val directHost = HostUiState(
             id = "h6",
@@ -228,46 +293,93 @@ class RelayDisplayTest {
             linkVisual = HostLinkVisual.Online,
             reach = HostReach.Direct(DirectAddress("192.168.1.20", 48123)),
         )
-
-        KettuStrings.currentLocale = "zh-CN"
-        assertEquals("中继 · 上海", pinnedOfficialHost.displayConnectionShort(snapshot))
-        assertEquals("Kettu 中继 · 上海", pinnedOfficialHost.displayReachLabel(snapshot))
-        assertEquals("中继 · 赞助节点 2", sponsorHost.displayConnectionShort(snapshot))
-        assertEquals("Kettu 中继 · 赞助节点 2", sponsorHost.displayReachLabel(snapshot))
-        assertEquals("中继 · 主中继", mainRelayHost.displayConnectionShort(snapshot))
-        assertEquals("Kettu 中继", mainRelayHost.displayReachLabel(snapshot))
-        assertEquals("中继 · 192.168.1.9:8443", selfHostedHost.displayConnectionShort(snapshot))
-        assertEquals("经 192.168.1.9:8443", selfHostedHost.displayReachLabel(snapshot))
-        assertEquals("中继 · 198.51.100.7:24443", unknownRelayHost.displayConnectionShort(snapshot))
-        assertEquals("内网", directHost.displayConnectionShort(snapshot))
-
-        KettuStrings.currentLocale = "en"
-        assertEquals("Relay · Shanghai", pinnedOfficialHost.displayConnectionShort(snapshot))
-        assertEquals("Kettu relay · Shanghai", pinnedOfficialHost.displayReachLabel(snapshot))
-        assertEquals("Relay · Sponsored 2", sponsorHost.displayConnectionShort(snapshot))
-        assertEquals("Relay · Main relay", mainRelayHost.displayConnectionShort(snapshot))
-        assertEquals("Kettu relay", mainRelayHost.displayReachLabel(snapshot))
-        assertEquals("Relay · 192.168.1.9:8443", selfHostedHost.displayConnectionShort(snapshot))
-        assertEquals("Through 192.168.1.9:8443", selfHostedHost.displayReachLabel(snapshot))
-        assertEquals("Relay · 198.51.100.7:24443", unknownRelayHost.displayConnectionShort(snapshot))
-        assertEquals("LAN", directHost.displayConnectionShort(snapshot))
-
-        // Dual-relay host configured with an own relay but currently routed via official Shanghai shows Shanghai.
-        val dualOnOfficial = HostUiState(
+        val dualHostOnOwn = HostUiState(
             id = "h7",
             name = "Dual Mac",
             linkVisual = HostLinkVisual.Online,
-            reach = HostReach.Relay(origin = "https://203.0.113.80:24443", region = "Shanghai"),
+            reach = HostReach.Relay(origin = "https://192.168.1.9:8443", region = null),
             ownRelay = "https://192.168.1.9:8443",
             ownRelayName = "192.168.1.9:8443",
+            ownRelayPinned = true,
+            usesKettuRelay = true,
+            relayRoutePreference = HostRelayPreference.OWN,
+        )
+        val offlineOfficialOnlyHost = HostUiState(
+            id = "h8",
+            name = "Office Mini",
+            linkVisual = HostLinkVisual.Offline,
+            ownRelay = null,
             usesKettuRelay = true,
         )
-        assertEquals("Relay · Shanghai", dualOnOfficial.displayConnectionShort(snapshot))
-        assertEquals("Kettu relay · Shanghai", dualOnOfficial.displayReachLabel(snapshot))
+
+        KettuStrings.currentLocale = "zh-CN"
+        assertEquals("官方中继 · 上海", pinnedOfficialHost.displayConnectionShort(snapshot))
+        assertEquals("官方中继 · 上海", pinnedOfficialHost.displayReachLabel(snapshot))
+        assertEquals("官方中继 · 赞助节点 2", sponsorHost.displayConnectionShort(snapshot))
+        assertEquals("官方中继 · 主中继", mainRelayHost.displayConnectionShort(snapshot))
+        assertEquals("自建中继 · 192.168.1.9:8443", selfHostedHost.displayConnectionShort(snapshot))
+        assertEquals("自建中继 · 192.168.1.9:8443", selfHostedHost.displayReachLabel(snapshot))
+        // Unknown bare-IP official node MUST NOT leak 198.51.100.7:24443.
+        assertEquals("官方中继", unknownOfficialBareIpHost.displayConnectionShort(snapshot))
+        assertEquals("官方中继", unknownOfficialBareIpHost.displayReachLabel(snapshot))
+        assertFalse(unknownOfficialBareIpHost.displayReachLabel(snapshot).contains("198.51.100.7"))
+        assertEquals("直连", directHost.displayConnectionShort(snapshot))
+        assertEquals("局域网直连", directHost.displayReachLabel(snapshot))
+
+        KettuStrings.currentLocale = "en"
+        assertEquals("Official relay · Shanghai", pinnedOfficialHost.displayConnectionShort(snapshot))
+        assertEquals("Official relay · Shanghai", pinnedOfficialHost.displayReachLabel(snapshot))
+        assertEquals("Official relay · Sponsored 2", sponsorHost.displayConnectionShort(snapshot))
+        assertEquals("Official relay · Main relay", mainRelayHost.displayConnectionShort(snapshot))
+        assertEquals("Own relay · 192.168.1.9:8443", selfHostedHost.displayConnectionShort(snapshot))
+        assertEquals("Own relay · 192.168.1.9:8443", selfHostedHost.displayReachLabel(snapshot))
+        assertEquals("Official relay", unknownOfficialBareIpHost.displayConnectionShort(snapshot))
+        assertEquals("Official relay", RelayDisplay.formatHostDetailCurrentRoute(unknownOfficialBareIpHost, snapshot))
+        assertFalse(RelayDisplay.formatHostDetailCurrentRoute(unknownOfficialBareIpHost, snapshot).contains("198.51.100.7"))
+        assertEquals("Direct", directHost.displayConnectionShort(snapshot))
+        assertEquals("Direct (LAN)", directHost.displayReachLabel(snapshot))
+
+        // Frame 6 pills & list lines.
+        val shanghaiPill = RelayDisplay.formatHostRoutePill(pinnedOfficialHost, snapshot)
+        assertNotNull(shanghaiPill)
+        assertEquals("Shanghai · 24 ms", shanghaiPill!!.label)
+        assertEquals(RelayDisplay.RoutePillTone.Success, shanghaiPill.tone)
+        assertEquals(
+            "Own relay · Prefer own · Dual relay",
+            RelayDisplay.formatHostListConnectionLine(dualHostOnOwn, snapshot),
+        )
+        assertEquals(
+            "Official relay + Own relay (pinned)",
+            RelayDisplay.formatHostAvailablePaths(dualHostOnOwn),
+        )
+        assertEquals(
+            "Official relay · Shanghai (24 ms)",
+            RelayDisplay.formatHostDetailCurrentRoute(pinnedOfficialHost, snapshot),
+        )
+
+        // Frame 7: when official relay is OFF, official-only host shows Paused while own-relay host stays online.
+        val pausedRow = RelayDisplay.formatConnectionHostRoute(
+            hostUi = offlineOfficialOnlyHost,
+            officialRelayOn = false,
+            signedIn = true,
+            snapshot = snapshot,
+        )
+        assertEquals("Official relay off (direct only)", pausedRow.detail)
+        assertEquals("Paused", pausedRow.pill.label)
+
+        val ownRowWhenOfficialOff = RelayDisplay.formatConnectionHostRoute(
+            hostUi = selfHostedHost,
+            officialRelayOn = false,
+            signedIn = true,
+            snapshot = snapshot,
+        )
+        assertEquals("Own relay · 192.168.1.9:8443", ownRowWhenOfficialOff.detail)
+        assertEquals("16 ms", ownRowWhenOfficialOff.pill.label)
+        assertEquals(RelayDisplay.RoutePillTone.Primary, ownRowWhenOfficialOff.pill.tone)
     }
 
     @Test
-    fun `formats Remote Access relay status entries using signed regions and host localized names`() {
+    fun `formats Remote Access automatic region names safely without leaking raw node IDs or IPs`() {
         val snapshot = sampleSnapshot()
         val connected = RelayLink(state = "connected")
 
@@ -294,7 +406,7 @@ class RelayDisplayTest {
         assertEquals("赞助节点 3", RelayDisplay.resolveRemoteAccessRegionName(sponsor3Entry, snapshot))
         assertEquals("上海", RelayDisplay.resolveRemoteAccessRegionName(shanghaiEntry, snapshot))
         assertEquals("大阪", RelayDisplay.resolveRemoteAccessRegionName(hostNamedOnlyEntry, snapshot))
-        assertEquals("node-deadbeef1234", RelayDisplay.resolveRemoteAccessRegionName(unknownEntry, snapshot))
+        assertEquals("官方中继", RelayDisplay.resolveRemoteAccessRegionName(unknownEntry, snapshot))
 
         KettuStrings.currentLocale = "en"
         assertEquals("Main relay", RelayDisplay.resolveRemoteAccessRegionName(mainEntry, snapshot))
@@ -302,7 +414,9 @@ class RelayDisplayTest {
         assertEquals("Sponsored 3", RelayDisplay.resolveRemoteAccessRegionName(sponsor3Entry, snapshot))
         assertEquals("Shanghai", RelayDisplay.resolveRemoteAccessRegionName(shanghaiEntry, snapshot))
         assertEquals("Osaka", RelayDisplay.resolveRemoteAccessRegionName(hostNamedOnlyEntry, snapshot))
-        assertEquals("node-deadbeef1234", RelayDisplay.resolveRemoteAccessRegionName(unknownEntry, snapshot))
+        assertEquals("Official relay", RelayDisplay.resolveRemoteAccessRegionName(unknownEntry, snapshot))
+        assertFalse(RelayDisplay.resolveRemoteAccessRegionName(unknownEntry, snapshot).contains("deadbeef"))
+        assertFalse(RelayDisplay.resolveRemoteAccessRegionName(unknownEntry, snapshot).contains("203.0.113"))
     }
 
     @Test

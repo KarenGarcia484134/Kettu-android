@@ -538,7 +538,9 @@ class DeviceCache(
         val file = threadFile(sessionId, hostId)
         val mem = synchronized(lock) { pending[file]?.content as? Content.Thread }
         if (mem != null) {
-            trimmed(mem.snapshot, mem.savedAt)?.let { return it }
+            // Return the latest in-memory trim result directly (including null when the newest
+            // entry exceeds bytesPerThread) rather than falling back to an outdated disk file.
+            return trimmed(mem.snapshot, mem.savedAt)
         }
         return readFile<CachedThread>(file)
     }
@@ -677,7 +679,11 @@ class DeviceCache(
         val jsonText = when (content) {
             is Content.Lists -> ModelJson.encodeToString(Envelope(version = 1, content = content.lists))
             is Content.Thread -> {
-                val cached = trimmed(content.snapshot, content.savedAt) ?: return
+                val cached = trimmed(content.snapshot, content.savedAt)
+                if (cached == null) {
+                    if (file.exists()) file.delete()
+                    return
+                }
                 ModelJson.encodeToString(Envelope(version = 1, content = cached))
             }
         }

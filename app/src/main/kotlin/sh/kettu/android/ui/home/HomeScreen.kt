@@ -122,6 +122,7 @@ import sh.kettu.android.ui.common.SwipeRevealRow
 import sh.kettu.android.ui.common.SwipeRowAction
 import sh.kettu.android.ui.common.TypingDotsCapsule
 import sh.kettu.android.ui.common.WorkflowSegmentedRing
+import sh.kettu.android.ui.hosts.PendingPairingBanner
 import sh.kettu.android.ui.requests.InlinePendingRequestCard
 import sh.kettu.kit.model.BotRequest
 import sh.kettu.kit.model.BotRequestStatus
@@ -688,6 +689,8 @@ fun HomeScreen(
         }
     }
 
+    val pairingState by app.pairingRequests.state.collectAsState()
+
     LazyColumn(
         state = listState,
         modifier = Modifier
@@ -695,6 +698,15 @@ fun HomeScreen(
             .background(colors.app),
         contentPadding = PaddingValues(top = 4.dp, bottom = 104.dp),
     ) {
+        if (pairingState.dismissedCards.isNotEmpty()) {
+            item(key = "pending_pairing_banner") {
+                PendingPairingBanner(
+                    app = app,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                )
+            }
+        }
+
         // 顶部两行问候语
         item(key = "greeting") {
             val botActiveCount = scopedBots.sumOf { it.bot.activeCount }

@@ -118,35 +118,40 @@ private object PatchSerializer : KSerializer<Patch> {
     }
 }
 
-/** 主机推送的一批有序补丁。 */
+/** Ordered batch of thread patches pushed by the host. */
 @Serializable
 data class PatchBatch(
     val sessionId: String,
+    @Serializable(with = FlexibleIntSerializer::class)
     val seq: Int,
-    /** 当该批次由多个连续批次合并而来时，表示起始 seq。 */
+    /** First seq covered when this batch was coalesced from consecutive batches on the host. */
+    @Serializable(with = FlexibleIntSerializer::class)
     val from: Int? = null,
     val patches: List<Patch> = emptyList(),
 ) {
-    /** 本批次覆盖的起始序号。 */
+    /** Starting sequence number covered by this batch. */
     val first: Int get() = from ?: seq
 }
 
-/** 会话快照：完整 SessionView JSON 与最新一页条目。 */
+/** Session snapshot containing raw SessionView JSON and the latest page of thread entries. */
 @Serializable
 data class SessionSnapshot(
     val session: JsonObject,
     val entries: List<JsonObject> = emptyList(),
+    @Serializable(with = FlexibleIntSerializer::class)
     val seq: Int,
-    /** 拉取更早一页条目的游标；到达开头时为 null。 */
+    /** Cursor for fetching the next older page via `sessions.page`; null when at thread start. */
+    @Serializable(with = FlexibleIntSerializer::class)
     val older: Int? = null,
-    /** 当最新 Plan 落在当前页之前时由主机单独携带。 */
+    /** Latest plan entry when it falls before the current page. */
     val plan: JsonObject? = null,
 )
 
-/** 更早一页的历史对话条目。 */
+/** One older page of historical thread entries returned by `sessions.page`. */
 @Serializable
 data class OlderPage(
     val entries: List<JsonObject> = emptyList(),
+    @Serializable(with = FlexibleIntSerializer::class)
     val older: Int? = null,
 )
 

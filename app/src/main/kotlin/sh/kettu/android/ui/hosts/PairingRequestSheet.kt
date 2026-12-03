@@ -21,10 +21,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -43,9 +45,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
@@ -57,6 +62,8 @@ import sh.kettu.android.app.PairingAnswerResult
 import sh.kettu.android.app.PairingRequestCard
 import sh.kettu.android.app.PairingRequestsController
 import sh.kettu.android.theme.HostSystemIcon
+import sh.kettu.android.theme.KettuIcon
+import sh.kettu.android.theme.KettuIconView
 import sh.kettu.android.theme.KettuType
 import sh.kettu.android.theme.Palette
 import sh.kettu.android.ui.common.DotMatrix
@@ -85,7 +92,85 @@ fun PairingRequestSheetHost(
 }
 
 /**
- * Global Material 3 / Kettu-native bottom sheet for approving or declining a same-account
+ * Persistent tappable top banner shown on Computers and Home whenever one or more pairing
+ * approval sheets were collapsed ("Later" or swiped down) without being answered, until resolved
+ * or automatically expired.
+ */
+@Composable
+fun PendingPairingBanner(
+    app: AppModel,
+    modifier: Modifier = Modifier,
+) {
+    val pairingState by app.pairingRequests.state.collectAsState()
+    val dismissedCards = pairingState.dismissedCards
+    val first = dismissedCards.firstOrNull() ?: return
+    val colors = Palette.colors
+
+    val targetNames = remember(first.id, first.requests) {
+        val names = first.requests.mapNotNull { req -> app.hostById(req.hostId)?.state?.value?.name }
+        if (names.isEmpty()) {
+            KettuStrings.t("your computer")
+        } else {
+            val sep = if (KettuStrings.isChinese()) "、" else ", "
+            names.joinToString(sep)
+        }
+    }
+    val prefix = if (dismissedCards.size == 1) {
+        KettuStrings.t("1 pending approval: ")
+    } else {
+        KettuStrings.tf("%lld pending approvals: ", dismissedCards.size)
+    }
+    val detail = "${first.device.name} → $targetNames (${first.formattedCode})"
+    val shape = RoundedCornerShape(14.dp)
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(colors.attTint)
+            .border(0.75.dp, colors.attRing, shape)
+            .clickable { app.pairingRequests.reopen(first.id) }
+            .padding(horizontal = 13.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(8.dp)
+                .clip(CircleShape)
+                .background(colors.attDot),
+        )
+        Text(
+            text = buildAnnotatedString {
+                withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) {
+                    append(prefix)
+                }
+                append(detail)
+            },
+            style = KettuType.facts.copy(fontSize = 13.5.sp),
+            color = colors.att,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = KettuStrings.t("Review"),
+                style = KettuType.facts.copy(fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold),
+                color = colors.att,
+                maxLines = 1,
+                softWrap = false,
+            )
+            KettuIconView(icon = KettuIcon.ChevronRight, size = 14.dp, tint = colors.att)
+        }
+    }
+}
+
+/**
+ * Global Kettu-native bottom sheet for approving, declining, or deferring ("Later") a same-account
  * discovery pairing request on mobile, guarded by biometric/device credential authentication.
  */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -215,10 +300,10 @@ internal fun PairingRequestSheet(
 
             Spacer(Modifier.height(12.dp))
 
-            // Title: "<device> wants to connect to <host>".
+            // Title: "Allow <device> to connect to <host>?".
             Text(
-                text = KettuStrings.tf("%@ wants to connect to %@", card.device.name, joinedHostNames),
-                style = KettuType.navTitle.copy(fontSize = 19.sp, fontWeight = FontWeight.SemiBold),
+                text = KettuStrings.tf("Allow %@ to connect to %@?", card.device.name, joinedHostNames),
+                style = KettuType.navTitle.copy(fontSize = 18.sp, fontWeight = FontWeight.SemiBold),
                 color = colors.ink,
                 textAlign = TextAlign.Center,
                 modifier = Modifier.padding(horizontal = 6.dp),
@@ -266,7 +351,7 @@ internal fun PairingRequestSheet(
                 )
             }
 
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(14.dp))
 
             // Prominent 6-digit verification code block (dimmed until the asking device confirms).
             VerificationCodeBox(
@@ -274,83 +359,117 @@ internal fun PairingRequestSheet(
                 muted = !card.confirmed,
             )
 
-            Spacer(Modifier.height(14.dp))
+            Spacer(Modifier.height(12.dp))
 
-            // Target computer row.
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(colors.subtle)
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Text(
-                    text = if (hostNames.size > 1) KettuStrings.t("Computers") else KettuStrings.t("Computer"),
-                    style = KettuType.facts,
-                    color = colors.ink3,
+            // D4 one-way authorization disclosure.
+            val oneWayNotice = if (hostNames.size == 1) {
+                KettuStrings.tf(
+                    "%@ Allowing only lets %@ control %@, never the reverse.",
+                    KettuStrings.t("One-way authorization:"),
+                    card.device.name,
+                    hostNames.first(),
                 )
-                Spacer(Modifier.weight(1f))
-                if (hosts.size == 1) {
-                    HostSystemIcon(
-                        system = hosts.first().state.value.platform,
-                        size = 15.dp,
-                        tint = colors.ink2,
-                    )
-                }
-                Text(
-                    text = joinedHostNames,
-                    style = KettuType.rowTitle.copy(fontWeight = FontWeight.Medium),
-                    color = colors.ink,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(2f, fill = false),
+            } else {
+                KettuStrings.tf(
+                    "%@ Allowing only lets %@ control these computers, never the reverse.",
+                    KettuStrings.t("One-way authorization:"),
+                    card.device.name,
                 )
             }
+            HostBanner(
+                text = oneWayNotice,
+                icon = KettuIcon.ShieldCheck,
+                tone = "info",
+            )
 
             Spacer(Modifier.height(12.dp))
 
-            // Editable device name field (pre-filled with device name, capped at 64 code points).
+            // Target computer & requesting device card.
             Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(colors.subtle)
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Text(
-                        text = KettuStrings.t("Device name"),
+                        text = if (hostNames.size > 1) {
+                            KettuStrings.t("Target computers")
+                        } else {
+                            KettuStrings.t("Target computer")
+                        },
                         style = KettuType.facts,
-                        color = colors.ink2,
+                        color = colors.ink3,
                     )
-                    if (nameCodePoints >= 48) {
-                        Text(
-                            text = "$nameCodePoints/$MAX_DEVICE_NAME",
-                            style = KettuType.tag.copy(fontFeatureSettings = "tnum"),
-                            color = if (nameCodePoints > MAX_DEVICE_NAME) colors.danger else colors.ink3,
+                    Spacer(Modifier.weight(1f))
+                    if (hosts.size == 1) {
+                        HostSystemIcon(
+                            system = hosts.first().state.value.platform,
+                            size = 15.dp,
+                            tint = colors.ink2,
                         )
                     }
-                }
-                HostTextField(
-                    value = deviceName,
-                    onValueChange = { next ->
-                        deviceName = PairingRequestsController.trimToMaxCodePoints(next, MAX_DEVICE_NAME)
-                        if (errorText != null) errorText = null
-                    },
-                    placeholder = card.device.name,
-                    enabled = !isBusy,
-                    singleLine = true,
-                )
-                if (!errorText.isNullOrBlank()) {
                     Text(
-                        text = errorText!!,
-                        style = KettuType.facts,
-                        color = colors.danger,
+                        text = joinedHostNames,
+                        style = KettuType.rowTitle.copy(fontWeight = FontWeight.Medium),
+                        color = colors.ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(2f, fill = false),
                     )
                 }
+
+                HorizontalDivider(thickness = 0.5.dp, color = colors.line)
+
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = KettuStrings.t("Requesting device"),
+                            style = KettuType.facts,
+                            color = colors.ink3,
+                        )
+                        if (nameCodePoints >= 48) {
+                            Text(
+                                text = "$nameCodePoints/$MAX_DEVICE_NAME",
+                                style = KettuType.tag.copy(fontFeatureSettings = "tnum"),
+                                color = if (nameCodePoints > MAX_DEVICE_NAME) colors.danger else colors.ink3,
+                            )
+                        }
+                    }
+                    HostTextField(
+                        value = deviceName,
+                        onValueChange = { next ->
+                            deviceName = PairingRequestsController.trimToMaxCodePoints(next, MAX_DEVICE_NAME)
+                            if (errorText != null) errorText = null
+                        },
+                        placeholder = card.device.name,
+                        enabled = !isBusy,
+                        singleLine = true,
+                    )
+                }
+            }
+
+            if (!errorText.isNullOrBlank()) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = errorText!!,
+                    style = KettuType.facts,
+                    color = colors.dangerStrong,
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
 
             // Quiet waiting hint while the asking device has not yet confirmed the code.
@@ -377,17 +496,17 @@ internal fun PairingRequestSheet(
                 }
             }
 
-            Spacer(Modifier.height(18.dp))
+            Spacer(Modifier.height(16.dp))
 
-            // Bottom action buttons: secondary "Don't add" + primary blue-tint "Allow" using 3x3 DotMatrix while busy.
+            // Primary action row: Decline + biometric-protected Allow (using 3x3 DotMatrix while busy).
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 PairingActionButton(
-                    text = KettuStrings.t("Don't add"),
-                    backgroundColor = colors.subtle,
-                    contentColor = colors.ink,
+                    text = KettuStrings.t("Decline"),
+                    backgroundColor = colors.dangerTint,
+                    contentColor = colors.dangerStrong,
                     enabled = !isBusy,
                     submitting = submitting == PairingSubmitAction.Decline,
                     onClick = { submitAnswer(add = false) },
@@ -395,14 +514,28 @@ internal fun PairingRequestSheet(
                 )
                 PairingActionButton(
                     text = KettuStrings.t("Allow"),
+                    icon = KettuIcon.Fingerprint,
                     backgroundColor = colors.primaryBg,
                     contentColor = colors.primaryInk,
                     enabled = canAllow,
-                    submitting = submitting == PairingSubmitAction.Allow,
+                    submitting = submitting == PairingSubmitAction.Allow || authenticating,
                     onClick = { submitAnswer(add = true) },
-                    modifier = Modifier.weight(1.25f),
+                    modifier = Modifier.weight(1.35f),
                 )
             }
+
+            Spacer(Modifier.height(8.dp))
+
+            // Collapse sheet without declining or losing the pending request (remains in top banner).
+            PairingActionButton(
+                text = KettuStrings.t("Later"),
+                backgroundColor = colors.subtle,
+                contentColor = colors.ink2,
+                enabled = !isBusy,
+                submitting = false,
+                onClick = { app.pairingRequests.dismiss(card) },
+                modifier = Modifier.fillMaxWidth(),
+            )
         }
     }
 }
@@ -439,13 +572,13 @@ private fun PairingHostMarks(hosts: List<HostModel>) {
             modifier = Modifier
                 .size(52.dp)
                 .clip(RoundedCornerShape(14.dp))
-                .background(colors.subtle),
+                .background(colors.primaryBg),
             contentAlignment = Alignment.Center,
         ) {
             HostSystemIcon(
                 system = platform,
                 size = 26.dp,
-                tint = colors.ink2,
+                tint = colors.primaryInk,
             )
         }
     }
@@ -463,19 +596,20 @@ private fun PairingActionButton(
     submitting: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    icon: KettuIcon? = null,
 ) {
     val shape = RoundedCornerShape(12.dp)
     val effectiveAlpha = if (enabled || submitting) 1f else 0.45f
     Surface(
         modifier = modifier
-            .heightIn(min = 46.dp)
+            .heightIn(min = 44.dp)
             .clip(shape)
             .clickable(enabled = enabled && !submitting, onClick = onClick),
         shape = shape,
         color = backgroundColor.copy(alpha = backgroundColor.alpha * effectiveAlpha),
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 11.dp),
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
             horizontalArrangement = Arrangement.Center,
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -486,6 +620,13 @@ private fun PairingActionButton(
                     animated = true,
                 )
                 Spacer(Modifier.width(8.dp))
+            } else if (icon != null) {
+                KettuIconView(
+                    icon = icon,
+                    size = 16.dp,
+                    tint = contentColor.copy(alpha = effectiveAlpha),
+                )
+                Spacer(Modifier.width(6.dp))
             }
             Text(
                 text = text,

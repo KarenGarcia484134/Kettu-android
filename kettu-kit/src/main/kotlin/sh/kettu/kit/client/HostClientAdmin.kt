@@ -235,6 +235,11 @@ suspend fun HostClient.retryRelay() {
     send("remote.retryRelay")
 }
 
+/** Triggers a fresh latency probe across official relay regions on the host. */
+suspend fun HostClient.measureRelays() {
+    send("remote.measureRelays")
+}
+
 /** Host-only RPC: paired devices receive `forbidden` on current hosts. */
 suspend fun HostClient.useOwnRelay(url: String, key: String?, pin: String?): OwnRelayCheck {
     val result = channel.request("remote.useOwnRelay", buildJsonObject {

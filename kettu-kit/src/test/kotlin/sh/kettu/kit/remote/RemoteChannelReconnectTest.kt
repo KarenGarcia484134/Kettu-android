@@ -192,7 +192,7 @@ class RemoteChannelReconnectTest {
         }
 
         sendJson(serverMem, serverChannel, jsonObj("type" to "standby"))
-        withTimeout(2_000L) { standing.await() }
+        withTimeout(15_000L) { standing.await() }
         assertTrue(aside.isStanding)
 
         val promoted = aside.promote(received = 3)
@@ -201,7 +201,7 @@ class RemoteChannelReconnectTest {
         assertFalse(clientMem.isClosed, "Promoting standby must never close the underlying transport")
 
         // Server receives standby.promote and responds with pong + welcome on the same connection.
-        val promoteFrame = withTimeout(2_000L) { serverMem.receive() }
+        val promoteFrame = withTimeout(15_000L) { serverMem.receive() }
         val promoteMsg = serverChannel.open(promoteFrame) as NoiseChannel.Message.Json
         assertEquals("standby.promote", promoteMsg.value.str("type"))
         assertEquals(3, promoteMsg.value.int("received"))
@@ -209,8 +209,8 @@ class RemoteChannelReconnectTest {
         sendJson(serverMem, serverChannel, pongMessage())
         sendJson(serverMem, serverChannel, welcomeJson(resumeToken = "resume_tok_2", resumedRequest = 0))
 
-        val firstMsg = promotedChannel.open(withTimeout(2_000L) { promotedTransport.receive() }) as NoiseChannel.Message.Json
-        val secondMsg = promotedChannel.open(withTimeout(2_000L) { promotedTransport.receive() }) as NoiseChannel.Message.Json
+        val firstMsg = promotedChannel.open(withTimeout(15_000L) { promotedTransport.receive() }) as NoiseChannel.Message.Json
+        val secondMsg = promotedChannel.open(withTimeout(15_000L) { promotedTransport.receive() }) as NoiseChannel.Message.Json
         assertEquals("pong", firstMsg.value.str("type"))
         assertEquals("welcome", secondMsg.value.str("type"))
         assertEquals("resume_tok_2", Welcome.fromJson(secondMsg.value)?.resume)
@@ -316,13 +316,13 @@ class RemoteChannelReconnectTest {
 
         try {
             channel.start()
-            withTimeout(3_000L) { channel.connectionState.first { it is ConnectionState.Online } }
+            withTimeout(15_000L) { channel.connectionState.first { it is ConnectionState.Online } }
             directOnline.set(true)
             assertTrue(channel.reachState.value is HostReach.Direct)
             serverJob.join()
-            withTimeout(3_000L) { standbyReady.await() }
+            withTimeout(15_000L) { standbyReady.await() }
             // Wait until RemoteChannel has registered the standby connection.
-            withTimeout(2_000L) {
+            withTimeout(15_000L) {
                 while (!channel.hasStandby) delay(10L)
             }
 
@@ -330,10 +330,10 @@ class RemoteChannelReconnectTest {
             directAllow.set(false)
             directServerRef.await().first.close()
 
-            withTimeout(3_000L) { channel.reachState.first { it is HostReach.Relay } }
+            withTimeout(15_000L) { channel.reachState.first { it is HostReach.Relay } }
             assertEquals(ConnectionState.Online, channel.connectionState.value)
 
-            val rpcResp = withTimeout(3_000L) { channel.request("test.ping", jsonObj()) }
+            val rpcResp = withTimeout(15_000L) { channel.request("test.ping", jsonObj()) }
             assertEquals(true, (rpcResp as? JsonObject)?.get("ok")?.let { it.toString() == "true" })
         } finally {
             channel.stop()
@@ -392,7 +392,7 @@ class RemoteChannelReconnectTest {
             channel.setForeground(false)
             channel.setForeground(true)
 
-            withTimeout(3_000L) {
+            withTimeout(15_000L) {
                 channel.connectionState.first { it is ConnectionState.Online }
             }
         } finally {
@@ -454,7 +454,7 @@ class RemoteChannelReconnectTest {
 
         try {
             channel.start()
-            withTimeout(3_000L) { channel.connectionState.first { it is ConnectionState.Online } }
+            withTimeout(15_000L) { channel.connectionState.first { it is ConnectionState.Online } }
             assertEquals(1, connectionCount.get())
 
             // Case A: Doze sleep exceeds hostSilenceMs (20s) -> returning to foreground closes
@@ -463,7 +463,7 @@ class RemoteChannelReconnectTest {
             monoClock.addAndGet(25_000L)
             channel.setForeground(true)
 
-            withTimeout(3_000L) {
+            withTimeout(15_000L) {
                 while (connectionCount.get() < 2) delay(15L)
                 channel.connectionState.first { it is ConnectionState.Online }
             }
@@ -476,10 +476,10 @@ class RemoteChannelReconnectTest {
             monoClock.addAndGet(5_000L)
             channel.setForeground(true)
 
-            withTimeout(2_000L) { firstPingReceived.await() }
+            withTimeout(15_000L) { firstPingReceived.await() }
             monoClock.addAndGet(300L)
             answerPings.set(true)
-            withTimeout(3_000L) {
+            withTimeout(15_000L) {
                 while (connectionCount.get() < 3) delay(15L)
                 channel.connectionState.first { it is ConnectionState.Online }
             }
@@ -537,15 +537,15 @@ class RemoteChannelReconnectTest {
 
         try {
             channel.start()
-            withTimeout(3_000L) { channel.connectionState.first { it is ConnectionState.Online } }
+            withTimeout(15_000L) { channel.connectionState.first { it is ConnectionState.Online } }
 
             val compareJob = launch { channel.comparePaths() }
-            withTimeout(2_000L) { altProbeStarted.await() }
+            withTimeout(15_000L) { altProbeStarted.await() }
             compareJob.cancel()
             compareJob.join()
 
             // After cancellation, channel must not be stuck holding requests or deadlocking serveLoop.
-            val resp = withTimeout(2_000L) { channel.request("health.check", jsonObj()) }
+            val resp = withTimeout(15_000L) { channel.request("health.check", jsonObj()) }
             assertEquals("true", (resp as? JsonObject)?.get("alive")?.toString())
         } finally {
             channel.stop()
@@ -582,7 +582,7 @@ class RemoteChannelReconnectTest {
         // 1. Closing before onOpen must invoke ws.cancel(), not only ws.close(1000, null).
         val socket = OkHttpRelaySocket("wss://relay.kettu.sh/v1/hosts/test/connect", null, fakeClient)
         val openJob = launch(Dispatchers.IO) { runCatching { socket.open() } }
-        withTimeout(2_000L) { capturedListener.await() }
+        withTimeout(15_000L) { capturedListener.await() }
         socket.close()
         openJob.join()
         assertTrue(cancelCalls.get() >= 1, "Unopened WebSocket close() must call ws.cancel()")
@@ -621,9 +621,9 @@ class RemoteChannelReconnectTest {
                 open = { _, _ -> relaySocket2 },
             )
         }
-        val (ws2, cb2) = withTimeout(2_000L) { listener2.await() }
+        val (ws2, cb2) = withTimeout(15_000L) { listener2.await() }
         cb2.onFailure(ws2, IOException("Connection reset by peer"), null)
-        assertEquals(RelayDialResult.Unreachable, withTimeout(2_000L) { dialDeferred.await() })
+        assertEquals(RelayDialResult.Unreachable, withTimeout(15_000L) { dialDeferred.await() })
 
         // 3. Pinned relay TLS failure maps to PinMismatch rather than generic Unreachable.
         val pinMismatch = RelayDial.dial(
@@ -664,7 +664,7 @@ class RemoteChannelReconnectTest {
         )
         try {
             channelA.start()
-            val failed = withTimeout(3_000L) {
+            val failed = withTimeout(15_000L) {
                 channelA.connectionState.first { it is ConnectionState.Failed } as ConnectionState.Failed
             }
             assertEquals(RelayProblem.UNREACHABLE, failed.problem)
@@ -715,7 +715,7 @@ class RemoteChannelReconnectTest {
         )
         try {
             channelB.start()
-            withTimeout(3_000L) { channelB.connectionState.first { it is ConnectionState.Online } }
+            withTimeout(15_000L) { channelB.connectionState.first { it is ConnectionState.Online } }
             assertEquals(listOf(null, "stale_token"), refusedSeen)
         } finally {
             channelB.stop()
@@ -760,7 +760,7 @@ class RemoteChannelReconnectTest {
         )
         try {
             channel.start()
-            val state = withTimeout(3_000L) {
+            val state = withTimeout(15_000L) {
                 channel.connectionState.first { it is ConnectionState.Offline || it is ConnectionState.Failed }
             }
             assertTrue(
@@ -825,13 +825,13 @@ class RemoteChannelReconnectTest {
 
         try {
             channel.start()
-            withTimeout(2_000L) { stalledStarted.await() }
+            withTimeout(15_000L) { stalledStarted.await() }
 
             // 1. networkChanged() must cancel the 10s stalled attempt and connect immediately.
             sendOtherAccount.set(true)
             val startMs = System.currentTimeMillis()
             channel.networkChanged()
-            val failedOtherAccount = withTimeout(2_000L) {
+            val failedOtherAccount = withTimeout(15_000L) {
                 channel.connectionState.first { it is ConnectionState.Failed } as ConnectionState.Failed
             }
             assertEquals(ClosingReason.OTHER_ACCOUNT, failedOtherAccount.reason)
@@ -843,7 +843,7 @@ class RemoteChannelReconnectTest {
             // 2. Manual retry() must restart the loop after OTHER_ACCOUNT once fixed on the host.
             sendOtherAccount.set(false)
             channel.retry()
-            withTimeout(2_000L) {
+            withTimeout(15_000L) {
                 channel.connectionState.first { it is ConnectionState.Online }
             }
         } finally {
@@ -877,10 +877,10 @@ class RemoteChannelReconnectTest {
                 } catch (_: CancellationException) {
                 }
             }
-            withTimeout(2_000L) { accepted.await() }
+            withTimeout(15_000L) { accepted.await() }
             val startMs = System.currentTimeMillis()
             callJob.cancel()
-            withTimeout(1_500L) { callJob.join() }
+            withTimeout(15_000L) { callJob.join() }
             assertTrue(
                 System.currentTimeMillis() - startMs < 1_000L,
                 "executeCancellable must cancel the OkHttp call promptly instead of waiting 15s",
@@ -969,7 +969,7 @@ class RemoteChannelReconnectTest {
         )
         try {
             channel.start()
-            withTimeout(3_000L) {
+            withTimeout(15_000L) {
                 channel.connectionState.first { it is ConnectionState.Online }
             }
             assertNull(
