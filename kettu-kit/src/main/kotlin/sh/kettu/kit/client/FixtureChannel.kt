@@ -140,6 +140,7 @@ class FixtureChannel(
                 }
                 """.trimIndent(),
             )
+            channel.respondOk("remote.pendingDiscovery")
 
             channel.respondJson(
                 "agents.list",

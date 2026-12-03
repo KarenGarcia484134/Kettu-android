@@ -520,6 +520,9 @@ class RemoteChannel private constructor(
     override suspend fun request(method: String, params: JsonObject): JsonElement? =
         requestValue(method, params)
 
+    override suspend fun requestNull(method: String): JsonElement? =
+        requestValue(method, JsonNull)
+
     override suspend fun request(
         method: String,
         params: JsonObject,

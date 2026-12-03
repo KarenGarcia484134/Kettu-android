@@ -1957,17 +1957,22 @@ internal fun AccountPairingModalContent(
         // 6-digit out-of-band verification code formatted as XXX XXX
         VerificationCodeBox(code = digits, muted = !comparing)
 
+        val deviceNoun = if (KettuStrings.isChinese()) "设备" else "device"
         when {
             matched || step is AccountPairing.Step.Added -> {
-                CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp, color = colors.control)
+                DotMatrix(size = 20.dp, color = colors.fox, animated = true)
                 Text(
-                    text = KettuStrings.tf("Codes match. Click Add on %@ to finish.", target.name),
+                    text = KettuStrings.tf(
+                        "Codes match.\nAdd this %@ on %@ or on another of your devices.",
+                        deviceNoun,
+                        target.name,
+                    ),
                     style = KettuType.rowTitle,
                     color = colors.ink,
                     textAlign = TextAlign.Center,
                 )
                 Text(
-                    text = KettuStrings.t("This device connects as soon as it is added there."),
+                    text = KettuStrings.tf("This %@ connects as soon as it is added there.", deviceNoun),
                     style = KettuType.facts,
                     color = colors.ink3,
                     textAlign = TextAlign.Center,
@@ -1984,7 +1989,10 @@ internal fun AccountPairingModalContent(
             }
             comparing -> {
                 Text(
-                    text = KettuStrings.tf("Check that %@ shows the same code.", target.name),
+                    text = KettuStrings.tf(
+                        "Check that %@, or another of your devices, shows the same code.",
+                        target.name,
+                    ),
                     style = KettuType.rowTitle,
                     color = colors.ink,
                     textAlign = TextAlign.Center,
@@ -2017,7 +2025,7 @@ internal fun AccountPairingModalContent(
                 }
             }
             else -> {
-                CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp, color = colors.control)
+                DotMatrix(size = 20.dp, color = colors.fox, animated = true)
                 Text(
                     text = KettuStrings.tf("A code shows here and on %@ in a moment.", target.name),
                     style = KettuType.facts,

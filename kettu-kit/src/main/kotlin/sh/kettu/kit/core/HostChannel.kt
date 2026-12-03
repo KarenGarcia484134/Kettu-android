@@ -45,6 +45,9 @@ interface HostChannel {
     /** 向主机发送一次 RPC 请求并等待结果。 */
     suspend fun request(method: String, params: JsonObject = JsonObject(emptyMap())): JsonElement?
 
+    /** Sends an RPC request with an explicit JSON `null` params payload when supported. */
+    suspend fun requestNull(method: String): JsonElement? = request(method)
+
     /**
      * Sends an RPC request whose [params] contain binary upload placeholders created with
      * [binaryUploadRef], mapped to their raw byte payloads in [binaryUploads].

@@ -52,6 +52,7 @@ import sh.kettu.android.theme.SystemBarsFollowTheme
 import sh.kettu.android.ui.common.AppOrientationLock
 import sh.kettu.android.ui.common.LocalAppLocked
 import sh.kettu.android.ui.settings.createSecureScreenObserver
+import sh.kettu.kit.push.PushNotice
 
 /**
  * Kettu Android 主 Activity。
@@ -164,6 +165,19 @@ class MainActivity : AppCompatActivity() {
             appModel.playBenchTurn()
         }
         intent.data?.let { appModel.handleIncomingUri(it) }
+        val discoveryHostId = intent.getStringExtra(KettuNotificationManager.EXTRA_DISCOVERY_HOST_ID)
+        if (!discoveryHostId.isNullOrBlank()) {
+            appModel.openDiscoveryRequest(discoveryHostId)
+            return
+        }
+        val pushRaw = intent.getStringExtra(PushNotice.USER_INFO_KEY)
+        if (!pushRaw.isNullOrBlank()) {
+            val notice = PushNotice.fromUserInfo(mapOf(PushNotice.USER_INFO_KEY to pushRaw))
+            if (notice?.kind == PushNotice.Kind.DISCOVERY_REQUEST) {
+                appModel.openDiscoveryRequest(notice.host)
+                return
+            }
+        }
         val hostId = intent.getStringExtra(KettuNotificationManager.EXTRA_HOST_ID)
         val sessionId = intent.getStringExtra(KettuNotificationManager.EXTRA_SESSION_ID)
         if (!hostId.isNullOrBlank() && !sessionId.isNullOrBlank()) {

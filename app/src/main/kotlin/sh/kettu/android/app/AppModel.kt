@@ -61,6 +61,7 @@ import sh.kettu.kit.client.accountAttach
 import sh.kettu.kit.client.removeDevice
 import sh.kettu.kit.model.DeviceCache
 import sh.kettu.kit.model.DraftStore
+import sh.kettu.kit.model.HostAdminEvent
 import sh.kettu.kit.model.SessionAttention
 import sh.kettu.kit.push.HostAttention
 import sh.kettu.kit.remote.ACCOUNT_ATTACH_FEATURE
@@ -180,6 +181,25 @@ class AppModel(val context: Context) {
     val crashReports = CrashReports(context)
     val updater = AppUpdateController(context)
     val fleetUpdates = FleetUpdateController(this)
+    val pairingRequests: PairingRequestsController = PairingRequestsController(
+        scope = scope,
+        hostsProvider = { hostModels.values.map { HostModelPairingHandle(it) } },
+        onToast = { message -> showToast(message) },
+        onNotifyDiscovery = { host, requestId, deviceName ->
+            val inFront = ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+            if (!inFront || inBackground) {
+                notifications.showDiscoveryRequestNotification(
+                    hostId = host.id,
+                    hostName = host.displayName,
+                    requestId = requestId,
+                    deviceName = deviceName,
+                )
+            }
+        },
+        onCancelDiscoveryNotice = { hostId, requestId ->
+            notifications.cancelDiscoveryRequest(hostId, requestId)
+        },
+    )
 
     val accountService = AccountService()
     val account = KettuAccount(
@@ -394,6 +414,7 @@ class AppModel(val context: Context) {
         // 停止不再可见的旧主机连接
         val toRemove = hostModels.keys.filter { it !in desiredIds && it != demoHostId }
         for (id in toRemove) {
+            pairingRequests.onHostDropped(id)
             hostModels.remove(id)?.stop()
         }
 
@@ -701,6 +722,37 @@ class AppModel(val context: Context) {
         _navigationQueue.value = null
     }
 
+    /** Notifies the pairing controller when a host comes online so it can fetch pending discovery requests. */
+    fun onHostConnectedForPairing(host: HostModel) {
+        pairingRequests.onHostConnected(HostModelPairingHandle(host))
+    }
+
+    /** Clears pending discovery requests when a host disconnects or is removed. */
+    fun onHostDisconnectedForPairing(hostId: String) {
+        pairingRequests.onHostDropped(hostId)
+    }
+
+    /** Routes `remote.discovery` and `remote.deviceJoined` admin events to [pairingRequests]. */
+    fun onHostAdminPairingEvent(host: HostModel, event: HostAdminEvent) {
+        pairingRequests.receive(event, HostModelPairingHandle(host))
+    }
+
+    /**
+     * Brings the pending discovery request for [hostRef] to the front of the approval queue.
+     * Accepts a known host ID, Ed25519 push signing ID, or relay host ID.
+     */
+    fun openDiscoveryRequest(hostRef: String) {
+        if (_state.value.phase == AppPhase.Welcome && hostModels.isNotEmpty()) {
+            finishWelcome()
+        }
+        val matched = hostModels.values.firstOrNull { host ->
+            host.id == hostRef ||
+                host.currentKnownHost.signingId == hostRef ||
+                host.relayId == hostRef
+        }
+        pairingRequests.bringForward(matched?.id ?: hostRef)
+    }
+
     /** 通过系统 Chrome Custom Tabs 发起 Kettu 账号 OAuth PKCE 登录。 */
     suspend fun signInWithBrowser(activityContext: Context): AccountStatus {
         return account.signIn { authUrl ->
@@ -990,6 +1042,7 @@ class AppModel(val context: Context) {
 
     /** 移除一台已配对主机并清空该主机本地离线缓存。 */
     fun removeHost(hostId: String) {
+        pairingRequests.onHostDropped(hostId)
         hostModels.remove(hostId)?.let {
             it.stopSavingDrafts()
             it.stop()
@@ -1006,6 +1059,7 @@ class AppModel(val context: Context) {
         inBackground = false
         KettuKeepAliveService.stop(context)
         lock.onEnterForeground()
+        pairingRequests.expire()
         syncOwnRelays()
         scope.launch { regions.setForeground(true) }
         hostModels.values.forEach { it.onEnterForeground() }

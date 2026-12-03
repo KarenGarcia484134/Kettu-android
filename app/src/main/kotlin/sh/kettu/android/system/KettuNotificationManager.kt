@@ -42,6 +42,8 @@ class KettuNotificationManager(private val context: Context) {
         const val EXTRA_REQUEST_ID = "request_id"
         const val EXTRA_OPTION_ID = "option_id"
         const val EXTRA_NOTIFICATION_ID = "notification_id"
+        const val EXTRA_DISCOVERY_HOST_ID = "discovery_host_id"
+        const val EXTRA_DISCOVERY_REQUEST_ID = "discovery_request_id"
 
         private const val LIVE_NOTIFICATION_ID = 90001
 
@@ -51,6 +53,14 @@ class KettuNotificationManager(private val context: Context) {
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
                 putExtra(EXTRA_HOST_ID, hostId)
                 putExtra(EXTRA_SESSION_ID, sessionId)
+            }
+
+        /** Opens Kettu and prioritizes the pending discovery pairing sheet for [hostId]. */
+        fun discoveryIntent(context: Context, hostId: String, requestId: Int? = null): Intent =
+            Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(EXTRA_DISCOVERY_HOST_ID, hostId)
+                if (requestId != null) putExtra(EXTRA_DISCOVERY_REQUEST_ID, requestId)
             }
     }
 
@@ -270,6 +280,56 @@ class KettuNotificationManager(private val context: Context) {
         shown.remove(key(hostId, sessionId))
         NotificationManagerCompat.from(context).cancel(notificationId(hostId, sessionId))
     }
+
+    /** Posts a high-priority notification for a same-account discovery pairing request. */
+    fun showDiscoveryRequestNotification(
+        hostId: String,
+        hostName: String,
+        requestId: Int,
+        deviceName: String,
+    ) {
+        if (!enabled || !hasPermission()) return
+        ensureChannels()
+        val notifId = discoveryNotificationId(hostId, requestId)
+        val contentPi = PendingIntent.getActivity(
+            context,
+            notifId,
+            discoveryIntent(context, hostId, requestId),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val genericTitle = hostName
+        val genericBody = KettuStrings.t("A new device wants to connect")
+        val title = if (showLockScreenDetails) {
+            KettuStrings.tf("%@ wants to connect to %@", deviceName, hostName)
+        } else {
+            genericTitle
+        }
+        val body = if (showLockScreenDetails) {
+            KettuStrings.t("Open Kettu to check the code and approve")
+        } else {
+            genericBody
+        }
+        val notif = NotificationCompat.Builder(context, CHANNEL_ATTENTION)
+            .setSmallIcon(R.drawable.ic_notification_icon)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(contentPi)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(lockScreenVersion(CHANNEL_ATTENTION, genericTitle, genericBody, contentPi))
+            .build()
+        runCatching { NotificationManagerCompat.from(context).notify(notifId, notif) }
+    }
+
+    /** Withdraws the notification for a resolved or expired discovery request. */
+    fun cancelDiscoveryRequest(hostId: String, requestId: Int) {
+        NotificationManagerCompat.from(context).cancel(discoveryNotificationId(hostId, requestId))
+    }
+
+    private fun discoveryNotificationId(hostId: String, requestId: Int): Int =
+        "discovery:$hostId:$requestId".hashCode()
 
     /** 更新或结束常驻 Live Updates 通知（对应 iOS 灵动岛等待授权状态）。 */
     fun updateLiveWaiting(

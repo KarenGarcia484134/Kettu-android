@@ -2,20 +2,25 @@ package sh.kettu.android.system
 
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import sh.kettu.android.BuildConfig
@@ -24,8 +29,12 @@ import sh.kettu.kit.update.AndroidReleaseInfo
 import sh.kettu.kit.update.AppUpdateHelper
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.coroutineContext
 
 /**
  * Android 应用内在线更新状态机。
@@ -75,56 +84,110 @@ sealed class AppUpdateState {
     ) : AppUpdateState()
 }
 
-/**
- * Android 应用内在线更新管理器：
- * - 自动节流（6 小时）与手动检查 `https://download.kettu.sh/android/latest.json`；
- * - 流式下载 APK 并实时汇报进度，边下边算 SHA-256 严格验签，防止坏包与中间人篡改；
- * - 自动处理 Android 8.0+ 未知来源安装权限引导，从设置返回后自动续拉系统安装器；
- * - 升级完成后自动清理旧缓存 APK。
- */
-class AppUpdateController(
-    private val context: Context,
-    private val latestUrl: String = AppUpdateHelper.DEFAULT_LATEST_URL,
-) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-    private val updatesDir = File(context.cacheDir, "updates")
+/** Key-value preference abstraction so [AppUpdateController] can be tested on the JVM. */
+internal interface AppUpdatePrefs {
+    fun getLong(key: String, defaultValue: Long): Long
+    fun putLong(key: String, value: Long)
+    fun getString(key: String, defaultValue: String?): String?
+    fun putString(key: String, value: String)
+}
 
-    private val client: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(60, TimeUnit.SECONDS)
-            .writeTimeout(30, TimeUnit.SECONDS)
-            .followRedirects(true)
-            .followSslRedirects(true)
-            .build()
+private class SharedPrefsUpdateStore(
+    private val prefs: SharedPreferences,
+) : AppUpdatePrefs {
+    override fun getLong(key: String, defaultValue: Long): Long = prefs.getLong(key, defaultValue)
+    override fun putLong(key: String, value: Long) {
+        prefs.edit().putLong(key, value).apply()
     }
+
+    override fun getString(key: String, defaultValue: String?): String? = prefs.getString(key, defaultValue)
+    override fun putString(key: String, value: String) {
+        prefs.edit().putString(key, value).apply()
+    }
+}
+
+private data class DownloadCancellationSnapshot(
+    val generation: Long,
+    val call: Call?,
+    val job: Job?,
+    val partFile: File?,
+)
+
+/**
+ * In-app Android update controller:
+ * - Throttled automatic (6h) and manual checks against `https://download.kettu.sh/android/latest.json`;
+ * - Streaming APK download with progress updates and strict SHA-256 verification;
+ * - Android 8.0+ unknown-source install permission flow with automatic resume;
+ * - Cleanup of stale cached APKs and cancelled `.apk.part` temporary files.
+ */
+class AppUpdateController internal constructor(
+    private val updatesDir: File,
+    private val latestUrl: String,
+    callFactoryProvider: () -> Call.Factory,
+    mainDispatcher: CoroutineDispatcher,
+    private val ioDispatcher: CoroutineDispatcher,
+    private val prefs: AppUpdatePrefs,
+    private val canInstallPackages: () -> Boolean,
+    private val launchInstaller: (AndroidReleaseInfo, File) -> Result<Unit>,
+    private val openPermissionSettingsAction: () -> Unit,
+    private val userAgentProvider: () -> String,
+    private val currentVersionProvider: () -> String,
+    autoCleanupOnInit: Boolean = true,
+) {
+    constructor(
+        context: Context,
+        latestUrl: String = AppUpdateHelper.DEFAULT_LATEST_URL,
+    ) : this(
+        updatesDir = File(context.cacheDir, "updates"),
+        latestUrl = latestUrl,
+        callFactoryProvider = { defaultHttpClient() },
+        mainDispatcher = Dispatchers.Main.immediate,
+        ioDispatcher = Dispatchers.IO,
+        prefs = SharedPrefsUpdateStore(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)),
+        canInstallPackages = { canRequestPackageInstalls(context) },
+        launchInstaller = { _, apkFile -> startPackageInstaller(context, apkFile) },
+        openPermissionSettingsAction = { startInstallPermissionSettings(context) },
+        userAgentProvider = { defaultUserAgent() },
+        currentVersionProvider = { BuildConfig.VERSION_NAME },
+        autoCleanupOnInit = true,
+    )
+
+    private val scope = CoroutineScope(SupervisorJob() + mainDispatcher)
+    private val callFactory: Call.Factory by lazy(callFactoryProvider)
 
     private val _state = MutableStateFlow<AppUpdateState>(AppUpdateState.Idle)
     val state: StateFlow<AppUpdateState> = _state.asStateFlow()
 
-    /** 最近一次检测到的可升级新版本（即便用户点击“跳过此版本”，关于页依然可手动触发）。 */
+    /** Latest discovered newer release (kept even if skipped so About can still trigger it). */
     private val _availableRelease = MutableStateFlow<AndroidReleaseInfo?>(null)
     val availableRelease: StateFlow<AndroidReleaseInfo?> = _availableRelease.asStateFlow()
 
-    /** 控制全局更新弹窗是否展示。 */
+    /** Controls whether the global update dialog is visible. */
     private val _dialogVisible = MutableStateFlow(false)
     val dialogVisible: StateFlow<Boolean> = _dialogVisible.asStateFlow()
 
+    // Synchronizes generation transitions with active Call, Job, temp file, and state mutations.
+    private val downloadLock = Any()
+    private val downloadGeneration = AtomicLong(0L)
+    private val activeDownloadCall = AtomicReference<Call?>(null)
+    private val activePartFile = AtomicReference<File?>(null)
     private var activeJob: Job? = null
 
     init {
-        cleanupStaleApks()
+        if (autoCleanupOnInit) {
+            cleanupStaleApks()
+        }
     }
 
-    /** 清理缓存目录里早于当前已安装版本的临时 APK 与未完成分片。 */
+    /** Clean up stale cached APKs and inactive `.part` temporary files. */
     fun cleanupStaleApks() {
-        scope.launch(Dispatchers.IO) {
+        scope.launch(ioDispatcher) {
             runCatching {
                 if (!updatesDir.exists()) return@runCatching
-                val current = BuildConfig.VERSION_NAME
+                val current = currentVersionProvider()
+                val activePart = activePartFile.get()
                 updatesDir.listFiles()?.forEach { file ->
-                    if (file.name.endsWith(".part")) {
+                    if (file.name.endsWith(".part") && file != activePart) {
                         file.delete()
                     } else if (file.name.startsWith("Kettu-") && file.name.endsWith(".apk")) {
                         val ver = file.name.removePrefix("Kettu-").removeSuffix(".apk")
@@ -138,9 +201,9 @@ class AppUpdateController(
     }
 
     /**
-     * 向官方下载服务检查是否有新版本。
-     * - [manual] 为 false 时遵守 6 小时节流且尊重用户选择的“跳过此版本”；
-     * - [manual] 为 true 时立即请求并在发现新版本时主动弹出更新对话框。
+     * Check the official update endpoint for a newer Android release.
+     * - When [manual] is false, respects the 6-hour throttle and skipped versions.
+     * - When [manual] is true, checks immediately and shows the dialog if an update exists.
      */
     fun checkForUpdates(manual: Boolean = false) {
         val currentState = _state.value
@@ -156,40 +219,54 @@ class AppUpdateController(
             if (now - lastCheck < AUTO_CHECK_INTERVAL_MS) return
         }
 
-        activeJob?.cancel()
-        activeJob = scope.launch {
-            _state.value = AppUpdateState.Checking(manual = manual)
-            val result = withContext(Dispatchers.IO) { fetchLatestRelease() }
-            result.onSuccess { remote ->
-                prefs.edit().putLong(KEY_LAST_CHECK_MS, System.currentTimeMillis()).apply()
-                if (remote != null && AppUpdateHelper.isNewer(remote.version, BuildConfig.VERSION_NAME)) {
-                    _availableRelease.value = remote
-                    _state.value = AppUpdateState.Available(remote)
-                    val skipped = prefs.getString(KEY_SKIPPED_VERSION, null)
-                    if (manual || skipped != remote.version) {
-                        _dialogVisible.value = true
+        val prevJob = synchronized(downloadLock) {
+            val old = activeJob
+            activeJob = null
+            old
+        }
+        prevJob?.cancel()
+
+        val checkJob = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                _state.value = AppUpdateState.Checking(manual = manual)
+                val result = withContext(ioDispatcher) { fetchLatestRelease() }
+                result.onSuccess { remote ->
+                    prefs.putLong(KEY_LAST_CHECK_MS, System.currentTimeMillis())
+                    if (remote != null && AppUpdateHelper.isNewer(remote.version, currentVersionProvider())) {
+                        _availableRelease.value = remote
+                        _state.value = AppUpdateState.Available(remote)
+                        val skipped = prefs.getString(KEY_SKIPPED_VERSION, null)
+                        if (manual || skipped != remote.version) {
+                            _dialogVisible.value = true
+                        }
+                    } else {
+                        _availableRelease.value = null
+                        _state.value = AppUpdateState.UpToDate(System.currentTimeMillis())
                     }
-                } else {
-                    _availableRelease.value = null
-                    _state.value = AppUpdateState.UpToDate(System.currentTimeMillis())
+                }.onFailure { err ->
+                    if (err is CancellationException) return@onFailure
+                    if (manual) {
+                        _state.value = AppUpdateState.Failed(
+                            message = err.message ?: defaultCheckFailureMessage(),
+                            release = _availableRelease.value,
+                        )
+                    } else {
+                        // Silent background check failures should not disturb the user.
+                        _state.value = _availableRelease.value?.let { AppUpdateState.Available(it) }
+                            ?: AppUpdateState.Idle
+                    }
                 }
-            }.onFailure { err ->
-                if (err is CancellationException) return@onFailure
-                if (manual) {
-                    _state.value = AppUpdateState.Failed(
-                        message = err.message ?: defaultCheckFailureMessage(),
-                        release = _availableRelease.value,
-                    )
-                } else {
-                    // 静默自动检查失败不打扰用户
-                    _state.value = _availableRelease.value?.let { AppUpdateState.Available(it) }
-                        ?: AppUpdateState.Idle
-                }
+            } finally {
+                clearActiveJob(coroutineContext[Job])
             }
         }
+        synchronized(downloadLock) {
+            activeJob = checkJob
+        }
+        checkJob.start()
     }
 
-    /** 打开更新弹窗（如用户从“关于”页点击已有更新提示）。 */
+    /** Open the update dialog (for example from the About screen). */
     fun openDialog() {
         val known = _availableRelease.value
         if (_state.value is AppUpdateState.Idle && known != null) {
@@ -198,173 +275,270 @@ class AppUpdateController(
         _dialogVisible.value = true
     }
 
-    /** 仅收起更新弹窗（若正在下载则保持后台下载）。 */
+    /** Hide the update dialog while keeping any active download running in the background. */
     fun dismissDialog() {
         _dialogVisible.value = false
     }
 
-    /** 记录跳过指定版本，静默检查时不再反复弹窗提醒。 */
+    /** Persist a skipped version so silent checks stop prompting for it. */
     fun skipVersion(version: String) {
-        prefs.edit().putString(KEY_SKIPPED_VERSION, version).apply()
+        prefs.putString(KEY_SKIPPED_VERSION, version)
         _dialogVisible.value = false
     }
 
-    /** 取消正在进行的下载任务并恢复为可更新态。 */
+    /**
+     * Cancel any in-flight APK download, abort its underlying OkHttp [Call], remove the partial
+     * `.apk.part` file, and restore the state to [AppUpdateState.Available] or [AppUpdateState.Idle].
+     */
     fun cancelDownload() {
-        activeJob?.cancel()
-        activeJob = null
-        val release = _availableRelease.value
-        _state.value = if (release != null) AppUpdateState.Available(release) else AppUpdateState.Idle
+        val snapshot = abortActiveDownload {
+            val release = _availableRelease.value
+                ?: (_state.value as? AppUpdateState.Downloading)?.release
+                ?: (_state.value as? AppUpdateState.Verifying)?.release
+            _state.value = if (release != null) AppUpdateState.Available(release) else AppUpdateState.Idle
+        }
+        snapshot.call?.cancel()
+        snapshot.job?.cancel()
+        deleteQuietly(snapshot.partFile)
     }
 
-    /** 开始流式下载新版本 APK、校验 SHA-256 并在通过后自动拉起系统安装器。 */
+    /** Stream-download the APK, verify its SHA-256 digest, and launch the system installer. */
     fun downloadAndInstall(release: AndroidReleaseInfo) {
         if (!AppUpdateHelper.isTrustedDownloadUrl(release.url)) {
-            _state.value = AppUpdateState.Failed(
-                message = if (KettuStrings.isChinese()) "更新包来源不受信任，已拒绝下载。" else "Untrusted update URL.",
-                release = release,
-            )
-            return
-        }
-        if (release.sha256.isNullOrBlank()) {
-            _state.value = AppUpdateState.Failed(
-                message = if (KettuStrings.isChinese()) {
-                    "服务端缺少 SHA-256 校验值，请稍后重试或前往官网下载。"
-                } else {
-                    "Missing SHA-256 checksum for this release. Try again later or download from kettu.sh."
-                },
-                release = release,
-            )
-            return
-        }
-
-        activeJob?.cancel()
-        _dialogVisible.value = true
-        activeJob = scope.launch {
-            val targetApk = File(updatesDir, "Kettu-${release.version}.apk")
-            // 若本地已有同名完整安装包，先复验 SHA-256，命中直接秒装
-            val cachedOk = withContext(Dispatchers.IO) {
-                if (targetApk.isFile && targetApk.length() > 0L) {
-                    val existingHash = computeFileSha256(targetApk)
-                    AppUpdateHelper.verifySha256(existingHash, release.sha256)
-                } else {
-                    false
-                }
-            }
-            if (cachedOk) {
-                launchOrAskPermission(release, targetApk)
-                return@launch
-            }
-
-            _state.value = AppUpdateState.Downloading(
-                release = release,
-                downloadedBytes = 0L,
-                totalBytes = release.sizeBytes,
-            )
-
-            val downloadResult = withContext(Dispatchers.IO) {
-                runCatching {
-                    updatesDir.mkdirs()
-                    val partFile = File(updatesDir, "Kettu-${release.version}.apk.part")
-                    if (partFile.exists()) partFile.delete()
-
-                    val req = Request.Builder()
-                        .url(release.url)
-                        .header("User-Agent", userAgent())
-                        .get()
-                        .build()
-
-                    client.newCall(req).execute().use { resp ->
-                        if (!resp.isSuccessful) {
-                            throw IllegalStateException("HTTP ${resp.code}")
-                        }
-                        val finalUrl = resp.request.url.toString()
-                        if (!AppUpdateHelper.isTrustedDownloadUrl(finalUrl)) {
-                            throw SecurityException("Redirected to untrusted host")
-                        }
-                        val body = resp.body ?: throw IllegalStateException("Empty response")
-                        val total = body.contentLength().takeIf { it > 0L } ?: release.sizeBytes
-                        val digest = MessageDigest.getInstance("SHA-256")
-                        var downloaded = 0L
-                        var lastUiEmitMs = 0L
-                        val buffer = ByteArray(16 * 1024)
-
-                        body.byteStream().use { input ->
-                            FileOutputStream(partFile).use { output ->
-                                while (true) {
-                                    val read = input.read(buffer)
-                                    if (read < 0) break
-                                    output.write(buffer, 0, read)
-                                    digest.update(buffer, 0, read)
-                                    downloaded += read
-                                    val now = System.currentTimeMillis()
-                                    if (now - lastUiEmitMs >= 120L || downloaded == total) {
-                                        lastUiEmitMs = now
-                                        _state.value = AppUpdateState.Downloading(
-                                            release = release,
-                                            downloadedBytes = downloaded,
-                                            totalBytes = maxOf(total, downloaded),
-                                        )
-                                    }
-                                }
-                                output.flush()
-                            }
-                        }
-
-                        _state.value = AppUpdateState.Verifying(release)
-                        val actualHex = digest.digest().joinToString("") { "%02x".format(it) }
-                        if (!AppUpdateHelper.verifySha256(actualHex, release.sha256)) {
-                            partFile.delete()
-                            throw SecurityException(
-                                if (KettuStrings.isChinese()) {
-                                    "安装包 SHA-256 校验失败，已自动丢弃，请重试。"
-                                } else {
-                                    "Package SHA-256 verification failed. The download was discarded."
-                                },
-                            )
-                        }
-
-                        if (targetApk.exists()) targetApk.delete()
-                        if (!partFile.renameTo(targetApk)) {
-                            partFile.copyTo(targetApk, overwrite = true)
-                            partFile.delete()
-                        }
-                        targetApk
-                    }
-                }
-            }
-
-            downloadResult.onSuccess { apkFile ->
-                launchOrAskPermission(release, apkFile)
-            }.onFailure { err ->
-                if (err is CancellationException) return@onFailure
+            val snapshot = abortActiveDownload {
                 _state.value = AppUpdateState.Failed(
-                    message = err.message ?: if (KettuStrings.isChinese()) "下载更新失败，请检查网络后重试。" else "Failed to download update.",
+                    message = if (KettuStrings.isChinese()) "更新包来源不受信任，已拒绝下载。" else "Untrusted update URL.",
                     release = release,
                 )
             }
+            snapshot.call?.cancel()
+            snapshot.job?.cancel()
+            deleteQuietly(snapshot.partFile)
+            return
+        }
+        if (release.sha256.isNullOrBlank()) {
+            val snapshot = abortActiveDownload {
+                _state.value = AppUpdateState.Failed(
+                    message = if (KettuStrings.isChinese()) {
+                        "服务端缺少 SHA-256 校验值，请稍后重试或前往官网下载。"
+                    } else {
+                        "Missing SHA-256 checksum for this release. Try again later or download from kettu.sh."
+                    },
+                    release = release,
+                )
+            }
+            snapshot.call?.cancel()
+            snapshot.job?.cancel()
+            deleteQuietly(snapshot.partFile)
+            return
+        }
+
+        val superseded = abortActiveDownload()
+        val generation = superseded.generation
+        superseded.call?.cancel()
+        superseded.job?.cancel()
+        deleteQuietly(superseded.partFile)
+
+        _dialogVisible.value = true
+        val newJob = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                if (!isCurrentGeneration(generation) || !coroutineContext.isActive) return@launch
+
+                val targetApk = File(updatesDir, "Kettu-${release.version}.apk")
+                // Reuse an already-downloaded APK if its SHA-256 still matches.
+                val cachedOk = withContext(ioDispatcher) {
+                    if (!isCurrentGeneration(generation) || !coroutineContext.isActive) return@withContext false
+                    if (targetApk.isFile && targetApk.length() > 0L) {
+                        val existingHash = computeFileSha256(targetApk, generation) ?: return@withContext false
+                        AppUpdateHelper.verifySha256(existingHash, release.sha256)
+                    } else {
+                        false
+                    }
+                }
+                if (!isCurrentGeneration(generation) || !coroutineContext.isActive) return@launch
+                if (cachedOk) {
+                    launchOrAskPermission(release, targetApk, generation)
+                    return@launch
+                }
+
+                if (!updateStateIfCurrent(
+                        generation,
+                        AppUpdateState.Downloading(
+                            release = release,
+                            downloadedBytes = 0L,
+                            totalBytes = release.sizeBytes,
+                        ),
+                    )
+                ) {
+                    return@launch
+                }
+
+                val downloadResult = withContext(ioDispatcher) {
+                    val partFile = File(updatesDir, "Kettu-${release.version}-$generation.apk.part")
+                    var completed = false
+                    var call: Call? = null
+                    try {
+                        ensureActiveDownload(generation)
+                        updatesDir.mkdirs()
+                        deleteQuietly(partFile)
+
+                        val req = Request.Builder()
+                            .url(release.url)
+                            .header("User-Agent", userAgentProvider())
+                            .get()
+                            .build()
+
+                        val newCall = callFactory.newCall(req)
+                        call = newCall
+                        if (!registerActiveDownload(generation, newCall, partFile)) {
+                            newCall.cancel()
+                            throw CancellationException("Download cancelled")
+                        }
+
+                        val apkFile = newCall.execute().use { resp ->
+                            ensureActiveDownload(generation)
+                            if (!resp.isSuccessful) {
+                                throw IllegalStateException("HTTP ${resp.code}")
+                            }
+                            val finalUrl = resp.request.url.toString()
+                            if (!AppUpdateHelper.isTrustedDownloadUrl(finalUrl)) {
+                                throw SecurityException("Redirected to untrusted host")
+                            }
+                            val body = resp.body ?: throw IllegalStateException("Empty response")
+                            val total = body.contentLength().takeIf { it > 0L } ?: release.sizeBytes
+                            val digest = MessageDigest.getInstance("SHA-256")
+                            var downloaded = 0L
+                            var lastUiEmitMs = 0L
+                            val buffer = ByteArray(16 * 1024)
+
+                            body.byteStream().use { input ->
+                                FileOutputStream(partFile).use { output ->
+                                    while (true) {
+                                        ensureActiveDownload(generation)
+                                        val read = input.read(buffer)
+                                        ensureActiveDownload(generation)
+                                        if (read < 0) break
+                                        output.write(buffer, 0, read)
+                                        digest.update(buffer, 0, read)
+                                        downloaded += read
+                                        val now = System.currentTimeMillis()
+                                        if (now - lastUiEmitMs >= 120L || downloaded == total) {
+                                            lastUiEmitMs = now
+                                            if (!updateStateIfCurrent(
+                                                    generation,
+                                                    AppUpdateState.Downloading(
+                                                        release = release,
+                                                        downloadedBytes = downloaded,
+                                                        totalBytes = maxOf(total, downloaded),
+                                                    ),
+                                                )
+                                            ) {
+                                                throw CancellationException("Download cancelled")
+                                            }
+                                        }
+                                    }
+                                    output.flush()
+                                }
+                            }
+
+                            ensureActiveDownload(generation)
+                            if (!updateStateIfCurrent(generation, AppUpdateState.Verifying(release))) {
+                                throw CancellationException("Download cancelled")
+                            }
+
+                            val actualHex = digest.digest().joinToString("") { "%02x".format(it) }
+                            if (!AppUpdateHelper.verifySha256(actualHex, release.sha256)) {
+                                deleteQuietly(partFile)
+                                throw SecurityException(
+                                    if (KettuStrings.isChinese()) {
+                                        "安装包 SHA-256 校验失败，已自动丢弃，请重试。"
+                                    } else {
+                                        "Package SHA-256 verification failed. The download was discarded."
+                                    },
+                                )
+                            }
+
+                            ensureActiveDownload(generation)
+                            if (targetApk.exists()) targetApk.delete()
+                            if (!partFile.renameTo(targetApk)) {
+                                partFile.copyTo(targetApk, overwrite = true)
+                                deleteQuietly(partFile)
+                            }
+                            completed = true
+                            targetApk
+                        }
+                        Result.success(apkFile)
+                    } catch (err: CancellationException) {
+                        Result.failure(err)
+                    } catch (err: IOException) {
+                        if (!isCurrentGeneration(generation) || !coroutineContext.isActive || call?.isCanceled() == true) {
+                            Result.failure(CancellationException("Download cancelled", err))
+                        } else {
+                            Result.failure(err)
+                        }
+                    } catch (err: Throwable) {
+                        if (!isCurrentGeneration(generation) || !coroutineContext.isActive) {
+                            Result.failure(CancellationException("Download cancelled", err))
+                        } else {
+                            Result.failure(err)
+                        }
+                    } finally {
+                        clearActiveDownload(call, partFile)
+                        if (!completed || !isCurrentGeneration(generation)) {
+                            deleteQuietly(partFile)
+                        }
+                    }
+                }
+
+                downloadResult.onSuccess { apkFile ->
+                    if (!isCurrentGeneration(generation) || !coroutineContext.isActive) return@onSuccess
+                    launchOrAskPermission(release, apkFile, generation)
+                }.onFailure { err ->
+                    if (err is CancellationException || !isCurrentGeneration(generation) || !coroutineContext.isActive) {
+                        return@onFailure
+                    }
+                    updateStateIfCurrent(
+                        generation,
+                        AppUpdateState.Failed(
+                            message = err.message ?: if (KettuStrings.isChinese()) "下载更新失败，请检查网络后重试。" else "Failed to download update.",
+                            release = release,
+                        ),
+                    )
+                }
+            } finally {
+                clearActiveJob(coroutineContext[Job])
+            }
+        }
+
+        val shouldStart = synchronized(downloadLock) {
+            if (downloadGeneration.get() == generation) {
+                activeJob = newJob
+                true
+            } else {
+                false
+            }
+        }
+        if (shouldStart) {
+            newJob.start()
+        } else {
+            newJob.cancel()
         }
     }
 
-    /** 前往系统设置开启“允许安装来自 Kettu 的应用”权限页。 */
+    /** Open Android Settings so the user can allow installs from Kettu. */
     fun openInstallPermissionSettings() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-        val intent = Intent(
-            Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-            Uri.parse("package:${context.packageName}"),
-        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        runCatching { context.startActivity(intent) }
+        openPermissionSettingsAction()
     }
 
-    /** Activity 回到前台时调用：若用户刚刚授予了安装权限，自动续拉系统安装器。 */
+    /** Resume launching the package installer after returning from Android Settings. */
     fun onActivityResumed() {
         val current = _state.value
-        if (current is AppUpdateState.NeedsInstallPermission && canRequestPackageInstalls()) {
+        if (current is AppUpdateState.NeedsInstallPermission && canInstallPackages()) {
             launchInstallerIntent(current.release, current.apkFile)
         }
     }
 
-    /** 在就绪状态下再次主动拉起系统安装器。 */
+    /** Retry installing or downloading from the current state. */
     fun retryInstall() {
         when (val current = _state.value) {
             is AppUpdateState.ReadyToInstall -> launchOrAskPermission(current.release, current.apkFile)
@@ -375,59 +549,140 @@ class AppUpdateController(
         }
     }
 
-    private fun launchOrAskPermission(release: AndroidReleaseInfo, apkFile: File) {
-        if (!canRequestPackageInstalls()) {
-            _state.value = AppUpdateState.NeedsInstallPermission(release, apkFile)
-            return
+    private fun abortActiveDownload(onLockedStateUpdate: (() -> Unit)? = null): DownloadCancellationSnapshot =
+        synchronized(downloadLock) {
+            val nextGeneration = downloadGeneration.incrementAndGet()
+            val call = activeDownloadCall.getAndSet(null)
+            val job = activeJob
+            activeJob = null
+            val partFile = activePartFile.getAndSet(null)
+            onLockedStateUpdate?.invoke()
+            DownloadCancellationSnapshot(
+                generation = nextGeneration,
+                call = call,
+                job = job,
+                partFile = partFile,
+            )
         }
-        launchInstallerIntent(release, apkFile)
+
+    private fun registerActiveDownload(generation: Long, call: Call, partFile: File): Boolean =
+        synchronized(downloadLock) {
+            if (downloadGeneration.get() != generation) {
+                false
+            } else {
+                activeDownloadCall.set(call)
+                activePartFile.set(partFile)
+                true
+            }
+        }
+
+    private fun clearActiveDownload(call: Call?, partFile: File) {
+        synchronized(downloadLock) {
+            if (call != null) {
+                activeDownloadCall.compareAndSet(call, null)
+            }
+            activePartFile.compareAndSet(partFile, null)
+        }
     }
 
-    private fun launchInstallerIntent(release: AndroidReleaseInfo, apkFile: File) {
-        if (!apkFile.isFile) {
-            _state.value = AppUpdateState.Available(release)
-            return
+    private fun clearActiveJob(job: Job?) {
+        if (job == null) return
+        synchronized(downloadLock) {
+            if (activeJob === job) {
+                activeJob = null
+            }
         }
-        val uri = runCatching {
-            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", apkFile)
-        }.getOrElse { err ->
-            _state.value = AppUpdateState.Failed(
-                message = err.message ?: if (KettuStrings.isChinese()) "无法准备安装包。" else "Unable to prepare installer.",
-                release = release,
-            )
-            return
+    }
+
+    private fun isCurrentGeneration(generation: Long): Boolean =
+        downloadGeneration.get() == generation
+
+    private fun updateStateIfCurrent(generation: Long, newState: AppUpdateState): Boolean =
+        synchronized(downloadLock) {
+            if (downloadGeneration.get() != generation) {
+                false
+            } else {
+                _state.value = newState
+                true
+            }
         }
-        val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, "application/vnd.android.package-archive")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+
+    private suspend fun ensureActiveDownload(generation: Long) {
+        if (!coroutineContext.isActive || !isCurrentGeneration(generation)) {
+            throw CancellationException("Download cancelled")
         }
+    }
+
+    private fun deleteQuietly(file: File?) {
+        if (file == null) return
         runCatching {
-            context.startActivity(intent)
-            _state.value = AppUpdateState.ReadyToInstall(release, apkFile)
-        }.onFailure { err ->
-            _state.value = AppUpdateState.Failed(
-                message = err.message ?: if (KettuStrings.isChinese()) "无法拉起系统安装器。" else "Unable to launch package installer.",
-                release = release,
-            )
+            if (file.exists()) file.delete()
         }
     }
 
-    private fun canRequestPackageInstalls(): Boolean =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            context.packageManager.canRequestPackageInstalls()
-        } else {
-            true
+    private fun launchOrAskPermission(
+        release: AndroidReleaseInfo,
+        apkFile: File,
+        generation: Long? = null,
+    ) {
+        if (generation != null && !isCurrentGeneration(generation)) return
+        if (!canInstallPackages()) {
+            val needsPermission = AppUpdateState.NeedsInstallPermission(release, apkFile)
+            if (generation != null) {
+                updateStateIfCurrent(generation, needsPermission)
+            } else {
+                _state.value = needsPermission
+            }
+            return
         }
+        launchInstallerIntent(release, apkFile, generation)
+    }
+
+    private fun launchInstallerIntent(
+        release: AndroidReleaseInfo,
+        apkFile: File,
+        generation: Long? = null,
+    ) {
+        if (generation != null && !isCurrentGeneration(generation)) return
+        if (!apkFile.isFile) {
+            val available = AppUpdateState.Available(release)
+            if (generation != null) {
+                updateStateIfCurrent(generation, available)
+            } else {
+                _state.value = available
+            }
+            return
+        }
+        launchInstaller(release, apkFile)
+            .onSuccess {
+                val ready = AppUpdateState.ReadyToInstall(release, apkFile)
+                if (generation != null) {
+                    updateStateIfCurrent(generation, ready)
+                } else {
+                    _state.value = ready
+                }
+            }
+            .onFailure { err ->
+                val failed = AppUpdateState.Failed(
+                    message = err.message ?: if (KettuStrings.isChinese()) "无法拉起系统安装器。" else "Unable to launch package installer.",
+                    release = release,
+                )
+                if (generation != null) {
+                    updateStateIfCurrent(generation, failed)
+                } else {
+                    _state.value = failed
+                }
+            }
+    }
 
     private fun fetchLatestRelease(): Result<AndroidReleaseInfo?> = runCatching {
         val req = Request.Builder()
             .url(latestUrl)
-            .header("User-Agent", userAgent())
+            .header("User-Agent", userAgentProvider())
             .header("Cache-Control", "no-cache")
             .get()
             .build()
-        client.newCall(req).execute().use { resp ->
+        callFactory.newCall(req).execute().use { resp ->
             if (resp.code == 404) return@runCatching null
             if (!resp.isSuccessful) {
                 throw IllegalStateException("HTTP ${resp.code}")
@@ -440,11 +695,12 @@ class AppUpdateController(
         }
     }
 
-    private fun computeFileSha256(file: File): String {
+    private suspend fun computeFileSha256(file: File, generation: Long): String? {
         val digest = MessageDigest.getInstance("SHA-256")
         val buf = ByteArray(16 * 1024)
         file.inputStream().use { input ->
             while (true) {
+                if (!coroutineContext.isActive || !isCurrentGeneration(generation)) return null
                 val read = input.read(buf)
                 if (read < 0) break
                 digest.update(buf, 0, read)
@@ -452,12 +708,6 @@ class AppUpdateController(
         }
         return digest.digest().joinToString("") { "%02x".format(it) }
     }
-
-    private fun userAgent(): String =
-        AppUpdateHelper.buildUserAgent(
-            version = BuildConfig.VERSION_NAME,
-            abi = Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a",
-        )
 
     private fun defaultCheckFailureMessage(): String =
         if (KettuStrings.isChinese()) "检查更新失败，请检查网络连接。" else "Couldn't check for updates. Check your connection."
@@ -467,5 +717,57 @@ class AppUpdateController(
         private const val KEY_LAST_CHECK_MS = "last_check_ms"
         private const val KEY_SKIPPED_VERSION = "skipped_version"
         private const val AUTO_CHECK_INTERVAL_MS = 6L * 60L * 60L * 1000L
+
+        private fun defaultHttpClient(): OkHttpClient =
+            OkHttpClient.Builder()
+                .connectTimeout(15, TimeUnit.SECONDS)
+                .readTimeout(60, TimeUnit.SECONDS)
+                .writeTimeout(30, TimeUnit.SECONDS)
+                .followRedirects(true)
+                .followSslRedirects(true)
+                .build()
+
+        private fun defaultUserAgent(): String =
+            AppUpdateHelper.buildUserAgent(
+                version = BuildConfig.VERSION_NAME,
+                abi = Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a",
+            )
+
+        private fun canRequestPackageInstalls(context: Context): Boolean =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.packageManager.canRequestPackageInstalls()
+            } else {
+                true
+            }
+
+        private fun startInstallPermissionSettings(context: Context) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+            val intent = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:${context.packageName}"),
+            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            runCatching { context.startActivity(intent) }
+        }
+
+        private fun startPackageInstaller(context: Context, apkFile: File): Result<Unit> {
+            val uri = runCatching {
+                FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", apkFile)
+            }.getOrElse { err ->
+                return Result.failure(
+                    IllegalStateException(
+                        err.message ?: if (KettuStrings.isChinese()) "无法准备安装包。" else "Unable to prepare installer.",
+                        err,
+                    ),
+                )
+            }
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            return runCatching {
+                context.startActivity(intent)
+            }
+        }
     }
 }

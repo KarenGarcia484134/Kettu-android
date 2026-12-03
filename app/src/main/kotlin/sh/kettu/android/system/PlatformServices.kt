@@ -389,10 +389,22 @@ class AppLockController(context: Context) {
     }
 
     fun verifySensitiveAction(activity: FragmentActivity, title: String, onVerified: () -> Unit) {
-        authenticatingInternal = true
-        BiometricHelper.authenticate(activity, title) { ok ->
-            authenticatingInternal = false
+        confirmSensitiveAction(activity = activity, title = title) { ok ->
             if (ok) onVerified()
+        }
+    }
+
+    /** Prompts biometric or device credential authentication and delivers both approval and cancellation. */
+    fun confirmSensitiveAction(
+        activity: FragmentActivity,
+        title: String,
+        subtitle: String? = null,
+        onResult: (Boolean) -> Unit,
+    ) {
+        authenticatingInternal = true
+        BiometricHelper.authenticate(activity, title, subtitle) { ok ->
+            authenticatingInternal = false
+            onResult(ok)
         }
     }
 

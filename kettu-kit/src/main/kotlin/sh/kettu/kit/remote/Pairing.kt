@@ -20,10 +20,12 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import sh.kettu.kit.core.jsonObj
 import sh.kettu.kit.core.str
+import sh.kettu.kit.core.strVal
 import java.io.ByteArrayOutputStream
 import java.util.Locale
 import java.util.concurrent.TimeUnit
@@ -296,7 +298,13 @@ object Discovery {
     /** Maximum length of a relay-verified account client id (`token_family.id`). */
     private const val MAX_CLIENT_ID: Int = 64
 
+    /** Minimum and maximum number of computers in a single multi-host pairing group. */
+    const val GROUP_HOSTS_MIN: Int = 2
+    const val GROUP_HOSTS_MAX: Int = 16
+    val GROUP_HOSTS_RANGE: IntRange = GROUP_HOSTS_MIN..GROUP_HOSTS_MAX
+
     private val CODE_CONTEXT: ByteArray = "kettu-pair-code/1".toByteArray(Charsets.UTF_8)
+    private val GROUP_CODE_CONTEXT: ByteArray = "kettu-pair-code-group/1".toByteArray(Charsets.UTF_8)
     private val MULTI_CODE_CONTEXT: ByteArray = "kettu-pair-code-multi/1".toByteArray(Charsets.UTF_8)
     private val strictJson = Json { ignoreUnknownKeys = true; isLenient = false }
 
@@ -370,9 +378,38 @@ object Discovery {
         return (number % 1_000_000L).toString().padStart(6, '0')
     }
 
+    /**
+     * Derives the 6-digit verification code for a multi-host pairing batch in group order:
+     * `SHA-256("kettu-pair-code-group/1" || (relayId_ascii || handshakeHash || hostNonce || deviceNonce)*)`
+     * taking the first 4 bytes as an unsigned big-endian 32-bit integer modulo `1_000_000`,
+     * zero-padded to 6 ASCII digits. Returns null if [parts] is empty or any transcript part is not 32 bytes.
+     */
+    fun groupCode(parts: List<Pair<String, DiscoveryTranscript>>): String? {
+        if (parts.isEmpty()) return null
+        val chunks = ArrayList<ByteArray>(1 + parts.size * 4)
+        chunks.add(GROUP_CODE_CONTEXT)
+        for ((relayId, transcript) in parts) {
+            if (!transcript.isWhole) return null
+            chunks.add(relayId.toByteArray(Charsets.UTF_8))
+            chunks.add(transcript.handshakeHash)
+            chunks.add(transcript.hostNonce)
+            chunks.add(transcript.deviceNonce)
+        }
+        val digest = CryptoPrimitives.sha256(*chunks.toTypedArray())
+        val number = ((digest[0].toLong() and 0xffL) shl 24) or
+            ((digest[1].toLong() and 0xffL) shl 16) or
+            ((digest[2].toLong() and 0xffL) shl 8) or
+            (digest[3].toLong() and 0xffL)
+        return (number % 1_000_000L).toString().padStart(6, '0')
+    }
+
     /** 构造设备端发送的首条承诺消息 `pair-commit`。 */
-    fun commitMessage(nonce: ByteArray): JsonObject =
-        jsonObj("type" to "pair-commit", "commit" to commit(nonce))
+    fun commitMessage(nonce: ByteArray, group: PairGroup? = null): JsonObject =
+        if (group == null) {
+            jsonObj("type" to "pair-commit", "commit" to commit(nonce))
+        } else {
+            jsonObj("type" to "pair-commit", "commit" to commit(nonce), "group" to group.toJson())
+        }
 
     /** 构造设备端揭示随机数的 `pair-reveal` 消息。 */
     fun revealMessage(nonce: ByteArray): JsonObject =
@@ -537,6 +574,107 @@ object Discovery {
             .build()
         return defaultHttpClient.executeCancellable(req) { resp ->
             resp.code to (resp.body?.bytes() ?: ByteArray(0))
+        }
+    }
+}
+
+/**
+ * Cryptographic transcript settled by one discovery exchange: handshake hash and both nonces.
+ * Used to derive the single-host code or combine transcripts into a multi-host group code.
+ */
+data class DiscoveryTranscript(
+    val handshakeHash: ByteArray,
+    val hostNonce: ByteArray,
+    val deviceNonce: ByteArray,
+) {
+    /** True when all three transcript components are exact 32-byte values. */
+    val isWhole: Boolean
+        get() = handshakeHash.size == HASH_BYTES &&
+            hostNonce.size == Discovery.NONCE_BYTES &&
+            deviceNonce.size == Discovery.NONCE_BYTES
+
+    /** Six-digit verification code derived from this exchange alone. */
+    val code: String
+        get() = Discovery.code(handshakeHash = handshakeHash, hostNonce = hostNonce, deviceNonce = deviceNonce)
+
+    override fun equals(other: Any?): Boolean =
+        this === other || (other is DiscoveryTranscript &&
+            handshakeHash.contentEquals(other.handshakeHash) &&
+            hostNonce.contentEquals(other.hostNonce) &&
+            deviceNonce.contentEquals(other.deviceNonce))
+
+    override fun hashCode(): Int {
+        var result = handshakeHash.contentHashCode()
+        result = 31 * result + hostNonce.contentHashCode()
+        result = 31 * result + deviceNonce.contentHashCode()
+        return result
+    }
+
+    companion object {
+        private const val HASH_BYTES: Int = 32
+
+        /** Parses a transcript object carrying base64url `hash`, `hostNonce`, and `deviceNonce`. */
+        fun fromJson(json: JsonElement?): DiscoveryTranscript? {
+            val obj = json as? JsonObject ?: return null
+            val hash = obj.str("hash")?.let(Base64Url::decode) ?: return null
+            val hostNonce = obj.str("hostNonce")?.let(Base64Url::decode) ?: return null
+            val deviceNonce = obj.str("deviceNonce")?.let(Base64Url::decode) ?: return null
+            val transcript = DiscoveryTranscript(
+                handshakeHash = hash,
+                hostNonce = hostNonce,
+                deviceNonce = deviceNonce,
+            )
+            return transcript.takeIf { it.isWhole }
+        }
+    }
+}
+
+/**
+ * Multi-host pairing group shared across computers paired together with one verification code:
+ * a 16-byte random base64url [id] and 2..16 sorted unique relay host IDs in [hosts].
+ */
+data class PairGroup(
+    val id: String,
+    val hosts: List<String>,
+) {
+    /** Serializes this group to the wire JSON shape `{ "id": ..., "hosts": [...] }`. */
+    fun toJson(): JsonObject = JsonObject(
+        mapOf(
+            "id" to JsonPrimitive(id),
+            "hosts" to JsonArray(hosts.map { JsonPrimitive(it) }),
+        ),
+    )
+
+    companion object {
+        private const val GROUP_ID_BYTES: Int = 16
+
+        /** Creates a new group with a random 16-byte base64url id for the given relay host IDs. */
+        fun create(hosts: List<String>): PairGroup? {
+            val id = Base64Url.encode(CryptoPrimitives.randomBytes(GROUP_ID_BYTES))
+            val sorted = hosts.distinct().sorted()
+            return validate(id, sorted)
+        }
+
+        /** Validates a wire [id] and strictly sorted unique [hosts] list. */
+        fun validate(id: String, hosts: List<String>): PairGroup? {
+            val idBytes = Base64Url.decode(id) ?: return null
+            if (idBytes.size != GROUP_ID_BYTES) return null
+            if (hosts.size !in Discovery.GROUP_HOSTS_RANGE) return null
+            if (!hosts.all(Relay::isHostId)) return null
+            for (i in 1 until hosts.size) {
+                if (hosts[i - 1] >= hosts[i]) return null
+            }
+            return PairGroup(id = id, hosts = hosts.toList())
+        }
+
+        /** Parses a wire group object `{ "id": ..., "hosts": [...] }`, returning null if invalid. */
+        fun fromJson(json: JsonElement?): PairGroup? {
+            val obj = json as? JsonObject ?: return null
+            val id = obj.str("id") ?: return null
+            val items = obj["hosts"] as? JsonArray ?: return null
+            val hosts = items.mapNotNull { it.strVal() }
+            if (hosts.size != items.size) return null
+            return validate(id, hosts)
         }
     }
 }
