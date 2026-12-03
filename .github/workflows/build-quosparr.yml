@@ -1,0 +1,134 @@
+name: Build & Release Quosparr Android
+
+on:
+  push:
+    branches:
+      - ext/quosparr
+    paths-ignore:
+      - 'README*.md'
+      - 'docs/**'
+  workflow_dispatch:
+    inputs:
+      skip_tests:
+        description: 'Skip unit tests before building APK'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-quosparr-android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-android:
+    name: Build & Publish Signed APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+          cache: gradle
+
+      - name: Resolve version
+        id: meta
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^ *versionName *= *"\(.*\)"$/\1/p' app/build.gradle.kts | head -n 1)
+          short_sha=$(git rev-parse --short HEAD)
+          echo "version=${version:-0.0.0}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${short_sha}" >> "$GITHUB_OUTPUT"
+          echo "Building Kettu Android v${version} (${short_sha})"
+
+      - name: Run tests and assemble release APK
+        env:
+          SKIP_TESTS: ${{ inputs.skip_tests }}
+        run: |
+          set -euo pipefail
+          if [ "${SKIP_TESTS:-false}" = "true" ]; then
+            ./gradlew :app:assembleRelease --no-daemon
+          else
+            ./gradlew :kettu-kit:test :app:testDebugUnitTest :app:assembleRelease --no-daemon
+          fi
+
+      - name: Align and sign APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          build_tools="$(ls -d "${ANDROID_HOME}/build-tools/"* | sort -V | tail -n 1)"
+          mkdir -p release-assets
+          unsigned="app/build/outputs/apk/release/app-release-unsigned.apk"
+          aligned="$RUNNER_TEMP/app-release-aligned.apk"
+          signed="release-assets/Kettu-quosparr.apk"
+          ks="$RUNNER_TEMP/kettu-android-release.jks"
+          pass_file="$RUNNER_TEMP/kettu-android-release.pass"
+
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ] && [ -n "${ANDROID_KEYSTORE_PASSWORD:-}" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$ks"
+            printf '%s\n' "$ANDROID_KEYSTORE_PASSWORD" > "$pass_file"
+          else
+            echo "::warning::ANDROID_KEYSTORE_* secrets not set; generating ephemeral signing key"
+            printf 'kettu-ephemeral-pass\n' > "$pass_file"
+            keytool -genkeypair -v -keystore "$ks" -alias kettu \
+              -keyalg RSA -keysize 2048 -validity 3650 \
+              -storepass kettu-ephemeral-pass -keypass kettu-ephemeral-pass \
+              -dname "CN=Kettu Quosparr,O=Kettu,C=US"
+          fi
+
+          "${build_tools}/zipalign" -p -f 4 "$unsigned" "$aligned"
+          "${build_tools}/apksigner" sign \
+            --ks "$ks" \
+            --ks-pass "file:${pass_file}" \
+            --v4-signing-enabled false \
+            --out "$signed" \
+            "$aligned"
+          "${build_tools}/apksigner" verify "$signed"
+          rm -f "$ks" "$pass_file" "$aligned"
+
+          (cd release-assets && sha256sum Kettu-quosparr.apk > sha256sums.txt)
+          ls -lh release-assets
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kettu-android-apk-${{ steps.meta.outputs.version }}-${{ steps.meta.outputs.short_sha }}
+          path: release-assets/*
+          retention-days: 30
+
+      - name: Publish rolling release (quosparr-latest)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
+        run: |
+          set -euo pipefail
+          tag="quosparr-latest"
+          title="Kettu Android v${VERSION}-quosparr (${SHORT_SHA})"
+          notes="Signed APK built from \`${GITHUB_REF_NAME}\` @ \`${SHORT_SHA}\` (upstream \`v${VERSION}\`)."
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if gh release view "$tag" >/dev/null 2>&1; then
+            git tag -f "$tag" "$GITHUB_SHA"
+            git push -f origin "refs/tags/${tag}"
+            gh release upload "$tag" release-assets/* --clobber
+            gh release edit "$tag" --title "$title" --notes "$notes"
+          else
+            gh release create "$tag" release-assets/* \
+              --title "$title" \
+              --notes "$notes" \
+              --target "$GITHUB_SHA" \
+              --prerelease
+          fi
