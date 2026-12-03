@@ -22,6 +22,7 @@ import sh.kettu.kit.model.ClockRequest
 import sh.kettu.kit.model.ContextBreakdown
 import sh.kettu.kit.model.DeviceActivity
 import sh.kettu.kit.model.DeviceReport
+import sh.kettu.kit.model.DiscoveryRequestEvent
 import sh.kettu.kit.model.EnvironmentInfo
 import sh.kettu.kit.model.HarnessUninstall
 import sh.kettu.kit.model.HostDetails
@@ -132,6 +133,30 @@ suspend fun HostClient.answerPairing(codeId: Int, add: Boolean, name: String) {
         put("add", add)
         put("name", name)
     })
+}
+
+/** Fetches the currently waiting same-account discovery request on the host, or null if none. */
+suspend fun HostClient.pendingDiscovery(): DiscoveryRequestEvent? {
+    val raw = channel.requestNull("remote.pendingDiscovery") ?: return null
+    if (raw is JsonNull) return null
+    return DiscoveryRequestEvent.fromJson(raw)
+}
+
+/**
+ * Approves or declines a same-account discovery pairing request on the host.
+ * Returns true when this answer counted, or false when the host replied `"gone"`.
+ */
+suspend fun HostClient.answerDiscovery(requestId: Int, add: Boolean, name: String): Boolean {
+    val raw = channel.request(
+        "remote.answerDiscovery",
+        buildJsonObject {
+            put("requestId", requestId)
+            put("add", add)
+            put("name", name)
+        },
+    )
+    val text = (raw as? JsonPrimitive)?.takeIf { it.isString }?.content
+    return text != "gone"
 }
 
 /** daemon 对 `account.attach` RPC 的处理结果。 */

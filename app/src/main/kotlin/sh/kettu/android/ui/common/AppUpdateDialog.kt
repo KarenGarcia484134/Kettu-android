@@ -377,9 +377,10 @@ fun AppUpdateDialogHost(updater: AppUpdateController) {
     }
 }
 
-/** 将 APK 字节数格式化为易读 MB/KB 文本。 */
+/** Format an APK byte count as human-readable B / KB / MB text. */
 internal fun formatApkSize(bytes: Long): String {
-    if (bytes <= 0L) return ""
+    if (bytes < 0L) return ""
+    if (bytes < 1024L) return "$bytes B"
     val mb = bytes / (1024.0 * 1024.0)
     return if (mb >= 1.0) {
         String.format(Locale.US, "%.1f MB", mb)

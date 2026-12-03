@@ -101,6 +101,7 @@ import sh.kettu.android.ui.common.KettuCard
 import sh.kettu.android.ui.common.KettuToastBar
 import sh.kettu.android.ui.common.bottomSafeInsetPadding
 import sh.kettu.android.ui.home.HomeScreen
+import sh.kettu.android.ui.hosts.PairingRequestSheetHost
 import sh.kettu.kit.remote.RelayRegionService
 import sh.kettu.android.ui.newsession.NewSessionScreen
 import sh.kettu.android.ui.overview.OverviewDetailScreen
@@ -369,6 +370,9 @@ fun KettuAppRoot(
 
         // 全局应用内在线更新对话框（支持下载进度、SHA-256 校验与系统安装权限引导）
         AppUpdateDialogHost(updater = app.updater)
+
+        // Global same-account discovery pairing approval sheet above all tabs and overlays.
+        PairingRequestSheetHost(app = app, activity = activity)
 
         // 主机操作错误统一提示弹窗
         if (firstActionError != null) {

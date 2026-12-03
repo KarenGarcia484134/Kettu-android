@@ -162,7 +162,7 @@ data class PushContent(
         /** 主机端 Kettu 新版本更新就绪（`update` / `update-ready`）。 */
         data class Update(val version: String? = null) : Kind()
 
-        /** 同账号新设备发起的发现配对加入请求（`discovery` / `discovery-request` / `pair-request`）。 */
+        /** Same-account discovery pairing request (`device-request` / `discovery` / `discovery-request` / `pair-request`). */
         data class DiscoveryRequest(
             val requestId: String? = null,
             val deviceName: String? = null,
@@ -259,8 +259,10 @@ data class PushContent(
                 "update", "update-ready" -> {
                     Kind.Update(version = obj.str("version")?.takeIf { it.isNotEmpty() })
                 }
-                "discovery", "discovery-request", "pair-request" -> {
+                "device-request", "discovery", "discovery-request", "pair-request" -> {
                     val reqId = obj.str("requestId")?.takeIf { isPushId(it) }
+                        ?: obj["requestId"]?.primOrNull()?.takeIf { !it.isString }?.longOrNull
+                            ?.takeIf { it >= 1L }?.toString()
                     val code = obj.str("code")?.takeIf { it.length == 6 && it.all(Char::isDigit) }
                     Kind.DiscoveryRequest(
                         requestId = reqId,

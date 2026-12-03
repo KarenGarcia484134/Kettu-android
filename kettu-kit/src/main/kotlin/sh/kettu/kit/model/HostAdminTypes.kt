@@ -28,6 +28,8 @@ import sh.kettu.kit.core.int
 import sh.kettu.kit.core.obj
 import sh.kettu.kit.core.str
 import sh.kettu.kit.core.strVal
+import sh.kettu.kit.remote.DiscoveryTranscript
+import sh.kettu.kit.remote.PairGroup
 import java.util.Locale
 import kotlin.math.round
 
@@ -767,6 +769,129 @@ sealed class HostPairing {
     }
 }
 
+/**
+ * Details of a waiting same-account discovery request: asking device metadata, 6-digit code,
+ * lifecycle timestamps, whether the asking device has confirmed the code, and optional group metadata.
+ */
+data class DiscoveryConfirm(
+    val device: PairingRequest,
+    val code: String,
+    /** Unix timestamp in milliseconds when the request started. */
+    val startedAt: Double,
+    /** Unix timestamp in milliseconds when the request expires. */
+    val expiresAt: Double,
+    /** Whether the asking device's user has confirmed the 6-digit code. */
+    val deviceConfirmed: Boolean,
+    /** Exchange transcript used to derive a multi-host group code; null if omitted. */
+    val transcript: DiscoveryTranscript? = null,
+    /** Multi-host batch metadata when the asking device connects to multiple hosts at once. */
+    val group: PairGroup? = null,
+) {
+    companion object {
+        private fun isSixAsciiDigits(text: String): Boolean =
+            text.length == 6 && text.all { it in '0'..'9' }
+
+        fun fromJson(json: JsonElement?): DiscoveryConfirm? {
+            val obj = json as? JsonObject ?: return null
+            val device = obj["device"]
+                ?.let { runCatching { ModelJson.decodeFromJsonElement<PairingRequest>(it) }.getOrNull() }
+                ?: return null
+            val code = obj.str("code")?.takeIf(::isSixAsciiDigits) ?: return null
+            val startedAt = obj.double("startedAt")?.takeIf { it.isFinite() } ?: return null
+            val expiresAt = obj.double("expiresAt")?.takeIf { it.isFinite() } ?: return null
+            return DiscoveryConfirm(
+                device = device,
+                code = code,
+                startedAt = startedAt,
+                expiresAt = expiresAt,
+                deviceConfirmed = obj.bool("deviceConfirmed") ?: false,
+                transcript = DiscoveryTranscript.fromJson(obj["transcript"]),
+                group = PairGroup.fromJson(obj["group"]),
+            )
+        }
+    }
+}
+
+/**
+ * Same-account discovery request lifecycle event broadcast by a host (`remote.discovery`)
+ * or fetched on connect (`remote.pendingDiscovery`).
+ */
+data class DiscoveryRequestEvent(
+    val requestId: Int,
+    val state: State,
+) {
+    sealed class State {
+        data class Confirm(val confirm: DiscoveryConfirm) : State()
+
+        /**
+         * Request ended with [reason] (`added`, `rejected`, `cancelled`, `expired`, or `stopped`).
+         * [answeredOn] names the paired device whose answer counted, or null when answered on the host.
+         */
+        data class Closed(val reason: String, val answeredOn: String? = null) : State()
+    }
+
+    val confirm: DiscoveryConfirm?
+        get() = (state as? State.Confirm)?.confirm
+
+    companion object {
+        fun fromJson(json: JsonElement?): DiscoveryRequestEvent? {
+            val obj = json as? JsonObject ?: return null
+            val requestId = obj.int("requestId")?.takeIf { it >= 1 } ?: return null
+            val request = obj.obj("request") ?: return null
+            return when (request.str("state")) {
+                "confirm" -> {
+                    val confirm = DiscoveryConfirm.fromJson(request) ?: return null
+                    DiscoveryRequestEvent(requestId = requestId, state = State.Confirm(confirm))
+                }
+                "closed" -> {
+                    val reason = request.str("reason")?.takeIf { it.isNotEmpty() } ?: return null
+                    val answeredOn = request.str("answeredOn")?.takeIf { it.isNotEmpty() }
+                    DiscoveryRequestEvent(
+                        requestId = requestId,
+                        state = State.Closed(reason = reason, answeredOn = answeredOn),
+                    )
+                }
+                else -> null
+            }
+        }
+    }
+}
+
+/** How a new device joined a host. */
+enum class JoinedVia(val rawValue: String) {
+    CODE("code"),
+    ACCOUNT("account"),
+    SSH("ssh"),
+    REVERSE("reverse");
+
+    companion object {
+        fun fromRaw(raw: String?): JoinedVia? = entries.firstOrNull { it.rawValue == raw }
+    }
+}
+
+/** Information about a device that joined a host, broadcast in `remote.deviceJoined`. */
+data class JoinedDevice(
+    val id: String,
+    val name: String,
+    val platform: String? = null,
+    val via: JoinedVia? = null,
+) {
+    companion object {
+        fun fromJson(json: JsonElement?): JoinedDevice? {
+            val obj = json as? JsonObject ?: return null
+            val device = obj.obj("device") ?: return null
+            val id = device.str("id")?.takeIf { it.isNotEmpty() } ?: return null
+            val name = device.str("name")?.takeIf { it.isNotEmpty() } ?: return null
+            return JoinedDevice(
+                id = id,
+                name = name,
+                platform = device.str("platform")?.takeIf { it.isNotEmpty() },
+                via = JoinedVia.fromRaw(obj.str("via")),
+            )
+        }
+    }
+}
+
 /** Basic host identity and capability flags reported by `host.info`. */
 @Serializable
 data class HostDetails(
@@ -1367,6 +1492,8 @@ sealed class HostAdminEvent {
     data class SettingsChanged(val settings: HostSettings) : HostAdminEvent()
     data class RemoteChanged(val status: RemoteAccessStatus) : HostAdminEvent()
     data class Pairing(val codeId: Int, val pairing: HostPairing) : HostAdminEvent()
+    data class Discovery(val event: DiscoveryRequestEvent) : HostAdminEvent()
+    data class DeviceJoined(val device: JoinedDevice) : HostAdminEvent()
     data class SharingChanged(val status: SharingStatus) : HostAdminEvent()
     data class UpdatesChanged(val status: HostUpdateStatus) : HostAdminEvent()
 
@@ -1384,6 +1511,8 @@ sealed class HostAdminEvent {
                 val pairing = HostPairing.fromJson(event["pairing"]) ?: return null
                 Pairing(codeId, pairing)
             }
+            "remote.discovery" -> DiscoveryRequestEvent.fromJson(json["event"])?.let { Discovery(it) }
+            "remote.deviceJoined" -> JoinedDevice.fromJson(json)?.let { DeviceJoined(it) }
             "sharing.changed" -> json["status"]
                 ?.let { runCatching { ModelJson.decodeFromJsonElement<SharingStatus>(it) }.getOrNull() }
                 ?.let { SharingChanged(it) }

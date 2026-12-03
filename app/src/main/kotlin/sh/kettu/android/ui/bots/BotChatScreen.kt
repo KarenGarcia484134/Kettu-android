@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -1201,21 +1202,34 @@ private fun BotChatTopBar(
                 KettuIconView(icon = KettuIcon.Plug, size = 15.dp, tint = colors.ink)
             }
 
-            // Work ledger drawer button with active badge
+            // Work ledger drawer button; keep the active count badge outside the circular clip.
+            val workDrawerLabel = KettuStrings.t("Bot workbench")
             Box(
-                modifier = Modifier
-                    .size(36.dp)
-                    .clip(CircleShape)
-                    .background(colors.card)
-                    .border(0.5.dp, colors.line, CircleShape)
-                    .clickable(onClick = onOpenWorkDrawer),
+                modifier = Modifier.size(36.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                KettuIconView(icon = KettuIcon.Panel, size = 16.dp, tint = colors.ink)
+                Box(
+                    modifier = Modifier
+                        .matchParentSize()
+                        .semantics {
+                            contentDescription = workDrawerLabel
+                            role = Role.Button
+                        }
+                        .clip(CircleShape)
+                        .background(colors.card)
+                        .border(0.5.dp, colors.line, CircleShape)
+                        .clickable(onClick = onOpenWorkDrawer),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    KettuIconView(icon = KettuIcon.Panel, size = 16.dp, tint = colors.ink)
+                }
                 if (activeBadgeCount > 0) {
-                    Box(modifier = Modifier.align(Alignment.TopEnd)) {
-                        AttentionCountBadge(count = activeBadgeCount)
-                    }
+                    AttentionCountBadge(
+                        count = activeBadgeCount,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .offset(x = 4.dp, y = (-4).dp),
+                    )
                 }
             }
 

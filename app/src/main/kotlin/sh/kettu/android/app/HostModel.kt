@@ -457,6 +457,10 @@ class HostModel(
     val currentKnownHost: KnownHost
         get() = remote?.host ?: knownHost
 
+    /** Relay host ID used for matching multi-host discovery pairing groups, or null if direct-only. */
+    val relayId: String?
+        get() = currentKnownHost.relay?.id
+
     /** 当前主机是否配置在自建中继上。 */
     /** Owner-hosted relay endpoint configured on this computer, if any. */
     val ownRelayEndpoint: OwnRelayEndpoint?
@@ -527,6 +531,7 @@ class HostModel(
         } else {
             scheduleRefresh()
             scheduleUpdateAdminRefresh()
+            app?.onHostConnectedForPairing(this)
         }
     }
 
@@ -693,6 +698,7 @@ class HostModel(
                 }
             }
             maybeBackfillDaemonAccount()
+            app?.onHostConnectedForPairing(this)
         } else {
             daemonBackfillJob?.cancel()
             daemonBackfillJob = null
@@ -701,6 +707,7 @@ class HostModel(
             hostCache.clearPrepared()
             _state.update { it.copy(prepared = null) }
             updateTrackerState { it.connectionChanged(connected = false, nowMs = nowMs()) }
+            app?.onHostDisconnectedForPairing(id)
         }
         runCatching { app?.syncWidgetsAndLiveNotifications() }
     }
@@ -923,6 +930,8 @@ class HostModel(
                     val adminEvent = (parsed.json as? JsonObject)?.let { HostAdminEvent.fromJson(it) }
                     if (adminEvent is HostAdminEvent.UpdatesChanged) {
                         applyUpdateStatus(adminEvent.status)
+                    } else if (adminEvent is HostAdminEvent.Discovery || adminEvent is HostAdminEvent.DeviceJoined) {
+                        app?.onHostAdminPairingEvent(this@HostModel, adminEvent)
                     }
                 }
                 if (affectsLists) {
@@ -1789,6 +1798,7 @@ class HostModel(
     }
 
     fun stop() {
+        app?.onHostDisconnectedForPairing(id)
         sessionsRevision = null
         loadRenewJob?.cancel()
         refreshJob?.cancel()
