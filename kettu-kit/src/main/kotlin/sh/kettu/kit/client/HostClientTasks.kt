@@ -13,6 +13,7 @@ import sh.kettu.kit.model.ConfigValue
 import sh.kettu.kit.model.ModelJson
 import sh.kettu.kit.model.Routine
 import sh.kettu.kit.model.RoutineChange
+import sh.kettu.kit.model.RoutineChangeEntry
 import sh.kettu.kit.model.RoutineDraft
 import sh.kettu.kit.model.RoutineList
 import sh.kettu.kit.model.RoutineRun
@@ -241,4 +242,20 @@ suspend fun HostClient.markSeen(routineId: String) {
 
 suspend fun HostClient.cancelRun(runId: String) {
     send("routines.cancelRun", buildJsonObject { put("runId", runId) })
+}
+
+/** Confirms or declines a routine creation, update, deletion, or run confirmation card. */
+suspend fun HostClient.answerRoutineChange(
+    sessionId: String,
+    entryId: String,
+    decision: RoutineChangeEntry.Decision,
+) {
+    send(
+        "routines.answerChange",
+        buildJsonObject {
+            put("sessionId", sessionId)
+            put("entryId", entryId)
+            put("decision", decision.rawValue)
+        },
+    )
 }

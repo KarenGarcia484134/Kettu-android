@@ -14,15 +14,24 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import sh.kettu.android.app.HostModel
+import sh.kettu.android.app.KettuStrings
+import sh.kettu.android.ui.composer.compactModeLabel
+import sh.kettu.android.ui.composer.formatModelAccessibilityLabel
+import sh.kettu.android.ui.composer.isFullAccessMode
+import sh.kettu.android.ui.composer.splitModelChoice
+import sh.kettu.kit.model.ActiveSpeed
 import sh.kettu.kit.model.AgentOptions
 import sh.kettu.kit.model.ConfigOption
 import sh.kettu.kit.model.ConfigValue
 import sh.kettu.kit.model.SessionSummary
+import sh.kettu.kit.model.activeSpeed
 import sh.kettu.kit.model.applyConfigOptionPick
 import sh.kettu.kit.model.harnessOf
 import sh.kettu.kit.model.orderStartOptionIds
 import sh.kettu.kit.model.resolveCrossSpeedPick
 import sh.kettu.kit.model.showing
+import sh.kettu.kit.model.shownEffortLabel
+import sh.kettu.kit.model.switches
 
 /** Builds the canonical prepared-session key for a New Session target. */
 internal fun newSessionStartKey(
@@ -104,6 +113,104 @@ internal fun orderNewSessionOptionsForSheet(options: List<ConfigOption>): List<C
         addAll(speedOptions)
         addAll(others.subList(anchorIdx + 1, others.size))
     }
+}
+
+/** Presentation model for the standalone permission mode pill in New Session. */
+internal data class NewSessionModePillState(
+    val option: ConfigOption,
+    val value: String,
+    val rawLabel: String,
+    val label: String,
+    val dangerous: Boolean,
+)
+
+/** Presentation model for the model, speed tier, and reasoning effort pill in New Session. */
+internal data class NewSessionModelPillState(
+    val modelName: String,
+    val activeSpeed: ActiveSpeed?,
+    val effortLabel: String?,
+    val ultracodeOn: Boolean,
+    val accessibilityLabel: String,
+)
+
+/** Split permission mode and model/speed/effort pills resolved for the New Session composer. */
+internal data class NewSessionComposerPillsState(
+    val mode: NewSessionModePillState?,
+    val model: NewSessionModelPillState?,
+    val modelSheetOptions: List<ConfigOption>,
+)
+
+/**
+ * Splits [options] into the standalone permission mode pill and the model/speed/effort pill,
+ * matching the in-session composer tray rules and TalkBack accessibility labels.
+ */
+internal fun resolveNewSessionComposerPills(
+    options: List<ConfigOption>,
+    agentId: String?,
+    agentName: String?,
+    includeMode: Boolean = true,
+): NewSessionComposerPillsState {
+    if (options.isEmpty()) {
+        return NewSessionComposerPillsState(
+            mode = null,
+            model = null,
+            modelSheetOptions = emptyList(),
+        )
+    }
+
+    val modeOption = options.firstOrNull { it.category == ConfigOption.Category.MODE && !it.isBoolean }
+    val modePill = if (includeMode && modeOption != null) {
+        val modeValue = (modeOption.value as? ConfigValue.Text)?.value.orEmpty()
+        val rawLabel = modeOption.valueName.ifBlank { modeValue }
+        NewSessionModePillState(
+            option = modeOption,
+            value = modeValue,
+            rawLabel = rawLabel,
+            label = compactModeLabel(rawLabel),
+            dangerous = isFullAccessMode(modeValue, rawLabel),
+        )
+    } else {
+        null
+    }
+
+    val nonModeOptions = options.filterNot { it.category == ConfigOption.Category.MODE && !it.isBoolean }
+    val modelOption = nonModeOptions.firstOrNull { it.category == ConfigOption.Category.MODEL && !it.isBoolean }
+    val effortOption = nonModeOptions.firstOrNull { it.category == ConfigOption.Category.THOUGHT_LEVEL && !it.isBoolean }
+    val activeSpeed = options.activeSpeed()
+    val ultracodeOn = options.switches().any {
+        it.id.contains("ultra", ignoreCase = true) && (it.value as? ConfigValue.Bool)?.value == true
+    }
+    val effortLabel = if (ultracodeOn) null else effortOption?.let(::shownEffortLabel)
+
+    val modelPill = if (modelOption != null || nonModeOptions.isNotEmpty()) {
+        val modelName = modelOption?.let { opt ->
+            val curVal = (opt.value as? ConfigValue.Text)?.value
+            val choice = opt.choices?.firstOrNull { it.value == curVal }
+            if (choice != null) splitModelChoice(choice).first else opt.valueName
+        }?.takeIf { it.isNotBlank() }
+            ?: agentName?.takeIf { it.isNotBlank() }
+            ?: agentId?.takeIf { it.isNotBlank() }
+            ?: KettuStrings.t("Options")
+        NewSessionModelPillState(
+            modelName = modelName,
+            activeSpeed = activeSpeed,
+            effortLabel = effortLabel,
+            ultracodeOn = ultracodeOn,
+            accessibilityLabel = formatModelAccessibilityLabel(
+                modelName = modelName,
+                activeSpeed = activeSpeed,
+                effortLabel = if (ultracodeOn) "Ultracode" else effortLabel,
+            ),
+        )
+    } else {
+        null
+    }
+
+    return NewSessionComposerPillsState(
+        mode = modePill,
+        model = modelPill,
+        modelSheetOptions = nonModeOptions,
+    )
 }
 
 /** Observable state of the New Session prepared-session coordinator. */

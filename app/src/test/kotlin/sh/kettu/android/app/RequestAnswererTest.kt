@@ -25,6 +25,7 @@ import sh.kettu.kit.model.PendingQuestion
 import sh.kettu.kit.model.PermissionKind
 import sh.kettu.kit.model.ProblemReportEntry
 import sh.kettu.kit.model.QuestionAnswer
+import sh.kettu.kit.model.RoutineChangeEntry
 import sh.kettu.kit.model.SettingsChangeEntry
 import sh.kettu.kit.model.ThreadRequest
 import sh.kettu.kit.model.ToolEntry
@@ -345,5 +346,53 @@ class RequestAnswererTest {
         } finally {
             host.stop()
         }
+    }
+
+    @Test
+    fun `routine change requests send routines answerChange and enforce verification on confirm`() = runBlocking {
+        val channel = FixtureChannel().respondOk("routines.answerChange")
+        var verifyCalls = 0
+        var allowVerify = false
+        val answers = answerer(channel, mayAllow = {
+            verifyCalls += 1
+            allowVerify
+        })
+        val change = ThreadRequest.RoutineChange(
+            RoutineChangeEntry(
+                id = "e:rc-1",
+                action = RoutineChangeEntry.Action.CREATE,
+                routine = RoutineChangeEntry.CardFields(name = "Morning triage"),
+            ),
+        )
+
+        // Declining sends immediately without biometric verification.
+        assertTrue(answers.answer("s1", change, "decline"))
+        assertEquals(0, verifyCalls)
+        assertEquals("routines.answerChange", channel.lastRequest!!.method)
+        assertEquals("s1", channel.lastRequest!!.params["sessionId"]!!.jsonPrimitive.content)
+        assertEquals("e:rc-1", channel.lastRequest!!.params["entryId"]!!.jsonPrimitive.content)
+        assertEquals("decline", channel.lastRequest!!.params["decision"]!!.jsonPrimitive.content)
+        assertTrue(answers.of("s1").hides(change))
+
+        // Confirming checks biometric verification first.
+        val change2 = ThreadRequest.RoutineChange(
+            RoutineChangeEntry(
+                id = "e:rc-2",
+                action = RoutineChangeEntry.Action.RUN,
+                routineId = "r-1",
+                routine = RoutineChangeEntry.CardFields(name = "Nightly sweep"),
+            ),
+        )
+        answers.answer("s1", change2, "confirm")
+        assertEquals(1, verifyCalls)
+        assertFalse(answers.of("s1").hides(change2))
+
+        allowVerify = true
+        assertTrue(answers.answer("s1", change2, "confirm"))
+        assertEquals(2, verifyCalls)
+        assertEquals("routines.answerChange", channel.lastRequest!!.method)
+        assertEquals("e:rc-2", channel.lastRequest!!.params["entryId"]!!.jsonPrimitive.content)
+        assertEquals("confirm", channel.lastRequest!!.params["decision"]!!.jsonPrimitive.content)
+        assertTrue(answers.of("s1").hides(change2))
     }
 }

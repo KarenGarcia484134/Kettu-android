@@ -225,7 +225,7 @@ internal fun openExternalUrl(context: Context, url: String) {
     }
 }
 
-/** 跳转到 Android 系统当前应用的通知设置页面。 */
+/** Opens Android's per-app notification settings screen. */
 internal fun openAppNotificationSettings(context: Context) {
     val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
         putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
@@ -238,6 +238,20 @@ internal fun openAppNotificationSettings(context: Context) {
         }
         runCatching { context.startActivity(fallback) }
     }
+}
+
+/** Opens Android 16+'s promoted live updates permission screen, falling back to app notification settings. */
+internal fun openPromotedNotificationSettings(context: Context) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA) {
+        val intent = Intent(Settings.ACTION_APP_NOTIFICATION_PROMOTION_SETTINGS).apply {
+            putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        if (runCatching { context.startActivity(intent) }.isSuccess) {
+            return
+        }
+    }
+    openAppNotificationSettings(context)
 }
 
 /** Localized display names for the 6 selectable app icons. */
@@ -2958,6 +2972,8 @@ private fun NotificationsSettingsSubScreen(
     val hostPairs = ui.hosts.map { it to it.state.collectAsState().value }
 
     var systemGranted by remember { mutableStateOf(app.notifications.hasPermission()) }
+    var promotedGranted by remember { mutableStateOf(app.notifications.canPostPromotedNotifications()) }
+    val supportsPromoted = remember { app.notifications.supportsPromotedLiveUpdates() }
     var masterEnabled by remember { mutableStateOf(app.notifications.enabled) }
     var liveUpdates by remember { mutableStateOf(app.notifications.liveUpdatesEnabled) }
     var keepAliveInBackground by remember { mutableStateOf(app.notifications.keepAliveInBackgroundEnabled) }
@@ -2968,18 +2984,27 @@ private fun NotificationsSettingsSubScreen(
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted ->
         systemGranted = granted || app.notifications.hasPermission()
+        promotedGranted = app.notifications.canPostPromotedNotifications()
         if (systemGranted) {
             app.notifications.ensureChannels()
             app.syncWidgetsAndLiveNotifications()
         }
     }
 
-    // 返回页面时重新同步系统通知权限状态
+    // Re-sync system notification & API 36+ promoted live update permissions when returning from Android settings.
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                systemGranted = app.notifications.hasPermission()
+                val nextSystem = app.notifications.hasPermission()
+                val nextPromoted = app.notifications.canPostPromotedNotifications()
+                val changed = nextSystem != systemGranted || nextPromoted != promotedGranted
+                systemGranted = nextSystem
+                promotedGranted = nextPromoted
+                if (changed) {
+                    if (nextSystem) app.notifications.ensureChannels()
+                    app.syncWidgetsAndLiveNotifications()
+                }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -3174,12 +3199,8 @@ private fun NotificationsSettingsSubScreen(
                     header = if (KettuStrings.isChinese()) "这台设备上的展示方式" else "On this device",
                 ) {
                     SettingsToggleRow(
-                        title = if (KettuStrings.isChinese()) "Live Updates 持续等待通知" else "Live Updates",
-                        subtitle = if (KettuStrings.isChinese()) {
-                            "有请求等待你批准时，在状态栏与锁屏保持一条常驻实时提醒"
-                        } else {
-                            "Keep an ongoing status bar and Lock Screen banner while requests wait for you"
-                        },
+                        title = KettuStrings.t("Live updates"),
+                        subtitle = KettuStrings.t("Show active sessions and pending requests in the status bar and on the Lock Screen"),
                         icon = KettuIcon.Activity,
                         checked = liveUpdates,
                         enabled = controlsActive,
@@ -3189,6 +3210,36 @@ private fun NotificationsSettingsSubScreen(
                             app.syncWidgetsAndLiveNotifications()
                         },
                     )
+                    if (supportsPromoted) {
+                        SettingsRowDivider()
+                        SettingsItemRow(
+                            title = KettuStrings.t("System live updates permission"),
+                            subtitle = KettuStrings.t("Allow Android to show active Kettu sessions in the status bar and on the Lock Screen"),
+                            icon = KettuIcon.Settings,
+                            trailing = {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    ConnectionStatusDot(
+                                        state = if (promotedGranted) HostLinkVisual.Online else HostLinkVisual.Failed,
+                                        size = 7.dp,
+                                    )
+                                    Text(
+                                        text = if (promotedGranted) {
+                                            KettuStrings.t("Allowed")
+                                        } else {
+                                            KettuStrings.t("Off")
+                                        },
+                                        style = KettuType.facts,
+                                        color = if (promotedGranted) colors.ink2 else colors.danger,
+                                    )
+                                }
+                            },
+                            showExternal = true,
+                            onClick = { openPromotedNotificationSettings(activity) },
+                        )
+                    }
                     SettingsRowDivider()
                     SettingsToggleRow(
                         title = if (KettuStrings.isChinese()) "后台运行会话时保持连接" else "Keep connection active in background",

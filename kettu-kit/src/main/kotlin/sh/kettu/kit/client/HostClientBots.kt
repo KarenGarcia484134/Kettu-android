@@ -1,8 +1,10 @@
 package sh.kettu.kit.client
 
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.put
 import sh.kettu.kit.core.HostRpcException
@@ -10,9 +12,12 @@ import sh.kettu.kit.core.bool
 import sh.kettu.kit.core.int
 import sh.kettu.kit.core.str
 import sh.kettu.kit.model.BotChangeEntry
+import sh.kettu.kit.model.BotChanges
 import sh.kettu.kit.model.BotChannelBinding
 import sh.kettu.kit.model.BotChannelTestResult
 import sh.kettu.kit.model.BotChannelView
+import sh.kettu.kit.model.BotDraft
+import sh.kettu.kit.model.BotHostTarget
 import sh.kettu.kit.model.BotList
 import sh.kettu.kit.model.BotPairingCode
 import sh.kettu.kit.model.BotRequest
@@ -37,6 +42,49 @@ suspend fun HostClient.bots(): BotList = try {
     call("bots.list")
 } catch (e: HostRpcException) {
     if (e.isMethodUnavailable) BotList.EMPTY else throw e
+}
+
+/** Creates a new Bot on this host (`bots.create`). */
+suspend fun HostClient.createBot(draft: BotDraft): BotView = call(
+    "bots.create",
+    draft.toJsonObject(),
+)
+
+/** Updates an existing Bot's identity, runtime, scope, limits, or ROLE.md (`bots.update`). */
+suspend fun HostClient.updateBot(botId: String, changes: BotChanges): BotView = call(
+    "bots.update",
+    buildJsonObject {
+        put("botId", botId)
+        put("changes", changes.toJsonObject())
+    },
+)
+
+/** Deletes a Bot on this host, optionally keeping historical work sessions (`bots.delete`). */
+suspend fun HostClient.deleteBot(botId: String, keepSessions: Boolean = true) {
+    send(
+        "bots.delete",
+        buildJsonObject {
+            put("botId", botId)
+            put("keepSessions", keepSessions)
+        },
+    )
+}
+
+/**
+ * Fetches available local and paired computer targets with their projects (`bots.listTargets`).
+ * Degrades to an empty list on older hosts without Bots target RPC support.
+ */
+suspend fun HostClient.botTargets(botId: String? = null): List<BotHostTarget> = try {
+    val result = channel.request(
+        "bots.listTargets",
+        buildJsonObject {
+            if (!botId.isNullOrBlank()) put("botId", botId)
+        },
+    ) as? JsonObject
+    val rawTargets = result?.get("targets") as? JsonArray ?: return emptyList()
+    ModelJson.decodeFromJsonElement<List<BotHostTarget>>(rawTargets)
+} catch (e: HostRpcException) {
+    if (e.isMethodUnavailable) emptyList() else throw e
 }
 
 /** Sends a message to a Bot's isolated main conversation, creating the main session lazily if needed. */

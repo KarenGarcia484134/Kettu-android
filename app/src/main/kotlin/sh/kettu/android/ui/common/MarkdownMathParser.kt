@@ -256,10 +256,11 @@ private fun parseInlineMarkdownDepth(text: String, depth: Int): List<InlineMdNod
             }
         }
 
-        // Bare HTTP/HTTPS link.
-        if (ch == 'h' && (text.startsWith("https://", i) || text.startsWith("http://", i))) {
+        // Bare HTTP/HTTPS or Kettu link.
+        val bareSchemeLen = matchBareUrlSchemeLength(text, i)
+        if (bareSchemeLen > 0) {
             val urlEnd = findBareUrlEnd(text, i)
-            if (urlEnd > i) {
+            if (urlEnd > i + bareSchemeLen) {
                 val url = text.substring(i, urlEnd)
                 flushPlain()
                 out.add(InlineMdNode.Link(url, url))
@@ -528,13 +529,97 @@ private fun stripOptionalLinkTitle(rawDest: String): String {
     return rawDest
 }
 
+/**
+ * Extracts clickable links (`http://`, `https://`, and `kettu://`, either bare or written as
+ * `[label](url)`) from plain user-authored chat text without altering other Markdown syntax.
+ */
+internal fun parsePlainTextLinks(text: String): List<InlineMdNode> {
+    if (text.isEmpty()) return emptyList()
+    val out = ArrayList<InlineMdNode>()
+    val plain = StringBuilder()
+
+    fun flushPlain() {
+        if (plain.isNotEmpty()) {
+            out.add(InlineMdNode.Text(plain.toString()))
+            plain.setLength(0)
+        }
+    }
+
+    var i = 0
+    val len = text.length
+    while (i < len) {
+        val ch = text[i]
+        if (ch == '[') {
+            val link = matchMarkdownLink(text, i)
+            if (link != null && isClickablePlainLinkDestination(link.url)) {
+                flushPlain()
+                out.add(InlineMdNode.Link(link.label, link.url))
+                i = link.endExclusive
+                continue
+            }
+        }
+        val bareSchemeLen = matchBareUrlSchemeLength(text, i)
+        if (bareSchemeLen > 0) {
+            val urlEnd = findBareUrlEnd(text, i)
+            if (urlEnd > i + bareSchemeLen) {
+                val url = text.substring(i, urlEnd)
+                flushPlain()
+                out.add(InlineMdNode.Link(url, url))
+                i = urlEnd
+                continue
+            }
+        }
+        plain.append(ch)
+        i += 1
+    }
+
+    flushPlain()
+    return out
+}
+
+private fun isClickablePlainLinkDestination(url: String): Boolean {
+    val trimmed = url.trim()
+    return trimmed.startsWith("https://", ignoreCase = true) ||
+        trimmed.startsWith("http://", ignoreCase = true) ||
+        trimmed.startsWith("kettu://", ignoreCase = true)
+}
+
+private fun matchBareUrlSchemeLength(text: String, startIndex: Int): Int {
+    if (startIndex > 0) {
+        val prev = text[startIndex - 1]
+        if (prev in 'a'..'z' || prev in 'A'..'Z' || prev in '0'..'9') {
+            return 0
+        }
+    }
+    return when {
+        text.regionMatches(startIndex, "https://", 0, 8, ignoreCase = true) -> 8
+        text.regionMatches(startIndex, "http://", 0, 7, ignoreCase = true) -> 7
+        text.regionMatches(startIndex, "kettu://", 0, 8, ignoreCase = true) -> 8
+        else -> 0
+    }
+}
+
 private fun findBareUrlEnd(text: String, startIndex: Int): Int {
     val len = text.length
     var j = startIndex
     while (j < len) {
         val c = text[j]
-        if (c.isWhitespace() || c == ')' || c == '`') break
+        if (
+            c.isWhitespace() ||
+            c == ')' ||
+            c == '`' ||
+            c == '<' ||
+            c == '>' ||
+            c == '"' ||
+            c == '\'' ||
+            c in "，。；：！？、（）【】《》“”‘’"
+        ) {
+            break
+        }
         j += 1
+    }
+    while (j > startIndex && text[j - 1] in ".,;:!?]") {
+        j -= 1
     }
     return j
 }

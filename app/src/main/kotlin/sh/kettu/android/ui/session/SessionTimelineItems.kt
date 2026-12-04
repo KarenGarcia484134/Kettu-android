@@ -67,10 +67,13 @@ import androidx.compose.ui.platform.testTag
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
@@ -93,6 +96,8 @@ import sh.kettu.android.theme.Palette
 import sh.kettu.android.ui.common.AlertDialog
 import sh.kettu.android.ui.common.AttentionDot
 import sh.kettu.android.ui.common.DotMatrix
+import sh.kettu.android.ui.common.InlineMdNode
+import sh.kettu.android.ui.common.parsePlainTextLinks
 import sh.kettu.android.ui.common.KettuButton
 import sh.kettu.android.ui.common.KettuButtonStyle
 import sh.kettu.android.ui.common.KettuCard
@@ -1501,6 +1506,7 @@ internal fun UserMessageBubble(
     onOpenImage: (ConversationImage, ByteArray?) -> Unit,
     onCopied: () -> Unit,
     onEditFromHere: (() -> Unit)? = null,
+    onLinkClick: ((String) -> Unit)? = null,
 ) {
     val colors = Palette.colors
     val clipboard = LocalClipboardManager.current
@@ -1568,8 +1574,17 @@ internal fun UserMessageBubble(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 if (text.isNotEmpty()) {
+                    val annotatedBubbleText = remember(text, highlightQuery, colors.searchMark, colors.control, onLinkClick) {
+                        buildUserBubbleText(
+                            text = text,
+                            query = highlightQuery,
+                            markColor = colors.searchMark,
+                            linkColor = colors.control,
+                            onLinkClick = onLinkClick,
+                        )
+                    }
                     Text(
-                        text = buildHighlightedText(text, highlightQuery, colors.searchMark),
+                        text = annotatedBubbleText,
                         style = KettuType.body.copy(fontSize = 15.5.sp, lineHeight = 23.5.sp),
                         color = colors.ink,
                         maxLines = if (isLongMessage && !expandedLong) 6 else Int.MAX_VALUE,
@@ -3563,23 +3578,47 @@ private fun extractGitHubReferences(markdown: String): List<GitHubReference> {
     return out
 }
 
-private fun buildHighlightedText(text: String, query: String, markColor: Color): AnnotatedString {
-    if (query.isBlank()) return AnnotatedString(text)
+private fun buildUserBubbleText(
+    text: String,
+    query: String,
+    markColor: Color,
+    linkColor: Color,
+    onLinkClick: ((String) -> Unit)?,
+): AnnotatedString {
+    val nodes = parsePlainTextLinks(text)
+    val hasLinks = nodes.any { it is InlineMdNode.Link }
+    if (!hasLinks && query.isBlank()) return AnnotatedString(text)
     return buildAnnotatedString {
-        var cursor = 0
-        val lowerText = text.lowercase(Locale.ROOT)
-        val lowerQuery = query.lowercase(Locale.ROOT)
-        while (cursor < text.length) {
-            val idx = lowerText.indexOf(lowerQuery, startIndex = cursor)
-            if (idx < 0) {
-                append(text.substring(cursor))
-                break
+        val linkStyle = SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline)
+        for (node in nodes) {
+            when (node) {
+                is InlineMdNode.Text -> append(node.text)
+                is InlineMdNode.Link -> {
+                    if (onLinkClick != null) {
+                        pushLink(
+                            LinkAnnotation.Url(
+                                url = node.url,
+                                styles = TextLinkStyles(style = linkStyle),
+                                linkInteractionListener = { onLinkClick(node.url) },
+                            ),
+                        )
+                        append(node.label)
+                        pop()
+                    } else {
+                        withStyle(linkStyle) { append(node.label) }
+                    }
+                }
+                else -> Unit
             }
-            if (idx > cursor) append(text.substring(cursor, idx))
-            withStyle(SpanStyle(background = markColor)) {
-                append(text.substring(idx, idx + query.length))
+        }
+        if (query.isNotBlank()) {
+            val plain = toString().lowercase(Locale.ROOT)
+            val lowerQuery = query.lowercase(Locale.ROOT)
+            var idx = plain.indexOf(lowerQuery)
+            while (idx >= 0) {
+                addStyle(SpanStyle(background = markColor), idx, idx + lowerQuery.length)
+                idx = plain.indexOf(lowerQuery, idx + lowerQuery.length)
             }
-            cursor = idx + query.length
         }
     }
 }

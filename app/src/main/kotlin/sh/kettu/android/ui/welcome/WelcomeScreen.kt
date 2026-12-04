@@ -122,6 +122,7 @@ import sh.kettu.kit.remote.AccountComputer
 import sh.kettu.kit.remote.AccountHost
 import sh.kettu.kit.remote.OwnRelay
 import sh.kettu.kit.remote.PairingCode
+import sh.kettu.kit.remote.ShortPairingCode
 
 /** 首次引导四步流程（1:1 对齐 iOS Onboarding 视觉与动效）。 */
 private enum class WelcomeStep {
@@ -438,7 +439,9 @@ fun WelcomeScreen(
                         onScanQr = { openScanner() },
                         onPair = {
                             val trimmed = pairingInput.trim()
-                            if (PairingCode.parseLink(trimmed) == null && PairingCode.parseFragment(trimmed) == null) {
+                            val validLink = PairingCode.parseLink(trimmed) != null || PairingCode.parseFragment(trimmed) != null
+                            val validShortCode = ShortPairingCode.normalize(trimmed) != null
+                            if (!validLink && !validShortCode) {
                                 pairingError = if (OwnRelay.parse(trimmed)?.key != null) {
                                     ownRelayLinkInPairingHint()
                                 } else {
@@ -1828,7 +1831,7 @@ private fun WelcomeStepFourPairOrDone(
                     ) {
                         if (rawCode.isEmpty()) {
                             Text(
-                                text = "https://kettu.sh/pair#...",
+                                text = "K7M9-P4X2 / https://kettu.sh/pair#...",
                                 style = KettuType.code,
                                 color = colors.faint,
                             )
@@ -1847,9 +1850,13 @@ private fun WelcomeStepFourPairOrDone(
                         val t = rawCode.trim()
                         if (t.isEmpty()) null else PairingCode.parseLink(t) ?: PairingCode.parseFragment(t)
                     }
-                    val pastedOwnRelayLink = remember(rawCode, parsedPreview) {
+                    val shortCodePreview = remember(rawCode, parsedPreview) {
                         val t = rawCode.trim()
-                        parsedPreview == null && t.isNotEmpty() && OwnRelay.parse(t)?.key != null
+                        if (parsedPreview != null || t.isEmpty()) null else ShortPairingCode.normalize(t)
+                    }
+                    val pastedOwnRelayLink = remember(rawCode, parsedPreview, shortCodePreview) {
+                        val t = rawCode.trim()
+                        parsedPreview == null && shortCodePreview == null && t.isNotEmpty() && OwnRelay.parse(t)?.key != null
                     }
                     if (parsedPreview != null) {
                         Spacer(Modifier.height(8.dp))
@@ -1860,6 +1867,21 @@ private fun WelcomeStepFourPairOrDone(
                             KettuIconView(icon = KettuIcon.CheckCircle, size = 14.dp, tint = colors.ok)
                             Text(
                                 text = describePairingCodeRoute(parsedPreview),
+                                style = KettuType.facts,
+                                color = colors.success,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    } else if (shortCodePreview != null) {
+                        Spacer(Modifier.height(8.dp))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            KettuIconView(icon = KettuIcon.CheckCircle, size = 14.dp, tint = colors.ok)
+                            Text(
+                                text = KettuStrings.t("8-character pairing code · Ready to connect"),
                                 style = KettuType.facts,
                                 color = colors.success,
                                 maxLines = 2,

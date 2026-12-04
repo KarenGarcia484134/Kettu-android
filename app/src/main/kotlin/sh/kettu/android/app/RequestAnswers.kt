@@ -17,6 +17,7 @@ import sh.kettu.kit.client.answerMemory
 import sh.kettu.kit.client.answerProjectHooks
 import sh.kettu.kit.client.answerPublish
 import sh.kettu.kit.client.answerReport
+import sh.kettu.kit.client.answerRoutineChange
 import sh.kettu.kit.client.answerSettingsChange
 import sh.kettu.kit.client.answerSurfaceAccess
 import sh.kettu.kit.client.answerWorkflowSuggestion
@@ -36,6 +37,7 @@ import sh.kettu.kit.model.ProblemReportEntry
 import sh.kettu.kit.model.ProjectHooksEntry
 import sh.kettu.kit.model.ProjectMcpEntry
 import sh.kettu.kit.model.QuestionAnswer
+import sh.kettu.kit.model.RoutineChangeEntry
 import sh.kettu.kit.model.SettingsChangeEntry
 import sh.kettu.kit.model.SurfaceAccessEntry
 import sh.kettu.kit.model.ThreadEntry
@@ -274,6 +276,10 @@ internal fun answerCall(
         val keepSessions = payload["keepSessions"] as? Boolean
         ({ client -> client.answerBotChange(sessionId, request.entry.id, botDecision, keepSessions) })
     }
+    is ThreadRequest.RoutineChange -> {
+        val routineDecision = routineChangeDecision(decision)
+        ({ client -> client.answerRoutineChange(sessionId, request.entry.id, routineDecision) })
+    }
     is ThreadRequest.GenUi -> {
         if (decision == "dismiss") {
             ({ client -> client.genUiDismiss(sessionId, request.entry.id) })
@@ -307,7 +313,8 @@ internal fun failureWords(error: Throwable, computer: String): String {
     return when {
         error.code == "offline" -> KettuStrings.tf("%@ isn't connected. Try again once it's back.", computer)
         error.code == "host_restarted" -> KettuStrings.tf("The connection to %@ dropped. Try again once it's back.", computer)
-        error.code == "unknown_method" -> KettuStrings.tf("%@ can't do this yet. Update Kettu on it, then try again.", computer)
+        error.code == "unknown_method" || error.code == "method_not_found" ->
+            KettuStrings.tf("%@ can't do this yet. Update Kettu on it, then try again.", computer)
         error.code == "busy" && error.message.isBlank() ->
             KettuStrings.tf("%@ is busy with this right now. Try again in a moment.", computer)
         error.message.isNotBlank() -> error.message
@@ -339,6 +346,7 @@ internal fun answerAllows(request: ThreadRequest, decision: String, payload: Map
         is ThreadRequest.SettingsChange -> settingsDecision(decision) == SettingsChangeEntry.Decision.CHANGE
         is ThreadRequest.SurfaceAccess -> surfaceChoice(decision) == SurfaceAccessEntry.Choice.ALLOW
         is ThreadRequest.BotChange -> decision == "confirm" || decision == "allow"
+        is ThreadRequest.RoutineChange -> routineChangeDecision(decision) == RoutineChangeEntry.Decision.CONFIRM
         is ThreadRequest.Questions,
         is ThreadRequest.MemoryProposal,
         is ThreadRequest.ControlStep,
@@ -404,3 +412,10 @@ internal fun settingsDecision(decision: String): SettingsChangeEntry.Decision =
 
 internal fun surfaceChoice(decision: String): SurfaceAccessEntry.Choice =
     if (decision == "allow") SurfaceAccessEntry.Choice.ALLOW else SurfaceAccessEntry.Choice.DENY
+
+internal fun routineChangeDecision(decision: String): RoutineChangeEntry.Decision =
+    if (decision == "confirm" || decision == "allow") {
+        RoutineChangeEntry.Decision.CONFIRM
+    } else {
+        RoutineChangeEntry.Decision.DECLINE
+    }

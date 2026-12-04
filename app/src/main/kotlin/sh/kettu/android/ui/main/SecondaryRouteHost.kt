@@ -501,6 +501,7 @@ fun SecondaryRouteHost(
                     host = host,
                     artifactId = route.artifactId,
                     initialSheet = route.initialSheet,
+                    initialPlace = route.initialPlace,
                     onBack = onBack,
                     onNavigate = onNavigate,
                 )

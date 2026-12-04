@@ -72,6 +72,7 @@ import sh.kettu.android.theme.KettuIcon
 import sh.kettu.android.theme.KettuIconView
 import sh.kettu.android.theme.KettuType
 import sh.kettu.android.theme.Palette
+import sh.kettu.android.ui.common.AllowLandscapeEffect
 import sh.kettu.android.ui.common.ImageViewerDialog
 import sh.kettu.android.ui.common.KettuButton
 import sh.kettu.android.ui.common.KettuButtonStyle
@@ -658,16 +659,19 @@ fun FileViewerScreen(
 
     var content by remember(host.id, projectPath, filePath) { mutableStateOf<FileContent?>(null) }
     var imageBitmap by remember(host.id, projectPath, filePath) { mutableStateOf<ImageBitmap?>(null) }
+    var svgMediaText by remember(host.id, projectPath, filePath) { mutableStateOf<String?>(null) }
     var lineMarks by remember(host.id, projectPath, filePath) { mutableStateOf<Map<Int, DiffLine.Kind>>(emptyMap()) }
     var hasGitDiff by remember(host.id, projectPath, filePath) { mutableStateOf(false) }
     var loading by remember(host.id, projectPath, filePath) { mutableStateOf(true) }
     var errorText by remember(host.id, projectPath, filePath) { mutableStateOf<String?>(null) }
 
-    val isMarkdown = remember(filePath) {
-        val lower = filePath.lowercase(Locale.ROOT)
-        lower.endsWith(".md") || lower.endsWith(".markdown") || lower.endsWith(".mdx")
+    val previewKind = remember(filePath) { filePreviewKind(filePath) }
+    var showPreview by remember(filePath, initialLine, previewKind) {
+        mutableStateOf(
+            previewKind != null && initialLine == null && app.preferFilePreview(previewKind),
+        )
     }
-    var previewMarkdown by remember(filePath, initialLine) { mutableStateOf(isMarkdown && initialLine == null) }
+    var previewFailureReason by remember(host.id, projectPath, filePath) { mutableStateOf<String?>(null) }
     var pendingExternalUrl by remember { mutableStateOf<String?>(null) }
     var viewingImages by remember(host.id, projectPath, filePath) { mutableStateOf<Pair<List<ViewerImage>, Int>?>(null) }
 
@@ -693,6 +697,9 @@ fun FileViewerScreen(
                 )
                 viewingImages = listOf(viewerImage) to 0
             }
+            is LinkTapDecision.OpenKettuUri -> {
+                app.handleIncomingUri(Uri.parse(decision.uri), preferredHostId = host.id)
+            }
             is LinkTapDecision.ConfirmExternalUrl -> {
                 pendingExternalUrl = decision.url
             }
@@ -706,14 +713,25 @@ fun FileViewerScreen(
     suspend fun loadFile() {
         loading = true
         errorText = null
+        previewFailureReason = null
+        svgMediaText = null
         runCatching {
             val loaded = host.client.readFile(projectPath, filePath)
             content = loaded
             if (loaded is FileContent.Media && loaded.media.kind == MediaKind.IMAGE) {
                 val read = runCatching { host.client.readMedia(projectPath, filePath) }.getOrNull()
                 if (read is MediaRead.Granted) {
-                    imageBitmap = withContext(Dispatchers.Default) {
-                        BitmapFactory.decodeByteArray(read.bytes, 0, read.bytes.size)?.asImageBitmap()
+                    if (previewKind == FilePreviewKind.SVG || loaded.media.mimeType.equals("image/svg+xml", ignoreCase = true)) {
+                        val decodedSvg = withContext(Dispatchers.Default) {
+                            decodeUtf8SvgOrNull(read.bytes)
+                        }
+                        if (decodedSvg != null) {
+                            svgMediaText = decodedSvg
+                        }
+                    } else {
+                        imageBitmap = withContext(Dispatchers.Default) {
+                            BitmapFactory.decodeByteArray(read.bytes, 0, read.bytes.size)?.asImageBitmap()
+                        }
                     }
                 }
             }
@@ -758,6 +776,29 @@ fun FileViewerScreen(
 
     val fileName = remember(filePath) { FilePath.name(filePath) }
     val folderSubtitle = remember(filePath) { FilePath.folder(filePath).ifEmpty { projectPath.substringAfterLast('/') } }
+    val textContent = content as? FileContent.Text
+    val mediaContent = content as? FileContent.Media
+    val effectiveSourceText = textContent?.text ?: svgMediaText
+    val effectiveSizeBytes = textContent?.size ?: mediaContent?.media?.size
+    val maxPreviewBytes = previewKind?.let(FilePreviewLimits::maxBytesFor)
+    val previewLimitMessage = if (
+        maxPreviewBytes != null &&
+        effectiveSizeBytes != null &&
+        effectiveSizeBytes > maxPreviewBytes
+    ) {
+        KettuStrings.tf(
+            "File is too large for web preview (%@, limit %@). Showing source instead.",
+            formatByteSize(effectiveSizeBytes),
+            formatByteSize(maxPreviewBytes),
+        )
+    } else {
+        null
+    }
+    val exceedsPreviewLimit = previewLimitMessage != null
+    val canTogglePreview = previewKind != null && effectiveSourceText != null
+    val isPreviewRendered = canTogglePreview && showPreview && !exceedsPreviewLimit && previewFailureReason == null
+
+    AllowLandscapeEffect(enabled = isPreviewRendered && previewKind != FilePreviewKind.MARKDOWN)
 
     Column(
         modifier = Modifier
@@ -771,15 +812,24 @@ fun FileViewerScreen(
             onBack = onBack,
             trailing = {
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    if (isMarkdown && content is FileContent.Text) {
+                    if (previewKind != null && effectiveSourceText != null) {
                         Text(
-                            text = if (previewMarkdown) KettuStrings.t("Source") else KettuStrings.t("Preview"),
+                            text = if (isPreviewRendered) KettuStrings.t("Source") else KettuStrings.t("Preview"),
                             style = KettuType.tag.copy(fontWeight = FontWeight.SemiBold),
                             color = colors.primaryInk,
                             modifier = Modifier
                                 .clip(RoundedCornerShape(999.dp))
                                 .background(colors.primaryBg)
-                                .clickable { previewMarkdown = !previewMarkdown }
+                                .clickable {
+                                    if (!isPreviewRendered && previewLimitMessage != null) {
+                                        app.showToast(previewLimitMessage)
+                                    } else {
+                                        val nextPreview = !isPreviewRendered
+                                        if (nextPreview) previewFailureReason = null
+                                        showPreview = nextPreview
+                                        app.setPreferFilePreview(previewKind, nextPreview)
+                                    }
+                                }
                                 .padding(horizontal = 10.dp, vertical = 6.dp),
                         )
                     }
@@ -800,8 +850,7 @@ fun FileViewerScreen(
             },
         )
 
-        // 工具操作条（复制路径、复制全文、语言标识）
-        val textContent = content as? FileContent.Text
+        // Utility bar (copy path, copy all, detected language, size)
         val detectedLang = remember(filePath) { CodeLanguage.fromPath(filePath) }
         Row(
             modifier = Modifier
@@ -816,9 +865,9 @@ fun FileViewerScreen(
                 style = KettuType.tag,
                 color = colors.ink3,
             )
-            if (textContent != null) {
+            if (effectiveSizeBytes != null) {
                 Text(
-                    text = formatByteSize(textContent.size),
+                    text = formatByteSize(effectiveSizeBytes),
                     style = KettuType.tag,
                     color = colors.faint,
                 )
@@ -836,7 +885,7 @@ fun FileViewerScreen(
                     }
                     .padding(horizontal = 6.dp, vertical = 3.dp),
             )
-            if (textContent != null) {
+            if (effectiveSourceText != null) {
                 Text(
                     text = KettuStrings.t("Copy all"),
                     style = KettuType.tag.copy(fontWeight = FontWeight.Medium),
@@ -844,7 +893,7 @@ fun FileViewerScreen(
                     modifier = Modifier
                         .clip(RoundedCornerShape(6.dp))
                         .clickable {
-                            clipboard.setText(AnnotatedString(textContent.text))
+                            clipboard.setText(AnnotatedString(effectiveSourceText))
                             app.showToast(KettuStrings.t("Copied"))
                         }
                         .padding(horizontal = 6.dp, vertical = 3.dp),
@@ -870,9 +919,19 @@ fun FileViewerScreen(
                     }
                 }
             }
-            content is FileContent.Text -> {
-                val loadedText = (content as FileContent.Text).text
-                if (isMarkdown && previewMarkdown) {
+            effectiveSourceText != null -> {
+                val fallbackReason = when {
+                    !showPreview -> null
+                    previewLimitMessage != null -> previewLimitMessage
+                    previewFailureReason != null ->
+                        KettuStrings.tf(
+                            "Preview could not be rendered (%@). Showing source instead.",
+                            previewFailureReason.orEmpty(),
+                        )
+                    else -> null
+                }
+
+                if (isPreviewRendered && previewKind == FilePreviewKind.MARKDOWN) {
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
@@ -880,18 +939,57 @@ fun FileViewerScreen(
                             .padding(16.dp),
                     ) {
                         KettuMarkdown(
-                            markdown = loadedText,
+                            markdown = effectiveSourceText,
                             onLinkClick = ::handlePreviewLink,
                         )
                     }
-                } else {
-                    HighlightedCodeScroller(
-                        code = loadedText,
-                        language = detectedLang,
-                        lineMarks = lineMarks,
-                        initialLine = initialLine,
+                } else if (isPreviewRendered && (previewKind == FilePreviewKind.HTML || previewKind == FilePreviewKind.SVG)) {
+                    FilePreviewWebView(
+                        kind = previewKind,
+                        host = host,
+                        projectPath = projectPath,
+                        filePath = filePath,
+                        sourceText = effectiveSourceText,
+                        onNavigateLink = { nav ->
+                            when (nav) {
+                                is PreviewNavigationDecision.OpenProjectFile -> {
+                                    onNavigate(AppRoute.FileViewer(host.id, projectPath, nav.relativePath, null))
+                                }
+                                is PreviewNavigationDecision.OpenKettuUri -> {
+                                    app.handleIncomingUri(Uri.parse(nav.uri), preferredHostId = host.id)
+                                }
+                                is PreviewNavigationDecision.ConfirmExternalUrl -> {
+                                    pendingExternalUrl = nav.url
+                                }
+                                PreviewNavigationDecision.AllowInPageAnchor,
+                                PreviewNavigationDecision.Block,
+                                -> Unit
+                            }
+                        },
+                        onRenderFailed = { reason ->
+                            previewFailureReason = reason
+                        },
                         modifier = Modifier.fillMaxSize(),
                     )
+                } else {
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        if (fallbackReason != null) {
+                            FilePreviewFallbackBanner(
+                                reason = fallbackReason,
+                                canRetry = !exceedsPreviewLimit && previewFailureReason != null,
+                                onRetry = { previewFailureReason = null },
+                            )
+                        }
+                        HighlightedCodeScroller(
+                            code = effectiveSourceText,
+                            language = detectedLang,
+                            lineMarks = lineMarks,
+                            initialLine = initialLine,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f),
+                        )
+                    }
                 }
             }
             content is FileContent.Media -> {
@@ -988,6 +1086,58 @@ fun FileViewerScreen(
             onDismiss = { pendingExternalUrl = null },
         )
     }
+}
+
+/** Banner displayed above source code when HTML/SVG web preview falls back due to size or render errors. */
+@Composable
+private fun FilePreviewFallbackBanner(
+    reason: String,
+    canRetry: Boolean,
+    onRetry: () -> Unit,
+) {
+    val colors = Palette.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(colors.warningTint)
+            .padding(horizontal = 14.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        KettuIconView(icon = KettuIcon.AlertCircle, size = 16.dp, tint = colors.warning)
+        SelectionContainer(modifier = Modifier.weight(1f)) {
+            Text(
+                text = reason,
+                style = KettuType.facts,
+                color = colors.ink,
+            )
+        }
+        if (canRetry) {
+            Text(
+                text = KettuStrings.t("Try again"),
+                style = KettuType.tag.copy(fontWeight = FontWeight.SemiBold),
+                color = colors.control,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable(onClick = onRetry)
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
+            )
+        }
+    }
+    HorizontalDivider(thickness = 0.5.dp, color = colors.lineSubtle)
+}
+
+/** Decodes raw media bytes into UTF-8 SVG text when valid and containing an `<svg` root element. */
+private fun decodeUtf8SvgOrNull(bytes: ByteArray): String? {
+    if (bytes.isEmpty()) return null
+    val decoded = runCatching {
+        java.nio.charset.StandardCharsets.UTF_8.newDecoder()
+            .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+            .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+            .decode(java.nio.ByteBuffer.wrap(bytes))
+            .toString()
+    }.getOrNull() ?: return null
+    return decoded.takeIf { it.contains("<svg", ignoreCase = true) }
 }
 
 /**

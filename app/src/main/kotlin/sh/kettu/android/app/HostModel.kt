@@ -28,12 +28,15 @@ import sh.kettu.kit.client.TerminalClient
 import sh.kettu.kit.client.archiveDoneBotRequests
 import sh.kettu.kit.client.bindBotChannel
 import sh.kettu.kit.client.botChannelsList
+import sh.kettu.kit.client.botTargets
 import sh.kettu.kit.client.bots
 import sh.kettu.kit.client.cancelBotRequest
 import sh.kettu.kit.client.cancelUpdate
 import sh.kettu.kit.client.checkForUpdate
 import sh.kettu.kit.client.configureBotChannel
 import sh.kettu.kit.client.confirmUpdate
+import sh.kettu.kit.client.createBot
+import sh.kettu.kit.client.deleteBot
 import sh.kettu.kit.client.detachBotSession
 import sh.kettu.kit.client.dismissUpdate
 import sh.kettu.kit.client.downloadUpdate
@@ -47,6 +50,7 @@ import sh.kettu.kit.client.startBotChannelPairing
 import sh.kettu.kit.client.tasks
 import sh.kettu.kit.client.testBotChannel
 import sh.kettu.kit.client.unwatchLoad
+import sh.kettu.kit.client.updateBot
 import sh.kettu.kit.client.updateProject
 import sh.kettu.kit.client.updateProjectIcon
 import sh.kettu.kit.client.updateStatus
@@ -55,9 +59,12 @@ import sh.kettu.kit.core.HostChannel
 import sh.kettu.kit.core.HostRpcException
 import sh.kettu.kit.model.AgentOptions
 import sh.kettu.kit.model.AgentStatus
+import sh.kettu.kit.model.BotChanges
 import sh.kettu.kit.model.BotChannelBinding
 import sh.kettu.kit.model.BotChannelTestResult
 import sh.kettu.kit.model.BotChannelView
+import sh.kettu.kit.model.BotDraft
+import sh.kettu.kit.model.BotHostTarget
 import sh.kettu.kit.model.BotList
 import sh.kettu.kit.model.BotPairingCode
 import sh.kettu.kit.model.BotRequest
@@ -166,6 +173,7 @@ data class HostUiState(
     val bots: List<BotView> = emptyList(),
     val botRequests: List<BotRequest> = emptyList(),
     val botChannels: List<BotChannelView> = emptyList(),
+    val botTargets: List<BotHostTarget> = emptyList(),
     val projects: List<Project> = emptyList(),
     val agents: List<AgentStatus> = emptyList(),
     val agentOptions: List<AgentOptions> = emptyList(),
@@ -457,6 +465,7 @@ class HostModel(
     private var loadRenewJob: Job? = null
     private var savesDrafts = true
     private var notificationChoices: NotificationChoices? = null
+    private var notificationChoicesPreloadJob: Job? = null
     /** Target key (`hostId\nagentId\nprojectPath`) associated with the held prepared session. */
     private var preparedKey: String? = null
     /** Reference counts of screens currently claiming a prepared session per target key. */
@@ -626,6 +635,7 @@ class HostModel(
     internal fun onSessionShown(sessionId: String) {
         if (shownSessionIds.add(sessionId)) {
             syncShownSessions()
+            runCatching { app?.syncWidgetsAndLiveNotifications() }
         }
     }
 
@@ -633,6 +643,7 @@ class HostModel(
     internal fun onSessionHidden(sessionId: String) {
         if (shownSessionIds.remove(sessionId)) {
             syncShownSessions()
+            runCatching { app?.syncWidgetsAndLiveNotifications() }
         }
         trimOldSessionModels()
     }
@@ -732,6 +743,7 @@ class HostModel(
                 }
             }
             maybeBackfillDaemonAccount()
+            preloadNotificationChoicesIfNeeded()
             app?.onHostConnectedForPairing(this)
         } else {
             daemonBackfillJob?.cancel()
@@ -1178,6 +1190,10 @@ class HostModel(
     /** Whether the session's page is open, which shows it while the app is in front. */
     fun isShowing(sessionId: String): Boolean = sessionModels[sessionId]?.isOnScreen == true
 
+    /** Cached per-host notification choices for synchronous checks such as Live Updates reduction. */
+    val cachedNotificationChoices: NotificationChoices
+        get() = notificationChoices ?: NotificationChoices()
+
     /**
      * This device's notification choices on this computer, read once and kept as Settings changes
      * them; the computer's defaults stand in while they cannot be read.
@@ -1193,8 +1209,20 @@ class HostModel(
             .getOrDefault(NotificationChoices())
     }
 
+    private fun preloadNotificationChoicesIfNeeded() {
+        if (notificationChoices != null || remote == null) return
+        if (notificationChoicesPreloadJob?.isActive == true) return
+        notificationChoicesPreloadJob = scope.launch {
+            notificationChoices()
+            if (notificationChoices != null) {
+                runCatching { app?.syncWidgetsAndLiveNotifications() }
+            }
+        }
+    }
+
     fun rememberNotificationChoices(choices: NotificationChoices) {
         notificationChoices = choices
+        runCatching { app?.syncWidgetsAndLiveNotifications() }
     }
 
     /**
@@ -1659,6 +1687,50 @@ class HostModel(
             options
         }
 
+    /** Creates a new Bot on this host and updates cached state immediately. */
+    suspend fun createBot(draft: BotDraft): Result<BotView> =
+        runCatching {
+            val created = client.createBot(draft)
+            hostCache.apply(HostEventMessage.BotChanged(created))
+            publishCache()
+            persistLists()
+            created
+        }
+
+    /** Updates an existing Bot on this host and updates cached state immediately. */
+    suspend fun updateBot(botId: String, changes: BotChanges): Result<BotView> =
+        runCatching {
+            val updated = client.updateBot(botId, changes)
+            if (changes.avatar != null) {
+                botAvatarCache.keys.removeAll { it.startsWith("$botId:") }
+            }
+            hostCache.apply(HostEventMessage.BotChanged(updated))
+            publishCache()
+            persistLists()
+            updated
+        }
+
+    /** Deletes a Bot on this host, removes it from cache immediately, and refreshes sessions. */
+    suspend fun deleteBot(botId: String, keepSessions: Boolean = true): Result<Unit> =
+        runCatching {
+            client.deleteBot(botId, keepSessions = keepSessions)
+            botAvatarCache.keys.removeAll { it.startsWith("$botId:") }
+            hostCache.apply(HostEventMessage.BotRemoved(botId))
+            publishCache()
+            persistLists()
+            scheduleRefresh()
+        }
+
+    /** Refreshes available local and paired computer project targets (`bots.listTargets`). */
+    suspend fun refreshBotTargets(botId: String? = null): Result<List<BotHostTarget>> =
+        runCatching {
+            val targets = client.botTargets(botId)
+            if (botId.isNullOrBlank()) {
+                _state.update { it.copy(botTargets = targets) }
+            }
+            targets
+        }
+
     /** Sends a prompt (and optional attachment content blocks) to a Bot's isolated main conversation. */
     suspend fun sendBotMain(
         botId: String,
@@ -1844,6 +1916,7 @@ class HostModel(
         loadRenewJob?.cancel()
         refreshJob?.cancel()
         updateAdminRefreshJob?.cancel()
+        notificationChoicesPreloadJob?.cancel()
         scope.cancel()
         remote?.stop()
     }

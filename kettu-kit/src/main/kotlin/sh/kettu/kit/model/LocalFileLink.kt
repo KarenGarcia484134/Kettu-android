@@ -236,7 +236,7 @@ object LocalFileLink {
      * RFC 3986 percent-decoding into UTF-8 without converting `+` to space. Returns `null` when
      * [input] contains malformed `%` escape sequences or invalid UTF-8 byte sequences.
      */
-    internal fun percentDecode(input: String): String? {
+    fun percentDecode(input: String): String? {
         if ('%' !in input) return input
         val out = StringBuilder(input.length)
         val bytes = ByteArray(input.length)

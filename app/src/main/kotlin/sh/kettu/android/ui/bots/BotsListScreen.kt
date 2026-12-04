@@ -19,12 +19,16 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -38,6 +42,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
@@ -49,6 +54,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import sh.kettu.android.app.AppModel
 import sh.kettu.android.app.AppRoute
 import sh.kettu.android.app.BotSortEntry
@@ -72,6 +78,9 @@ import sh.kettu.android.ui.common.KettuCard
 import sh.kettu.android.ui.common.KettuSwitch
 import sh.kettu.android.ui.home.formatShortAgo
 import sh.kettu.android.ui.settings.SettingsTopBar
+import sh.kettu.kit.model.BotAvatar
+import sh.kettu.kit.model.BotAvatarPalette
+import sh.kettu.kit.model.BotAvatarPreset
 import sh.kettu.kit.model.BotChannelView
 import sh.kettu.kit.model.BotView
 
@@ -147,8 +156,23 @@ fun BotsListScreen(
         if (filterId == null) allHostPairs else allHostPairs.filter { it.first.id == filterId }
     }
     val multiHost = scopedHostPairs.size > 1
+    val primaryOnlineHost = remember(scopedHostPairs) {
+        scopedHostPairs.firstOrNull { it.second.linkVisual == HostLinkVisual.Online }?.first
+    }
+    val canCreate = primaryOnlineHost != null
     var channelsSheetTarget by remember { mutableStateOf<Pair<HostModel, BotView>?>(null) }
     var actionSheetTarget by remember { mutableStateOf<ScopedBotItem?>(null) }
+    var editorTarget by remember { mutableStateOf<BotEditorTarget?>(null) }
+    var deleteTarget by remember { mutableStateOf<Pair<HostModel, BotView>?>(null) }
+
+    fun openNewBot(template: BotStarterTemplate? = null) {
+        val host = primaryOnlineHost
+        if (host == null) {
+            app.showToast(KettuStrings.t("Computer is offline"))
+            return
+        }
+        editorTarget = BotEditorTarget(host = host, editingBot = null, template = template)
+    }
 
     val botItems = remember(scopedHostPairs, appState.pinnedBots, appState.botSortMode) {
         buildOrderedScopedBots(
@@ -225,6 +249,24 @@ fun BotsListScreen(
                 ) {
                     KettuIconView(icon = KettuIcon.Refresh, size = 15.dp, tint = colors.ink)
                 }
+                if (scopedHostPairs.isNotEmpty()) {
+                    val newBotLabel = KettuStrings.t("New Bot")
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .alpha(if (canCreate) 1f else 0.45f)
+                            .semantics {
+                                contentDescription = newBotLabel
+                                role = Role.Button
+                            }
+                            .clip(CircleShape)
+                            .background(colors.control)
+                            .clickable { openNewBot(template = null) },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        KettuIconView(icon = KettuIcon.Plus, size = 16.dp, tint = Color.White)
+                    }
+                }
             }
         } else {
             SettingsTopBar(
@@ -254,6 +296,24 @@ fun BotsListScreen(
                         ) {
                             KettuIconView(icon = KettuIcon.Refresh, size = 16.dp, tint = colors.ink)
                         }
+                        if (scopedHostPairs.isNotEmpty()) {
+                            val newBotLabel = KettuStrings.t("New Bot")
+                            Box(
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .alpha(if (canCreate) 1f else 0.45f)
+                                    .semantics {
+                                        contentDescription = newBotLabel
+                                        role = Role.Button
+                                    }
+                                    .clip(CircleShape)
+                                    .background(colors.control)
+                                    .clickable { openNewBot(template = null) },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                KettuIconView(icon = KettuIcon.Plus, size = 17.dp, tint = Color.White)
+                            }
+                        }
                     }
                 },
             )
@@ -262,6 +322,9 @@ fun BotsListScreen(
         if (botItems.isEmpty()) {
             BotsEmptyState(
                 hasHosts = scopedHostPairs.isNotEmpty(),
+                canCreate = canCreate,
+                onCreateWithTemplate = { tpl -> openNewBot(template = tpl) },
+                onCreateBlank = { openNewBot(template = null) },
                 bottomPadding = if (isTabRoot) 108.dp else 24.dp,
                 modifier = Modifier.weight(1f),
             )
@@ -307,7 +370,15 @@ fun BotsListScreen(
             onTogglePin = { app.togglePinBot(liveItem.host.id, liveItem.bot.id) },
             onOpenChat = { onNavigate(AppRoute.BotChat(liveItem.host.id, liveItem.bot.id)) },
             onOpenChannels = { channelsSheetTarget = liveItem.host to liveItem.bot },
+            onEdit = {
+                editorTarget = BotEditorTarget(
+                    host = liveItem.host,
+                    editingBot = liveItem.bot,
+                    template = null,
+                )
+            },
             onTogglePaused = { liveItem.host.setBotPaused(liveItem.bot.id, !liveItem.bot.paused) },
+            onDelete = { deleteTarget = liveItem.host to liveItem.bot },
         )
     }
 
@@ -320,7 +391,44 @@ fun BotsListScreen(
             onDismiss = { channelsSheetTarget = null },
         )
     }
+
+    editorTarget?.let { target ->
+        BotEditorSheet(
+            app = app,
+            initialHost = target.host,
+            editingBot = target.editingBot,
+            initialTemplate = target.template,
+            onSaved = { savedHost, savedBot ->
+                if (target.editingBot == null) {
+                    app.showToast(KettuStrings.t("Bot created"))
+                    onNavigate(AppRoute.BotChat(savedHost.id, savedBot.id))
+                } else {
+                    app.showToast(KettuStrings.t("Bot updated"))
+                }
+            },
+            onDismiss = { editorTarget = null },
+        )
+    }
+
+    deleteTarget?.let { (targetHost, targetBot) ->
+        BotDeleteConfirmDialog(
+            bot = targetBot,
+            host = targetHost,
+            onDeleted = {
+                deleteTarget = null
+                app.setBotPinned(targetHost.id, targetBot.id, pinned = false)
+                app.showToast(KettuStrings.t("Bot deleted"))
+            },
+            onDismiss = { deleteTarget = null },
+        )
+    }
 }
+
+private data class BotEditorTarget(
+    val host: HostModel,
+    val editingBot: BotView? = null,
+    val template: BotStarterTemplate? = null,
+)
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
@@ -603,54 +711,224 @@ private fun BotMetricPill(
 @Composable
 private fun BotsEmptyState(
     hasHosts: Boolean,
+    canCreate: Boolean,
+    onCreateWithTemplate: (BotStarterTemplate) -> Unit,
+    onCreateBlank: () -> Unit,
     bottomPadding: androidx.compose.ui.unit.Dp = 24.dp,
     modifier: Modifier = Modifier,
 ) {
+    @Suppress("UNUSED_VARIABLE")
+    val langVersion = LocalLanguageVersion.current
     val colors = Palette.colors
-    Box(
+
+    if (!hasHosts) {
+        Box(
+            modifier = modifier
+                .fillMaxWidth()
+                .padding(start = 24.dp, end = 24.dp, top = 24.dp, bottom = bottomPadding),
+            contentAlignment = Alignment.Center,
+        ) {
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = colors.card,
+                border = BorderStroke(0.5.dp, colors.line),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 24.dp, vertical = 28.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(52.dp)
+                            .clip(RoundedCornerShape(percent = 26))
+                            .background(colors.subtle),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        KettuIconView(icon = KettuIcon.Bot, size = 26.dp, tint = colors.ink2)
+                    }
+                    Text(
+                        text = KettuStrings.t("No Bots yet"),
+                        style = KettuType.navTitle,
+                        color = colors.ink,
+                    )
+                    Text(
+                        text = KettuStrings.t("Pair a computer running Kettu to chat with your Bots and approve work on the go."),
+                        style = KettuType.facts,
+                        color = colors.ink3,
+                        textAlign = TextAlign.Center,
+                    )
+                }
+            }
+        }
+        return
+    }
+
+    val templates = remember(langVersion) { BotStarterTemplates.presets() }
+    Column(
         modifier = modifier
             .fillMaxWidth()
-            .padding(start = 24.dp, end = 24.dp, top = 24.dp, bottom = bottomPadding),
-        contentAlignment = Alignment.Center,
+            .verticalScroll(rememberScrollState())
+            .padding(start = 16.dp, end = 16.dp, top = 18.dp, bottom = bottomPadding),
+        horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Surface(
-            shape = RoundedCornerShape(18.dp),
-            color = colors.card,
-            border = BorderStroke(0.5.dp, colors.line),
-            modifier = Modifier.fillMaxWidth(),
+        // Three overlapping origami avatars matching iOS onboarding hero
+        Box(
+            modifier = Modifier.padding(bottom = 14.dp),
+            contentAlignment = Alignment.Center,
         ) {
-            Column(
+            BotAvatarView(
+                avatar = BotAvatar.Preset(BotAvatarPreset.Owl, BotAvatarPalette.INDIGO),
+                name = "owl",
+                size = 46.dp,
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 24.dp, vertical = 28.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                    .offset(x = (-42).dp)
+                    .alpha(0.92f),
+            )
+            BotAvatarView(
+                avatar = BotAvatar.Preset(BotAvatarPreset.Sentinel, BotAvatarPalette.AMBER),
+                name = "penguin",
+                size = 46.dp,
+                modifier = Modifier
+                    .offset(x = 42.dp)
+                    .alpha(0.92f),
+            )
+            Box(
+                modifier = Modifier
+                    .zIndex(2f)
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(colors.app)
+                    .padding(3.dp),
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(52.dp)
-                        .clip(RoundedCornerShape(percent = 26))
-                        .background(colors.subtle),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    KettuIconView(icon = KettuIcon.Bot, size = 26.dp, tint = colors.ink2)
-                }
-                Text(
-                    text = KettuStrings.t("No Bots yet"),
-                    style = KettuType.navTitle,
-                    color = colors.ink,
-                )
-                Text(
-                    text = if (hasHosts) {
-                        KettuStrings.t("Create a Bot on Kettu Desktop to coordinate projects across computers or connect external channel plugins from Kettu Marketplace. Your Bots will appear here automatically.")
-                    } else {
-                        KettuStrings.t("Pair a computer running Kettu to chat with your Bots and approve work on the go.")
-                    },
-                    style = KettuType.facts,
-                    color = colors.ink3,
-                    textAlign = TextAlign.Center,
+                BotAvatarView(
+                    avatar = BotAvatar.Preset(BotAvatarPreset.Architect, BotAvatarPalette.FOX),
+                    name = "fox",
+                    size = 64.dp,
                 )
             }
+        }
+
+        Text(
+            text = KettuStrings.t("Meet Kettu Bots"),
+            style = KettuType.pageTitle.copy(fontSize = 21.sp, fontWeight = FontWeight.Bold),
+            color = colors.ink,
+            textAlign = TextAlign.Center,
+        )
+        Spacer(Modifier.height(6.dp))
+        Text(
+            text = KettuStrings.t("Always-on coordinators that manage projects across your computers and reply in your connected channels."),
+            style = KettuType.facts,
+            color = colors.ink2,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.widthIn(max = 310.dp),
+        )
+
+        Spacer(Modifier.height(18.dp))
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 4.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = KettuStrings.t("Start from a template"),
+                style = KettuType.section,
+                color = colors.ink3,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = KettuStrings.t("1-tap setup"),
+                style = KettuType.tag,
+                color = colors.faint,
+            )
+        }
+
+        KettuCard(
+            modifier = Modifier
+                .fillMaxWidth()
+                .alpha(if (canCreate) 1f else 0.6f),
+            cornerRadius = 18.dp,
+            padding = PaddingValues(0.dp),
+        ) {
+            templates.forEachIndexed { index, tpl ->
+                if (index > 0) {
+                    HorizontalDivider(
+                        thickness = 0.5.dp,
+                        color = colors.lineSubtle,
+                        modifier = Modifier.padding(start = 65.dp),
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onCreateWithTemplate(tpl) }
+                        .padding(horizontal = 14.dp, vertical = 11.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(11.dp),
+                ) {
+                    BotAvatarView(
+                        avatar = tpl.avatar,
+                        name = tpl.name,
+                        size = 40.dp,
+                    )
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = tpl.name,
+                                style = KettuType.rowTitle.copy(fontSize = 14.5.sp, fontWeight = FontWeight.Medium),
+                                color = colors.ink,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                            BotMetricPill(
+                                text = permissionCeilingLabel(tpl.scope.level),
+                                bg = colors.subtle,
+                                fg = colors.ink2,
+                            )
+                        }
+                        Text(
+                            text = tpl.description,
+                            style = KettuType.facts,
+                            color = colors.ink3,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    KettuIconView(icon = KettuIcon.ChevronRight, size = 14.dp, tint = colors.faint)
+                }
+            }
+        }
+
+        Spacer(Modifier.height(16.dp))
+
+        BotPrimaryActionButton(
+            text = KettuStrings.t("Create custom Bot"),
+            loading = false,
+            enabled = canCreate,
+            icon = KettuIcon.Plus,
+            onClick = onCreateBlank,
+            modifier = Modifier.fillMaxWidth(),
+        )
+
+        if (!canCreate) {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = KettuStrings.t("Connect a computer to create a Bot."),
+                style = KettuType.tag,
+                color = colors.ink3,
+                textAlign = TextAlign.Center,
+            )
         }
     }
 }

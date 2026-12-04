@@ -1041,7 +1041,7 @@ private fun BotSortChoiceItem(
 }
 
 /**
- * Long-press context action sheet for a Bot row or card (Pin/Unpin, Open chat, Channels, Pause/Resume).
+ * Long-press context action sheet for a Bot row or card (Pin/Unpin, Open chat, Channels, Edit, Pause/Resume, Delete).
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -1051,7 +1051,9 @@ internal fun BotActionSheet(
     onTogglePin: () -> Unit,
     onOpenChat: () -> Unit,
     onOpenChannels: (() -> Unit)? = null,
+    onEdit: (() -> Unit)? = null,
     onTogglePaused: (() -> Unit)? = null,
+    onDelete: (() -> Unit)? = null,
 ) {
     val colors = Palette.colors
     val bot = item.bot
@@ -1132,6 +1134,16 @@ internal fun BotActionSheet(
                     },
                 )
             }
+            if (isOnline && onEdit != null) {
+                BotSheetActionRow(
+                    icon = KettuIcon.Edit,
+                    label = KettuStrings.t("Edit Bot"),
+                    onClick = {
+                        onDismiss()
+                        onEdit()
+                    },
+                )
+            }
             if (isOnline && onTogglePaused != null) {
                 BotSheetActionRow(
                     icon = if (bot.paused) KettuIcon.Play else KettuIcon.Pause,
@@ -1139,6 +1151,23 @@ internal fun BotActionSheet(
                     onClick = {
                         onTogglePaused()
                         onDismiss()
+                    },
+                )
+            }
+            if (isOnline && onDelete != null) {
+                HorizontalDivider(
+                    thickness = 0.5.dp,
+                    color = colors.lineSubtle,
+                    modifier = Modifier.padding(vertical = 4.dp),
+                )
+                BotSheetActionRow(
+                    icon = KettuIcon.Trash,
+                    label = KettuStrings.t("Delete Bot"),
+                    iconTint = colors.dangerStrong,
+                    textColor = colors.dangerStrong,
+                    onClick = {
+                        onDismiss()
+                        onDelete()
                     },
                 )
             }
@@ -1152,9 +1181,9 @@ private fun BotSheetActionRow(
     icon: KettuIcon,
     label: String,
     iconTint: Color = Palette.colors.ink2,
+    textColor: Color = Palette.colors.ink,
     onClick: () -> Unit,
 ) {
-    val colors = Palette.colors
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -1165,6 +1194,6 @@ private fun BotSheetActionRow(
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         KettuIconView(icon = icon, size = 18.dp, tint = iconTint)
-        Text(text = label, style = KettuType.body, color = colors.ink)
+        Text(text = label, style = KettuType.body, color = textColor)
     }
 }

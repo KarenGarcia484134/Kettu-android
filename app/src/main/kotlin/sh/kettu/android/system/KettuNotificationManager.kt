@@ -70,12 +70,17 @@ class KettuNotificationManager(private val context: Context) {
     private val shown = ConcurrentHashMap<String, Shown>()
     private var waitingSince = 0L
 
+    /** Optional hook invoked when notifications or Live Updates are disabled. */
+    @Volatile
+    var onCancelLiveUpdates: (() -> Unit)? = null
+
     /** Settings > Allow notifications, which every notification of Kettu's follows. */
     var enabled: Boolean
         get() = prefs.getBoolean("notificationsEnabled", true)
         set(value) {
             prefs.edit().putBoolean("notificationsEnabled", value).apply()
             if (!value) {
+                onCancelLiveUpdates?.invoke()
                 KettuKeepAliveService.stop(context)
                 shown.clear()
                 NotificationManagerCompat.from(context).cancelAll()
@@ -88,7 +93,13 @@ class KettuNotificationManager(private val context: Context) {
 
     var liveUpdatesEnabled: Boolean
         get() = prefs.getBoolean("liveUpdatesEnabled", true)
-        set(value) = prefs.edit().putBoolean("liveUpdatesEnabled", value).apply()
+        set(value) {
+            prefs.edit().putBoolean("liveUpdatesEnabled", value).apply()
+            if (!value) {
+                cancelLegacyLiveWaiting()
+                onCancelLiveUpdates?.invoke()
+            }
+        }
 
     /** 是否在有运行中会话或待处理请求且退入后台时按需保持加密长连接。 */
     var keepAliveInBackgroundEnabled: Boolean
@@ -100,7 +111,7 @@ class KettuNotificationManager(private val context: Context) {
             }
         }
 
-    /** 创建通知渠道（Android 8.0+）。 */
+    /** Registers notification channels, isolating the API 36+ promoted channel from the legacy channel. */
     fun ensureChannels() {
         val nm = context.getSystemService(NotificationManager::class.java) ?: return
         val attention = NotificationChannel(
@@ -118,16 +129,39 @@ class KettuNotificationManager(private val context: Context) {
         ).apply {
             description = KettuStrings.t("Finished turns and errors")
         }
-        val live = NotificationChannel(
-            CHANNEL_LIVE,
-            KettuStrings.t("Live updates"),
-            NotificationManager.IMPORTANCE_LOW,
-        ).apply {
-            description = KettuStrings.t("Ongoing requests waiting for your answer")
-            setShowBadge(false)
+        val channels = ArrayList<NotificationChannel>(3).apply {
+            add(attention)
+            add(updates)
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.BAKLAVA) {
+                add(
+                    NotificationChannel(
+                        CHANNEL_LIVE,
+                        KettuStrings.t("Live updates"),
+                        NotificationManager.IMPORTANCE_LOW,
+                    ).apply {
+                        description = KettuStrings.t("Ongoing requests waiting for your answer")
+                        setShowBadge(false)
+                    },
+                )
+            }
         }
-        nm.createNotificationChannels(listOf(attention, updates, live))
+        nm.createNotificationChannels(channels)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA) {
+            LiveUpdatesController.ensureChannel(context)
+        }
         KettuKeepAliveService.ensureChannel(context)
+    }
+
+    /** Returns true on Android 16 (API 36) and later where Promoted Live Updates are supported. */
+    fun supportsPromotedLiveUpdates(): Boolean = LiveUpdatesController.supportsPromotedLiveUpdates()
+
+    /** Checks whether Android currently allows promoted live update notifications for Kettu. */
+    fun canPostPromotedNotifications(): Boolean = LiveUpdatesController.canPostPromotedNotifications(context)
+
+    /** Cancels any legacy (API <= 35) waiting Live Update banner. */
+    fun cancelLegacyLiveWaiting() {
+        waitingSince = 0L
+        runCatching { NotificationManagerCompat.from(context).cancel(LIVE_NOTIFICATION_ID) }
     }
 
     fun hasPermission(): Boolean {
@@ -331,7 +365,7 @@ class KettuNotificationManager(private val context: Context) {
     private fun discoveryNotificationId(hostId: String, requestId: Int): Int =
         "discovery:$hostId:$requestId".hashCode()
 
-    /** 更新或结束常驻 Live Updates 通知（对应 iOS 灵动岛等待授权状态）。 */
+    /** Updates or cancels the legacy (API <= 35) ongoing waiting notification. */
     fun updateLiveWaiting(
         waitingCount: Int,
         latestHostId: String? = null,
@@ -339,6 +373,7 @@ class KettuNotificationManager(private val context: Context) {
         latestSessionId: String? = null,
         latestSessionTitle: String? = null,
         latestSummary: String? = null,
+        details: Boolean = true,
     ) {
         val nm = NotificationManagerCompat.from(context)
         if (!enabled || !liveUpdatesEnabled || waitingCount <= 0 || !hasPermission()) {
@@ -366,7 +401,8 @@ class KettuNotificationManager(private val context: Context) {
             KettuStrings.tf("%lld requests waiting", waitingCount)
         }
         val tapToAnswer = KettuStrings.t("Tap to answer in Kettu")
-        val body = if (showLockScreenDetails && !latestSummary.isNullOrBlank()) {
+        val showsDetails = details && showLockScreenDetails
+        val body = if (showsDetails && !latestSummary.isNullOrBlank()) {
             listOfNotNull(latestSessionTitle, latestHostName, latestSummary).joinToString(" · ")
         } else {
             tapToAnswer
@@ -445,9 +481,16 @@ class NotificationActionReceiver : BroadcastReceiver() {
         var onQuickAnswer: (
             (hostId: String, sessionId: String, requestId: String, optionId: String?, allow: Boolean) -> Unit
         )? = null
+
+        @Volatile
+        var onLiveUpdateDismissed: ((key: String?) -> Unit)? = null
     }
 
     override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action == LiveUpdatesController.ACTION_LIVE_UPDATE_DISMISSED) {
+            onLiveUpdateDismissed?.invoke(intent.getStringExtra(LiveUpdatesController.EXTRA_DISMISSED_KEY))
+            return
+        }
         if (intent.action == KettuKeepAliveService.ACTION_STOP_BROADCAST) {
             KettuKeepAliveService.stop(context)
             runCatching { NotificationManagerCompat.from(context).cancel(KettuKeepAliveService.NOTIFICATION_ID) }

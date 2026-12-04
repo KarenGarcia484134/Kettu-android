@@ -6,12 +6,11 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -28,6 +27,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -49,11 +49,16 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -71,8 +76,6 @@ import sh.kettu.android.app.MarketTabKind
 import sh.kettu.android.app.NewSessionTarget
 import sh.kettu.android.app.SessionRef
 import sh.kettu.android.app.TaskRef
-import sh.kettu.android.share.discard
-import sh.kettu.android.share.read
 import sh.kettu.android.theme.AgentMark
 import sh.kettu.android.theme.KettuBrandIcon
 import sh.kettu.android.theme.HostSystemIcon
@@ -94,14 +97,23 @@ import sh.kettu.android.ui.common.ProjectIconMark
 import sh.kettu.android.ui.common.KettuTag
 import sh.kettu.android.ui.common.ModalBottomSheet
 import sh.kettu.android.ui.common.bottomSafeWithImePadding
-import sh.kettu.android.ui.composer.SpeedTierIndicator
-import sh.kettu.android.ui.composer.formatModelAccessibilityLabel
+import sh.kettu.android.ui.composer.AttachmentPickMode
+import sh.kettu.android.ui.composer.ComposerAttachmentCardsStrip
+import sh.kettu.android.ui.composer.ComposerPillButton
+import sh.kettu.android.ui.composer.HorizontalFitOrCompact
+import sh.kettu.android.ui.composer.MAX_ATTACHMENTS_PER_MESSAGE
+import sh.kettu.android.ui.composer.ModelComposerPill
+import sh.kettu.android.ui.composer.PermissionModeSheet
+import sh.kettu.android.ui.composer.PlusSheetActionRow
+import sh.kettu.android.ui.composer.permissionModeIcon
 import sh.kettu.android.ui.composer.pickMode
+import sh.kettu.android.ui.composer.readUriAttachment
+import sh.kettu.android.ui.composer.rememberCameraAttachmentPicker
+import sh.kettu.android.ui.composer.rememberMultiAttachmentPickers
 import sh.kettu.android.ui.home.displayTitle
 import sh.kettu.android.ui.home.formatShortAgo
 import sh.kettu.android.ui.home.greetingForNow
 import sh.kettu.android.ui.home.projectDisplayName
-import sh.kettu.android.ui.session.createImageThumbnailDataUrl
 import sh.kettu.kit.client.addAttachment
 import sh.kettu.kit.client.addProject
 import sh.kettu.kit.client.dismissStar
@@ -133,7 +145,6 @@ import sh.kettu.kit.model.StepPick
 import sh.kettu.kit.model.TaskStart
 import sh.kettu.kit.model.UserContent
 import sh.kettu.kit.model.WorkflowEntry
-import sh.kettu.kit.model.activeSpeed
 import sh.kettu.kit.model.dialStops
 import sh.kettu.kit.model.menuAgents
 import sh.kettu.kit.model.startValues
@@ -151,7 +162,7 @@ private data class WorktreeChoice(
 /**
  * 新建会话与启动 Workflow 任务屏幕（1:1 复刻 iOS NewSessionView.swift / WorktreeSheet.swift / StarViews.swift）。
  */
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun NewSessionScreen(
     app: AppModel,
@@ -163,6 +174,7 @@ fun NewSessionScreen(
     val _langGuard = langVersion
     val context = LocalContext.current
     val appContext = context.applicationContext
+    val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     val ui by app.state.collectAsState()
     val accountStatus by app.account.status.collectAsState()
@@ -274,17 +286,96 @@ fun NewSessionScreen(
     var stepPinsExpanded by remember { mutableStateOf(false) }
     val stepPins = remember(selectedWorkflowId) { mutableStateMapOf<String, StepPick>() }
 
-    // 输入草稿、共享文件与发送状态
+    // Draft text, staged attachments (shared + in-screen picked), and submit state
     var draft by remember(target.draft) { mutableStateOf(target.draft) }
-    var sharedFiles by remember(target.sharedFiles) { mutableStateOf(target.sharedFiles) }
+    val attachmentsController = remember(scope, appContext) {
+        NewSessionAttachmentsController(
+            scope = scope,
+            storage = AndroidNewSessionAttachmentStorage(appContext),
+        )
+    }
+    val attachmentsState by attachmentsController.state.collectAsState()
+    LaunchedEffect(target.sharedFiles) {
+        attachmentsController.importSharedFiles(target.sharedFiles)
+    }
+    DisposableEffect(attachmentsController) {
+        onDispose { attachmentsController.dispose() }
+    }
     var submitting by remember { mutableStateOf(false) }
     var errorText by remember { mutableStateOf<String?>(null) }
 
-    // 各类 BottomSheet 开关
+    // Bottom sheets
     var showProjectSheet by remember { mutableStateOf(false) }
     var showFolderBrowser by remember { mutableStateOf(false) }
     var showWorktreeSheet by remember { mutableStateOf(false) }
+    var showAttachSheet by remember { mutableStateOf(false) }
+    var showModeSheet by remember { mutableStateOf(false) }
     var showOptionsSheet by remember { mutableStateOf(false) }
+
+    LaunchedEffect(composeKind) {
+        if (composeKind == ComposeKind.Workflow) {
+            showAttachSheet = false
+            showModeSheet = false
+        }
+    }
+
+    fun stagePickedUris(uris: List<Uri>, mode: AttachmentPickMode) {
+        if (uris.isEmpty()) return
+        val loads: List<suspend () -> Triple<ByteArray, String, String>> = uris.map { uri ->
+            suspend {
+                withContext(Dispatchers.IO) { readUriAttachment(appContext, uri, mode) }
+            }
+        }
+        attachmentsController.addPickedBatch(
+            loads = loads,
+            onAdded = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove) },
+        )
+    }
+
+    val attachmentPickers = rememberMultiAttachmentPickers(
+        onImagesPicked = { uris -> stagePickedUris(uris, AttachmentPickMode.IMAGE) },
+        onFilesPicked = { uris -> stagePickedUris(uris, AttachmentPickMode.FILE) },
+        onLauncherUnavailable = { msg -> attachmentsController.reportError(msg) },
+    )
+    val cameraPicker = rememberCameraAttachmentPicker(
+        onPhotoCaptured = { uri, cleanup ->
+            val cur = attachmentsController.state.value
+            if (cur.items.size + cur.processing >= MAX_ATTACHMENTS_PER_MESSAGE) {
+                cleanup()
+                attachmentsController.reportError(
+                    KettuStrings.tf("Up to %lld attachments per message.", MAX_ATTACHMENTS_PER_MESSAGE),
+                )
+                return@rememberCameraAttachmentPicker
+            }
+            attachmentsController.addPickedBatch(
+                loads = listOf(
+                    suspend {
+                        withContext(Dispatchers.IO) {
+                            try {
+                                readUriAttachment(appContext, uri, AttachmentPickMode.IMAGE)
+                            } finally {
+                                cleanup()
+                            }
+                        }
+                    },
+                ),
+                onAdded = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove) },
+            )
+        },
+        onError = { msg -> attachmentsController.reportError(msg) },
+    )
+
+    val selectedAgent = remember(availableAgents, selectedAgentId) {
+        availableAgents.firstOrNull { it.id == selectedAgentId }
+    }
+    val pillsState = remember(activeOptions, selectedAgentId, selectedAgent?.name, composeKind) {
+        resolveNewSessionComposerPills(
+            options = activeOptions,
+            agentId = selectedAgentId,
+            agentName = selectedAgent?.name,
+            includeMode = composeKind == ComposeKind.Session,
+        )
+    }
 
     // 温和 GitHub Star 状态
     var starState by remember(selectedHostId) { mutableStateOf<GitHubStarState?>(null) }
@@ -363,7 +454,9 @@ fun NewSessionScreen(
     fun submit() {
         val h = selectedHost ?: return
         val promptText = draft.trim()
-        if ((promptText.isEmpty() && sharedFiles.isEmpty()) || submitting) return
+        val stagedSnapshot = attachmentsController.state.value
+        if ((promptText.isEmpty() && stagedSnapshot.isEmpty) || stagedSnapshot.isBusy || submitting) return
+        if (composeKind == ComposeKind.Workflow && stagedSnapshot.isNotEmpty) return
         if (!isOnline) {
             errorText = KettuStrings.t("This computer is offline.")
             return
@@ -434,17 +527,17 @@ fun NewSessionScreen(
                 } else {
                     null
                 }
-                val files = sharedFiles
+                val pendingItems = stagedSnapshot.items
                 val uploaded = mutableListOf<Attachment>()
                 runCatching {
-                    // One at a time, so only one shared file is held in memory.
-                    for (file in files) {
-                        val (bytes, mimeType, thumb) = withContext(Dispatchers.IO) {
-                            val (raw, resolvedMime) = file.read(appContext)
-                            Triple(raw, resolvedMime, createImageThumbnailDataUrl(raw, resolvedMime))
-                        }
-                        uploaded += h.client.addAttachment(bytes = bytes, mimeType = mimeType, name = file.name, thumb = thumb)
-                    }
+                    // Stream one attachment at a time so only one raw file is held in memory.
+                    uploaded += attachmentsController.uploadAll(
+                        items = pendingItems,
+                        upload = { bytes, mimeType, name, thumb ->
+                            h.client.addAttachment(bytes = bytes, mimeType = mimeType, name = name, thumb = thumb)
+                        },
+                        rollback = { attId -> h.client.removeAttachment(attId) },
+                    )
                     val content = buildList {
                         if (promptText.isNotEmpty()) add(UserContent.Text(promptText))
                         uploaded.forEach { add(UserContent.Ref(ContentRef.AttachmentRef(it))) }
@@ -461,7 +554,7 @@ fun NewSessionScreen(
                     if (preparedId != null && created.id == preparedId) {
                         preparedController.markAdopted(h, created.id)
                     }
-                    withContext(Dispatchers.IO) { files.forEach { it.discard(appContext) } }
+                    attachmentsController.markSent(pendingItems.map { it.id }.toSet())
                     h.refreshAll()
                     submitting = false
                     onNavigate(AppRoute.Session(SessionRef(h.id, created.id)))
@@ -878,7 +971,7 @@ fun NewSessionScreen(
                 }
 
                 // 4. 温和 GitHub Star 卡片
-                val shouldShowStar = !ui.starDismissed && draft.isBlank() &&
+                val shouldShowStar = !ui.starDismissed && draft.isBlank() && attachmentsState.isEmpty &&
                     starState != null && starState?.starred == false
                 if (shouldShowStar && selectedHost != null) {
                     item(key = "star_card") {
@@ -923,13 +1016,13 @@ fun NewSessionScreen(
             }
         }
 
-        // 底部 Composer 托盘（预填 draft / sharedFiles + 模型模式胶囊 + 发送按钮）
+        // Bottom composer tray (attachments preview, prompt box, + attach, split mode/model pills, send)
         HorizontalDivider(thickness = 0.5.dp, color = colors.lineSubtle)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(colors.tray)
-                .padding(horizontal = 12.dp, vertical = 10.dp),
+                .padding(horizontal = 10.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             if (!errorText.isNullOrBlank()) {
@@ -954,64 +1047,39 @@ fun NewSessionScreen(
                 }
             }
 
-            if (composeKind == ComposeKind.Workflow && sharedFiles.isNotEmpty()) {
+            if (composeKind == ComposeKind.Workflow && attachmentsState.isNotEmpty) {
                 Text(
                     text = KettuStrings.t("A task takes text only: remove the attachments to send it."),
                     style = KettuType.facts,
                     color = colors.ink3,
+                    modifier = Modifier.padding(horizontal = 2.dp),
                 )
             }
 
-            if (sharedFiles.isNotEmpty()) {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    sharedFiles.forEach { file ->
-                        Row(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(colors.card)
-                                .border(0.5.dp, colors.line, RoundedCornerShape(8.dp))
-                                .padding(horizontal = 8.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        ) {
-                            KettuIconView(icon = KettuIcon.Attach, size = 13.dp, tint = colors.ink2)
-                            Text(
-                                text = file.name,
-                                style = KettuType.tag,
-                                color = colors.ink,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            KettuIconView(
-                                icon = KettuIcon.Close,
-                                size = 12.dp,
-                                tint = colors.faint,
-                                modifier = Modifier.clickable {
-                                    sharedFiles = sharedFiles - file
-                                    scope.launch(Dispatchers.IO) { file.discard(appContext) }
-                                },
-                            )
-                        }
-                    }
-                }
-            }
-
-            // 白色圆角输入卡片
+            // Rounded composer card aligned with the in-session ComposerTray
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(18.dp))
                     .background(colors.composerCard)
                     .border(0.5.dp, colors.line, RoundedCornerShape(18.dp))
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                    .padding(top = 10.dp, bottom = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
+                ComposerAttachmentCardsStrip(
+                    attachments = attachmentsState.previewAttachments,
+                    uploadingCount = attachmentsState.processing,
+                    errors = attachmentsState.errors,
+                    onRemoveAttachment = { attachmentsController.remove(it) },
+                    onDismissErrors = { attachmentsController.dismissErrors() },
+                    modifier = Modifier.padding(horizontal = 12.dp),
+                )
+
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(min = 42.dp, max = 140.dp),
+                        .padding(horizontal = 12.dp)
+                        .heightIn(min = 38.dp, max = 140.dp),
                 ) {
                     if (draft.isEmpty()) {
                         Text(
@@ -1037,94 +1105,154 @@ fun NewSessionScreen(
                     )
                 }
 
-                Spacer(Modifier.height(8.dp))
-
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    // Model, speed tier, and permission mode quick pill
-                    if (activeOptions.isNotEmpty()) {
-                        val modelOpt = activeOptions.firstOrNull { it.category == ConfigOption.Category.MODEL }
-                        val modeOpt = activeOptions.firstOrNull { it.category == ConfigOption.Category.MODE }
-                        val activeSpeed = remember(activeOptions) { activeOptions.activeSpeed() }
-                        val modelLabel = modelOpt?.valueName?.takeIf { it.isNotBlank() }
-                        val modeLabel = modeOpt?.valueName?.takeIf { it.isNotBlank() }
-                        val primaryLabel = modelLabel ?: modeLabel ?: KettuStrings.t("Options")
-                        val secondaryLabel = if (modelLabel != null) modeLabel else null
-                        val pillA11y = formatModelAccessibilityLabel(
-                            modelName = primaryLabel,
-                            activeSpeed = activeSpeed,
-                            effortLabel = secondaryLabel,
-                        )
-                        BoxWithConstraints(modifier = Modifier.weight(1f)) {
-                            val compactSpeed = maxWidth < 250.dp && secondaryLabel != null
-                            Row(
+                    // Leading + attachments button in Session mode (48dp touch target)
+                    if (composeKind == ComposeKind.Session) {
+                        val addLabel = KettuStrings.t("Add attachments")
+                        Box(
+                            modifier = Modifier
+                                .size(48.dp)
+                                .alpha(if (submitting) 0.45f else 1f)
+                                .semantics {
+                                    contentDescription = addLabel
+                                    role = Role.Button
+                                }
+                                .clip(CircleShape)
+                                .clickable(enabled = !submitting) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    showAttachSheet = true
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Box(
                                 modifier = Modifier
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .background(colors.subtle)
-                                    .semantics(mergeDescendants = true) { contentDescription = pillA11y }
-                                    .clickable { showOptionsSheet = true }
-                                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    .size(32.dp)
+                                    .clip(CircleShape)
+                                    .background(colors.subtle),
+                                contentAlignment = Alignment.Center,
                             ) {
-                                KettuIconView(icon = KettuIcon.Sliders, size = 13.dp, tint = colors.ink2)
-                                Text(
-                                    text = primaryLabel,
-                                    style = KettuType.pill,
-                                    color = colors.ink,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f, fill = false),
+                                KettuIconView(icon = KettuIcon.Plus, size = 16.dp, tint = colors.ink2)
+                            }
+                        }
+                    } else {
+                        Spacer(Modifier.width(8.dp))
+                    }
+
+                    // Split permission mode and model/speed/effort pills (horizontally scrollable)
+                    if (pillsState.mode != null || pillsState.model != null) {
+                        val pillsScroll = rememberScrollState()
+                        BoxWithConstraints(modifier = Modifier.weight(1f)) {
+                            val availableWidth = maxWidth
+                            val pillsContent: @Composable (Boolean) -> Unit = { compactSpeed ->
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    pillsState.mode?.let { modePill ->
+                                        val modeA11y = KettuStrings.tf("Mode, %@", modePill.rawLabel)
+                                        ComposerPillButton(
+                                            icon = {
+                                                KettuIconView(
+                                                    icon = permissionModeIcon(modePill.value, modePill.rawLabel),
+                                                    size = 13.dp,
+                                                    tint = if (modePill.dangerous) colors.dangerStrong else colors.iconInk,
+                                                )
+                                            },
+                                            label = modePill.label,
+                                            tint = if (modePill.dangerous) colors.dangerStrong else colors.ink2,
+                                            bg = if (modePill.dangerous) colors.dangerTint else colors.subtle,
+                                            onClick = { showModeSheet = true },
+                                            modifier = Modifier.semantics(mergeDescendants = true) {
+                                                contentDescription = modeA11y
+                                                role = Role.Button
+                                            },
+                                        )
+                                    }
+
+                                    pillsState.model?.let { modelPill ->
+                                        ModelComposerPill(
+                                            agentId = selectedAgentId ?: "claude-code",
+                                            modelName = modelPill.modelName,
+                                            activeSpeed = modelPill.activeSpeed,
+                                            effortLabel = modelPill.effortLabel,
+                                            ultracodeOn = modelPill.ultracodeOn,
+                                            compactSpeed = compactSpeed,
+                                            onClick = { showOptionsSheet = true },
+                                        )
+                                    }
+                                }
+                            }
+
+                            if (pillsState.model?.activeSpeed?.isSelect == true) {
+                                HorizontalFitOrCompact(
+                                    availableWidth = availableWidth,
+                                    modifier = Modifier.horizontalScroll(pillsScroll),
+                                    full = { pillsContent(false) },
+                                    compact = { pillsContent(true) },
                                 )
-                                if (activeSpeed != null) {
-                                    SpeedTierIndicator(speed = activeSpeed, compact = compactSpeed)
+                            } else {
+                                Box(modifier = Modifier.horizontalScroll(pillsScroll)) {
+                                    pillsContent(false)
                                 }
-                                if (secondaryLabel != null) {
-                                    Text(
-                                        text = "· $secondaryLabel",
-                                        style = KettuType.pill,
-                                        color = colors.ink3,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                                KettuIconView(icon = KettuIcon.ChevronDown, size = 12.dp, tint = colors.ink3)
                             }
                         }
                     } else {
                         Spacer(Modifier.weight(1f))
                     }
 
-                    // 发送创建圆形主按钮
-                    val canSend = (draft.isNotBlank() || sharedFiles.isNotEmpty()) &&
-                        !submitting && isOnline && selectedAgentId != null && branchError == null &&
+                    // Trailing send button (48dp touch target)
+                    val canSend = (draft.isNotBlank() || attachmentsState.isNotEmpty) &&
+                        !attachmentsState.isBusy && !submitting && isOnline &&
+                        selectedAgentId != null && branchError == null &&
                         (
                             composeKind == ComposeKind.Session ||
-                                (selectedWorkflow != null && selectedProjectPath != null && sharedFiles.isEmpty())
+                                (selectedWorkflow != null && selectedProjectPath != null && attachmentsState.isEmpty)
                             )
+                    val sendLabel = if (composeKind == ComposeKind.Workflow) {
+                        KettuStrings.t("Start task")
+                    } else {
+                        KettuStrings.t("Start session")
+                    }
                     Box(
                         modifier = Modifier
-                            .size(36.dp)
+                            .size(48.dp)
+                            .semantics {
+                                contentDescription = sendLabel
+                                role = Role.Button
+                            }
                             .clip(CircleShape)
-                            .background(if (canSend) colors.inkFill else colors.subtle)
-                            .clickable(enabled = canSend, onClick = ::submit),
+                            .clickable(enabled = canSend) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                submit()
+                            },
                         contentAlignment = Alignment.Center,
                     ) {
-                        if (submitting) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp,
-                                color = colors.onFill,
-                            )
-                        } else {
-                            KettuIconView(
-                                icon = KettuIcon.ArrowUp,
-                                size = 18.dp,
-                                tint = if (canSend) colors.onFill else colors.disabled,
-                            )
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(if (canSend || submitting) colors.inkFill else colors.subtle),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (submitting) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = colors.onFill,
+                                )
+                            } else {
+                                KettuIconView(
+                                    icon = KettuIcon.ArrowUp,
+                                    size = 18.dp,
+                                    tint = if (canSend) colors.onFill else colors.disabled,
+                                )
+                            }
                         }
                     }
                 }
@@ -1201,8 +1329,60 @@ fun NewSessionScreen(
         }
     }
 
-    // Model, permission mode, reasoning effort, and speed tier options sheet
-    if (showOptionsSheet && activeOptions.isNotEmpty()) {
+    // Attachment picker sheet (photo library, camera, local files)
+    if (showAttachSheet && composeKind == ComposeKind.Session) {
+        NewSessionAttachmentSheet(
+            hasCamera = cameraPicker.isAvailable,
+            onPickImages = {
+                showAttachSheet = false
+                attachmentPickers.pickImages()
+            },
+            onTakePhoto = {
+                showAttachSheet = false
+                cameraPicker.capturePhoto()
+            },
+            onPickFiles = {
+                showAttachSheet = false
+                attachmentPickers.pickFiles()
+            },
+            onDismiss = { showAttachSheet = false },
+        )
+    }
+
+    // Standalone permission mode sheet
+    val activeModePill = pillsState.mode
+    if (showModeSheet && activeModePill != null) {
+        val modeOption = activeModePill.option
+        PermissionModeSheet(
+            option = modeOption,
+            running = false,
+            onSelect = { chosen ->
+                val choice = modeOption.choices.orEmpty().firstOrNull { it.value == chosen }
+                val apply = {
+                    preparedController.pickOption(
+                        host = selectedHost,
+                        agentId = selectedAgentId,
+                        optionId = modeOption.id,
+                        value = ConfigValue.Text(chosen),
+                    )
+                }
+                if (choice == null) {
+                    apply()
+                } else {
+                    scope.pickMode(
+                        lock = app.lock,
+                        choice = choice,
+                        current = (modeOption.value as? ConfigValue.Text)?.value,
+                        pick = apply,
+                    )
+                }
+            },
+            onDismiss = { showModeSheet = false },
+        )
+    }
+
+    // Model, reasoning effort, and speed tier options sheet
+    if (showOptionsSheet && pillsState.modelSheetOptions.isNotEmpty()) {
         ModalBottomSheet(
             onDismissRequest = { showOptionsSheet = false },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -1210,11 +1390,11 @@ fun NewSessionScreen(
         ) {
             AgentOptionsSheetContent(
                 agentId = selectedAgentId,
-                options = activeOptions,
+                options = pillsState.modelSheetOptions,
                 isOnline = isOnline,
                 loadingOptions = preparedState.isRefreshingOptions,
                 onPick = { optId, value ->
-                    val opt = activeOptions.firstOrNull { it.id == optId }
+                    val opt = pillsState.modelSheetOptions.firstOrNull { it.id == optId }
                     val choice = opt?.choices?.firstOrNull { it.value == (value as? ConfigValue.Text)?.value }
                     if (opt?.category == ConfigOption.Category.MODE && choice != null) {
                         scope.pickMode(app.lock, choice, (opt.value as? ConfigValue.Text)?.value) {
@@ -1225,6 +1405,60 @@ fun NewSessionScreen(
                     }
                 },
                 onDone = { showOptionsSheet = false },
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun NewSessionAttachmentSheet(
+    hasCamera: Boolean,
+    onPickImages: () -> Unit,
+    onTakePhoto: () -> Unit,
+    onPickFiles: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = Palette.colors
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = colors.raised,
+        shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 14.dp)
+                .padding(bottom = 26.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = KettuStrings.t("Add to message"),
+                style = KettuType.section,
+                color = colors.ink3,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            )
+            PlusSheetActionRow(
+                icon = KettuIcon.Image,
+                title = KettuStrings.t("Photo library"),
+                subtitle = KettuStrings.t("Attach photos from this device"),
+                onClick = onPickImages,
+            )
+            if (hasCamera) {
+                PlusSheetActionRow(
+                    icon = KettuIcon.Camera,
+                    title = KettuStrings.t("Take photo"),
+                    subtitle = KettuStrings.t("Capture a new photo with the camera"),
+                    onClick = onTakePhoto,
+                )
+            }
+            PlusSheetActionRow(
+                icon = KettuIcon.Attach,
+                title = KettuStrings.t("Choose files"),
+                subtitle = KettuStrings.t("Upload files to the host"),
+                onClick = onPickFiles,
             )
         }
     }

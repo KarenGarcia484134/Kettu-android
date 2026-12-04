@@ -163,6 +163,7 @@ import sh.kettu.kit.remote.KnownHost
 import sh.kettu.kit.remote.OwnRelay
 import sh.kettu.kit.remote.PairGroup
 import sh.kettu.kit.remote.PairingCode
+import sh.kettu.kit.remote.ShortPairingCode
 import sh.kettu.kit.remote.PairingDevice
 import sh.kettu.kit.remote.PairingException
 import sh.kettu.kit.remote.Relay
@@ -1719,15 +1720,15 @@ fun AddComputerScreen(
                     )
                     HostCardDivider()
                     HostNavRow(
-                        title = KettuStrings.t("Paste pairing link"),
-                        subtitle = KettuStrings.t("Paste a kettu.sh/pair link or code directly here."),
+                        title = KettuStrings.t("Enter code or link"),
+                        subtitle = KettuStrings.t("Enter an 8-character code (K7M9-P4X2) or paste a kettu.sh/pair link."),
                         icon = KettuIcon.Link,
                         iconTint = colors.primaryInk,
                         showChevron = false,
                         onClick = { showPasteInline = !showPasteInline },
                     )
 
-                    // 就地粘贴配对链接面板
+                    // Inline pairing code / link panel
                     AnimatedVisibility(visible = showPasteInline) {
                         Column(
                             modifier = Modifier
@@ -1742,7 +1743,7 @@ fun AddComputerScreen(
                                     pasteError = null
                                     pasteFailure = null
                                 },
-                                placeholder = "https://kettu.sh/pair#...",
+                                placeholder = "K7M9-P4X2 / https://kettu.sh/pair#...",
                                 mono = true,
                                 singleLine = false,
                                 minLines = 2,
@@ -1753,21 +1754,39 @@ fun AddComputerScreen(
                                 val t = pasteText.trim()
                                 if (t.isEmpty()) null else PairingCode.parseLink(t) ?: PairingCode.parseFragment(t)
                             }
-                            val pastedRelayLink = remember(pasteText, parsedPreview) {
+                            val shortCodePreview = remember(pasteText, parsedPreview) {
                                 val t = pasteText.trim()
-                                parsedPreview == null && t.isNotEmpty() && OwnRelay.parse(t)?.key != null
+                                if (parsedPreview != null || t.isEmpty()) null else ShortPairingCode.normalize(t)
+                            }
+                            val pastedRelayLink = remember(pasteText, parsedPreview, shortCodePreview) {
+                                val t = pasteText.trim()
+                                parsedPreview == null && shortCodePreview == null && t.isNotEmpty() && OwnRelay.parse(t)?.key != null
                             }
                             if (pastedRelayLink) {
                                 HostBanner(
                                     text = ownRelayLinkInPairingHint(),
                                     tone = "warn",
                                 )
-                            } else if (pasteText.isNotBlank() && parsedPreview == null) {
+                            } else if (pasteText.isNotBlank() && parsedPreview == null && shortCodePreview == null) {
                                 SelectionContainer {
                                     Text(
                                         text = KettuStrings.t("Not a valid Kettu pairing link or code"),
                                         style = KettuType.facts,
                                         color = colors.dangerStrong,
+                                    )
+                                }
+                            } else if (shortCodePreview != null) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    KettuIconView(icon = KettuIcon.CheckCircle, size = 14.dp, tint = colors.ok)
+                                    Text(
+                                        text = KettuStrings.t("8-character pairing code · Ready to connect"),
+                                        style = KettuType.facts,
+                                        color = colors.success,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
                                 }
                             } else if (parsedPreview != null) {
@@ -1878,7 +1897,7 @@ fun AddComputerScreen(
                                     KettuButton(
                                         text = KettuStrings.t("Pair computer"),
                                         icon = KettuIcon.Check,
-                                        enabled = parsedPreview != null,
+                                        enabled = parsedPreview != null || shortCodePreview != null,
                                         modifier = Modifier.weight(1f),
                                         onClick = {
                                             pasteBusy = true
@@ -2206,7 +2225,10 @@ private fun GuideCommandRow(
     }
 }
 
-/** 同账号免扫码配对 6 位防中间人比对码确认面板（1:1 复刻 AccountPairSheet.swift）。 */
+private fun isLinuxServerPlatform(platform: String): Boolean =
+    platform.lowercase(Locale.ROOT).contains("linux")
+
+/** Same-account passwordless pairing modal with a 6-digit MITM verification code. */
 @Composable
 internal fun AccountPairingModalContent(
     app: AppModel,
@@ -2304,6 +2326,16 @@ internal fun AccountPairingModalContent(
                     color = colors.ink3,
                     textAlign = TextAlign.Center,
                 )
+                if (isLinuxServerPlatform(target.platform)) {
+                    Text(
+                        text = KettuStrings.t(
+                            "Headless server? Approve on a paired Kettu desktop or phone, or run kettu requests and kettu requests add in its terminal.",
+                        ),
+                        style = KettuType.facts,
+                        color = colors.ink3,
+                        textAlign = TextAlign.Center,
+                    )
+                }
                 KettuButton(
                     text = KettuStrings.t("Cancel"),
                     style = KettuButtonStyle.Subtle,
@@ -2330,6 +2362,16 @@ internal fun AccountPairingModalContent(
                     color = colors.ink3,
                     textAlign = TextAlign.Center,
                 )
+                if (isLinuxServerPlatform(target.platform)) {
+                    Text(
+                        text = KettuStrings.t(
+                            "Headless server? Approve on a paired Kettu desktop or phone, or run kettu requests and kettu requests add in its terminal.",
+                        ),
+                        style = KettuType.facts,
+                        color = colors.ink3,
+                        textAlign = TextAlign.Center,
+                    )
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -2591,7 +2633,8 @@ fun PairingScreen(
         if (pairing) return
         val trimmed = codeToPair.trim()
         val parsed = PairingCode.parseLink(trimmed) ?: PairingCode.parseFragment(trimmed)
-        if (parsed == null) {
+        val shortCode = if (parsed == null) ShortPairingCode.normalize(trimmed) else null
+        if (parsed == null && shortCode == null) {
             showFailure(
                 null,
                 if (OwnRelay.parse(trimmed)?.key != null) {
@@ -2602,8 +2645,8 @@ fun PairingScreen(
             )
             return
         }
-        lastCode = trimmed
-        if (parsed.needsAccount(app.regions.main) && app.account.status.value !is AccountStatus.SignedIn) {
+        lastCode = shortCode ?: trimmed
+        if (parsed != null && parsed.needsAccount(app.regions.main) && app.account.status.value !is AccountStatus.SignedIn) {
             val signedOut = PairingException.SignedOut()
             showFailure(signedOut, describePairingError(signedOut))
             return
@@ -2961,7 +3004,7 @@ fun PairingScreen(
                                 rawCode = it
                                 errorText = null
                             },
-                            placeholder = "https://kettu.sh/pair#...",
+                            placeholder = "K7M9-P4X2 / https://kettu.sh/pair#...",
                             mono = true,
                             singleLine = false,
                             minLines = 3,
@@ -2973,9 +3016,13 @@ fun PairingScreen(
                             val t = rawCode.trim()
                             if (t.isEmpty()) null else PairingCode.parseLink(t) ?: PairingCode.parseFragment(t)
                         }
-                        val isOwnRelayLink = remember(rawCode, parsed) {
+                        val shortCode = remember(rawCode, parsed) {
                             val t = rawCode.trim()
-                            parsed == null && t.isNotEmpty() && OwnRelay.parse(t)?.key != null
+                            if (parsed != null || t.isEmpty()) null else ShortPairingCode.normalize(t)
+                        }
+                        val isOwnRelayLink = remember(rawCode, parsed, shortCode) {
+                            val t = rawCode.trim()
+                            parsed == null && shortCode == null && t.isNotEmpty() && OwnRelay.parse(t)?.key != null
                         }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -2991,6 +3038,21 @@ fun PairingScreen(
                                     KettuIconView(icon = KettuIcon.CheckCircle, size = 15.dp, tint = colors.ok)
                                     Text(
                                         text = describePairingCodeRoute(parsed, app.regions.main),
+                                        style = KettuType.facts,
+                                        color = colors.success,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            } else if (shortCode != null) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    KettuIconView(icon = KettuIcon.CheckCircle, size = 15.dp, tint = colors.ok)
+                                    Text(
+                                        text = KettuStrings.t("8-character pairing code · Ready to connect"),
                                         style = KettuType.facts,
                                         color = colors.success,
                                         maxLines = 2,
@@ -3466,6 +3528,17 @@ internal fun GroupAccountPairingModalContent(
             color = colors.ink2,
             textAlign = TextAlign.Center,
         )
+
+        if (members.any { isLinuxServerPlatform(it.host.platform) }) {
+            Text(
+                text = KettuStrings.t(
+                    "Headless server? Approve on a paired Kettu desktop or phone, or run kettu requests and kettu requests add in its terminal.",
+                ),
+                style = KettuType.facts,
+                color = colors.ink3,
+                textAlign = TextAlign.Center,
+            )
+        }
 
         if (canMatchAll) {
             KettuButton(

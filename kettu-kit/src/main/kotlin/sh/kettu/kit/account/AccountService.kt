@@ -521,7 +521,7 @@ class AccountService(
             }
         }
 
-        private val defaultFetcher: AccountHttpFetcher = AccountHttpFetcher { req ->
+        internal val defaultFetcher: AccountHttpFetcher = AccountHttpFetcher { req ->
             val builder = Request.Builder().url(req.url)
             for ((k, v) in req.headers) {
                 builder.header(k, v)

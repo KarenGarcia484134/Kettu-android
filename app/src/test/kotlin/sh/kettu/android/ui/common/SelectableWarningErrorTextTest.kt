@@ -71,6 +71,8 @@ class SelectableWarningErrorTextTest {
             "bots/BotChannelsSheet.kt",
             "bots/BotChatScreen.kt",
             "bots/BotComponents.kt",
+            "bots/BotEditorSheet.kt",
+            "bots/BotProjectsSheet.kt",
             "changes/ChangesScreen.kt",
             "common/AppUpdateDialog.kt",
             "common/HostFolderBrowserSheet.kt",

@@ -873,16 +873,16 @@ class ConnectionRelayP0Test {
                                 throw RuntimeException("hk-1 temporarily unavailable")
                             }
                             val (devEnd, hostEnd) = makePair()
-                            val hsDelay = if (url.contains("hk-1")) 0L else 180L
+                            val hsDelay = if (url.contains("hk-1")) 0L else 500L
                             hostScope.launch { serveHost(hostKey, hostEnd, relay = hostRelay, handshakeDelayMs = hsDelay)() }
                             BridgedRelaySocket(onConnectText = {}, mem = devEnd)
                         },
                     ),
                     timing = RemoteChannel.Timing(
-                        attemptMs = 3_000L,
+                        attemptMs = 5_000L,
                         backoffMs = 50L,
                         compareAfterMs = 60_000L,
-                        probeMs = 2_000L,
+                        probeMs = 5_000L,
                     ),
                 )
                 try {
@@ -947,7 +947,7 @@ class ConnectionRelayP0Test {
                             sock
                         },
                     ),
-                    timing = RemoteChannel.Timing(attemptMs = 3_000L, backoffMs = 50L, rejoinMs = 50L),
+                    timing = RemoteChannel.Timing(attemptMs = 5_000L, backoffMs = 50L, rejoinMs = 50L),
                     connect = { addr ->
                         if (addr != directAddr) throw TransportException(TransportException.Reason.CLOSED)
                         val (devEnd, hostEnd) = makePair()

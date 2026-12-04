@@ -2,12 +2,14 @@ package sh.kettu.kit.model
 
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
@@ -17,9 +19,12 @@ import sh.kettu.kit.client.answerBotChange
 import sh.kettu.kit.client.archiveDoneBotRequests
 import sh.kettu.kit.client.bindBotChannel
 import sh.kettu.kit.client.botChannelsList
+import sh.kettu.kit.client.botTargets
 import sh.kettu.kit.client.bots
 import sh.kettu.kit.client.cancelBotRequest
 import sh.kettu.kit.client.configureBotChannel
+import sh.kettu.kit.client.createBot
+import sh.kettu.kit.client.deleteBot
 import sh.kettu.kit.client.detachBotSession
 import sh.kettu.kit.client.readBotAvatar
 import sh.kettu.kit.client.retryPendingBotRequest
@@ -27,8 +32,11 @@ import sh.kettu.kit.client.sendBotMain
 import sh.kettu.kit.client.setBotPaused
 import sh.kettu.kit.client.startBotChannelPairing
 import sh.kettu.kit.client.testBotChannel
+import sh.kettu.kit.client.updateBot
+import sh.kettu.kit.core.HostRpcException
 import sh.kettu.kit.core.KettuJson
 import sh.kettu.kit.core.bool
+import sh.kettu.kit.core.obj
 import sh.kettu.kit.core.str
 import java.io.File
 
@@ -712,5 +720,172 @@ class BotTypesTest {
         assertTrue(cache.bots.isEmpty())
         assertTrue(cache.botRequests.isEmpty())
         assertEquals(1, cache.botChannels.size)
+    }
+
+    @Test
+    fun `BotTargetRef, BotAuthorizedHost, BotDraft, and BotChanges encode host validator wire contract`() {
+        val localTarget = BotTargetRef(hostId = null, projectPath = "/work/kettu", projectName = null)
+        val localTargetJson = localTarget.toJsonObject()
+        assertTrue("hostId" in localTargetJson)
+        assertEquals(JsonNull, localTargetJson["hostId"])
+        assertEquals("/work/kettu", localTargetJson.str("projectPath"))
+        assertFalse("projectName" in localTargetJson)
+
+        val remoteTarget = BotTargetRef(hostId = "host-linux", projectPath = "/srv/app", projectName = "app")
+        val remoteTargetJson = ModelJson.parseToJsonElement(
+            ModelJson.encodeToString(BotTargetRef.serializer(), remoteTarget),
+        ) as JsonObject
+        assertEquals("host-linux", remoteTargetJson.str("hostId"))
+        assertEquals("app", remoteTargetJson.str("projectName"))
+
+        val authHost = BotAuthorizedHost(
+            hostId = null,
+            hostName = "MacBook Pro",
+            projectMode = BotHostProjectMode.SELECTED_PROJECTS,
+            projects = listOf(BotAuthorizedProject(path = "/work/kettu", name = "kettu")),
+        )
+        val authHostJson = authHost.toJsonObject()
+        assertTrue("hostId" in authHostJson)
+        assertEquals(JsonNull, authHostJson["hostId"])
+        assertEquals("selected_projects", authHostJson.str("projectMode"))
+
+        val draft = BotDraft(
+            name = "Release Helper",
+            handle = "release",
+            description = "Manages releases",
+            avatar = BotAvatar.Preset(BotAvatarPreset.Courier, BotAvatarPalette.ROSE),
+            agentId = "claude-code",
+            model = "claude-sonnet-4-6",
+            authorizedHosts = listOf(authHost),
+            targets = listOf(localTarget),
+            scope = PermissionScope(PermissionScope.Level.COMMANDS, web = true),
+            limits = BotLimits.STANDARD,
+            roleMarkdown = "# Release",
+        )
+        val draftJson = draft.toJsonObject()
+        assertEquals("Release Helper", draftJson.str("name"))
+        assertEquals("release", draftJson.str("handle"))
+        assertEquals("claude-code", draftJson.str("agentId"))
+        assertEquals("claude-sonnet-4-6", draftJson.str("model"))
+        assertEquals(1, (draftJson["targets"] as JsonArray).size)
+        assertEquals(JsonNull, ((draftJson["targets"] as JsonArray)[0] as JsonObject)["hostId"])
+        assertEquals(1, (draftJson["authorizedHosts"] as JsonArray).size)
+
+        val clearChanges = BotChanges(
+            name = "Release Lead",
+            clearModel = true,
+            clearEffort = true,
+        )
+        val changesJson = clearChanges.toJsonObject()
+        assertEquals(setOf("name", "model", "effort"), changesJson.keys)
+        assertEquals("Release Lead", changesJson.str("name"))
+        assertEquals(JsonNull, changesJson["model"])
+        assertEquals(JsonNull, changesJson["effort"])
+    }
+
+    @Test
+    fun `HostClient bot CRUD and listTargets RPCs encode contract and handle unknown_method`() = runTest {
+        val channel = FixtureChannel()
+            .respondJson(
+                "bots.create",
+                """
+                {
+                  "id": "bot-new",
+                  "name": "QA Bot",
+                  "handle": "qa",
+                  "agentId": "claude-code",
+                  "authorizedHosts": [
+                    {"hostId": null, "hostName": "MacBook", "projectMode": "all_projects", "projects": []}
+                  ],
+                  "targetMode": "local",
+                  "unassignedTargetPolicy": "ask",
+                  "scope": {"level": "commands", "web": true}
+                }
+                """.trimIndent(),
+            )
+            .respondJson(
+                "bots.update",
+                """{"id":"bot-new","name":"QA Lead","handle":"qa","model":null,"paused":false}""",
+            )
+            .respondOk("bots.delete")
+            .respondJson(
+                "bots.listTargets",
+                """
+                {
+                  "targets": [
+                    {
+                      "hostId": null,
+                      "name": "MacBook Pro",
+                      "platform": "darwin",
+                      "online": true,
+                      "self": true,
+                      "projects": [{"path": "/Users/dev/Kettu", "name": "Kettu"}],
+                      "agents": [{"id": "claude-code", "name": "Claude", "ready": true, "mcp": true}]
+                    }
+                  ]
+                }
+                """.trimIndent(),
+            )
+        val client = HostClient(channel)
+
+        val created = client.createBot(
+            BotDraft(
+                name = "QA Bot",
+                handle = "qa",
+                agentId = "claude-code",
+                targets = listOf(BotTargetRef(hostId = null, projectPath = "/Users/dev/Kettu", projectName = "Kettu")),
+            ),
+        )
+        assertEquals("bot-new", created.id)
+        assertEquals(BotTargetMode.Local, created.targetMode)
+        assertEquals(BotUnassignedTargetPolicy.Ask, created.unassignedTargetPolicy)
+        assertEquals(1, created.authorizedHosts?.size)
+        assertEquals("QA Bot", channel.lastRequest?.params?.str("name"))
+        assertEquals("qa", channel.lastRequest?.params?.str("handle"))
+
+        val updated = client.updateBot(
+            "bot-new",
+            BotChanges(name = "QA Lead", clearModel = true),
+        )
+        assertEquals("QA Lead", updated.name)
+        assertEquals("bot-new", channel.lastRequest?.params?.str("botId"))
+        assertEquals(JsonNull, channel.lastRequest?.params?.obj("changes")?.get("model"))
+
+        val targets = client.botTargets()
+        assertEquals(1, targets.size)
+        assertTrue(targets.single().isSelf)
+        assertEquals("/Users/dev/Kettu", targets.single().projects.single().path)
+
+        client.deleteBot("bot-new", keepSessions = false)
+        assertEquals("bot-new", channel.lastRequest?.params?.str("botId"))
+        assertEquals(false, channel.lastRequest?.params?.bool("keepSessions"))
+
+        // Older hosts: botTargets degrades to emptyList while CRUD RPCs throw HostRpcException for explicit UI errors.
+        val legacyChannel = FixtureChannel()
+            .fail("bots.listTargets", "method_not_found", "Unknown method")
+            .fail("bots.create", "unknown_method", "Unknown method: bots.create")
+            .fail("bots.update", "unknown_method", "Unknown method: bots.update")
+            .fail("bots.delete", "unknown_method", "Unknown method: bots.delete")
+        val legacyClient = HostClient(legacyChannel)
+
+        assertTrue(legacyClient.botTargets().isEmpty())
+        val createErr = assertThrows(HostRpcException::class.java) {
+            kotlinx.coroutines.runBlocking {
+                legacyClient.createBot(BotDraft(name = "QA", handle = "qa"))
+            }
+        }
+        assertEquals("unknown_method", createErr.code)
+        val updateErr = assertThrows(HostRpcException::class.java) {
+            kotlinx.coroutines.runBlocking {
+                legacyClient.updateBot("bot-1", BotChanges(name = "Renamed"))
+            }
+        }
+        assertEquals("unknown_method", updateErr.code)
+        val deleteErr = assertThrows(HostRpcException::class.java) {
+            kotlinx.coroutines.runBlocking {
+                legacyClient.deleteBot("bot-1", keepSessions = true)
+            }
+        }
+        assertEquals("unknown_method", deleteErr.code)
     }
 }

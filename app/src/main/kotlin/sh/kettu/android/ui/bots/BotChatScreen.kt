@@ -106,6 +106,9 @@ import sh.kettu.android.ui.common.HostLinkVisual
 import sh.kettu.android.ui.common.ImageViewerDialog
 import sh.kettu.android.ui.common.KettuButton
 import sh.kettu.android.ui.common.KettuButtonStyle
+import sh.kettu.android.ui.common.KettuCard
+import sh.kettu.android.ui.common.KettuSegmentedControl
+import sh.kettu.android.ui.common.KettuSwitch
 import sh.kettu.android.ui.common.LinkConfirmationDialog
 import sh.kettu.android.ui.common.ModalBottomSheet
 import sh.kettu.android.ui.common.ViewerImage
@@ -125,6 +128,8 @@ import sh.kettu.android.ui.composer.rememberMultiAttachmentPickers
 import sh.kettu.android.ui.genui.GenUiTimelineCard
 import sh.kettu.android.ui.requests.RequestCodePreviewBox
 import sh.kettu.android.ui.requests.RequestDock
+import sh.kettu.android.ui.routines.RoutineChangeTimelineCard
+import sh.kettu.android.ui.routines.routineChangeTargetSummary
 import sh.kettu.android.ui.session.AgentReplyBlock
 import sh.kettu.android.ui.session.ArtifactRow
 import sh.kettu.android.ui.session.CompactionCard
@@ -161,6 +166,8 @@ import sh.kettu.kit.model.BotStatus
 import sh.kettu.kit.model.BotView
 import sh.kettu.kit.model.ConfigOption
 import sh.kettu.kit.model.ConfigValue
+import sh.kettu.kit.model.KettuLink
+import sh.kettu.kit.model.LocalFileLink
 import sh.kettu.kit.model.OpenRequests
 import sh.kettu.kit.model.ProjectIcon
 import sh.kettu.kit.model.QueuePresentationState
@@ -327,12 +334,26 @@ fun BotChatScreen(
 
     var approvalIndex by remember(bot.id) { mutableIntStateOf(0) }
     var showWorkSheet by remember(bot.id) { mutableStateOf(false) }
+    var workSheetInitialTab by remember(bot.id) { mutableStateOf(BotWorkbenchTab.Work) }
     var showChannelsSheet by remember(bot.id) { mutableStateOf(false) }
+    var showEditorSheet by remember(bot.id) { mutableStateOf(false) }
+    var showProjectsSheet by remember(bot.id) { mutableStateOf(false) }
+    var showDeleteDialog by remember(bot.id) { mutableStateOf(false) }
     var showPlusSheet by remember(bot.id) { mutableStateOf(false) }
     var showModelPicker by remember(bot.id) { mutableStateOf(false) }
     var loadingModelOptions by remember(bot.id) { mutableStateOf(false) }
     var pendingExternalUrl by remember { mutableStateOf<String?>(null) }
     var viewingImages by remember { mutableStateOf<Pair<List<ViewerImage>, Int>?>(null) }
+
+    fun handleBotLink(url: String) {
+        val trimmed = url.trim()
+        when {
+            KettuLink.isKettuUri(trimmed) -> app.handleIncomingUri(Uri.parse(trimmed), preferredHostId = host.id)
+            LocalFileLink.isExternalLink(trimmed) -> pendingExternalUrl = trimmed
+            trimmed.isEmpty() || trimmed.startsWith("#") -> Unit
+            else -> app.showToast(KettuStrings.t("Cannot open link"))
+        }
+    }
 
     // Pre-session composer controller (used before bot.mainSessionId exists).
     val botComposer = remember(host.id, bot.id) { BotComposerController(botId = bot.id, host = host) }
@@ -485,9 +506,37 @@ fun BotChatScreen(
             activeBadgeCount = botRequests.count { it.status.isWorking || it.status == BotRequestStatus.WaitingHost },
             isOnline = host.isOnline,
             onBack = onBack,
+            onOpenDetails = {
+                workSheetInitialTab = BotWorkbenchTab.Details
+                showWorkSheet = true
+            },
             onOpenChannels = { showChannelsSheet = true },
-            onOpenWorkDrawer = { showWorkSheet = true },
+            onOpenWorkDrawer = {
+                workSheetInitialTab = BotWorkbenchTab.Work
+                showWorkSheet = true
+            },
+            onEditBot = {
+                if (!host.isOnline) {
+                    app.showToast(KettuStrings.t("Computer is offline"))
+                } else {
+                    showEditorSheet = true
+                }
+            },
+            onOpenProjects = {
+                if (!host.isOnline) {
+                    app.showToast(KettuStrings.t("Computer is offline"))
+                } else {
+                    showProjectsSheet = true
+                }
+            },
             onTogglePause = { host.setBotPaused(bot.id, !bot.paused) },
+            onDeleteBot = {
+                if (!host.isOnline) {
+                    app.showToast(KettuStrings.t("Computer is offline"))
+                } else {
+                    showDeleteDialog = true
+                }
+            },
         )
 
         // Paused banner with one-tap Resume
@@ -661,6 +710,7 @@ fun BotChatScreen(
                                             highlightQuery = "",
                                             onOpenFile = {},
                                             onOpenImage = openImage,
+                                            onLinkClick = ::handleBotLink,
                                             onCopied = { app.showToast(KettuStrings.t("Copied")) },
                                         )
 
@@ -669,7 +719,7 @@ fun BotChatScreen(
                                             sessionId = activeSid,
                                             host = host,
                                             highlightQuery = "",
-                                            onLinkClick = { url -> pendingExternalUrl = url },
+                                            onLinkClick = ::handleBotLink,
                                             onRunShellCommand = { _, _ -> },
                                             onOpenFile = {},
                                             onOpenImage = openImage,
@@ -717,6 +767,27 @@ fun BotChatScreen(
                                                 }
                                             } else {
                                                 null
+                                            },
+                                        )
+
+                                        is ThreadEntry.RoutineChange -> RoutineChangeTimelineCard(
+                                            entry = entry.entry,
+                                            agentName = hostState.agents.firstOrNull { it.id == activeAgentId }?.name
+                                                ?: activeAgentId,
+                                            hostName = hostState.name,
+                                            onJumpToPending = if (entry.entry.outcome == null) {
+                                                {
+                                                    val idx = mainPendingRequests.indexOfFirst { it.id == entry.id }
+                                                    if (idx >= 0) {
+                                                        sessionModel.setActiveRequestIndex(idx)
+                                                        sessionModel.setReplyInstead(false)
+                                                    }
+                                                }
+                                            } else {
+                                                null
+                                            },
+                                            onOpenRoutine = { routineId ->
+                                                onNavigate(AppRoute.RoutineDetail(host.id, routineId))
                                             },
                                         )
 
@@ -902,6 +973,10 @@ fun BotChatScreen(
                         }
                     },
                     failure = { req -> sessionState.answers.failure(req) },
+                    hostState = hostState,
+                    onOpenRoutine = { routineId ->
+                        onNavigate(AppRoute.RoutineDetail(host.id, routineId))
+                    },
                 )
             }
         } else {
@@ -1026,12 +1101,14 @@ fun BotChatScreen(
         )
     }
 
-    // Work ledger bottom sheet
+    // Work ledger & details bottom sheet
     if (showWorkSheet) {
         BotWorkDrawerSheet(
             bot = bot,
             host = host,
             requests = botRequests,
+            initialTab = workSheetInitialTab,
+            activeModelLabel = activeModelLabel,
             resolveProjectIcon = ::resolveProjectIcon,
             onOpenSession = { targetHostId, sid ->
                 showWorkSheet = false
@@ -1052,6 +1129,19 @@ fun BotChatScreen(
                     }
                 }
             },
+            onTogglePaused = { paused -> host.setBotPaused(bot.id, paused) },
+            onEditBot = {
+                showWorkSheet = false
+                showEditorSheet = true
+            },
+            onOpenProjects = {
+                showWorkSheet = false
+                showProjectsSheet = true
+            },
+            onDeleteBot = {
+                showWorkSheet = false
+                showDeleteDialog = true
+            },
             onDismiss = { showWorkSheet = false },
         )
     }
@@ -1063,6 +1153,44 @@ fun BotChatScreen(
             bot = bot,
             onNavigate = onNavigate,
             onDismiss = { showChannelsSheet = false },
+        )
+    }
+
+    if (showEditorSheet) {
+        BotEditorSheet(
+            app = app,
+            initialHost = host,
+            editingBot = bot,
+            onSaved = { _, _ ->
+                app.showToast(KettuStrings.t("Bot updated"))
+            },
+            onDismiss = { showEditorSheet = false },
+        )
+    }
+
+    if (showProjectsSheet) {
+        BotProjectsSheet(
+            app = app,
+            host = host,
+            mode = BotProjectsSheetMode.Live(
+                bot = bot,
+                onSaved = { app.showToast(KettuStrings.t("Bot updated")) },
+            ),
+            onDismiss = { showProjectsSheet = false },
+        )
+    }
+
+    if (showDeleteDialog) {
+        BotDeleteConfirmDialog(
+            bot = bot,
+            host = host,
+            onDeleted = {
+                showDeleteDialog = false
+                app.setBotPinned(host.id, bot.id, pinned = false)
+                app.showToast(KettuStrings.t("Bot deleted"))
+                onBack()
+            },
+            onDismiss = { showDeleteDialog = false },
         )
     }
 
@@ -1094,6 +1222,8 @@ fun BotChatScreen(
     }
 }
 
+private enum class BotWorkbenchTab { Work, Details }
+
 @Composable
 private fun BotChatTopBar(
     bot: BotView,
@@ -1102,11 +1232,16 @@ private fun BotChatTopBar(
     activeBadgeCount: Int,
     isOnline: Boolean,
     onBack: () -> Unit,
+    onOpenDetails: () -> Unit,
     onOpenChannels: () -> Unit,
     onOpenWorkDrawer: () -> Unit,
+    onEditBot: () -> Unit,
+    onOpenProjects: () -> Unit,
     onTogglePause: () -> Unit,
+    onDeleteBot: () -> Unit,
 ) {
     val colors = Palette.colors
+    var moreMenuExpanded by remember { mutableStateOf(false) }
     val channels = remember(bot, hostChannels) { resolvedBotChannels(bot, hostChannels) }
     val statusText = when (bot.effectiveStatus) {
         BotStatus.NEEDS_YOU -> KettuStrings.tf("%lld waiting for approval", bot.needsYouCount.coerceAtLeast(1))
@@ -1147,52 +1282,67 @@ private fun BotChatTopBar(
                 KettuIconView(icon = KettuIcon.Back, size = 18.dp, tint = colors.ink)
             }
 
-            BotAvatarView(
-                avatar = bot.avatar,
-                name = bot.name,
-                size = 32.dp,
-                botId = bot.id,
-                host = host,
-                status = bot.effectiveStatus,
-                showStatusDot = true,
-            )
-
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable(onClick = onOpenDetails)
+                    .padding(vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text(
-                    text = bot.name,
-                    style = KettuType.rowTitle.copy(fontSize = 15.sp, fontWeight = FontWeight.SemiBold),
-                    color = colors.ink,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                BotAvatarView(
+                    avatar = bot.avatar,
+                    name = bot.name,
+                    size = 32.dp,
+                    botId = bot.id,
+                    host = host,
+                    status = bot.effectiveStatus,
+                    showStatusDot = true,
                 )
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     Text(
-                        text = statusText,
-                        style = KettuType.tag.copy(fontWeight = FontWeight.Medium),
-                        color = statusColor,
+                        text = bot.name,
+                        style = KettuType.rowTitle.copy(fontSize = 15.sp, fontWeight = FontWeight.SemiBold),
+                        color = colors.ink,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    channels.take(3).forEach { channel ->
-                        BotChannelPill(
-                            shortLabel = channel.displayShortLabel,
-                            connectionState = channel.state,
-                            showStateDot = true,
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Text(
+                            text = statusText,
+                            style = KettuType.tag.copy(fontWeight = FontWeight.Medium),
+                            color = statusColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
+                        channels.take(3).forEach { channel ->
+                            BotChannelPill(
+                                shortLabel = channel.displayShortLabel,
+                                connectionState = channel.state,
+                                showStateDot = true,
+                            )
+                        }
                     }
                 }
             }
 
             // External plugin channels configuration button
+            val channelsLabel = KettuStrings.t("Channels")
             Box(
                 modifier = Modifier
                     .size(36.dp)
+                    .semantics {
+                        contentDescription = channelsLabel
+                        role = Role.Button
+                    }
                     .clip(CircleShape)
                     .background(colors.card)
                     .border(0.5.dp, colors.line, CircleShape)
@@ -1233,21 +1383,99 @@ private fun BotChatTopBar(
                 }
             }
 
-            // Pause / Resume action button
-            Box(
-                modifier = Modifier
-                    .size(36.dp)
-                    .clip(CircleShape)
-                    .background(if (bot.paused) colors.primaryBg else colors.card)
-                    .border(0.5.dp, if (bot.paused) colors.control else colors.line, CircleShape)
-                    .clickable(enabled = isOnline, onClick = onTogglePause),
-                contentAlignment = Alignment.Center,
-            ) {
-                KettuIconView(
-                    icon = if (bot.paused) KettuIcon.Play else KettuIcon.Pause,
-                    size = 15.dp,
-                    tint = if (bot.paused) colors.primaryInk else colors.ink,
-                )
+            // Bot options overflow menu (Edit, Managed projects, Pause/Resume, Delete)
+            val optionsLabel = KettuStrings.t("Bot options")
+            Box {
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .semantics {
+                            contentDescription = optionsLabel
+                            role = Role.Button
+                        }
+                        .clip(CircleShape)
+                        .background(colors.card)
+                        .border(0.5.dp, colors.line, CircleShape)
+                        .clickable { moreMenuExpanded = true },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    KettuIconView(icon = KettuIcon.More, size = 16.dp, tint = colors.ink)
+                }
+                DropdownMenu(
+                    expanded = moreMenuExpanded,
+                    onDismissRequest = { moreMenuExpanded = false },
+                    containerColor = colors.raised,
+                ) {
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = KettuStrings.t("Edit Bot"),
+                                style = KettuType.buttonSmall,
+                                color = colors.ink,
+                            )
+                        },
+                        leadingIcon = { KettuIconView(icon = KettuIcon.Edit, size = 15.dp, tint = colors.ink2) },
+                        enabled = isOnline,
+                        onClick = {
+                            moreMenuExpanded = false
+                            onEditBot()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = KettuStrings.t("Managed projects"),
+                                style = KettuType.buttonSmall,
+                                color = colors.ink,
+                            )
+                        },
+                        leadingIcon = { KettuIconView(icon = KettuIcon.Folder, size = 15.dp, tint = colors.ink2) },
+                        enabled = isOnline,
+                        onClick = {
+                            moreMenuExpanded = false
+                            onOpenProjects()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = if (bot.paused) KettuStrings.t("Resume Bot") else KettuStrings.t("Pause Bot"),
+                                style = KettuType.buttonSmall,
+                                color = colors.ink,
+                            )
+                        },
+                        leadingIcon = {
+                            KettuIconView(
+                                icon = if (bot.paused) KettuIcon.Play else KettuIcon.Pause,
+                                size = 15.dp,
+                                tint = colors.ink2,
+                            )
+                        },
+                        enabled = isOnline,
+                        onClick = {
+                            moreMenuExpanded = false
+                            onTogglePause()
+                        },
+                    )
+                    HorizontalDivider(thickness = 0.5.dp, color = colors.lineSubtle)
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = KettuStrings.t("Delete Bot"),
+                                style = KettuType.buttonSmall,
+                                color = colors.dangerStrong,
+                            )
+                        },
+                        leadingIcon = {
+                            KettuIconView(icon = KettuIcon.Trash, size = 15.dp, tint = colors.dangerStrong)
+                        },
+                        enabled = isOnline,
+                        onClick = {
+                            moreMenuExpanded = false
+                            onDeleteBot()
+                        },
+                    )
+                }
             }
         }
         HorizontalDivider(thickness = 0.5.dp, color = colors.lineSubtle)
@@ -1361,6 +1589,7 @@ private fun BotWorkApprovalDock(
             ?: req.tool.title
         is ThreadRequest.Questions -> req.questions.firstOrNull()?.question
         is ThreadRequest.PlanApproval -> KettuStrings.t("Plan waiting for approval")
+        is ThreadRequest.RoutineChange -> routineChangeTargetSummary(req.entry.action, req.entry.routine.name)
         is ThreadRequest.GenUi -> req.entry.title.ifBlank { KettuStrings.t("Interactive UI waiting") }
         else -> item.summary
     }
@@ -1964,41 +2193,76 @@ private fun BotWorkDrawerSheet(
     bot: BotView,
     host: HostModel,
     requests: List<BotRequest>,
+    initialTab: BotWorkbenchTab,
+    activeModelLabel: String,
     resolveProjectIcon: (targetHostId: String?, projectPath: String?) -> ProjectIcon?,
     onOpenSession: (targetHostId: String?, sessionId: String) -> Unit,
     onDetachSession: (targetHostId: String?, sessionId: String) -> Unit,
     onRetryRequest: (String) -> Unit,
     onCancelRequest: (String) -> Unit,
     onArchiveDone: () -> Unit,
+    onTogglePaused: (Boolean) -> Unit,
+    onEditBot: () -> Unit,
+    onOpenProjects: () -> Unit,
+    onDeleteBot: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val colors = Palette.colors
+    val hostState by host.state.collectAsState()
+    val isOnline = hostState.linkVisual == HostLinkVisual.Online
+    var tab by remember(bot.id, initialTab) { mutableStateOf(initialTab) }
     val doneCount = remember(requests) { requests.count { it.status.isTerminal } }
+    val roleLineCount = remember(bot.roleMarkdown) {
+        if (bot.roleMarkdown.isBlank()) 0 else bot.roleMarkdown.lines().size
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        containerColor = colors.card,
+        containerColor = colors.desk,
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(max = 560.dp)
-                .padding(horizontal = 16.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+                .heightIn(max = 600.dp)
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text(
-                    text = KettuStrings.t("Dispatched work"),
-                    style = KettuType.navTitle,
-                    color = colors.ink,
-                    modifier = Modifier.weight(1f),
+                BotAvatarView(
+                    avatar = bot.avatar,
+                    name = bot.name,
+                    size = 34.dp,
+                    botId = bot.id,
+                    host = host,
+                    status = bot.effectiveStatus,
+                    showStatusDot = true,
                 )
-                if (doneCount > 0 && host.isOnline) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                    Text(
+                        text = bot.name,
+                        style = KettuType.navTitle,
+                        color = colors.ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    val subtitleParts = buildList {
+                        if (bot.handle.isNotBlank()) add("@${bot.handle}")
+                        add(hostState.name)
+                    }
+                    Text(
+                        text = subtitleParts.joinToString(" · "),
+                        style = KettuType.tag,
+                        color = colors.ink3,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (tab == BotWorkbenchTab.Work && doneCount > 0 && isOnline) {
                     Text(
                         text = KettuStrings.t("Archive done"),
                         style = KettuType.buttonSmall.copy(fontWeight = FontWeight.Medium),
@@ -2011,63 +2275,293 @@ private fun BotWorkDrawerSheet(
                 }
             }
 
-            if (requests.isEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 28.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = KettuStrings.t("No active dispatches yet."),
-                        style = KettuType.facts,
-                        color = colors.ink3,
-                    )
+            KettuSegmentedControl(
+                options = listOf(
+                    BotWorkbenchTab.Work to KettuStrings.t("Dispatched work"),
+                    BotWorkbenchTab.Details to KettuStrings.t("Details"),
+                ),
+                selected = tab,
+                onSelect = { tab = it },
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            when (tab) {
+                BotWorkbenchTab.Work -> {
+                    if (requests.isEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 28.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = KettuStrings.t("No active dispatches yet."),
+                                style = KettuType.facts,
+                                color = colors.ink3,
+                            )
+                        }
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier.fillMaxWidth(),
+                            contentPadding = PaddingValues(bottom = 22.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            items(requests, key = { it.id }) { req ->
+                                val asEntry = BotDispatchEntry(
+                                    id = req.id,
+                                    requestId = req.id,
+                                    botId = req.botId,
+                                    title = req.title,
+                                    targetHostId = req.targetHostId,
+                                    targetHostName = req.targetHostName,
+                                    targetPlatform = req.targetPlatform,
+                                    projectPath = req.projectPath,
+                                    projectName = req.projectName,
+                                    agentId = req.agentId,
+                                    model = req.model,
+                                    branch = req.branch,
+                                    scope = req.scope,
+                                    sessionId = req.sessionId,
+                                    status = req.status,
+                                    sourceKind = req.source.kind,
+                                    sourceLabel = req.source.badgeLabel ?: req.source.senderLabel,
+                                    repliedAt = req.source.repliedAt,
+                                    summary = req.summary,
+                                    error = req.error,
+                                )
+                                BotDispatchCard(
+                                    entry = asEntry,
+                                    projectIcon = resolveProjectIcon(req.targetHostId, req.projectPath),
+                                    onOpenSession = req.sessionId?.let { sid ->
+                                        { onOpenSession(req.targetHostId, sid) }
+                                    },
+                                    onDetachSession = req.sessionId?.let { sid ->
+                                        { onDetachSession(req.targetHostId, sid) }
+                                    },
+                                    onRetry = { onRetryRequest(req.id) },
+                                    onCancel = { onCancelRequest(req.id) },
+                                )
+                            }
+                        }
+                    }
                 }
-            } else {
-                LazyColumn(
-                    modifier = Modifier.fillMaxWidth(),
-                    contentPadding = PaddingValues(bottom = 20.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    items(requests, key = { it.id }) { req ->
-                        val asEntry = BotDispatchEntry(
-                            id = req.id,
-                            requestId = req.id,
-                            botId = req.botId,
-                            title = req.title,
-                            targetHostId = req.targetHostId,
-                            targetHostName = req.targetHostName,
-                            targetPlatform = req.targetPlatform,
-                            projectPath = req.projectPath,
-                            projectName = req.projectName,
-                            agentId = req.agentId,
-                            model = req.model,
-                            branch = req.branch,
-                            scope = req.scope,
-                            sessionId = req.sessionId,
-                            status = req.status,
-                            sourceKind = req.source.kind,
-                            sourceLabel = req.source.badgeLabel ?: req.source.senderLabel,
-                            repliedAt = req.source.repliedAt,
-                            summary = req.summary,
-                            error = req.error,
-                        )
-                        BotDispatchCard(
-                            entry = asEntry,
-                            projectIcon = resolveProjectIcon(req.targetHostId, req.projectPath),
-                            onOpenSession = req.sessionId?.let { sid ->
-                                { onOpenSession(req.targetHostId, sid) }
-                            },
-                            onDetachSession = req.sessionId?.let { sid ->
-                                { onDetachSession(req.targetHostId, sid) }
-                            },
-                            onRetry = { onRetryRequest(req.id) },
-                            onCancel = { onCancelRequest(req.id) },
-                        )
+
+                BotWorkbenchTab.Details -> {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxWidth(),
+                        contentPadding = PaddingValues(bottom = 24.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        item(key = "status-limits") {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    text = KettuStrings.t("Status & limits"),
+                                    style = KettuType.section,
+                                    color = colors.ink3,
+                                    modifier = Modifier.padding(horizontal = 4.dp),
+                                )
+                                KettuCard(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    cornerRadius = 16.dp,
+                                    padding = PaddingValues(0.dp),
+                                ) {
+                                    BotDetailKvRow(
+                                        label = KettuStrings.t("Active"),
+                                        first = true,
+                                        onClick = null,
+                                    ) {
+                                        KettuSwitch(
+                                            checked = !bot.paused,
+                                            enabled = isOnline,
+                                            onCheckedChange = { active -> onTogglePaused(!active) },
+                                        )
+                                    }
+                                    BotDetailKvRow(
+                                        label = KettuStrings.t("Today's dispatches"),
+                                        first = false,
+                                        onClick = null,
+                                    ) {
+                                        Text(
+                                            text = "${bot.todayCount} / ${bot.limits.maxDaily}",
+                                            style = KettuType.facts,
+                                            color = colors.ink3,
+                                        )
+                                    }
+                                    BotDetailKvRow(
+                                        label = KettuStrings.t("Concurrent ceiling"),
+                                        first = false,
+                                        onClick = null,
+                                    ) {
+                                        Text(
+                                            text = "${bot.activeCount} / ${bot.limits.maxConcurrent}",
+                                            style = KettuType.facts,
+                                            color = colors.ink3,
+                                        )
+                                    }
+                                    BotDetailKvRow(
+                                        label = KettuStrings.t("Permission ceiling"),
+                                        first = false,
+                                        onClick = if (isOnline) onEditBot else null,
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            Text(
+                                                text = permissionCeilingLabel(bot.scope.level),
+                                                style = KettuType.facts,
+                                                color = colors.ink,
+                                            )
+                                            if (isOnline) {
+                                                KettuIconView(icon = KettuIcon.ChevronRight, size = 12.dp, tint = colors.faint)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        item(key = "scope-instructions") {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    text = KettuStrings.t("Scope & instructions"),
+                                    style = KettuType.section,
+                                    color = colors.ink3,
+                                    modifier = Modifier.padding(horizontal = 4.dp),
+                                )
+                                KettuCard(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    cornerRadius = 16.dp,
+                                    padding = PaddingValues(0.dp),
+                                ) {
+                                    BotDetailKvRow(
+                                        label = KettuStrings.t("Managed projects"),
+                                        first = true,
+                                        onClick = if (isOnline) onOpenProjects else null,
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            Text(
+                                                text = botManagedProjectsSummary(bot),
+                                                style = KettuType.facts,
+                                                color = colors.ink,
+                                            )
+                                            if (isOnline) {
+                                                KettuIconView(icon = KettuIcon.ChevronRight, size = 12.dp, tint = colors.faint)
+                                            }
+                                        }
+                                    }
+                                    BotDetailKvRow(
+                                        label = KettuStrings.t("Default model"),
+                                        first = false,
+                                        onClick = if (isOnline) onEditBot else null,
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            Text(
+                                                text = activeModelLabel,
+                                                style = KettuType.facts,
+                                                color = colors.ink,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            if (isOnline) {
+                                                KettuIconView(icon = KettuIcon.ChevronRight, size = 12.dp, tint = colors.faint)
+                                            }
+                                        }
+                                    }
+                                    BotDetailKvRow(
+                                        label = KettuStrings.t("Role instructions (ROLE.md)"),
+                                        first = false,
+                                        onClick = if (isOnline) onEditBot else null,
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            Text(
+                                                text = if (roleLineCount > 0) {
+                                                    KettuStrings.tf("^[%lld line](inflect: true)", roleLineCount)
+                                                } else {
+                                                    KettuStrings.t("Empty")
+                                                },
+                                                style = KettuType.facts,
+                                                color = colors.ink3,
+                                            )
+                                            if (isOnline) {
+                                                KettuIconView(icon = KettuIcon.ChevronRight, size = 12.dp, tint = colors.faint)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        item(key = "details-actions") {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                KettuButton(
+                                    text = KettuStrings.t("Edit Bot"),
+                                    icon = KettuIcon.Edit,
+                                    style = KettuButtonStyle.Primary,
+                                    enabled = isOnline,
+                                    onClick = onEditBot,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                KettuButton(
+                                    text = KettuStrings.t("Delete Bot"),
+                                    icon = KettuIcon.Trash,
+                                    style = KettuButtonStyle.Danger,
+                                    enabled = isOnline,
+                                    onClick = onDeleteBot,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                        }
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun BotDetailKvRow(
+    label: String,
+    first: Boolean,
+    onClick: (() -> Unit)?,
+    value: @Composable () -> Unit,
+) {
+    val colors = Palette.colors
+    Column(modifier = Modifier.fillMaxWidth()) {
+        if (!first) {
+            HorizontalDivider(
+                thickness = 0.5.dp,
+                color = colors.lineSubtle,
+                modifier = Modifier.padding(start = 14.dp),
+            )
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 46.dp)
+                .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+                .padding(horizontal = 14.dp, vertical = 11.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = label,
+                style = KettuType.body.copy(fontSize = 14.5.sp),
+                color = colors.ink,
+                modifier = Modifier.weight(1f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            value()
         }
     }
 }

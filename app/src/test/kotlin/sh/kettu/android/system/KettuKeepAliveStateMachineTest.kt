@@ -294,4 +294,33 @@ class KettuKeepAliveStateMachineTest {
         sm.onServiceDestroyed()
         assertEquals(KeepAliveState.Idle, sm.state)
     }
+
+    @Test
+    fun foregroundCoordinatorDetachesLiveUpdateIdAndSkipsDuplicateKeepAliveBanner() {
+        // Attached to the standard keep-alive notification -> remove on stop and allow banner updates.
+        assertFalse(KeepAliveForegroundCoordinator.shouldStopWithDetach(KettuKeepAliveService.NOTIFICATION_ID))
+        assertFalse(KeepAliveForegroundCoordinator.shouldStopWithDetach(null))
+        assertTrue(
+            KeepAliveForegroundCoordinator.shouldPostKeepAliveBanner(
+                activeForegroundNotificationId = KettuKeepAliveService.NOTIFICATION_ID,
+                hasActiveLiveUpdate = true,
+            ),
+        )
+
+        // Attached to the API 36+ promoted Live Update notification -> detach on stop and suppress 90002 banner.
+        assertTrue(KeepAliveForegroundCoordinator.shouldStopWithDetach(LiveUpdatesController.LIVE_PROMOTED_NOTIFICATION_ID))
+        assertFalse(
+            KeepAliveForegroundCoordinator.shouldPostKeepAliveBanner(
+                activeForegroundNotificationId = LiveUpdatesController.LIVE_PROMOTED_NOTIFICATION_ID,
+                hasActiveLiveUpdate = true,
+            ),
+        )
+        // If the Live Update notification disappears while keep-alive is still running, fall back to keep-alive banner.
+        assertTrue(
+            KeepAliveForegroundCoordinator.shouldPostKeepAliveBanner(
+                activeForegroundNotificationId = LiveUpdatesController.LIVE_PROMOTED_NOTIFICATION_ID,
+                hasActiveLiveUpdate = false,
+            ),
+        )
+    }
 }
