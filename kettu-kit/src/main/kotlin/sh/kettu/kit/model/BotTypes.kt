@@ -1,6 +1,7 @@
 package sh.kettu.kit.model
 
 import kotlinx.serialization.KSerializer
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.builtins.MapSerializer
@@ -11,10 +12,12 @@ import kotlinx.serialization.descriptors.SerialDescriptor
 import kotlinx.serialization.descriptors.buildClassSerialDescriptor
 import kotlinx.serialization.encoding.Decoder
 import kotlinx.serialization.encoding.Encoder
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonDecoder
 import kotlinx.serialization.json.JsonEncoder
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.encodeToJsonElement
@@ -411,13 +414,209 @@ data class BotChannelTestResult(
     val error: String? = null,
 )
 
-/** Single managed project target; null `hostId` refers to the Bot's local Home Host. */
+/** Target authorization mode controlling which computers and projects a Bot may dispatch to. */
+@Serializable(with = BotTargetModeSerializer::class)
+sealed class BotTargetMode {
+    data object Local : BotTargetMode()
+    data object Selected : BotTargetMode()
+    data object All : BotTargetMode()
+    data class Other(val value: String) : BotTargetMode()
+
+    val rawValue: String
+        get() = when (this) {
+            Local -> "local"
+            Selected -> "selected"
+            All -> "all"
+            is Other -> value
+        }
+
+    companion object {
+        fun fromRaw(raw: String?): BotTargetMode = when (raw) {
+            "local" -> Local
+            "selected" -> Selected
+            "all" -> All
+            null, "" -> Local
+            else -> Other(raw)
+        }
+    }
+}
+
+private object BotTargetModeSerializer : KSerializer<BotTargetMode> {
+    override val descriptor: SerialDescriptor =
+        PrimitiveSerialDescriptor("BotTargetMode", PrimitiveKind.STRING)
+
+    override fun serialize(encoder: Encoder, value: BotTargetMode) =
+        encoder.encodeString(value.rawValue)
+
+    override fun deserialize(decoder: Decoder): BotTargetMode =
+        BotTargetMode.fromRaw(decoder.decodeString())
+}
+
+/** Per-computer project authorization granularity for explicit Bot host allowlists. */
+@Serializable(with = BotHostProjectModeSerializer::class)
+enum class BotHostProjectMode(val rawValue: String) {
+    ALL_PROJECTS("all_projects"),
+    SELECTED_PROJECTS("selected_projects");
+
+    companion object {
+        fun fromRaw(raw: String?): BotHostProjectMode =
+            entries.firstOrNull { it.rawValue == raw } ?: SELECTED_PROJECTS
+    }
+}
+
+private object BotHostProjectModeSerializer : KSerializer<BotHostProjectMode> {
+    override val descriptor: SerialDescriptor =
+        PrimitiveSerialDescriptor("BotHostProjectMode", PrimitiveKind.STRING)
+
+    override fun serialize(encoder: Encoder, value: BotHostProjectMode) =
+        encoder.encodeString(value.rawValue)
+
+    override fun deserialize(decoder: Decoder): BotHostProjectMode =
+        BotHostProjectMode.fromRaw(decoder.decodeString())
+}
+
+/** Policy applied when a Bot targets an unauthorized computer or project. */
+@Serializable(with = BotUnassignedTargetPolicySerializer::class)
+sealed class BotUnassignedTargetPolicy {
+    data object Ask : BotUnassignedTargetPolicy()
+    data object Deny : BotUnassignedTargetPolicy()
+    data class Other(val value: String) : BotUnassignedTargetPolicy()
+
+    val rawValue: String
+        get() = when (this) {
+            Ask -> "ask"
+            Deny -> "deny"
+            is Other -> value
+        }
+
+    companion object {
+        fun fromRaw(raw: String?): BotUnassignedTargetPolicy = when (raw) {
+            "ask" -> Ask
+            "deny" -> Deny
+            null, "" -> Ask
+            else -> Other(raw)
+        }
+    }
+}
+
+private object BotUnassignedTargetPolicySerializer : KSerializer<BotUnassignedTargetPolicy> {
+    override val descriptor: SerialDescriptor =
+        PrimitiveSerialDescriptor("BotUnassignedTargetPolicy", PrimitiveKind.STRING)
+
+    override fun serialize(encoder: Encoder, value: BotUnassignedTargetPolicy) =
+        encoder.encodeString(value.rawValue)
+
+    override fun deserialize(decoder: Decoder): BotUnassignedTargetPolicy =
+        BotUnassignedTargetPolicy.fromRaw(decoder.decodeString())
+}
+
+/** Single authorized project entry under a Bot's explicit computer authorization record. */
 @Serializable
+data class BotAuthorizedProject(
+    val path: String,
+    val name: String? = null,
+)
+
+/** Explicit authorization record for one computer (`hostId == null` refers to the local Home Host). */
+@Serializable(with = BotAuthorizedHostSerializer::class)
+data class BotAuthorizedHost(
+    val hostId: String? = null,
+    val hostName: String? = null,
+    val projectMode: BotHostProjectMode = BotHostProjectMode.SELECTED_PROJECTS,
+    val projects: List<BotAuthorizedProject> = emptyList(),
+) {
+    /** Serializes with an explicit JSON null for `hostId` when targeting the local Home Host. */
+    fun toJsonObject(): JsonObject = buildJsonObject {
+        if (hostId == null) {
+            put("hostId", JsonNull)
+        } else {
+            put("hostId", hostId)
+        }
+        if (hostName != null) put("hostName", hostName)
+        put("projectMode", projectMode.rawValue)
+        put(
+            "projects",
+            buildJsonArray {
+                for (project in projects) {
+                    add(
+                        buildJsonObject {
+                            put("path", project.path)
+                            if (project.name != null) put("name", project.name)
+                        },
+                    )
+                }
+            },
+        )
+    }
+}
+
+private object BotAuthorizedHostSerializer : KSerializer<BotAuthorizedHost> {
+    override val descriptor: SerialDescriptor = buildClassSerialDescriptor("BotAuthorizedHost")
+
+    override fun serialize(encoder: Encoder, value: BotAuthorizedHost) {
+        val jsonEncoder = encoder as? JsonEncoder
+            ?: throw SerializationException("BotAuthorizedHost supports JSON encoding only")
+        jsonEncoder.encodeJsonElement(value.toJsonObject())
+    }
+
+    override fun deserialize(decoder: Decoder): BotAuthorizedHost {
+        val jsonDecoder = decoder as? JsonDecoder
+            ?: throw SerializationException("BotAuthorizedHost supports JSON decoding only")
+        val obj = jsonDecoder.decodeJsonElement() as? JsonObject
+            ?: return BotAuthorizedHost()
+        val rawProjects = obj["projects"] as? JsonArray
+        val projects = rawProjects?.mapNotNull { elem ->
+            runCatching { ModelJson.decodeFromJsonElement<BotAuthorizedProject>(elem) }.getOrNull()
+        } ?: emptyList()
+        return BotAuthorizedHost(
+            hostId = obj.str("hostId"),
+            hostName = obj.str("hostName"),
+            projectMode = BotHostProjectMode.fromRaw(obj.str("projectMode")),
+            projects = projects,
+        )
+    }
+}
+
+/** Single managed project target; null `hostId` refers to the Bot's local Home Host. */
+@Serializable(with = BotTargetRefSerializer::class)
 data class BotTargetRef(
     val hostId: String? = null,
     val projectPath: String,
     val projectName: String? = null,
-)
+) {
+    /** Serializes with an explicit JSON null for `hostId` as required by host target validation. */
+    fun toJsonObject(): JsonObject = buildJsonObject {
+        if (hostId == null) {
+            put("hostId", JsonNull)
+        } else {
+            put("hostId", hostId)
+        }
+        put("projectPath", projectPath)
+        if (projectName != null) put("projectName", projectName)
+    }
+}
+
+private object BotTargetRefSerializer : KSerializer<BotTargetRef> {
+    override val descriptor: SerialDescriptor = buildClassSerialDescriptor("BotTargetRef")
+
+    override fun serialize(encoder: Encoder, value: BotTargetRef) {
+        val jsonEncoder = encoder as? JsonEncoder
+            ?: throw SerializationException("BotTargetRef supports JSON encoding only")
+        jsonEncoder.encodeJsonElement(value.toJsonObject())
+    }
+
+    override fun deserialize(decoder: Decoder): BotTargetRef {
+        val jsonDecoder = decoder as? JsonDecoder
+            ?: throw SerializationException("BotTargetRef supports JSON decoding only")
+        val obj = jsonDecoder.decodeJsonElement() as? JsonObject
+            ?: throw SerializationException("BotTargetRef must be a JSON object")
+        return BotTargetRef(
+            hostId = obj.str("hostId"),
+            projectPath = obj.str("projectPath") ?: "",
+            projectName = obj.str("projectName"),
+        )
+    }
+}
 
 /** Per-Bot configurable runtime guardrails. */
 @Serializable
@@ -443,6 +642,9 @@ data class BotView(
     val agentId: String = "claude-code",
     val model: String? = null,
     val effort: String? = null,
+    val authorizedHosts: List<BotAuthorizedHost>? = null,
+    val unassignedTargetPolicy: BotUnassignedTargetPolicy? = null,
+    val targetMode: BotTargetMode? = null,
     val targets: List<BotTargetRef> = emptyList(),
     val scope: PermissionScope = PermissionScope.STANDARD,
     val limits: BotLimits = BotLimits.STANDARD,
@@ -496,6 +698,138 @@ data class BotView(
                     .thenBy { it.name.lowercase(Locale.ROOT) },
             )
     }
+}
+
+/** Payload for creating a new Bot via `bots.create`. */
+data class BotDraft(
+    val name: String,
+    val handle: String,
+    val description: String? = null,
+    val avatar: BotAvatar? = null,
+    val agentId: String = "claude-code",
+    val model: String? = null,
+    val effort: String? = null,
+    val authorizedHosts: List<BotAuthorizedHost>? = null,
+    val unassignedTargetPolicy: BotUnassignedTargetPolicy? = null,
+    val targetMode: BotTargetMode? = null,
+    val targets: List<BotTargetRef>? = null,
+    val scope: PermissionScope? = null,
+    val limits: BotLimits? = null,
+    val roleMarkdown: String? = null,
+) {
+    /** Encodes fields matching the host `bots.create` validator contract. */
+    fun toJsonObject(): JsonObject = buildJsonObject {
+        put("name", name)
+        put("handle", handle)
+        if (description != null) put("description", description)
+        if (avatar != null) put("avatar", ModelJson.encodeToJsonElement(BotAvatar.serializer(), avatar))
+        put("agentId", agentId)
+        model?.takeIf { it.isNotBlank() }?.let { put("model", it) }
+        effort?.takeIf { it.isNotBlank() }?.let { put("effort", it) }
+        if (authorizedHosts != null) {
+            put("authorizedHosts", buildJsonArray { authorizedHosts.forEach { add(it.toJsonObject()) } })
+        }
+        if (unassignedTargetPolicy != null) put("unassignedTargetPolicy", unassignedTargetPolicy.rawValue)
+        if (targetMode != null) put("targetMode", targetMode.rawValue)
+        if (targets != null) {
+            put("targets", buildJsonArray { targets.forEach { add(it.toJsonObject()) } })
+        }
+        if (scope != null) put("scope", ModelJson.encodeToJsonElement(PermissionScope.serializer(), scope))
+        if (limits != null) put("limits", ModelJson.encodeToJsonElement(BotLimits.serializer(), limits))
+        if (roleMarkdown != null) put("roleMarkdown", roleMarkdown)
+    }
+}
+
+/** Partial update payload for `bots.update` supporting explicit null clearing for model and effort. */
+data class BotChanges(
+    val name: String? = null,
+    val handle: String? = null,
+    val description: String? = null,
+    val avatar: BotAvatar? = null,
+    val agentId: String? = null,
+    val model: String? = null,
+    val effort: String? = null,
+    val clearModel: Boolean = false,
+    val clearEffort: Boolean = false,
+    val authorizedHosts: List<BotAuthorizedHost>? = null,
+    val unassignedTargetPolicy: BotUnassignedTargetPolicy? = null,
+    val targetMode: BotTargetMode? = null,
+    val targets: List<BotTargetRef>? = null,
+    val scope: PermissionScope? = null,
+    val limits: BotLimits? = null,
+    val roleMarkdown: String? = null,
+    val paused: Boolean? = null,
+) {
+    /** Encodes only populated keys accepted by the host `bots.update` validator. */
+    fun toJsonObject(): JsonObject = buildJsonObject {
+        if (name != null) put("name", name)
+        if (handle != null) put("handle", handle)
+        if (description != null) put("description", description)
+        if (avatar != null) put("avatar", ModelJson.encodeToJsonElement(BotAvatar.serializer(), avatar))
+        if (agentId != null) put("agentId", agentId)
+        if (clearModel) {
+            put("model", JsonNull)
+        } else {
+            model?.takeIf { it.isNotBlank() }?.let { put("model", it) }
+        }
+        if (clearEffort) {
+            put("effort", JsonNull)
+        } else {
+            effort?.takeIf { it.isNotBlank() }?.let { put("effort", it) }
+        }
+        if (authorizedHosts != null) {
+            put("authorizedHosts", buildJsonArray { authorizedHosts.forEach { add(it.toJsonObject()) } })
+        }
+        if (unassignedTargetPolicy != null) put("unassignedTargetPolicy", unassignedTargetPolicy.rawValue)
+        if (targetMode != null) put("targetMode", targetMode.rawValue)
+        if (targets != null) {
+            put("targets", buildJsonArray { targets.forEach { add(it.toJsonObject()) } })
+        }
+        if (scope != null) put("scope", ModelJson.encodeToJsonElement(PermissionScope.serializer(), scope))
+        if (limits != null) put("limits", ModelJson.encodeToJsonElement(BotLimits.serializer(), limits))
+        if (roleMarkdown != null) put("roleMarkdown", roleMarkdown)
+        if (paused != null) put("paused", paused)
+    }
+}
+
+/** Single managed project entry reported by `bots.listTargets`. */
+@Serializable
+data class BotHostProject(
+    val path: String,
+    val name: String = "",
+)
+
+/** Available agent summary on a local or paired computer target. */
+@Serializable
+data class BotHostAgent(
+    val id: String,
+    val name: String = "",
+    val ready: Boolean = false,
+    val mcp: Boolean = false,
+)
+
+/** Live load snapshot for a computer target reported by `bots.listTargets`. */
+@Serializable
+data class BotHostLoad(
+    val cpuPct: Double? = null,
+    val memPct: Double? = null,
+    val workingSessions: Int = 0,
+)
+
+/** Local or paired computer target with its discoverable projects (`bots.listTargets`). */
+@Serializable
+data class BotHostTarget(
+    val hostId: String? = null,
+    val name: String = "",
+    val platform: String = "darwin",
+    val online: Boolean = false,
+    @SerialName("self")
+    val isSelf: Boolean = false,
+    val projects: List<BotHostProject> = emptyList(),
+    val agents: List<BotHostAgent> = emptyList(),
+    val load: BotHostLoad? = null,
+) {
+    val stableId: String get() = hostId ?: "__self__"
 }
 
 /** Lifecycle status of a Bot dispatch or offline pending work request. */

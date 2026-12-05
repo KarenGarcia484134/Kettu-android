@@ -6,7 +6,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
 /** 中继错峰并发拨号的结果。 */
@@ -141,7 +143,10 @@ object RelayDial {
                         return@launch
                     }
                     try {
+                        currentCoroutineContext().ensureActive()
                         socket.open()
+                        currentCoroutineContext().ensureActive()
+                        socket.send(RelaySocketMessage.Text(Relay.connectMessage(if (endpoint.sendsToken) token else null)))
                     } catch (e: CancellationException) {
                         socket.close()
                         throw e
@@ -162,9 +167,9 @@ object RelayDial {
                         events.trySend(DialEvent.Settled(null, pinMismatch = isPinFailure(endpoint.pin, e)))
                         return@launch
                     }
-                    socket.send(RelaySocketMessage.Text(Relay.connectMessage(if (endpoint.sendsToken) token else null)))
                     try {
                         while (true) {
+                            currentCoroutineContext().ensureActive()
                             val msg = socket.receive()
                             if (msg is RelaySocketMessage.Text && Relay.isJoined(msg.text)) {
                                 attempted(relayOrigin, RelayAttempt.JOINED)
@@ -178,6 +183,7 @@ object RelayDial {
                         socket.close()
                         throw e
                     } catch (e: RelaySocketClosedException) {
+                        socket.close()
                         val httpRefusal = refusalFromHttpStatus(e.httpStatus)
                         if (e.code == null && e.cause != null && httpRefusal == null) {
                             // A transport failure without a WebSocket close code means the network
@@ -186,14 +192,14 @@ object RelayDial {
                             events.trySend(DialEvent.Settled(null, pinMismatch = isPinFailure(endpoint.pin, e)))
                         } else {
                             attempted(relayOrigin, RelayAttempt.ANSWERED)
-                        val refusal = RelayRefusal.fromCloseCode(e.code) ?: httpRefusal ?: RelayRefusal.OFFLINE
-                        events.trySend(DialEvent.Settled(refusal, sendsToken = endpoint.sendsToken))
+                            val refusal = RelayRefusal.fromCloseCode(e.code) ?: httpRefusal ?: RelayRefusal.OFFLINE
+                            events.trySend(DialEvent.Settled(refusal, sendsToken = endpoint.sendsToken))
+                        }
+                    } catch (e: Throwable) {
+                        socket.close()
+                        attempted(relayOrigin, RelayAttempt.UNREACHABLE)
+                        events.trySend(DialEvent.Settled(null, pinMismatch = isPinFailure(endpoint.pin, e), sendsToken = endpoint.sendsToken))
                     }
-                } catch (e: Throwable) {
-                    socket.close()
-                    attempted(relayOrigin, RelayAttempt.UNREACHABLE)
-                    events.trySend(DialEvent.Settled(null, pinMismatch = isPinFailure(endpoint.pin, e), sendsToken = endpoint.sendsToken))
-                }
                 }
 
                 fun startNext() {

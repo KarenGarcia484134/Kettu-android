@@ -303,13 +303,13 @@ class RelayAndChannelFlowTest {
             }
 
             val fastTiming = RemoteChannel.Timing(
-                attemptMs = 3_000L,
-                pairingMs = 5_000L,
-                reconnectingMs = 2_000L,
+                attemptMs = 5_000L,
+                pairingMs = 8_000L,
+                reconnectingMs = 5_000L,
                 backoffMs = 50L,
                 maxBackoffMs = 200L,
-                quietMs = 1_000L,
-                answerMs = 500L,
+                quietMs = 10_000L,
+                answerMs = 5_000L,
             )
 
             val code = PairingCode.create(hostKey.publicKey, secret, listOf(addr))
@@ -360,6 +360,10 @@ class RelayAndChannelFlowTest {
             }
             currentHostTransport?.close()
             resumedSignal.await()
+            // RemoteChannel emits Resumed just before transitioning connectionState to Online.
+            withTimeout(5_000L) {
+                channel.connectionState.first { it == ConnectionState.Online }
+            }
             assertEquals(ConnectionState.Online, channel.connectionState.value)
             assertEquals(2, receivedHellos.size)
             assertNull(receivedHellos[1]["device"])

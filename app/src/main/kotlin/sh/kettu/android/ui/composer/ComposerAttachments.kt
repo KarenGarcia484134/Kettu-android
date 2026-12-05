@@ -1,6 +1,8 @@
 package sh.kettu.android.ui.composer
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
@@ -30,7 +32,12 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -46,6 +53,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.core.graphics.scale
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
@@ -61,8 +70,12 @@ import sh.kettu.android.ui.session.isImageAttachment
 import sh.kettu.kit.model.Attachment
 import sh.kettu.kit.remote.MAX_UPLOAD_BYTES
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.InputStream
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
+import java.util.UUID
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -572,6 +585,138 @@ internal fun rememberMultiAttachmentPickers(
                     onLauncherUnavailable(
                         KettuStrings.t("No attachment picker is available on this device."),
                     )
+                }
+            },
+        )
+    }
+}
+
+private const val CAMERA_CAPTURE_FOLDER = "camera-captures"
+private const val CAMERA_CAPTURE_STALE_MS = 24L * 60L * 60L * 1000L
+
+/** Handle returned by [rememberCameraAttachmentPicker] to capture a photo safely. */
+internal class CameraAttachmentPicker(
+    val isAvailable: Boolean,
+    val capturePhoto: () -> Unit,
+)
+
+/** Creates an isolated temporary JPEG destination for `TakePicture` and prunes stale captures. */
+internal fun prepareCameraCaptureFile(
+    cacheDir: File,
+    nowMs: Long = System.currentTimeMillis(),
+): File {
+    val root = File(cacheDir, CAMERA_CAPTURE_FOLDER)
+    root.listFiles()?.forEach { child ->
+        if (nowMs - child.lastModified() > CAMERA_CAPTURE_STALE_MS) {
+            child.deleteRecursively()
+        }
+    }
+    val folder = File(root, UUID.randomUUID().toString())
+    folder.mkdirs()
+    val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(nowMs))
+    return File(folder, "IMG_$stamp.jpg")
+}
+
+/** Deletes a temporary camera capture folder only when it resides inside the managed cache root. */
+internal fun discardCameraCaptureFile(cacheDir: File, file: File) {
+    val folder = file.parentFile ?: return
+    val rootPrefix = File(cacheDir, CAMERA_CAPTURE_FOLDER).canonicalPath + File.separator
+    if (folder.canonicalPath.startsWith(rootPrefix)) {
+        folder.deleteRecursively()
+    }
+}
+
+/**
+ * Registers `CAMERA` runtime permission and `TakePicture` launchers backed by `FileProvider`.
+ * Invokes [onPhotoCaptured] with the captured content [Uri] and a cleanup callback that deletes
+ * the temporary capture folder once the caller has finished reading it.
+ */
+@Composable
+internal fun rememberCameraAttachmentPicker(
+    onPhotoCaptured: (uri: Uri, cleanup: () -> Unit) -> Unit,
+    onError: (String) -> Unit = {},
+): CameraAttachmentPicker {
+    val context = LocalContext.current
+    val appContext = context.applicationContext
+    val hasCamera = remember(context) {
+        context.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)
+    }
+    val latestOnCaptured by rememberUpdatedState(onPhotoCaptured)
+    val latestOnError by rememberUpdatedState(onError)
+    var pendingCapture by remember { mutableStateOf<Pair<File, Uri>?>(null) }
+
+    val takePictureLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture(),
+    ) { saved ->
+        val capture = pendingCapture
+        pendingCapture = null
+        if (capture == null) return@rememberLauncherForActivityResult
+        val (file, uri) = capture
+        if (saved && file.exists() && file.length() > 0L) {
+            latestOnCaptured(uri) { discardCameraCaptureFile(appContext.cacheDir, file) }
+        } else {
+            discardCameraCaptureFile(appContext.cacheDir, file)
+        }
+    }
+
+    fun launchCameraNow() {
+        val photoFile = runCatching { prepareCameraCaptureFile(appContext.cacheDir) }.getOrElse {
+            latestOnError(KettuStrings.t("Camera is not available on this device."))
+            return
+        }
+        val uri = runCatching {
+            FileProvider.getUriForFile(appContext, "${appContext.packageName}.fileprovider", photoFile)
+        }.getOrElse {
+            discardCameraCaptureFile(appContext.cacheDir, photoFile)
+            latestOnError(KettuStrings.t("Camera is not available on this device."))
+            return
+        }
+        pendingCapture = photoFile to uri
+        runCatching {
+            takePictureLauncher.launch(uri)
+        }.onFailure {
+            pendingCapture = null
+            discardCameraCaptureFile(appContext.cacheDir, photoFile)
+            latestOnError(KettuStrings.t("Camera is not available on this device."))
+        }
+    }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            launchCameraNow()
+        } else {
+            latestOnError(KettuStrings.t("Camera access is needed to take a photo."))
+        }
+    }
+
+    DisposableEffect(appContext) {
+        onDispose {
+            val stale = pendingCapture
+            pendingCapture = null
+            if (stale != null) {
+                discardCameraCaptureFile(appContext.cacheDir, stale.first)
+            }
+        }
+    }
+
+    return remember(hasCamera, takePictureLauncher, permissionLauncher, appContext) {
+        CameraAttachmentPicker(
+            isAvailable = hasCamera,
+            capturePhoto = {
+                if (!hasCamera) {
+                    latestOnError(KettuStrings.t("Camera is not available on this device."))
+                    return@CameraAttachmentPicker
+                }
+                val granted = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.CAMERA,
+                ) == PackageManager.PERMISSION_GRANTED
+                if (granted) {
+                    launchCameraNow()
+                } else {
+                    permissionLauncher.launch(Manifest.permission.CAMERA)
                 }
             },
         )

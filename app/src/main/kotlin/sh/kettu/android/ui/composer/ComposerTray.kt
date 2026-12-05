@@ -1441,16 +1441,17 @@ private fun AttachmentChip(
 }
 
 @Composable
-private fun ComposerPillButton(
+internal fun ComposerPillButton(
     icon: @Composable () -> Unit,
     label: String,
     tint: Color,
     bg: Color,
     trailingChevron: Boolean = false,
     onClick: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     Row(
-        modifier = Modifier
+        modifier = modifier
             .height(30.dp)
             .clip(RoundedCornerShape(999.dp))
             .background(bg)
@@ -2543,7 +2544,7 @@ private fun SheetSearchBar(
 // 文本、附件读取与模式名辅助函数
 // ============================================================================
 
-private fun compactModeLabel(raw: String): String {
+internal fun compactModeLabel(raw: String): String {
     val lower = raw.lowercase(Locale.ROOT)
     return when {
         "bypass" in lower || "full" in lower || "danger" in lower -> KettuStrings.t("Bypass")

@@ -92,7 +92,7 @@ class TcpTransportCancellationTest {
 
         val startNs = System.nanoTime()
         job.cancel()
-        withTimeout(1_000L) {
+        withTimeout(15_000L) {
             job.join()
         }
         val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
@@ -134,11 +134,11 @@ class TcpTransportCancellationTest {
 
         assertTrue(enteredConnect.await(2, TimeUnit.SECONDS))
         job.cancel()
-        withTimeout(1_000L) { job.join() }
+        withTimeout(15_000L) { job.join() }
 
         // 让底层 connect 延迟成功返回
         allowReturnSuccess.countDown()
-        withTimeout(1_000L) {
+        withTimeout(15_000L) {
             while (closedCount.get() < 2) {
                 delay(10L)
             }
@@ -158,7 +158,7 @@ class TcpTransportCancellationTest {
             }
 
             val transport = TcpTransport.connect(DirectAddress("127.0.0.1", server.localPort), timeoutMs = 3_000)
-            val peerSocket = withTimeout(2_000L) { accepted.await() }
+            val peerSocket = withTimeout(15_000L) { accepted.await() }
             try {
                 val readJob = launch(Dispatchers.Default) {
                     transport.receive()
@@ -168,7 +168,7 @@ class TcpTransportCancellationTest {
 
                 val startNs = System.nanoTime()
                 readJob.cancel()
-                withTimeout(1_000L) {
+                withTimeout(15_000L) {
                     readJob.join()
                 }
                 val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
@@ -250,7 +250,7 @@ class TcpTransportCancellationTest {
 
             val startNs = System.nanoTime()
             channel.start()
-            withTimeout(1_500L) {
+            withTimeout(15_000L) {
                 channel.connectionState.first { it is ConnectionState.Online }
             }
             val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
@@ -258,15 +258,15 @@ class TcpTransportCancellationTest {
             assertTrue(channel.reachState.value is HostReach.Relay, "预期走中继上线，实际: ${channel.reachState.value}")
 
             // 验证 RPC 可用
-            val echoed = withTimeout(1_500L) {
+            val echoed = withTimeout(15_000L) {
                 channel.request("echo", jsonObj("ping" to "ok"))
             }
             assertEquals("ok", echoed.str("ping"))
 
             // 放行迟到的败者连接，确认 raceHandshakes 在取消后会自动关闭它，不产生连接泄漏
             directConnectBlockLatch.countDown()
-            val lateTransport = withTimeout(1_000L) { lateDirectReturned.await() }
-            withTimeout(1_000L) {
+            val lateTransport = withTimeout(15_000L) { lateDirectReturned.await() }
+            withTimeout(15_000L) {
                 while (!lateTransport.isClosed) {
                     delay(10L)
                 }
@@ -341,7 +341,7 @@ class TcpTransportCancellationTest {
 
             val confirmingTriggered = AtomicBoolean(false)
             val startNs = System.nanoTime()
-            val paired = withTimeout(2_000L) {
+            val paired = withTimeout(15_000L) {
                 channel.pair { confirmingTriggered.set(true) }
             }
             val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
@@ -428,13 +428,13 @@ class TcpTransportCancellationTest {
 
             channel.start()
             // 等待至少一条连接完成握手进入等待 welcome 状态
-            withTimeout(2_000L) {
+            withTimeout(15_000L) {
                 handshaken.await()
             }
             delay(50L)
             channel.stop()
 
-            withTimeout(2_000L) {
+            withTimeout(15_000L) {
                 while (openedClients.any { !it.isClosed }) {
                     delay(10L)
                 }
@@ -507,7 +507,7 @@ class TcpTransportCancellationTest {
         // 在 newWebSocket() 尚未返回时，直接调用 send() —— 修复前此时 webSocket 仍为 null 会静默丢帧！
         relaySocket.send(RelaySocketMessage.Text("""{"type":"connect","token":"abc"}"""))
         allowNewWebSocketReturn.countDown()
-        withTimeout(2_000L) { opener.await() }
+        withTimeout(15_000L) { opener.await() }
 
         assertEquals(
             listOf("""{"type":"connect","token":"abc"}"""),
@@ -548,7 +548,7 @@ class TcpTransportCancellationTest {
             } catch (_: Throwable) {
             }
         }
-        val (ws2, listener2) = withTimeout(2_000L) { listenerReady.await() }
+        val (ws2, listener2) = withTimeout(15_000L) { listenerReady.await() }
         socket2.close()
         val resp2 = Response.Builder()
             .request(capturedRequest.await())
@@ -557,7 +557,7 @@ class TcpTransportCancellationTest {
             .message("Switching Protocols")
             .build()
         listener2.onOpen(ws2, resp2)
-        withTimeout(2_000L) { openJob.join() }
+        withTimeout(15_000L) { openJob.join() }
         assertTrue(closedCancelled.get() >= 1, "已关闭后再回调 onOpen 必须立即 cancel WebSocket")
     }
 

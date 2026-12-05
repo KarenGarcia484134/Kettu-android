@@ -196,8 +196,14 @@ class HostClient(
         ModelJson.decodeFromJsonElement(raw)
     }
 
-    suspend fun snapshot(sessionId: String): SessionSnapshot =
-        call("sessions.snapshot", buildJsonObject { put("sessionId", sessionId) })
+    suspend fun snapshot(sessionId: String, from: Int? = null): SessionSnapshot =
+        call(
+            "sessions.snapshot",
+            buildJsonObject {
+                put("sessionId", sessionId)
+                if (from != null) put("from", from)
+            },
+        )
 
     /** 读取单条完整条目 JSON（用于展开摘要化的工具调用内容）。 */
     suspend fun entry(sessionId: String, entryId: String): JsonObject =

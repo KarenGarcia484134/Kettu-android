@@ -181,6 +181,8 @@ import sh.kettu.kit.model.CanvasLayout
 import sh.kettu.kit.model.CanvasNote
 import sh.kettu.kit.model.CommentAnchor
 import sh.kettu.kit.model.CommentThread
+import sh.kettu.kit.model.KettuLink
+import sh.kettu.kit.model.LocalFileLink
 import sh.kettu.kit.model.PublishedArtifact
 import sh.kettu.kit.model.SessionSummary
 import sh.kettu.kit.model.ShareAccess
@@ -204,7 +206,11 @@ import kotlin.math.roundToInt
 // ============================================================================
 
 private sealed interface ViewerPayload {
-    data class Page(val content: ArtifactContent, val html: String) : ViewerPayload
+    data class Page(
+        val content: ArtifactContent,
+        val html: String,
+        val entryPath: String = ArtifactPaths.ENTRY,
+    ) : ViewerPayload
     data class Document(val content: ArtifactContent, val markdown: String) : ViewerPayload
     data class Slides(val content: ArtifactContent, val deck: SlideDeck) : ViewerPayload
     data class Board(val content: ArtifactContent, val document: CanvasDocument, val files: Set<String>) : ViewerPayload
@@ -249,6 +255,7 @@ fun ArtifactViewerScreen(
     host: HostModel,
     artifactId: String,
     initialSheet: String? = null,
+    initialPlace: String? = null,
     onBack: () -> Unit,
     onNavigate: (AppRoute) -> Unit,
 ) {
@@ -290,6 +297,7 @@ fun ArtifactViewerScreen(
     // Sheet 与弹窗状态
     var activeSheet by remember { mutableStateOf<ViewerSheetKind?>(null) }
     var initialSheetApplied by remember(artifactId, initialSheet) { mutableStateOf(false) }
+    val parsedInitialPlace = remember(artifactId, initialPlace) { KettuLink.parseArtifactPlace(initialPlace) }
     var moreMenuExpanded by remember { mutableStateOf(false) }
     var renameDialogOpen by remember { mutableStateOf(false) }
     var renameDraft by remember { mutableStateOf("") }
@@ -297,6 +305,16 @@ fun ArtifactViewerScreen(
     var canvasPinDraft by remember { mutableStateOf<CanvasPinDraft?>(null) }
     var canvasPinCommentText by remember { mutableStateOf("") }
     var currentCanvasPage by remember { mutableStateOf<Pair<CommentAnchor.Page, String>?>(null) }
+
+    fun handleArtifactLink(url: String) {
+        val trimmed = url.trim()
+        when {
+            KettuLink.isKettuUri(trimmed) -> app.handleIncomingUri(Uri.parse(trimmed), preferredHostId = host.id)
+            LocalFileLink.isExternalLink(trimmed) -> pendingExternalLink = trimmed
+            trimmed.isEmpty() || trimmed.startsWith("#") -> Unit
+            else -> app.showToast(KettuStrings.t("Cannot open link"))
+        }
+    }
 
     val fileCache = remember(host.id, artifactId) { ConcurrentHashMap<String, ByteArray>() }
     val runtimeScript = remember(context) {
@@ -369,15 +387,37 @@ fun ArtifactViewerScreen(
                     }.getOrNull()
                     val doc = jsonStr?.let { runCatching { CanvasDocument.parse(it) }.getOrNull() }
                     if (doc != null) {
+                        val preferredSheet = when (val place = parsedInitialPlace) {
+                            is KettuLink.Artifact.Place.Page ->
+                                doc.canvases.firstOrNull { it.id == place.id }?.id
+                            is KettuLink.Artifact.Place.Frame ->
+                                doc.pages.firstOrNull { it.id == place.id }?.canvas
+                                    ?.takeIf { cid -> doc.canvases.any { it.id == cid } }
+                            else -> null
+                        }
                         if (selectedCanvasSheetId == null || doc.canvases.none { it.id == selectedCanvasSheetId }) {
-                            selectedCanvasSheetId = doc.canvases.firstOrNull()?.id
+                            selectedCanvasSheetId = preferredSheet ?: doc.canvases.firstOrNull()?.id
                         }
                         ViewerPayload.Board(content, doc, content.files.map { it.path }.toSet())
                     } else {
                         ViewerPayload.Unreadable(KettuStrings.t("This canvas could not be parsed."))
                     }
                 }
-                else -> ViewerPayload.Page(content, content.html)
+                else -> {
+                    val requestedFile = (parsedInitialPlace as? KettuLink.Artifact.Place.File)?.path
+                    if (requestedFile != null && requestedFile != ArtifactPaths.ENTRY && content.has(requestedFile)) {
+                        val targetHtml = runCatching {
+                            String(fetchArtifactFile(content.version, requestedFile), Charsets.UTF_8)
+                        }.getOrNull()
+                        if (targetHtml != null) {
+                            ViewerPayload.Page(content, targetHtml, entryPath = requestedFile)
+                        } else {
+                            ViewerPayload.Page(content, content.html)
+                        }
+                    } else {
+                        ViewerPayload.Page(content, content.html)
+                    }
+                }
             }
             payload = resolved
         } catch (e: Throwable) {
@@ -939,7 +979,8 @@ fun ArtifactViewerScreen(
                                 pins = ArtifactComments.pins(threads),
                                 fetchFile = { v, path -> fetchArtifactFile(v, path) },
                                 onRuntimeMessage = ::handlePageRuntimeRequest,
-                                onExternalLink = { pendingExternalLink = it },
+                                onExternalLink = ::handleArtifactLink,
+                                entryPath = p.entryPath,
                                 modifier = Modifier.fillMaxSize(),
                             )
                         }
@@ -947,13 +988,19 @@ fun ArtifactViewerScreen(
                             DocumentArtifactView(
                                 markdown = p.markdown,
                                 showSource = showDocumentSource,
-                                onLinkClick = { pendingExternalLink = it },
+                                onLinkClick = ::handleArtifactLink,
                                 modifier = Modifier.fillMaxSize(),
                             )
                         }
                         is ViewerPayload.Slides -> {
+                            val startSlideIndex = remember(p.deck, parsedInitialPlace) {
+                                (parsedInitialPlace as? KettuLink.Artifact.Place.Slide)
+                                    ?.let { KettuLink.resolveSlideIndex(p.deck.slides, it) }
+                                    ?: 0
+                            }
                             SlidesArtifactView(
                                 deck = p.deck,
+                                initialSlideIndex = startSlideIndex,
                                 modifier = Modifier.fillMaxSize(),
                             )
                         }
@@ -973,7 +1020,7 @@ fun ArtifactViewerScreen(
                                 host = host,
                                 fetchFile = { v, path -> fetchArtifactFile(v, path) },
                                 onRuntimeMessage = ::handlePageRuntimeRequest,
-                                onExternalLink = { pendingExternalLink = it },
+                                onExternalLink = ::handleArtifactLink,
                                 onSelectSheet = { selectedCanvasSheetId = it },
                                 onCurrentPageChanged = { currentCanvasPage = it },
                                 onLongPressPin = { draft ->
@@ -1376,7 +1423,12 @@ private fun SandboxedArtifactWebView(
                     override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                         val url = request?.url?.toString() ?: return true
                         if (url.startsWith("https://$ARTIFACT_SANDBOX_HOST/")) return false
-                        if (url.startsWith("http://") || url.startsWith("https://") || url.startsWith("mailto:")) {
+                        if (
+                            KettuLink.isKettuUri(url) ||
+                            url.startsWith("http://") ||
+                            url.startsWith("https://") ||
+                            url.startsWith("mailto:")
+                        ) {
                             onExternalLink(url)
                         }
                         return true
@@ -1521,6 +1573,7 @@ private fun DocumentArtifactView(
 @Composable
 private fun SlidesArtifactView(
     deck: SlideDeck,
+    initialSlideIndex: Int = 0,
     modifier: Modifier = Modifier,
 ) {
     val colors = Palette.colors
@@ -1532,7 +1585,10 @@ private fun SlidesArtifactView(
         }
         return
     }
-    val pagerState = rememberPagerState(pageCount = { slideCount })
+    val pagerState = rememberPagerState(
+        initialPage = initialSlideIndex.coerceIn(0, slideCount - 1),
+        pageCount = { slideCount },
+    )
     val aspectRatio = (deck.size.first / max(deck.size.second, 1.0)).toFloat()
 
     val isDarkSlide = deck.theme == SlideDeck.Theme.DARK

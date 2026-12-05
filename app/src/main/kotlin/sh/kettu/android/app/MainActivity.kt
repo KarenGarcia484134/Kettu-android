@@ -45,6 +45,7 @@ import androidx.fragment.app.FragmentActivity
 import sh.kettu.android.BuildConfig
 import sh.kettu.android.system.AppLockController
 import sh.kettu.android.system.KettuNotificationManager
+import sh.kettu.android.system.LiveUpdatesController
 import sh.kettu.android.system.Traces
 import sh.kettu.android.theme.KettuBrandIcon
 import sh.kettu.android.theme.KettuIcon
@@ -242,6 +243,10 @@ class MainActivity : AppCompatActivity() {
                 appModel.openDiscoveryRequest(notice.host)
                 return
             }
+        }
+        if (intent.getBooleanExtra(LiveUpdatesController.EXTRA_OPEN_OVERVIEW, false)) {
+            appModel.navigateTo(AppRoute.Overview)
+            return
         }
         val hostId = intent.getStringExtra(KettuNotificationManager.EXTRA_HOST_ID)
         val sessionId = intent.getStringExtra(KettuNotificationManager.EXTRA_SESSION_ID)

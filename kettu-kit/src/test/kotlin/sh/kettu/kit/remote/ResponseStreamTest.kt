@@ -11,16 +11,20 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.put
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import sh.kettu.kit.client.HostClient
 import sh.kettu.kit.core.HostRpcException
 import sh.kettu.kit.core.KettuJson
 import sh.kettu.kit.core.int
 import sh.kettu.kit.core.jsonObj
 import sh.kettu.kit.core.str
+import sh.kettu.kit.model.ThreadState
 import java.util.Collections
 
 /**
@@ -234,6 +238,145 @@ class ResponseStreamTest {
             assertThrows(HostRpcException::class.java) {
                 runBlocking { withTimeout(3_000L) { channel.request("streamed.corrupt", jsonObj()) } }
             }
+        } finally {
+            channel.stop()
+            serverJobs.forEach { it.cancel() }
+        }
+    }
+
+    @Test
+    fun `decodes multi-MiB deflated response stream for sessions open with 64-bit token counters`(): Unit = runBlocking {
+        val hostKey = NoiseKeyPair.generate()
+        val deviceKey = NoiseKeyPair.generate()
+        val addr = DirectAddress("203.0.113.56", 42421)
+        val host = KnownHost(
+            name = "Long Session Host",
+            publicKey = hostKey.publicKey,
+            addresses = listOf(addr),
+            platform = "darwin",
+            version = "0.1.35",
+        )
+
+        val entries = (0 until 320).map { i ->
+            buildJsonObject {
+                put("id", "turn-$i")
+                put("kind", "agent")
+                put("markdown", "Turn $i content: " + "0123456789abcdef".repeat(250))
+                put("streaming", false)
+            }
+        }
+        val snapshotPayload = buildJsonObject {
+            put(
+                "session",
+                KettuJson.parseToJsonElement(
+                    """
+                    {
+                      "id": "sess-big",
+                      "agentId": "claude-code",
+                      "projectPath": "/work/repo",
+                      "status": "ready",
+                      "usage": {
+                        "used": 180000,
+                        "size": 200000,
+                        "tokens": {
+                          "total": 3900000000,
+                          "input": 2500000000,
+                          "output": 45000000,
+                          "cacheRead": 3100000000
+                        }
+                      },
+                      "createdAt": 1000,
+                      "updatedAt": 900000
+                    }
+                    """.trimIndent(),
+                ),
+            )
+            put("entries", JsonArray(entries))
+            put("seq", 999)
+            put("older", 680)
+        }
+        val rawBytes = KettuJson.encodeToString<JsonElement>(snapshotPayload).toByteArray(Charsets.UTF_8)
+        assertTrue(rawBytes.size > 1_200_000, "Expected snapshot JSON > 1.2 MiB, got ${rawBytes.size}")
+        val compressed = RawDeflate.deflate(rawBytes)
+
+        val serverJobs = Collections.synchronizedList(mutableListOf<kotlinx.coroutines.Job>())
+        val channel = RemoteChannel(
+            host = host,
+            client = testClient,
+            deviceKey = { deviceKey },
+            timing = RemoteChannel.Timing(attemptMs = 2_000L, backoffMs = 50L),
+            connect = {
+                val (cMem, sMem) = MemoryTransport.pair()
+                val job = launch(Dispatchers.Default) {
+                    try {
+                        val ch = acceptHostHandshake(sMem, hostKey)
+                        ch.open(sMem.receive())
+                        val welcome = JsonObject(
+                            mapOf(
+                                "type" to JsonPrimitive("welcome"),
+                                "protocol" to JsonPrimitive(PROTOCOL_VERSION),
+                                "host" to jsonObj("name" to "Long Session Host", "platform" to "darwin", "version" to "0.1.35"),
+                                "features" to JsonArray(listOf(JsonPrimitive(RESPONSE_STREAM_FEATURE), JsonPrimitive(BYTES_FEATURE))),
+                                "terminal" to JsonPrimitive(true),
+                                "addresses" to JsonArray(listOf(jsonObj("host" to addr.host, "port" to addr.port))),
+                                "resume" to JsonPrimitive("tok_big"),
+                            ),
+                        )
+                        sendJson(sMem, ch, welcome)
+                        var nextStream = 2U
+                        while (true) {
+                            val msg = ch.open(sMem.receive()) as? NoiseChannel.Message.Json ?: continue
+                            when (msg.value.str("type")) {
+                                "ping" -> sendJson(sMem, ch, pongMessage())
+                                "request" -> {
+                                    val reqId = msg.value.int("id") ?: continue
+                                    when (msg.value.str("method")) {
+                                        "sessions.watch" -> sendJson(
+                                            sMem,
+                                            ch,
+                                            jsonObj("type" to "response", "id" to reqId, "result" to jsonObj("ok" to true)),
+                                        )
+                                        "sessions.open" -> {
+                                            val sid = nextStream
+                                            nextStream += 2U
+                                            sendJson(
+                                                sMem,
+                                                ch,
+                                                jsonObj(
+                                                    "type" to "response.stream",
+                                                    "id" to reqId,
+                                                    "stream" to sid.toLong(),
+                                                    "size" to compressed.size,
+                                                    "encoding" to "deflate",
+                                                ),
+                                            )
+                                            sendBytesChunked(sMem, ch, sid, compressed, chunkSize = 16_384)
+                                            sendJson(sMem, ch, streamEndMessage(sid))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } catch (_: Throwable) {
+                    }
+                }
+                serverJobs.add(job)
+                cMem
+            },
+        )
+
+        try {
+            channel.start()
+            withTimeout(3_000L) { channel.connectionState.first { it is ConnectionState.Online } }
+            val client = HostClient(channel)
+            val snapshot = withTimeout(5_000L) { client.watchAndOpen("sess-big") }
+            val thread = ThreadState.fromSnapshot(snapshot)
+
+            assertEquals(999, thread.seq)
+            assertEquals(680, thread.older)
+            assertEquals(320, thread.entries.size)
+            assertEquals("turn-319", thread.entries.last().id)
+            assertEquals(Int.MAX_VALUE, thread.session.usage?.tokens?.total)
         } finally {
             channel.stop()
             serverJobs.forEach { it.cancel() }

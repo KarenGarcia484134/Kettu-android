@@ -43,11 +43,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -119,6 +121,7 @@ import sh.kettu.android.theme.TextSizeStep
 import sh.kettu.android.ui.common.AlertDialog
 import sh.kettu.android.ui.common.ConcentricLimitRings
 import sh.kettu.android.ui.common.ConnectionStatusDot
+import sh.kettu.android.ui.common.DotMatrix
 import sh.kettu.android.ui.common.HostLinkVisual
 import sh.kettu.android.ui.common.KettuButton
 import sh.kettu.android.ui.common.KettuButtonStyle
@@ -126,7 +129,10 @@ import sh.kettu.android.ui.common.KettuCard
 import sh.kettu.android.ui.common.KettuSwitch
 import sh.kettu.android.ui.common.KettuTag
 import sh.kettu.android.ui.common.LinkConfirmationDialog
+import sh.kettu.android.ui.common.ModalBottomSheet
 import sh.kettu.android.ui.common.UsageLimitViewToggle
+import sh.kettu.android.ui.hosts.HostBanner
+import sh.kettu.android.ui.hosts.routePillColors
 import sh.kettu.kit.account.AccountClient
 import sh.kettu.kit.account.AccountStatus
 import sh.kettu.kit.account.SignInFailure
@@ -230,7 +236,7 @@ internal fun openExternalUrl(context: Context, url: String) {
     }
 }
 
-/** 跳转到 Android 系统当前应用的通知设置页面。 */
+/** Opens Android's per-app notification settings screen. */
 internal fun openAppNotificationSettings(context: Context) {
     val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
         putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
@@ -243,6 +249,20 @@ internal fun openAppNotificationSettings(context: Context) {
         }
         runCatching { context.startActivity(fallback) }
     }
+}
+
+/** Opens Android 16+'s promoted live updates permission screen, falling back to app notification settings. */
+internal fun openPromotedNotificationSettings(context: Context) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA) {
+        val intent = Intent(Settings.ACTION_APP_NOTIFICATION_PROMOTION_SETTINGS).apply {
+            putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        if (runCatching { context.startActivity(intent) }.isSuccess) {
+            return
+        }
+    }
+    openAppNotificationSettings(context)
 }
 
 /** Localized display names for the 6 selectable app icons. */
@@ -818,7 +838,7 @@ fun YouScreen(
                 if (origin == null) {
                     KettuStrings.t("Connected")
                 } else {
-                    val regionName = RelayDisplay.resolveRelayRegionName(origin, relaySnapshot, app.regions.main)
+                    val regionName = RelayDisplay.resolveOfficialRelayRegionName(origin, relaySnapshot, app.regions.main)
                     val rtt = relaySnapshot.roundTripFor(origin)
                     if (rtt != null) "$regionName · $rtt ms" else regionName
                 }
@@ -829,7 +849,7 @@ fun YouScreen(
                     KettuStrings.t("Connected")
                 } else {
                     val name = OwnRelay.name(origin)
-                    val rtt = relaySnapshot.ownRoundTrips[origin]
+                    val rtt = relaySnapshot.ownRoundTripFor(origin)
                     when {
                         s.origins.size > 1 -> "$name +${s.origins.size - 1}"
                         rtt != null -> "$name · $rtt ms"
@@ -841,7 +861,7 @@ fun YouScreen(
                 val kOrigin = s.kettu.firstOrNull()
                 val oOrigin = s.own.firstOrNull()
                 if (kOrigin != null && oOrigin != null) {
-                    "${RelayDisplay.resolveRelayRegionName(kOrigin, relaySnapshot, app.regions.main)} + ${OwnRelay.name(oOrigin)}"
+                    "${RelayDisplay.resolveOfficialRelayRegionName(kOrigin, relaySnapshot, app.regions.main)} + ${OwnRelay.name(oOrigin)}"
                 } else {
                     KettuStrings.t("Connected")
                 }
@@ -1661,7 +1681,7 @@ fun YouSubPageScreen(
 
     when (page) {
         YouSubPage.Account -> AccountSettingsSubScreen(app = app, activity = activity, onBack = onBack)
-        YouSubPage.Connection -> ConnectionSettingsSubScreen(app = app, onBack = onBack)
+        YouSubPage.Connection -> ConnectionSettingsSubScreen(app = app, onBack = onBack, onNavigate = onNavigate)
         YouSubPage.Notifications -> NotificationsSettingsSubScreen(
             app = app,
             activity = activity,
@@ -2379,15 +2399,14 @@ private fun SignOutConfirmDialog(
 // 子页 2：Connection（本地优先、中继开关、实时中继测速表、端到端隐私对照表）
 // ============================================================================
 
-/** Selectable relay node row with radio indicator, optional tag, and live status/RTT trailing line. */
+/** Pure-official relay region radio row used inside the Official relay region picker sheet. */
 @Composable
-private fun RelayNodeSelectionRow(
+private fun OfficialRegionPickerRow(
     title: String,
     subtitle: String? = null,
-    tag: String? = null,
     selected: Boolean,
-    statusVisual: HostLinkVisual? = null,
-    stateText: String? = null,
+    inUse: Boolean = false,
+    trailing: (@Composable () -> Unit)? = null,
     onClick: () -> Unit,
 ) {
     val colors = Palette.colors
@@ -2426,12 +2445,8 @@ private fun RelayNodeSelectionRow(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),
                 )
-                if (!tag.isNullOrBlank()) {
-                    KettuTag(
-                        text = tag,
-                        color = colors.primaryInk,
-                        background = colors.primaryBg,
-                    )
+                if (inUse) {
+                    ConnectionStatusDot(state = HostLinkVisual.Online, size = 7.dp)
                 }
             }
             if (!subtitle.isNullOrBlank()) {
@@ -2444,20 +2459,142 @@ private fun RelayNodeSelectionRow(
                 )
             }
         }
-        if (statusVisual != null && !stateText.isNullOrBlank()) {
+        trailing?.invoke()
+    }
+}
+
+/**
+ * Pure-official Kettu relay region picker sheet (Frame 7).
+ * Strictly lists Automatic (Recommended) plus verified localized official Kettu regions —
+ * owner-hosted relays and raw official hostnames/IPs never appear here.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun OfficialRelayRegionPickerSheet(
+    preference: RelayPreference,
+    regionRows: List<RelayDisplay.ConnectionRegionRow>,
+    measuring: Boolean,
+    onTestSpeeds: () -> Unit,
+    onSelect: (RelayPreference) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = Palette.colors
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val normalizedPref = RelayDisplay.normalizeGlobalOfficialPreference(preference)
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = colors.desk,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
             Row(
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                ConnectionStatusDot(state = statusVisual, size = 8.dp)
                 Text(
-                    text = stateText,
-                    style = KettuType.facts.copy(fontSize = 14.sp),
-                    color = colors.ink2,
+                    text = KettuStrings.t("Official relay regions"),
+                    style = KettuType.navTitle,
+                    color = colors.ink,
+                    modifier = Modifier.weight(1f),
                     maxLines = 1,
-                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
                 )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(enabled = !measuring, onClick = onTestSpeeds)
+                            .padding(horizontal = 8.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        if (measuring) {
+                            DotMatrix(size = 13.dp, color = colors.control)
+                        } else {
+                            KettuIconView(icon = KettuIcon.Refresh, size = 14.dp, tint = colors.control)
+                        }
+                        Text(
+                            text = if (measuring) KettuStrings.t("Testing…") else KettuStrings.t("Test speeds"),
+                            style = KettuType.buttonSmall.copy(fontSize = 13.sp),
+                            color = colors.control,
+                        )
+                    }
+                    TextButton(onClick = onDismiss) {
+                        Text(
+                            text = KettuStrings.t("Done"),
+                            style = KettuType.buttonSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = colors.control,
+                        )
+                    }
+                }
             }
+
+            KettuCard(
+                modifier = Modifier.fillMaxWidth(),
+                cornerRadius = 15.dp,
+                padding = PaddingValues(0.dp),
+            ) {
+                OfficialRegionPickerRow(
+                    title = KettuStrings.t("Automatic"),
+                    subtitle = KettuStrings.t("Picks the fastest official region"),
+                    selected = normalizedPref == RelayPreference.Automatic,
+                    trailing = {
+                        KettuTag(
+                            text = KettuStrings.t("Recommended"),
+                            color = colors.primaryInk,
+                            background = colors.primaryBg,
+                        )
+                    },
+                    onClick = { onSelect(RelayPreference.Automatic) },
+                )
+
+                regionRows.forEach { row ->
+                    SettingsRowDivider()
+                    val selected = normalizedPref == RelayPreference.Official(row.regionId)
+                    OfficialRegionPickerRow(
+                        title = row.name,
+                        subtitle = if (row.inUse) KettuStrings.t("In use") else null,
+                        selected = selected,
+                        inUse = row.inUse,
+                        trailing = {
+                            val rtt = row.rtt
+                            if (rtt != null) {
+                                KettuTag(
+                                    text = "$rtt ms",
+                                    color = if (rtt < 80) colors.success else colors.ink2,
+                                    background = if (rtt < 80) colors.successTint else colors.subtle,
+                                )
+                            } else if (row.inUse) {
+                                KettuTag(
+                                    text = KettuStrings.t("In use"),
+                                    color = colors.success,
+                                    background = colors.successTint,
+                                )
+                            }
+                        },
+                        onClick = { onSelect(RelayPreference.Official(row.regionId)) },
+                    )
+                }
+            }
+
+            Text(
+                text = KettuStrings.t("Only localized official Kettu regions are shown here. Owner-hosted relays are configured per computer."),
+                style = KettuType.facts,
+                color = colors.ink3,
+                modifier = Modifier.padding(horizontal = 4.dp),
+            )
         }
     }
 }
@@ -2466,6 +2603,7 @@ private fun RelayNodeSelectionRow(
 private fun ConnectionSettingsSubScreen(
     app: AppModel,
     onBack: () -> Unit,
+    onNavigate: (AppRoute) -> Unit,
 ) {
     val langVersion = LocalLanguageVersion.current
     val ui by app.state.collectAsState()
@@ -2479,6 +2617,14 @@ private fun ConnectionSettingsSubScreen(
 
     val snapshot by app.regionSnapshot.collectAsState()
     var measuring by remember { mutableStateOf(false) }
+    var showRegionPicker by remember { mutableStateOf(false) }
+
+    // Normalize any legacy global Own relay preference back to Automatic on entry.
+    LaunchedEffect(ui.preferredRelay) {
+        if (ui.preferredRelay is RelayPreference.Own) {
+            app.setPreferredRelay(RelayPreference.Automatic)
+        }
+    }
 
     LaunchedEffect(signedIn, ui.localMode, ui.relayEnabled, hostPairs) {
         app.syncOwnRelays()
@@ -2514,6 +2660,7 @@ private fun ConnectionSettingsSubScreen(
                     reach = st.reach ?: host.remote?.reachState?.value,
                     ownRelay = st.ownRelay,
                     isOwnRelay = host.isOwnRelay,
+                    usesKettuRelay = st.usesKettuRelay,
                 )
             },
             snapshot = snapshot,
@@ -2522,13 +2669,20 @@ private fun ConnectionSettingsSubScreen(
     }
 
     val officialOn = ui.relayEnabled && !ui.localMode
-    val showOfficialNodes = signedIn && officialOn
-    val hasNodes = showOfficialNodes || relayUse.hasOwnRelay
-    val preference = ui.preferredRelay
+    val preference = RelayDisplay.normalizeGlobalOfficialPreference(ui.preferredRelay)
 
-    // Sorted official region rows: active in-use regions first, then standby regions by lowest RTT.
+    // Sorted pure-official region rows: active in-use official regions first, then by lowest RTT.
     val regionRows = remember(snapshot, officialInUseOrigins, langVersion, app.regions.main) {
         RelayDisplay.buildConnectionRegionRows(
+            snapshot = snapshot,
+            inUseOrigins = officialInUseOrigins,
+            main = app.regions.main,
+        )
+    }
+
+    val officialPreferenceSummary = remember(preference, snapshot, officialInUseOrigins, langVersion, app.regions.main) {
+        RelayDisplay.formatOfficialPreferenceSummary(
+            preference = preference,
             snapshot = snapshot,
             inUseOrigins = officialInUseOrigins,
             main = app.regions.main,
@@ -2559,8 +2713,8 @@ private fun ConnectionSettingsSubScreen(
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 36.dp),
             verticalArrangement = Arrangement.spacedBy(20.dp),
         ) {
-            // 1. Official Kettu relay toggle
-            item(key = "conn_switches") {
+            // 1. Official Kettu relay toggle + collapsed pure-official region summary row
+            item(key = "conn_official_relay") {
                 val footerText = when {
                     !signedIn -> if (relayUse.hasOwnRelay) {
                         KettuStrings.t("The official Kettu relay needs a Kettu account. Computers on your own relay still connect without one.")
@@ -2570,8 +2724,8 @@ private fun ConnectionSettingsSubScreen(
                             deviceWord,
                         )
                     }
-                    relayUse.hasOwnRelay ->
-                        KettuStrings.t("This switch controls only the official Kettu relay. Computers on your own relay stay connected.")
+                    officialOn && relayUse.kettuUnreachable && relayUse.kettuOrigins.isEmpty() ->
+                        KettuStrings.t("Kettu keeps trying. On your local network, computers are still reached directly.")
                     else -> null
                 }
                 SettingsGroupSection(
@@ -2580,7 +2734,7 @@ private fun ConnectionSettingsSubScreen(
                 ) {
                     if (signedIn) {
                         val toggleSubtitle = when {
-                            officialOn -> KettuStrings.t("Used when not on your local network")
+                            officialOn -> KettuStrings.t("Reach computers without your own relay and enable one-tap discovery")
                             relayUse.hasOwnRelay -> KettuStrings.t("Off: only local network, VPN, or your own relay")
                             else -> KettuStrings.t("Off: only local network or VPN")
                         }
@@ -2596,6 +2750,17 @@ private fun ConnectionSettingsSubScreen(
                                 app.setRelayEnabled(on)
                             },
                         )
+                        SettingsRowDivider()
+                        SettingsItemRow(
+                            title = KettuStrings.t("Official relay region"),
+                            subtitle = officialPreferenceSummary,
+                            icon = KettuIcon.Globe,
+                            value = KettuStrings.t("Choose"),
+                            valueColor = if (officialOn) colors.control else colors.ink3,
+                            showChevron = true,
+                            enabled = officialOn,
+                            onClick = { showRegionPicker = true },
+                        )
                     } else {
                         SettingsItemRow(
                             title = KettuStrings.t("Official Kettu relay"),
@@ -2607,151 +2772,92 @@ private fun ConnectionSettingsSubScreen(
                 }
             }
 
-            // 2. Selectable relay nodes (Automatic, Own relays, Official regions) + live RTT probing
-            if (hasNodes) {
-                item(key = "conn_nodes") {
-                    val nodesFooter = when {
-                        !showOfficialNodes && preference is RelayPreference.Official ->
-                            KettuStrings.t("Official Kettu relay is off. Automatic or your own relay is used instead.")
-                        showOfficialNodes && relayUse.kettuUnreachable && relayUse.kettuOrigins.isEmpty() ->
-                            KettuStrings.t("Kettu keeps trying. On your local network, computers are still reached directly.")
-                        else -> null
+            // 2. Isolation callout when official Kettu relay is switched off
+            if (signedIn && !officialOn) {
+                item(key = "conn_official_off_callout") {
+                    val ownHostNames = hostPairs.filter { it.second.ownRelay != null }.map { it.second.name }
+                    val calloutTitle = if (ownHostNames.isNotEmpty()) {
+                        KettuStrings.t("Own relay stays connected")
+                    } else {
+                        KettuStrings.t("Local network & VPN unaffected")
                     }
-                    SettingsGroupSection(
-                        header = KettuStrings.t("Relay nodes"),
-                        headerTrailing = {
-                            Row(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .clickable(enabled = !measuring) { triggerPingRefresh() }
-                                    .padding(horizontal = 6.dp, vertical = 2.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            ) {
-                                if (measuring) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(13.dp),
-                                        strokeWidth = 1.8.dp,
-                                        color = colors.control,
-                                    )
-                                } else {
-                                    KettuIconView(icon = KettuIcon.Refresh, size = 14.dp, tint = colors.control)
-                                }
-                                Text(
-                                    text = if (measuring) KettuStrings.t("Testing…") else KettuStrings.t("Test speeds"),
-                                    style = KettuType.buttonSmall.copy(fontSize = 13.sp),
-                                    color = colors.control,
-                                )
-                            }
-                        },
-                        footer = nodesFooter,
-                    ) {
-                        RelayNodeSelectionRow(
-                            title = KettuStrings.t("Automatic"),
-                            subtitle = if (relayUse.hasOwnRelay && showOfficialNodes) {
-                                KettuStrings.t("Fastest across official and own relays")
-                            } else {
-                                KettuStrings.t("Picks the fastest available path")
-                            },
-                            selected = preference == RelayPreference.Automatic,
-                            onClick = { app.setPreferredRelay(RelayPreference.Automatic) },
+                    val calloutBody = if (ownHostNames.isNotEmpty()) {
+                        KettuStrings.tf(
+                            "Turning off the official Kettu relay only stops Kettu-operated servers. Computers using your own relay (%@) and local network / VPN connections remain unaffected.",
+                            ownHostNames.joinToString(", "),
                         )
-
-                        relayUse.ownRelays.forEach { own ->
-                            SettingsRowDivider()
-                            val rttLabel = snapshot.ownRoundTrips[own.origin]?.let { "$it ms" }
-                            val statusVisual = when (own.state) {
-                                OwnRelayStatus.State.IN_USE -> HostLinkVisual.Online
-                                OwnRelayStatus.State.UNREACHABLE -> HostLinkVisual.Failed
-                                OwnRelayStatus.State.STANDBY -> HostLinkVisual.Offline
-                            }
-                            val stateText = when (own.state) {
-                                OwnRelayStatus.State.IN_USE ->
-                                    rttLabel?.let { KettuStrings.tf("In use · %@", it) } ?: KettuStrings.t("In use")
-                                OwnRelayStatus.State.UNREACHABLE ->
-                                    KettuStrings.t("Can't reach")
-                                OwnRelayStatus.State.STANDBY ->
-                                    rttLabel?.let { KettuStrings.tf("Standing by · %@", it) } ?: KettuStrings.t("Standing by")
-                            }
-                            RelayNodeSelectionRow(
-                                title = own.name,
-                                tag = KettuStrings.t("Own relay"),
-                                selected = preference == RelayPreference.Own(own.origin),
-                                statusVisual = statusVisual,
-                                stateText = stateText,
-                                onClick = { app.setPreferredRelay(RelayPreference.Own(own.origin)) },
-                            )
-                        }
-
-                        if (showOfficialNodes) {
-                            regionRows.forEach { row ->
-                                SettingsRowDivider()
-                                val regionId = if (RelayDisplay.isMainRelayOrigin(row.origin, app.regions.main)) {
-                                    "main"
-                                } else {
-                                    snapshot.findRegionByOrigin(row.origin)?.id
-                                        ?: Relay.region(row.origin, app.regions.main)
-                                        ?: "main"
-                                }
-                                val rttLabel = row.rtt?.let { "$it ms" }
-                                val stateText = if (row.inUse) {
-                                    rttLabel?.let { KettuStrings.tf("In use · %@", it) } ?: KettuStrings.t("In use")
-                                } else {
-                                    rttLabel?.let { KettuStrings.tf("Standing by · %@", it) } ?: KettuStrings.t("Standing by")
-                                }
-                                RelayNodeSelectionRow(
-                                    title = row.name,
-                                    selected = preference == RelayPreference.Official(regionId),
-                                    statusVisual = if (row.inUse) HostLinkVisual.Online else HostLinkVisual.Offline,
-                                    stateText = stateText,
-                                    onClick = { app.setPreferredRelay(RelayPreference.Official(regionId)) },
-                                )
-                            }
-                        }
+                    } else {
+                        KettuStrings.t("Turning off the official Kettu relay only stops Kettu-operated servers. Direct LAN, VPN, and owner-hosted relays remain active and unaffected.")
                     }
+                    HostBanner(
+                        title = calloutTitle,
+                        text = calloutBody,
+                        icon = KettuIcon.ShieldCheck,
+                        tone = "info",
+                    )
                 }
             }
 
-            // 3. Per-host active connection status (protects trailing route label from wrapping/truncating)
+            // 3. Connected computers route status summary list (tapping navigates to computer detail)
             if (hostPairs.isNotEmpty()) {
                 item(key = "conn_hosts_now") {
                     SettingsGroupSection(
                         header = KettuStrings.t("Each computer now"),
-                        footer = KettuStrings.t("Kettu moves between direct and the relay by itself, without a drop."),
+                        footer = KettuStrings.t("Owner-hosted relays are configured per computer. Open any computer's page to adjust its relay route preference."),
                     ) {
-                        hostPairs.forEachIndexed { idx, (_, hostUi) ->
+                        hostPairs.forEachIndexed { idx, (host, hostUi) ->
                             if (idx > 0) SettingsRowDivider()
+                            val routeSummary = RelayDisplay.formatConnectionHostRoute(
+                                hostUi = hostUi,
+                                officialRelayOn = officialOn,
+                                signedIn = signedIn,
+                                snapshot = snapshot,
+                                main = app.regions.main,
+                            )
+                            val (pillColor, pillBg) = routePillColors(routeSummary.pill.tone)
+                            val dimmed = hostUi.linkVisual != HostLinkVisual.Online &&
+                                signedIn && !officialOn && hostUi.usesKettuRelay && hostUi.ownRelay == null
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .clickable { onNavigate(AppRoute.Host(host.id)) }
+                                    .alpha(if (dimmed) 0.65f else 1f)
                                     .padding(horizontal = 14.dp, vertical = 12.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                             ) {
                                 Box(modifier = Modifier.width(24.dp), contentAlignment = Alignment.Center) {
-                                    HostSystemIcon(system = hostUi.platform, size = 19.dp, tint = colors.ink)
-                                }
-                                Text(
-                                    text = hostUi.name,
-                                    modifier = Modifier.weight(1f),
-                                    style = KettuType.rowTitle,
-                                    color = colors.ink,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    ConnectionStatusDot(state = hostUi.linkVisual, size = 7.dp)
-                                    Text(
-                                        text = formatHostReachShort(hostUi, snapshot, app.regions.main),
-                                        style = KettuType.facts,
-                                        color = colors.ink2,
-                                        maxLines = 1,
-                                        softWrap = false,
+                                    HostSystemIcon(
+                                        system = hostUi.platform,
+                                        size = 19.dp,
+                                        tint = if (hostUi.linkVisual == HostLinkVisual.Online) colors.ink else colors.ink3,
                                     )
                                 }
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(
+                                        text = hostUi.name,
+                                        style = KettuType.rowTitle,
+                                        color = colors.ink,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = routeSummary.detail,
+                                        style = KettuType.facts,
+                                        color = colors.ink3,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                KettuTag(
+                                    text = routeSummary.pill.label,
+                                    color = pillColor,
+                                    background = pillBg,
+                                )
+                                KettuIconView(icon = KettuIcon.ChevronRight, size = 15.dp, tint = colors.faint)
                             }
                         }
                     }
@@ -2807,6 +2913,19 @@ private fun ConnectionSettingsSubScreen(
                 }
             }
         }
+    }
+
+    if (showRegionPicker && signedIn && officialOn) {
+        OfficialRelayRegionPickerSheet(
+            preference = preference,
+            regionRows = regionRows,
+            measuring = measuring,
+            onTestSpeeds = ::triggerPingRefresh,
+            onSelect = { next ->
+                app.setPreferredRelay(next)
+            },
+            onDismiss = { showRegionPicker = false },
+        )
     }
 }
 
@@ -2864,6 +2983,8 @@ private fun NotificationsSettingsSubScreen(
     val hostPairs = ui.hosts.map { it to it.state.collectAsState().value }
 
     var systemGranted by remember { mutableStateOf(app.notifications.hasPermission()) }
+    var promotedGranted by remember { mutableStateOf(app.notifications.canPostPromotedNotifications()) }
+    val supportsPromoted = remember { app.notifications.supportsPromotedLiveUpdates() }
     var masterEnabled by remember { mutableStateOf(app.notifications.enabled) }
     var liveUpdates by remember { mutableStateOf(app.notifications.liveUpdatesEnabled) }
     var keepAliveInBackground by remember { mutableStateOf(app.notifications.keepAliveInBackgroundEnabled) }
@@ -2874,18 +2995,27 @@ private fun NotificationsSettingsSubScreen(
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted ->
         systemGranted = granted || app.notifications.hasPermission()
+        promotedGranted = app.notifications.canPostPromotedNotifications()
         if (systemGranted) {
             app.notifications.ensureChannels()
             app.syncWidgetsAndLiveNotifications()
         }
     }
 
-    // 返回页面时重新同步系统通知权限状态
+    // Re-sync system notification & API 36+ promoted live update permissions when returning from Android settings.
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                systemGranted = app.notifications.hasPermission()
+                val nextSystem = app.notifications.hasPermission()
+                val nextPromoted = app.notifications.canPostPromotedNotifications()
+                val changed = nextSystem != systemGranted || nextPromoted != promotedGranted
+                systemGranted = nextSystem
+                promotedGranted = nextPromoted
+                if (changed) {
+                    if (nextSystem) app.notifications.ensureChannels()
+                    app.syncWidgetsAndLiveNotifications()
+                }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -3080,12 +3210,8 @@ private fun NotificationsSettingsSubScreen(
                     header = if (KettuStrings.isChinese()) "这台设备上的展示方式" else "On this device",
                 ) {
                     SettingsToggleRow(
-                        title = if (KettuStrings.isChinese()) "Live Updates 持续等待通知" else "Live Updates",
-                        subtitle = if (KettuStrings.isChinese()) {
-                            "有请求等待你批准时，在状态栏与锁屏保持一条常驻实时提醒"
-                        } else {
-                            "Keep an ongoing status bar and Lock Screen banner while requests wait for you"
-                        },
+                        title = KettuStrings.t("Live updates"),
+                        subtitle = KettuStrings.t("Show active sessions and pending requests in the status bar and on the Lock Screen"),
                         icon = KettuIcon.Activity,
                         checked = liveUpdates,
                         enabled = controlsActive,
@@ -3095,6 +3221,36 @@ private fun NotificationsSettingsSubScreen(
                             app.syncWidgetsAndLiveNotifications()
                         },
                     )
+                    if (supportsPromoted) {
+                        SettingsRowDivider()
+                        SettingsItemRow(
+                            title = KettuStrings.t("System live updates permission"),
+                            subtitle = KettuStrings.t("Allow Android to show active Kettu sessions in the status bar and on the Lock Screen"),
+                            icon = KettuIcon.Settings,
+                            trailing = {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    ConnectionStatusDot(
+                                        state = if (promotedGranted) HostLinkVisual.Online else HostLinkVisual.Failed,
+                                        size = 7.dp,
+                                    )
+                                    Text(
+                                        text = if (promotedGranted) {
+                                            KettuStrings.t("Allowed")
+                                        } else {
+                                            KettuStrings.t("Off")
+                                        },
+                                        style = KettuType.facts,
+                                        color = if (promotedGranted) colors.ink2 else colors.danger,
+                                    )
+                                }
+                            },
+                            showExternal = true,
+                            onClick = { openPromotedNotificationSettings(activity) },
+                        )
+                    }
                     SettingsRowDivider()
                     SettingsToggleRow(
                         title = if (KettuStrings.isChinese()) "后台运行会话时保持连接" else "Keep connection active in background",

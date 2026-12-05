@@ -128,6 +128,8 @@ import sh.kettu.kit.model.CommentAnchor
 import sh.kettu.kit.model.CommentThread
 import sh.kettu.kit.model.ConfigOption
 import sh.kettu.kit.model.HostEventMessage
+import sh.kettu.kit.model.KettuLink
+import sh.kettu.kit.model.LocalFileLink
 import sh.kettu.kit.model.Pace
 import sh.kettu.kit.model.RoundState
 import sh.kettu.kit.model.RoundView
@@ -858,7 +860,17 @@ fun TaskDocumentScreen(
                         } else {
                             KettuMarkdown(
                                 markdown = md,
-                                onLinkClick = { url -> pendingExternalUrl = url },
+                                onLinkClick = { url ->
+                                    val trimmed = url.trim()
+                                    when {
+                                        KettuLink.isKettuUri(trimmed) ->
+                                            app.handleIncomingUri(Uri.parse(trimmed), preferredHostId = host.id)
+                                        LocalFileLink.isExternalLink(trimmed) ->
+                                            pendingExternalUrl = trimmed
+                                        trimmed.isEmpty() || trimmed.startsWith("#") -> Unit
+                                        else -> app.showToast(KettuStrings.t("Cannot open link"))
+                                    }
+                                },
                             )
                         }
                     }

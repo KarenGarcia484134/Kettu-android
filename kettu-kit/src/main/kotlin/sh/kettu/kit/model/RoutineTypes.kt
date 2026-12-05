@@ -5,6 +5,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.descriptors.PrimitiveKind
 import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
+import kotlinx.serialization.descriptors.SerialDescriptor
 import kotlinx.serialization.descriptors.buildClassSerialDescriptor
 import kotlinx.serialization.encoding.Decoder
 import kotlinx.serialization.encoding.Encoder
@@ -12,14 +13,18 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonDecoder
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonEncoder
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.put
+import sh.kettu.kit.core.bool
 import sh.kettu.kit.core.double
 import sh.kettu.kit.core.int
 import sh.kettu.kit.core.jsonObjNullable
+import sh.kettu.kit.core.obj
 import sh.kettu.kit.core.str
 import java.time.Instant
 import java.time.ZoneId
@@ -840,6 +845,8 @@ data class Routine(
     companion object {
         val TIME_LIMITS: List<Int> = listOf(15, 30, 60, 120, 240)
         const val KEPT_RUN_SESSIONS: Int = 100
+        /** How many runs can work at once across all routines. */
+        const val WORKING_RUNS: Int = 2
         val AGENTS: List<String> = listOf("claude-code", "codex")
 
         fun next(routines: List<Routine>): Routine? =
@@ -938,5 +945,266 @@ sealed class RoutineChange {
         is Scope -> mapOf("scope" to ModelJson.encodeToJsonElement(scope))
         is TimeLimitMinutes -> mapOf("timeLimitMinutes" to JsonPrimitive(minutes))
         is Enabled -> mapOf("enabled" to JsonPrimitive(enabled))
+    }
+}
+
+/**
+ * An agent's creation, change, deletion, or run of a routine: a confirmation card while it waits
+ * for the user (`outcome == null`), then the settled line it leaves. Every one asks, in Full access too.
+ */
+@Serializable(with = RoutineChangeEntrySerializer::class)
+data class RoutineChangeEntry(
+    val id: String,
+    val action: Action,
+    /** Target routine ID; null when proposing a new routine. */
+    val routineId: String? = null,
+    /** The routine as it is to be: created, changed, deleted, or run. */
+    val routine: CardFields,
+    /** Snapshot prior to modification so update cards list only what differs; else null. */
+    val before: CardFields? = null,
+    /** Number of run sessions deleted with the routine (delete action only); else null. */
+    val sessions: Int? = null,
+    /** Expiry timestamp (ms) after which an unanswered card counts as declined. */
+    val expiresAt: Double = 0.0,
+    val outcome: Outcome? = null,
+    /** Set when a paired device answered; null when the host's own window did. */
+    val device: FromDevice? = null,
+    val after: String? = null,
+) {
+    @Serializable(with = RoutineChangeActionSerializer::class)
+    enum class Action(val rawValue: String) {
+        CREATE("create"),
+        UPDATE("update"),
+        DELETE("delete"),
+        RUN("run");
+
+        companion object {
+            fun fromRawOrNull(raw: String?): Action? =
+                entries.firstOrNull { it.rawValue == raw }
+        }
+    }
+
+    enum class Decision(val rawValue: String) {
+        CONFIRM("confirm"),
+        DECLINE("decline"),
+    }
+
+    /** Cross-harness session permission preset optionally applied to a routine's runs. */
+    @Serializable(with = RoutinePermissionModeSerializer::class)
+    sealed class PermissionMode {
+        data object Ask : PermissionMode()
+        data object AcceptEdits : PermissionMode()
+        data object Auto : PermissionMode()
+        data object FullAccess : PermissionMode()
+        data class Other(val value: String) : PermissionMode()
+
+        val rawValue: String
+            get() = when (this) {
+                Ask -> "ask"
+                AcceptEdits -> "accept-edits"
+                Auto -> "auto"
+                FullAccess -> "full-access"
+                is Other -> value
+            }
+
+        companion object {
+            fun fromRaw(raw: String): PermissionMode = when (raw) {
+                "ask" -> Ask
+                "accept-edits" -> AcceptEdits
+                "auto" -> Auto
+                "full-access" -> FullAccess
+                else -> Other(raw)
+            }
+        }
+    }
+
+    /** A routine's settings as its confirmation card shows them. */
+    @Serializable
+    data class CardFields(
+        val name: String = "",
+        val prompt: String = "",
+        val schedule: Schedule = Schedule.STANDARD,
+        /** Null for the routine's own scratch folder. */
+        val projectPath: String? = null,
+        val agentId: String = "claude-code",
+        /** The model's and effort's display names; null for the agent's own default. */
+        val model: String? = null,
+        val effort: String? = null,
+        val scope: PermissionScope = PermissionScope.STANDARD,
+        val permissionMode: PermissionMode? = null,
+        val allowSubsessions: Boolean? = null,
+        val timeLimitMinutes: Int = 60,
+        val enabled: Boolean = true,
+    )
+
+    /** What became of a routine card once answered, timed out, or ended. */
+    @Serializable(with = RoutineChangeOutcomeSerializer::class)
+    sealed class Outcome {
+        data class Done(val routineId: String) : Outcome()
+        data object Declined : Outcome()
+        data object Expired : Outcome()
+        data object Ended : Outcome()
+        data class Failed(val message: String) : Outcome()
+    }
+}
+
+private object RoutineChangeActionSerializer : KSerializer<RoutineChangeEntry.Action> {
+    override val descriptor: SerialDescriptor =
+        PrimitiveSerialDescriptor("RoutineChangeAction", PrimitiveKind.STRING)
+
+    override fun serialize(encoder: Encoder, value: RoutineChangeEntry.Action) =
+        encoder.encodeString(value.rawValue)
+
+    override fun deserialize(decoder: Decoder): RoutineChangeEntry.Action {
+        val raw = decoder.decodeString()
+        return RoutineChangeEntry.Action.fromRawOrNull(raw)
+            ?: throw SerializationException("Unknown RoutineChangeEntry.Action: $raw")
+    }
+}
+
+private object RoutinePermissionModeSerializer : KSerializer<RoutineChangeEntry.PermissionMode> {
+    override val descriptor: SerialDescriptor =
+        PrimitiveSerialDescriptor("RoutinePermissionMode", PrimitiveKind.STRING)
+
+    override fun serialize(encoder: Encoder, value: RoutineChangeEntry.PermissionMode) =
+        encoder.encodeString(value.rawValue)
+
+    override fun deserialize(decoder: Decoder): RoutineChangeEntry.PermissionMode =
+        RoutineChangeEntry.PermissionMode.fromRaw(decoder.decodeString())
+}
+
+private object RoutineChangeOutcomeSerializer : KSerializer<RoutineChangeEntry.Outcome> {
+    override val descriptor: SerialDescriptor = buildClassSerialDescriptor("RoutineChangeOutcome")
+
+    override fun serialize(encoder: Encoder, value: RoutineChangeEntry.Outcome) {
+        val jsonEncoder = encoder as? JsonEncoder
+            ?: throw SerializationException("RoutineChangeOutcome supports JSON encoding only")
+        val obj = when (value) {
+            is RoutineChangeEntry.Outcome.Done -> buildJsonObject {
+                put("kind", "done")
+                put("routineId", value.routineId)
+            }
+            RoutineChangeEntry.Outcome.Declined -> buildJsonObject { put("kind", "declined") }
+            RoutineChangeEntry.Outcome.Expired -> buildJsonObject { put("kind", "expired") }
+            RoutineChangeEntry.Outcome.Ended -> buildJsonObject { put("kind", "ended") }
+            is RoutineChangeEntry.Outcome.Failed -> buildJsonObject {
+                put("kind", "failed")
+                put("message", value.message)
+            }
+        }
+        jsonEncoder.encodeJsonElement(obj)
+    }
+
+    override fun deserialize(decoder: Decoder): RoutineChangeEntry.Outcome {
+        val jsonDecoder = decoder as? JsonDecoder
+            ?: throw SerializationException("RoutineChangeOutcome supports JSON decoding only")
+        val obj = jsonDecoder.decodeJsonElement() as? JsonObject
+            ?: throw SerializationException("RoutineChangeOutcome must be a JSON object")
+        return when (obj.str("kind")) {
+            "done" -> RoutineChangeEntry.Outcome.Done(routineId = obj.str("routineId") ?: "")
+            "declined" -> RoutineChangeEntry.Outcome.Declined
+            "expired" -> RoutineChangeEntry.Outcome.Expired
+            "ended" -> RoutineChangeEntry.Outcome.Ended
+            "failed" -> RoutineChangeEntry.Outcome.Failed(message = obj.str("message") ?: "")
+            else -> throw SerializationException("Unknown RoutineChangeEntry.Outcome: ${obj.str("kind")}")
+        }
+    }
+}
+
+private object RoutineChangeEntrySerializer : KSerializer<RoutineChangeEntry> {
+    override val descriptor: SerialDescriptor = buildClassSerialDescriptor("RoutineChangeEntry")
+
+    override fun serialize(encoder: Encoder, value: RoutineChangeEntry) {
+        val jsonEncoder = encoder as? JsonEncoder
+            ?: throw SerializationException("RoutineChangeEntry supports JSON encoding only")
+        val obj = buildJsonObject {
+            put("id", value.id)
+            put("action", value.action.rawValue)
+            put("routineId", value.routineId?.let(::JsonPrimitive) ?: JsonNull)
+            put("routine", ModelJson.encodeToJsonElement(value.routine))
+            put("before", value.before?.let { ModelJson.encodeToJsonElement(it) } ?: JsonNull)
+            put("sessions", value.sessions?.let(::JsonPrimitive) ?: JsonNull)
+            put("expiresAt", value.expiresAt)
+            put("outcome", value.outcome?.let { ModelJson.encodeToJsonElement(it) } ?: JsonNull)
+            value.device?.let { put("device", ModelJson.encodeToJsonElement(it)) }
+            put("after", value.after?.let(::JsonPrimitive) ?: JsonNull)
+        }
+        jsonEncoder.encodeJsonElement(obj)
+    }
+
+    override fun deserialize(decoder: Decoder): RoutineChangeEntry {
+        val jsonDecoder = decoder as? JsonDecoder
+            ?: throw SerializationException("RoutineChangeEntry supports JSON decoding only")
+        val obj = jsonDecoder.decodeJsonElement() as? JsonObject
+            ?: throw SerializationException("RoutineChangeEntry must be a JSON object")
+        val id = obj.str("id") ?: throw SerializationException("Missing routine_change id")
+        val actionRaw = obj.str("action")
+        val action = RoutineChangeEntry.Action.fromRawOrNull(actionRaw)
+            ?: throw SerializationException("Unknown routine_change action: $actionRaw")
+        val routineId = obj.str("routineId")
+        val routineObj = obj.obj("routine")
+            ?: throw SerializationException("Missing routine_change routine")
+        val routine = decodeCardFields(routineObj)
+        val before = obj["before"]?.takeIf { it !is JsonNull }?.let { raw ->
+            val beforeObj = raw as? JsonObject
+                ?: throw SerializationException("routine_change before must be a JSON object")
+            decodeCardFields(beforeObj)
+        }
+        val sessions = obj.int("sessions")
+        val expiresAt = obj.double("expiresAt") ?: 0.0
+        val device = obj["device"]?.takeIf { it !is JsonNull }
+            ?.let { ModelJson.decodeFromJsonElement<FromDevice>(it) }
+        val after = obj.str("after")
+        val outcome = obj["outcome"]?.takeIf { it !is JsonNull }?.let { raw ->
+            val outObj = raw as? JsonObject
+                ?: throw SerializationException("routine_change outcome must be a JSON object")
+            when (outObj.str("kind")) {
+                "done" -> RoutineChangeEntry.Outcome.Done(
+                    routineId = outObj.str("routineId") ?: routineId ?: "",
+                )
+                "declined" -> RoutineChangeEntry.Outcome.Declined
+                "expired" -> RoutineChangeEntry.Outcome.Expired
+                "ended" -> RoutineChangeEntry.Outcome.Ended
+                "failed" -> RoutineChangeEntry.Outcome.Failed(message = outObj.str("message") ?: "")
+                else -> null
+            }
+        }
+        return RoutineChangeEntry(
+            id = id,
+            action = action,
+            routineId = routineId,
+            routine = routine,
+            before = before,
+            sessions = sessions,
+            expiresAt = expiresAt,
+            outcome = outcome,
+            device = device,
+            after = after,
+        )
+    }
+
+    private fun decodeCardFields(obj: JsonObject): RoutineChangeEntry.CardFields {
+        val scheduleEl = obj["schedule"]?.takeIf { it !is JsonNull }
+            ?: throw SerializationException("Missing routine_change schedule")
+        val schedule = ModelJson.decodeFromJsonElement<Schedule>(scheduleEl)
+        val scope = obj["scope"]?.takeIf { it !is JsonNull }
+            ?.let { ModelJson.decodeFromJsonElement<PermissionScope>(it) }
+            ?: PermissionScope.STANDARD
+        val permissionMode = obj.str("permissionMode")
+            ?.let { RoutineChangeEntry.PermissionMode.fromRaw(it) }
+        return RoutineChangeEntry.CardFields(
+            name = obj.str("name") ?: "",
+            prompt = obj.str("prompt") ?: "",
+            schedule = schedule,
+            projectPath = obj.str("projectPath"),
+            agentId = obj.str("agentId") ?: "claude-code",
+            model = obj.str("model"),
+            effort = obj.str("effort"),
+            scope = scope,
+            permissionMode = permissionMode,
+            allowSubsessions = obj.bool("allowSubsessions"),
+            timeLimitMinutes = obj.int("timeLimitMinutes") ?: 60,
+            enabled = obj.bool("enabled") ?: true,
+        )
     }
 }

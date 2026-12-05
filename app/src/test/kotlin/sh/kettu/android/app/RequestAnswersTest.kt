@@ -15,6 +15,7 @@ import sh.kettu.kit.model.PermissionKind
 import sh.kettu.kit.model.ProjectHooksEntry
 import sh.kettu.kit.model.ProjectMcpEntry
 import sh.kettu.kit.model.QuestionAnswer
+import sh.kettu.kit.model.RoutineChangeEntry
 import sh.kettu.kit.model.SettingsChangeEntry
 import sh.kettu.kit.model.SurfaceAccessEntry
 import sh.kettu.kit.model.ThreadRequest
@@ -126,6 +127,10 @@ class RequestAnswersTest {
         assertEquals(HostRequestEntry.AppChoice.DENY, appChoice("anything else"))
         assertEquals(SettingsChangeEntry.Decision.CHANGE, settingsDecision("allow"))
         assertEquals(SurfaceAccessEntry.Choice.DENY, surfaceChoice("anything else"))
+        assertEquals(RoutineChangeEntry.Decision.CONFIRM, routineChangeDecision("confirm"))
+        assertEquals(RoutineChangeEntry.Decision.CONFIRM, routineChangeDecision("allow"))
+        assertEquals(RoutineChangeEntry.Decision.DECLINE, routineChangeDecision("decline"))
+        assertEquals(RoutineChangeEntry.Decision.DECLINE, routineChangeDecision("reject_once"))
     }
 
     @Test
@@ -191,5 +196,20 @@ class RequestAnswersTest {
         assertFalse(answerAllows(report, "sent", mapOf("reportId" to "KR-123456")))
         assertFalse(answerAllows(report, "saved", emptyMap()))
         assertFalse(answerAllows(report, "skipped", emptyMap()))
+    }
+
+    @Test
+    fun `confirming a routine change needs biometric verification and declining does not`() {
+        val routineChange = ThreadRequest.RoutineChange(
+            RoutineChangeEntry(
+                id = "rc-1",
+                action = RoutineChangeEntry.Action.CREATE,
+                routine = RoutineChangeEntry.CardFields(name = "Morning triage"),
+            ),
+        )
+        assertTrue(answerAllows(routineChange, "confirm", emptyMap()))
+        assertTrue(answerAllows(routineChange, "allow", emptyMap()))
+        assertFalse(answerAllows(routineChange, "decline", emptyMap()))
+        assertFalse(answerAllows(routineChange, "reject_once", emptyMap()))
     }
 }

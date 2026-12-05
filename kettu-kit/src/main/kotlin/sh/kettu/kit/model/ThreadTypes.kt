@@ -68,6 +68,7 @@ sealed class ThreadEntry {
     data class BotDispatch(val entry: BotDispatchEntry) : ThreadEntry() { override val id: String get() = entry.id }
     data class BotHandoff(val entry: BotHandoffEntry) : ThreadEntry() { override val id: String get() = entry.id }
     data class BotChange(val entry: BotChangeEntry) : ThreadEntry() { override val id: String get() = entry.id }
+    data class RoutineChange(val entry: RoutineChangeEntry) : ThreadEntry() { override val id: String get() = entry.id }
     data class GenUi(val entry: GenUiEntry) : ThreadEntry() { override val id: String get() = entry.id }
     data class Unsupported(override val id: String, val kind: String) : ThreadEntry()
 
@@ -93,6 +94,7 @@ sealed class ThreadEntry {
         is SettingsChange -> if (entry.asked && entry.outcome == null) ThreadRequest.SettingsChange(entry) else null
         is SurfaceAccess -> if (entry.decision == null) ThreadRequest.SurfaceAccess(entry) else null
         is BotChange -> if (entry.outcome == null) ThreadRequest.BotChange(entry) else null
+        is RoutineChange -> if (entry.outcome == null) ThreadRequest.RoutineChange(entry) else null
         is GenUi -> if (entry.status == GenUiStatus.WAITING) ThreadRequest.GenUi(entry) else null
         else -> null
     }
@@ -140,6 +142,7 @@ sealed class ThreadEntry {
                 "bot_dispatch" -> decodeEntry<BotDispatchEntry>(json, id, kind) { BotDispatch(it) }
                 "bot_handoff" -> decodeEntry<BotHandoffEntry>(json, id, kind) { BotHandoff(it) }
                 "bot_change" -> decodeEntry<BotChangeEntry>(json, id, kind) { BotChange(it) }
+                "routine_change" -> decodeEntry<RoutineChangeEntry>(json, id, kind) { RoutineChange(it) }
                 "genui" -> runCatching { GenUi(GenUiEntry.fromJson(json)) }
                     .getOrElse { Unsupported(id = id, kind = kind) }
                 "session_message" -> decodeEntry<SessionMessageWire>(json, id, kind) { msg ->
@@ -251,6 +254,11 @@ sealed class ThreadRequest {
         override val id: String get() = entry.id
     }
 
+    /** Agent-proposed routine create/update/delete/run confirmation card. */
+    data class RoutineChange(val entry: RoutineChangeEntry) : ThreadRequest() {
+        override val id: String get() = entry.id
+    }
+
     /** Blocking in-session GenUI card awaiting user submission or dismissal. */
     data class GenUi(val entry: GenUiEntry) : ThreadRequest() {
         override val id: String get() = entry.id
@@ -301,21 +309,27 @@ data class ThoughtEntry(
     val durationMs: Double? = null,
 )
 
-/** 工具调用输入过长时的摘要占位（此时 `rawInput` 为 null）。 */
+/** Digest placeholder for an oversized tool input (when `rawInput` is omitted). */
 @Serializable
 data class ToolInputDigest(
+    @Serializable(with = FlexibleIntSerializer::class)
     val size: Int,
+    @Serializable(with = FlexibleIntSerializer::class)
     val lines: Int,
 )
 
-/** 工具输出或 Diff 过长时的摘要占位。 */
+/** Digest placeholder for an oversized tool output or diff. */
 @Serializable
 data class ContentDigest(
     val of: Of,
+    @Serializable(with = FlexibleIntSerializer::class)
     val size: Int,
+    @Serializable(with = FlexibleIntSerializer::class)
     val lines: Int? = null,
     val path: String? = null,
+    @Serializable(with = FlexibleIntSerializer::class)
     val added: Int? = null,
+    @Serializable(with = FlexibleIntSerializer::class)
     val removed: Int? = null,
 ) {
     @Serializable(with = ContentDigestOfSerializer::class)
@@ -661,13 +675,14 @@ data class CompactionEntry(
     val summary: String,
 )
 
-/** 轮次结束分隔线条目。 */
+/** Turn completion divider entry. */
 @Serializable
 data class TurnEndEntry(
     val id: String,
     val stopReason: StopReason,
     val durationMs: Double,
     /** Context tokens reported when this turn ended, used for prompt cache resend estimates. */
+    @Serializable(with = FlexibleIntSerializer::class)
     val used: Int? = null,
 )
 

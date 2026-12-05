@@ -23,7 +23,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
@@ -64,6 +63,7 @@ import sh.kettu.android.app.HostUpdateBadge
 import sh.kettu.android.app.KettuStrings
 import sh.kettu.android.app.MarketTabKind
 import sh.kettu.android.app.NewSessionTarget
+import sh.kettu.android.app.RelayDisplay
 import sh.kettu.android.app.SessionPanelKind
 import sh.kettu.android.app.SessionRef
 import sh.kettu.android.theme.AgentMark
@@ -114,7 +114,7 @@ import sh.kettu.kit.model.ProjectWorktreeSettings
 import sh.kettu.kit.model.RemoteAccessStatus
 import sh.kettu.kit.model.SessionSummary
 import sh.kettu.kit.model.UsageTotal
-import sh.kettu.kit.remote.OwnRelay
+import sh.kettu.kit.remote.HostRelayPreference
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -420,11 +420,63 @@ fun HostDashboardScreen(
                 }
             }
 
-            // Own relay connection detail card (mirrors iOS HostView.ownRelayConnection).
-            val ownOrigin = host.ownRelayEndpoint?.url ?: hostUi.ownRelay
-            val ownName = ownOrigin?.let { OwnRelay.name(it) } ?: hostUi.ownRelayName
-            ownName?.let { activeOwnName ->
-                item {
+            // Per-host relay route preference segmented control on dual-relay hosts (Frame 8).
+            if (hostUi.hasDualRelay) {
+                item(key = "host_relay_route_pref") {
+                    KettuSectionHeader(title = KettuStrings.t("Relay route preference"))
+                    Spacer(Modifier.height(4.dp))
+                    KettuCard(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp),
+                        padding = PaddingValues(14.dp),
+                    ) {
+                        KettuSegmentedControl(
+                            options = listOf(
+                                HostRelayPreference.AUTO to KettuStrings.t("Auto"),
+                                HostRelayPreference.OWN to KettuStrings.t("Prefer own"),
+                                HostRelayPreference.OFFICIAL to KettuStrings.t("Official only"),
+                            ),
+                            selected = hostUi.relayRoutePreference,
+                            onSelect = { nextPref ->
+                                host.setRelayRoutePreference(nextPref)
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        val helperText = when (hostUi.relayRoutePreference) {
+                            HostRelayPreference.AUTO -> KettuStrings.t(
+                                "Automatically picks the fastest path between your own relay and the official Kettu relay. Direct LAN always takes priority.",
+                            )
+                            HostRelayPreference.OWN -> KettuStrings.t(
+                                "Prefers this computer's own relay and falls back to the official Kettu relay if unreachable. Direct LAN always takes priority.",
+                            )
+                            HostRelayPreference.OFFICIAL -> KettuStrings.t(
+                                "Uses only the official Kettu relay when connecting remotely. Direct LAN always takes priority.",
+                            )
+                        }
+                        Text(
+                            text = helperText,
+                            style = KettuType.facts,
+                            color = colors.ink3,
+                        )
+                    }
+                }
+            }
+
+            // Unified privacy-safe Connection detail card (Frame 8).
+            if (host.remote != null || hostUi.ownRelay != null) {
+                item(key = "host_connection_detail") {
+                    val currentRouteText = RelayDisplay.formatHostDetailCurrentRoute(
+                        hostUi = hostUi,
+                        snapshot = regionSnapshot,
+                        main = app.regions.main,
+                    )
+                    val availablePathsText = RelayDisplay.formatHostAvailablePaths(hostUi)
+                    val directAddr = hostUi.primaryDirectAddress
+                    val deviceName = hostUi.deviceName?.trim()?.takeIf { it.isNotEmpty() }
+                    val ownOnlyHost = hostUi.ownRelay != null && !hostUi.usesKettuRelay
+
                     KettuSectionHeader(title = KettuStrings.t("Connection"))
                     Spacer(Modifier.height(4.dp))
                     KettuCard(
@@ -433,56 +485,37 @@ fun HostDashboardScreen(
                             .padding(horizontal = 16.dp),
                         padding = PaddingValues(0.dp),
                     ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Text(
-                                text = KettuStrings.t("Route"),
-                                style = KettuType.rowTitle,
-                                color = colors.ink,
-                            )
-                            Text(
-                                text = if (hostUi.usesKettuRelay) {
-                                    KettuStrings.tf("Kettu relay and %@", activeOwnName)
-                                } else {
-                                    KettuStrings.tf("Its own relay, %@", activeOwnName)
-                                },
-                                style = KettuType.facts,
-                                color = colors.ink2,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                        HostConnectionDetailRow(
+                            label = KettuStrings.t("Current route"),
+                            value = currentRouteText,
+                        )
+                        HostCardDivider()
+                        HostConnectionDetailRow(
+                            label = KettuStrings.t("Available paths"),
+                            value = availablePathsText,
+                        )
+                        if (directAddr != null) {
+                            HostCardDivider()
+                            HostConnectionDetailRow(
+                                label = KettuStrings.t("Direct address"),
+                                value = "${directAddr.host}:${directAddr.port}",
+                                mono = true,
                             )
                         }
-                        if (!hostUi.usesKettuRelay) {
-                            HorizontalDivider(
-                                modifier = Modifier.padding(start = 14.dp),
-                                thickness = 0.5.dp,
-                                color = colors.lineSubtle,
+                        if (deviceName != null) {
+                            HostCardDivider()
+                            HostConnectionDetailRow(
+                                label = KettuStrings.t("This device"),
+                                value = deviceName,
                             )
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                            ) {
-                                Text(
-                                    text = KettuStrings.t("Kettu account"),
-                                    style = KettuType.rowTitle,
-                                    color = colors.ink,
-                                )
-                                Text(
-                                    text = KettuStrings.t("Not needed for this computer"),
-                                    style = KettuType.facts,
-                                    color = colors.ink3,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
+                        }
+                        if (ownOnlyHost) {
+                            HostCardDivider()
+                            HostConnectionDetailRow(
+                                label = KettuStrings.t("Kettu account"),
+                                value = KettuStrings.t("Not needed"),
+                                muted = true,
+                            )
                         }
                     }
                     Spacer(Modifier.height(6.dp))
@@ -748,6 +781,40 @@ fun HostDashboardScreen(
 }
 
 @Composable
+private fun HostConnectionDetailRow(
+    label: String,
+    value: String,
+    mono: Boolean = false,
+    muted: Boolean = false,
+) {
+    val colors = Palette.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text(
+            text = label,
+            style = KettuType.rowTitle,
+            color = colors.ink,
+            maxLines = 1,
+            softWrap = false,
+        )
+        Text(
+            text = value,
+            style = if (mono) KettuType.code else KettuType.facts,
+            color = if (muted) colors.ink3 else colors.ink2,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+            textAlign = androidx.compose.ui.text.style.TextAlign.End,
+        )
+    }
+}
+
+@Composable
 private fun DashboardFigureTile(
     count: Int,
     label: String,
@@ -935,11 +1002,7 @@ fun HostLoadScreen(
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             if (hostUi.linkVisual == HostLinkVisual.Online) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(24.dp),
-                                    strokeWidth = 2.dp,
-                                    color = colors.control,
-                                )
+                                DotMatrix(size = 22.dp, color = colors.control)
                                 Text(
                                     text = KettuStrings.t("Waiting for live metrics…"),
                                     style = KettuType.facts,
@@ -1669,7 +1732,7 @@ private fun AddProjectPathBrowserSheet(
         ) {
             if (loading && folders.isEmpty()) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = colors.control)
+                    DotMatrix(size = 20.dp, color = colors.control)
                 }
             } else if (folders.isEmpty()) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {

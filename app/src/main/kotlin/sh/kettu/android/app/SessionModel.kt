@@ -206,8 +206,10 @@ class SessionModel(
 ) {
     companion object {
         internal const val DEFAULT_PATCH_COALESCE_MS = 16L
-        /** 用户开始打字时预热空闲 Agent 的节流间隔（毫秒，对齐桌面端 60 s）。 */
+        /** Throttle interval (ms) for pre-warming an idle agent when typing (matches desktop 60 s). */
         internal const val ATTACH_EARLY_THROTTLE_MS = 60_000L
+        /** Maximum live patch batches buffered while a snapshot is in flight before forcing a resync. */
+        internal const val MAX_EARLY_PATCHES = 256
     }
 
     private val scope = CoroutineScope(SupervisorJob() + host.dispatcher)
@@ -230,6 +232,17 @@ class SessionModel(
     private var watchSent = false
     private var watching = false
     private var openOnScreen = false
+    /** True once the current thread state came from a live host snapshot (not stale disk cache). */
+    private var hasLiveThread = false
+    /** True while a snapshot load (`watchAndOpen` or `snapshot`) is in flight; incoming patches buffer in [earlyPatches]. */
+    private var awaitingSnapshot = false
+    /** Monotonic generation counter to discard superseded snapshot, cache, or older-page completions. */
+    private var snapshotGeneration = 0L
+    private var snapshotJob: Job? = null
+    private var cacheJob: Job? = null
+    /** Live patch batches received while a snapshot is in flight, replayed after the snapshot lands. */
+    private val earlyPatches = ArrayList<PatchBatch>()
+    private var earlyPatchesOverflowed = false
     /** Messages on their way to the host, here or from the unsent list. */
     private var sending = 0
     private var flushing = false
@@ -269,94 +282,56 @@ class SessionModel(
             withContext(dispatcher) { block() }
         }
 
-    /** 释放非在屏闲置会话的内存线程对象（保留草稿与摘要，再次打开时由本地缓存与快照恢复）。 */
+    /** Releases off-screen idle thread memory while preserving draft and summary. */
     internal fun releaseThreadIfIdle(): Boolean {
-        if (openOnScreen || watchSent || watching || holdsUnsentWork || _state.value.thread == null) {
+        if (openOnScreen || watchSent || watching || awaitingSnapshot || holdsUnsentWork || _state.value.thread == null) {
             return false
         }
+        snapshotGeneration += 1L
+        snapshotJob?.cancel()
+        snapshotJob = null
+        cacheJob?.cancel()
+        cacheJob = null
+        hasLiveThread = false
+        clearEarlyPatches()
         discardPendingPatches()
         _state.update { it.withThread(null).copy(contextBreakdown = null) }
         return true
     }
 
-    /** 打开会话并订阅主机补丁（离线缓存与快照解析均离主线程执行，不阻塞首帧绘制）。 */
+    /** Opens the session, shows cached entries while loading, and subscribes to live host patches. */
     fun open() {
         openOnScreen = true
         lastClosedAtMs = 0L
         host.onSessionShown(ref.sessionId)
-        val unconfined = host.dispatcher == Dispatchers.Unconfined
-        if (unconfined && _state.value.thread == null) {
-            val cached = host.readCachedThread(ref.sessionId)
-            if (cached != null) {
-                val thread = ThreadState.fromCached(cached)
-                optimistic.onSnapshotLoaded(thread, host.ownDeviceId)
-                toolTimes.observe(thread, nowMs())
-                _state.update { it.withThread(thread).copy(summary = host.sessionSummary(ref.sessionId)) }
-            }
-        }
-        watchSent = true
-        val trace = Traces.begin(Traces.OPEN_SESSION)
-        scope.launch {
-            _state.update { it.copy(loading = it.thread == null, error = null) }
-            val cacheJob = if (!unconfined && _state.value.thread == null) {
-                launch {
-                    val cachedThread = runCatching {
-                        withContext(Dispatchers.IO) {
-                            host.readCachedThread(ref.sessionId)?.let { ThreadState.fromCached(it) }
-                        }
-                    }.getOrNull()
-                    if (cachedThread != null) {
-                        optimistic.onSnapshotLoaded(cachedThread, host.ownDeviceId)
-                        toolTimes.observe(cachedThread, nowMs())
-                        _state.update { cur ->
-                            if (cur.thread == null) {
-                                cur.withThread(cachedThread).copy(
-                                    summary = host.sessionSummary(ref.sessionId) ?: cur.summary,
-                                    loading = false,
-                                )
-                            } else {
-                                cur
-                            }
-                        }
-                    }
-                }
-            } else {
-                null
-            }
-            runCatching {
-                val thread = try {
-                    val snapshot = host.client.watchAndOpen(ref.sessionId)
-                    watching = watchSent
-                    runOffMain(Dispatchers.Default) { ThreadState.fromSnapshot(snapshot) }
-                } finally {
-                    Traces.end(Traces.OPEN_SESSION, trace)
-                }
-                cacheJob?.cancel()
-                discardPendingPatches()
-                optimistic.onSnapshotLoaded(thread, host.ownDeviceId)
-                toolTimes.observe(thread, nowMs())
-                _state.update { cur ->
-                    cur.withThread(thread).copy(
-                        summary = host.sessionSummary(ref.sessionId) ?: cur.summary,
-                        loading = false,
-                    )
-                }
-                host.cacheThread(thread)
-                refreshExtras()
-                flushOfflineOutbox()
-                checkRestoredAttachments()
-            }.onFailure { err ->
-                _state.update { it.copy(loading = false, error = failureWords(err, host.state.value.name)) }
-            }
-        }
+        startSnapshotLoad(
+            watchAndOpen = true,
+            loadCacheIfMissing = true,
+            clearError = true,
+            runPostOpenTasks = true,
+            invalidateLiveOnFailure = false,
+            traceOpen = true,
+        )
     }
 
     /** Leaves the session screen and unregisters the active patch watch. */
     fun close() {
-        flushPendingPatches()
+        if (hasLiveThread) {
+            flushPendingPatches(triggerReloadOnFailure = false)
+        } else {
+            discardPendingPatches()
+        }
         openOnScreen = false
         lastClosedAtMs = nowMs()
         watching = false
+        hasLiveThread = false
+        awaitingSnapshot = false
+        snapshotGeneration += 1L
+        snapshotJob?.cancel()
+        snapshotJob = null
+        cacheJob?.cancel()
+        cacheJob = null
+        clearEarlyPatches()
         host.onSessionHidden(ref.sessionId)
         if (watchSent) {
             watchSent = false
@@ -370,30 +345,78 @@ class SessionModel(
      * queued offline messages.
      */
     fun onHostReconnected() {
-        if (openOnScreen || watching) {
+        val wasActive = openOnScreen || watching
+        watching = false
+        hasLiveThread = false
+        if (wasActive) {
             open()
         } else {
             flushOfflineOutbox()
         }
     }
 
+    /**
+     * Called when the host resumes an existing session or the app returns to foreground while
+     * online: if this session is on screen without a live snapshot or active watch (for example
+     * an earlier `open()` failed while offline), re-opens it; otherwise flushes queued messages.
+     */
+    fun onHostResumed() {
+        if (openOnScreen && (!hasLiveThread || !watching) && (!awaitingSnapshot || snapshotJob?.isActive != true)) {
+            open()
+        } else {
+            flushOfflineOutbox()
+        }
+    }
+
+    /**
+     * Called when the host emits `resync` (for example after the remote outbox dropped queued
+     * patches on a busy session): invalidates the live sequence and reloads the latest snapshot.
+     */
+    fun resync() {
+        if (!openOnScreen && !watching) return
+        hasLiveThread = false
+        startSnapshotLoad(
+            watchAndOpen = !watching && openOnScreen,
+            loadCacheIfMissing = false,
+            clearError = false,
+            runPostOpenTasks = false,
+            invalidateLiveOnFailure = true,
+            traceOpen = false,
+        )
+    }
+
     /** Reads the page before the first entry: the job ends once it landed or failed; null when none is asked for. */
     fun loadOlderPage(): Job? {
+        if (!hasLiveThread || awaitingSnapshot) return null
         val thread = _state.value.thread ?: return null
         val before = thread.older ?: return null
         if (_state.value.loadingOlder) return null
+        val generation = snapshotGeneration
         // Set before the job starts, so a second ask right after this one finds it loading.
         _state.update { it.copy(loadingOlder = true) }
         return scope.launch {
             runCatching {
                 val page = host.client.page(ref.sessionId, before = before)
+                if (generation != snapshotGeneration || !hasLiveThread) {
+                    _state.update { it.copy(loadingOlder = false) }
+                    return@runCatching
+                }
                 flushPendingPatches()
-                val cur = _state.value.thread ?: return@runCatching
+                if (generation != snapshotGeneration || !hasLiveThread) {
+                    _state.update { it.copy(loadingOlder = false) }
+                    return@runCatching
+                }
+                val cur = _state.value.thread
+                if (cur == null || cur.older != before) {
+                    _state.update { it.copy(loadingOlder = false) }
+                    return@runCatching
+                }
                 cur.applyPage(page)
                 _state.update { it.withThread(cur).copy(loadingOlder = false) }
                 host.cacheThread(cur)
-            }.onFailure {
+            }.onFailure { err ->
                 _state.update { it.copy(loadingOlder = false) }
+                if (err is CancellationException) throw err
             }
         }
     }
@@ -426,9 +449,24 @@ class SessionModel(
         }
     }
 
-    /** 将高频流式补丁按帧（默认 16 ms）合批；首包立即可见，窗口内连续批次合并为单次状态更新。 */
+    /** Coalesces streaming patch batches per frame while buffering patches arriving mid-snapshot. */
     private fun enqueuePatchBatch(batch: PatchBatch) {
-        if (_state.value.thread == null) return
+        if (awaitingSnapshot) {
+            bufferEarlyPatch(batch)
+            return
+        }
+        if (!hasLiveThread || _state.value.thread == null) {
+            // Never apply live patches onto a stale cached or closed thread; reload a live snapshot instead.
+            if (openOnScreen || watching) {
+                if (snapshotJob?.isActive != true) {
+                    reloadSnapshot(invalidateLiveOnFailure = true)
+                }
+                if (awaitingSnapshot) {
+                    bufferEarlyPatch(batch)
+                }
+            }
+            return
+        }
         pendingPatches.add(batch)
         if (patchCoalesceMs <= 0L || host.dispatcher == Dispatchers.Unconfined) {
             flushPendingPatches()
@@ -450,13 +488,29 @@ class SessionModel(
         }
     }
 
-    /** 立即把队列中积压的补丁批次合并后原地应用到线程状态并触发一次 UI 刷新。 */
-    internal fun flushPendingPatches() {
+    private fun bufferEarlyPatch(batch: PatchBatch) {
+        if (earlyPatchesOverflowed) return
+        if (earlyPatches.size >= MAX_EARLY_PATCHES) {
+            earlyPatches.clear()
+            earlyPatchesOverflowed = true
+            return
+        }
+        earlyPatches.add(batch)
+    }
+
+    private fun clearEarlyPatches() {
+        earlyPatches.clear()
+        earlyPatchesOverflowed = false
+    }
+
+    /** Flushes queued patch batches onto the live thread in place, resyncing on any sequence gap. */
+    internal fun flushPendingPatches(triggerReloadOnFailure: Boolean = true) {
         patchFlushJob?.cancel()
         patchFlushJob = null
         if (pendingPatches.isEmpty()) return
         val batches = pendingPatches.toList()
         pendingPatches.clear()
+        if (!hasLiveThread) return
         val cur = _state.value.thread ?: return
         lastPatchFlushMs = nowMs()
         Traces.section(Traces.APPLY_PATCHES) {
@@ -467,13 +521,16 @@ class SessionModel(
                 _state.update { it.withThread(cur) }
                 host.cacheThread(cur)
             }.onFailure {
-                // 补丁序号断层时静默拉取最新快照对齐
-                reloadSnapshot()
+                // Sequence gap or patch mismatch: invalidate live state and fetch a fresh snapshot.
+                hasLiveThread = false
+                if (triggerReloadOnFailure && (openOnScreen || watching)) {
+                    reloadSnapshot(invalidateLiveOnFailure = true)
+                }
             }
         }
     }
 
-    /** 新快照覆盖当前线程前丢弃过期的待合并补丁，避免旧序号引发断层重载。 */
+    /** Discards queued frame-coalesced patches before adopting a replacement snapshot. */
     private fun discardPendingPatches() {
         patchFlushJob?.cancel()
         patchFlushJob = null
@@ -481,15 +538,145 @@ class SessionModel(
     }
 
     fun reloadSnapshot() {
-        scope.launch {
-            runCatching {
-                val snap = host.client.snapshot(ref.sessionId)
-                val next = runOffMain(Dispatchers.Default) { ThreadState.fromSnapshot(snap) }
+        reloadSnapshot(invalidateLiveOnFailure = false)
+    }
+
+    private fun reloadSnapshot(invalidateLiveOnFailure: Boolean) {
+        startSnapshotLoad(
+            watchAndOpen = !watching && openOnScreen,
+            loadCacheIfMissing = false,
+            clearError = false,
+            runPostOpenTasks = false,
+            invalidateLiveOnFailure = invalidateLiveOnFailure,
+            traceOpen = false,
+        )
+    }
+
+    private fun startSnapshotLoad(
+        watchAndOpen: Boolean,
+        loadCacheIfMissing: Boolean,
+        clearError: Boolean,
+        runPostOpenTasks: Boolean,
+        invalidateLiveOnFailure: Boolean,
+        traceOpen: Boolean,
+    ) {
+        snapshotGeneration += 1L
+        val generation = snapshotGeneration
+        snapshotJob?.cancel()
+        cacheJob?.cancel()
+        cacheJob = null
+        discardPendingPatches()
+        awaitingSnapshot = true
+        clearEarlyPatches()
+
+        val unconfined = host.dispatcher == Dispatchers.Unconfined
+        if (loadCacheIfMissing && unconfined && _state.value.thread == null) {
+            val cached = host.readCachedThread(ref.sessionId)
+            val cachedThread = cached?.let { runCatching { ThreadState.fromCached(it) }.getOrNull() }
+            if (cachedThread != null) {
+                optimistic.onSnapshotLoaded(cachedThread, host.ownDeviceId)
+                toolTimes.observe(cachedThread, nowMs())
+                _state.update {
+                    it.withThread(cachedThread).copy(summary = host.sessionSummary(ref.sessionId) ?: it.summary)
+                }
+            }
+        }
+        if (watchAndOpen) {
+            watchSent = true
+        }
+
+        snapshotJob = scope.launch {
+            if (clearError) {
+                _state.update { it.copy(loading = it.thread == null, error = null) }
+            }
+            if (loadCacheIfMissing && !unconfined && _state.value.thread == null) {
+                cacheJob = launch {
+                    val cachedThread = runCatching {
+                        withContext(Dispatchers.IO) {
+                            host.readCachedThread(ref.sessionId)?.let { ThreadState.fromCached(it) }
+                        }
+                    }.getOrNull()
+                    if (cachedThread != null && generation == snapshotGeneration && !hasLiveThread) {
+                        optimistic.onSnapshotLoaded(cachedThread, host.ownDeviceId)
+                        toolTimes.observe(cachedThread, nowMs())
+                        _state.update { cur ->
+                            if (cur.thread == null && generation == snapshotGeneration && !hasLiveThread) {
+                                cur.withThread(cachedThread).copy(
+                                    summary = host.sessionSummary(ref.sessionId) ?: cur.summary,
+                                    loading = false,
+                                )
+                            } else {
+                                cur
+                            }
+                        }
+                    }
+                }
+            }
+            try {
+                val trace = if (traceOpen) Traces.begin(Traces.OPEN_SESSION) else null
+                val snapshot = try {
+                    if (watchAndOpen) {
+                        val s = host.client.watchAndOpen(ref.sessionId)
+                        watching = watchSent
+                        s
+                    } else {
+                        host.client.snapshot(ref.sessionId)
+                    }
+                } finally {
+                    if (trace != null) Traces.end(Traces.OPEN_SESSION, trace)
+                }
+                val thread = runOffMain(Dispatchers.Default) { ThreadState.fromSnapshot(snapshot) }
+                if (generation != snapshotGeneration) return@launch
+
+                cacheJob?.cancel()
+                cacheJob = null
                 discardPendingPatches()
-                optimistic.onSnapshotLoaded(next, host.ownDeviceId)
-                toolTimes.observe(next, nowMs())
-                _state.update { it.withThread(next).copy(summary = host.sessionSummary(ref.sessionId) ?: it.summary) }
-                host.cacheThread(next)
+
+                // Replay any live patches buffered while the snapshot was transferring or decoding.
+                var needsResync = earlyPatchesOverflowed
+                if (!needsResync && earlyPatches.isNotEmpty()) {
+                    val buffered = earlyPatches.sortedWith(compareBy<PatchBatch>({ it.first }, { it.seq }))
+                    val replay = runCatching {
+                        thread.apply(buffered, after = snapshot.seq, partial = snapshot.older != null)
+                    }
+                    if (replay.isFailure) {
+                        needsResync = true
+                    }
+                }
+                clearEarlyPatches()
+                awaitingSnapshot = false
+                hasLiveThread = true
+
+                optimistic.onSnapshotLoaded(thread, host.ownDeviceId)
+                toolTimes.observe(thread, nowMs())
+                _state.update { cur ->
+                    cur.withThread(thread).copy(
+                        summary = host.sessionSummary(ref.sessionId) ?: cur.summary,
+                        loading = false,
+                        error = null,
+                    )
+                }
+                host.cacheThread(thread)
+                if (runPostOpenTasks) {
+                    refreshExtras()
+                    flushOfflineOutbox()
+                    checkRestoredAttachments()
+                }
+                if (needsResync && (openOnScreen || watching)) {
+                    reloadSnapshot(invalidateLiveOnFailure = true)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (err: Throwable) {
+                if (generation != snapshotGeneration) return@launch
+                awaitingSnapshot = false
+                clearEarlyPatches()
+                if (invalidateLiveOnFailure) {
+                    hasLiveThread = false
+                }
+                if (clearError) {
+                    _state.update { it.copy(loading = false, error = failureWords(err, host.state.value.name)) }
+                }
             }
         }
     }
@@ -1094,27 +1281,55 @@ class SessionModel(
                     host.client.setConfigOption(ref.sessionId, optionId, value)
                     val snap = host.client.snapshot(ref.sessionId)
                     val next = runOffMain(Dispatchers.Default) { ThreadState.fromSnapshot(snap) }
-                    discardPendingPatches()
-                    optimistic.onSnapshotLoaded(next, host.ownDeviceId)
-                    toolTimes.observe(next, nowMs())
-                    _state.update { cur ->
-                        val nextConfig = next.session.config
-                        val isModelSwitch = nextConfig.any {
-                            it.id == optionId && it.category == ConfigOption.Category.MODEL && !it.isBoolean
-                        }
-                        val nextPending = cur.pendingConfigPicks.filter { (key, pendingVal) ->
+                    val nextConfig = next.session.config
+                    val isModelSwitch = nextConfig.any {
+                        it.id == optionId && it.category == ConfigOption.Category.MODEL && !it.isBoolean
+                    }
+                    fun prunePending(curPending: Map<String, ConfigValue>): Map<String, ConfigValue> =
+                        curPending.filter { (key, pendingVal) ->
                             if (key == optionId && pendingVal == value) return@filter false
                             val updatedOpt = nextConfig.firstOrNull { it.id == key }
                             if (updatedOpt != null && updatedOpt.value == pendingVal) return@filter false
                             if (isModelSwitch && updatedOpt == null) return@filter false
                             true
                         }
-                        cur.withThread(next).copy(
-                            summary = host.sessionSummary(ref.sessionId) ?: cur.summary,
-                            pendingConfigPicks = nextPending,
-                        )
+
+                    val curThread = _state.value.thread
+                    val canAdoptSnapshot = !awaitingSnapshot &&
+                        (!hasLiveThread || curThread == null || next.seq >= curThread.seq)
+                    if (!canAdoptSnapshot) {
+                        _state.update { cur -> cur.copy(pendingConfigPicks = prunePending(cur.pendingConfigPicks)) }
+                    } else {
+                        val queued = pendingPatches.toList()
+                        discardPendingPatches()
+                        var needsResync = false
+                        if (queued.isNotEmpty()) {
+                            val replay = runCatching {
+                                next.apply(
+                                    queued.sortedWith(compareBy<PatchBatch>({ it.first }, { it.seq })),
+                                    after = snap.seq,
+                                    partial = snap.older != null,
+                                )
+                            }
+                            if (replay.isFailure) {
+                                needsResync = true
+                            }
+                        }
+                        snapshotGeneration += 1L
+                        hasLiveThread = true
+                        optimistic.onSnapshotLoaded(next, host.ownDeviceId)
+                        toolTimes.observe(next, nowMs())
+                        _state.update { cur ->
+                            cur.withThread(next).copy(
+                                summary = host.sessionSummary(ref.sessionId) ?: cur.summary,
+                                pendingConfigPicks = prunePending(cur.pendingConfigPicks),
+                            )
+                        }
+                        host.cacheThread(next)
+                        if (needsResync && (openOnScreen || watching)) {
+                            reloadSnapshot(invalidateLiveOnFailure = true)
+                        }
                     }
-                    host.cacheThread(next)
                 }.onFailure { err ->
                     _state.update { cur ->
                         val nextPending = if (cur.pendingConfigPicks[optionId] == value) {

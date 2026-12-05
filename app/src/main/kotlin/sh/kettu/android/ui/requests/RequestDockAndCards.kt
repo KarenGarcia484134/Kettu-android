@@ -64,6 +64,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
+import sh.kettu.android.app.HostUiState
 import sh.kettu.android.app.KettuStrings
 import sh.kettu.android.theme.KettuIcon
 import sh.kettu.android.theme.KettuIconView
@@ -78,6 +79,8 @@ import sh.kettu.android.ui.common.KettuSegmentedControl
 import sh.kettu.android.ui.common.KettuSwitch
 import sh.kettu.android.ui.common.KettuTag
 import sh.kettu.android.ui.hosts.HostBanner
+import sh.kettu.android.ui.routines.RoutineChangeRequestBody
+import sh.kettu.android.ui.routines.routineChangeActionTitle
 import sh.kettu.kit.model.BotChangeEntry
 import sh.kettu.kit.model.ControlAskEntry
 import sh.kettu.kit.model.ControlSurface
@@ -134,6 +137,8 @@ fun RequestDock(
     onProblemReportSave: ((ThreadRequest.ProblemReport) -> Unit)? = null,
     onProblemReportEdit: ((ThreadRequest.ProblemReport) -> Unit)? = null,
     onJumpToEntry: ((String) -> Unit)? = null,
+    hostState: HostUiState? = null,
+    onOpenRoutine: ((String) -> Unit)? = null,
 ) {
     if (requests.isEmpty()) return
     val colors = Palette.colors
@@ -203,7 +208,9 @@ fun RequestDock(
                     if (expires != null) {
                         RequestCountdownChip(
                             expiresAtMs = expires,
-                            isSettings = current is ThreadRequest.SettingsChange,
+                            isSettings = current is ThreadRequest.SettingsChange ||
+                                current is ThreadRequest.RoutineChange ||
+                                current is ThreadRequest.BotChange,
                         )
                     } else if (supportsReplyInstead(current)) {
                         Row(
@@ -242,7 +249,9 @@ fun RequestDock(
                         if (expires != null) {
                             RequestCountdownChip(
                                 expiresAtMs = expires,
-                                isSettings = current is ThreadRequest.SettingsChange,
+                                isSettings = current is ThreadRequest.SettingsChange ||
+                                    current is ThreadRequest.RoutineChange ||
+                                    current is ThreadRequest.BotChange,
                             )
                         } else {
                             Spacer(Modifier.width(1.dp))
@@ -286,6 +295,8 @@ fun RequestDock(
                     onProblemReportSave = onProblemReportSave,
                     onProblemReportEdit = onProblemReportEdit,
                     onJumpToEntry = onJumpToEntry,
+                    hostState = hostState,
+                    onOpenRoutine = onOpenRoutine,
                 )
             }
 
@@ -305,6 +316,8 @@ fun InlinePendingRequestCard(
     onAnswer: (decision: String, payload: Map<String, Any?>) -> Unit,
     onOpenSession: () -> Unit,
     modifier: Modifier = Modifier,
+    hostState: HostUiState? = null,
+    onOpenRoutine: ((String) -> Unit)? = null,
 ) {
     val colors = Palette.colors
     Column(
@@ -335,6 +348,8 @@ fun InlinePendingRequestCard(
                 compact = true,
                 onAnswer = onAnswer,
                 onOpenSession = onOpenSession,
+                hostState = hostState,
+                onOpenRoutine = onOpenRoutine,
             )
         } else {
             KettuButton(
@@ -377,6 +392,8 @@ private fun RequestInteractiveContent(
     onProblemReportSave: ((ThreadRequest.ProblemReport) -> Unit)? = null,
     onProblemReportEdit: ((ThreadRequest.ProblemReport) -> Unit)? = null,
     onJumpToEntry: ((String) -> Unit)? = null,
+    hostState: HostUiState? = null,
+    onOpenRoutine: ((String) -> Unit)? = null,
 ) {
     when (request) {
         is ThreadRequest.Permission -> PermissionRequestBody(request, compact, onAnswer)
@@ -408,6 +425,13 @@ private fun RequestInteractiveContent(
         is ThreadRequest.SurfaceAccess -> SurfaceAccessRequestBody(request, compact, onAnswer)
         is ThreadRequest.WorkflowProposal -> WorkflowProposalRequestBody(request, compact, onAnswer)
         is ThreadRequest.BotChange -> BotChangeRequestBody(request, compact, onAnswer)
+        is ThreadRequest.RoutineChange -> RoutineChangeRequestBody(
+            entry = request.entry,
+            compact = compact,
+            onAnswer = onAnswer,
+            hostState = hostState,
+            onOpenRoutine = onOpenRoutine,
+        )
         is ThreadRequest.GenUi -> GenUiRequestBody(request, onAnswer, onJumpToEntry, onOpenSession)
     }
 }
@@ -3038,6 +3062,7 @@ private fun supportsReplyInstead(request: ThreadRequest): Boolean = when (reques
     is ThreadRequest.SettingsChange,
     is ThreadRequest.SurfaceAccess,
     is ThreadRequest.BotChange,
+    is ThreadRequest.RoutineChange,
     is ThreadRequest.GenUi,
     -> true
     is ThreadRequest.Questions,
@@ -3055,6 +3080,7 @@ private fun requestExpiresAt(request: ThreadRequest): Double? = when (request) {
     is ThreadRequest.SettingsChange -> request.entry.expiresAt
     is ThreadRequest.SurfaceAccess -> request.entry.expiresAt
     is ThreadRequest.BotChange -> request.entry.expiresAt.takeIf { it > 0.0 }
+    is ThreadRequest.RoutineChange -> request.entry.expiresAt.takeIf { it > 0.0 }
     else -> null
 }
 
@@ -3079,6 +3105,7 @@ internal fun requestIcon(request: ThreadRequest): KettuIcon = when (request) {
     is ThreadRequest.SurfaceAccess -> if (request.entry.surface == SurfaceAccessEntry.Surface.TERMINAL) KettuIcon.Terminal else KettuIcon.Browser
     is ThreadRequest.WorkflowProposal -> KettuIcon.Workflow
     is ThreadRequest.BotChange -> KettuIcon.Bot
+    is ThreadRequest.RoutineChange -> KettuIcon.Routines
     is ThreadRequest.GenUi -> KettuIcon.Shapes
 }
 
@@ -3164,6 +3191,7 @@ internal fun requestHeadline(request: ThreadRequest): String = when (request) {
         BotChangeEntry.Action.DELETE -> KettuStrings.t("Delete Bot")
         BotChangeEntry.Action.ROLE_EDIT -> KettuStrings.t("Update Bot role")
     }
+    is ThreadRequest.RoutineChange -> routineChangeActionTitle(request.entry.action)
     is ThreadRequest.GenUi -> request.entry.title.ifBlank { KettuStrings.t("Interactive UI") }
 }
 

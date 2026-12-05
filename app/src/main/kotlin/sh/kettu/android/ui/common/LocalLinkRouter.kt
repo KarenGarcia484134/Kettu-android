@@ -3,6 +3,7 @@ package sh.kettu.android.ui.common
 import sh.kettu.android.app.HostModel
 import sh.kettu.android.ui.session.inferImageMimeType
 import sh.kettu.kit.client.readMediaWithFallback
+import sh.kettu.kit.model.KettuLink
 import sh.kettu.kit.model.LocalFileLink
 import sh.kettu.kit.model.MediaKind
 import sh.kettu.kit.model.MediaRead
@@ -18,6 +19,9 @@ internal sealed class LinkTapDecision {
 
     /** Open a remote image in the full-screen `ImageViewerDialog` via `media.read`. */
     data class OpenMediaImage(val path: String, val title: String) : LinkTapDecision()
+
+    /** Route an in-app `kettu://` deep link through `AppModel.handleIncomingUri()`. */
+    data class OpenKettuUri(val uri: String) : LinkTapDecision()
 
     /** Prompt confirmation before launching an external `http://`, `https://`, or `mailto:` URI. */
     data class ConfirmExternalUrl(val url: String) : LinkTapDecision()
@@ -43,6 +47,10 @@ internal fun routeLinkTap(
     val trimmed = rawUrl.trim()
     if (trimmed.isEmpty() || trimmed.startsWith("#")) {
         return LinkTapDecision.Ignore
+    }
+
+    if (KettuLink.isKettuUri(trimmed)) {
+        return LinkTapDecision.OpenKettuUri(trimmed)
     }
 
     val normalizedProject = projectPath?.trim()?.takeIf { it.isNotEmpty() }

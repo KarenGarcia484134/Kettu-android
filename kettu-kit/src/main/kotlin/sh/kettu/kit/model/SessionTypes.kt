@@ -1,5 +1,6 @@
 package sh.kettu.kit.model
 
+import kotlin.math.roundToLong
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -24,6 +25,7 @@ import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import sh.kettu.kit.core.KettuJson
 import sh.kettu.kit.core.bool
@@ -42,6 +44,43 @@ import java.util.UUID
 internal val ModelJson: Json = Json(KettuJson) {
     coerceInputValues = true
 }
+
+/**
+ * Saturating JSON integer serializer that accepts 64-bit integers and finite floating-point
+ * JSON numbers without failing on 32-bit JVM Int overflow (such as cumulative token counters
+ * in long desktop sessions).
+ */
+internal object FlexibleIntSerializer : KSerializer<Int> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("FlexibleInt", PrimitiveKind.INT)
+
+    override fun serialize(encoder: Encoder, value: Int) {
+        encoder.encodeInt(value)
+    }
+
+    override fun deserialize(decoder: Decoder): Int {
+        val jsonDecoder = decoder as? JsonDecoder ?: return decoder.decodeInt()
+        val primitive = jsonDecoder.decodeJsonElement() as? JsonPrimitive
+            ?: throw SerializationException("Expected JSON number for FlexibleInt")
+        return parseFlexibleInt(primitive)
+            ?: throw SerializationException("Expected JSON number for FlexibleInt, got: ${primitive.content}")
+    }
+}
+
+internal fun parseFlexibleInt(primitive: JsonPrimitive?): Int? {
+    if (primitive == null || primitive is JsonNull || primitive.isString) return null
+    primitive.longOrNull?.let {
+        return it.coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong()).toInt()
+    }
+    val dbl = primitive.doubleOrNull?.takeIf { it.isFinite() } ?: return null
+    return when {
+        dbl >= Int.MAX_VALUE.toDouble() -> Int.MAX_VALUE
+        dbl <= Int.MIN_VALUE.toDouble() -> Int.MIN_VALUE
+        else -> dbl.roundToLong().coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong()).toInt()
+    }
+}
+
+internal fun JsonElement?.flexInt(key: String): Int? =
+    parseFlexibleInt((this as? JsonObject)?.get(key) as? JsonPrimitive)
 
 // ============================================================================
 // 主机信息与系统负载（对照 HostInfo.swift / HostLoad.swift）
@@ -2177,9 +2216,13 @@ data class PromptCacheDrop(
     val at: Double,
     val baselineShare: Double,
     val currentShare: Double,
+    @Serializable(with = FlexibleIntSerializer::class)
     val baselineCacheRead: Int,
+    @Serializable(with = FlexibleIntSerializer::class)
     val currentCacheRead: Int,
+    @Serializable(with = FlexibleIntSerializer::class)
     val currentTotalInput: Int,
+    @Serializable(with = FlexibleIntSerializer::class)
     val missedTokens: Int,
     val reason: Reason? = null,
     val extraCostUsd: Double? = null,
@@ -2205,21 +2248,29 @@ private object PromptCacheDropReasonSerializer : KSerializer<PromptCacheDrop.Rea
         PromptCacheDrop.Reason.fromRaw(decoder.decodeString())
 }
 
-/** Token 用量汇总。 */
+/** Cumulative token totals reported for a session. */
 @Serializable
 data class TokenTotals(
+    @Serializable(with = FlexibleIntSerializer::class)
     val total: Int = 0,
+    @Serializable(with = FlexibleIntSerializer::class)
     val input: Int = 0,
+    @Serializable(with = FlexibleIntSerializer::class)
     val output: Int = 0,
+    @Serializable(with = FlexibleIntSerializer::class)
     val thought: Int? = null,
+    @Serializable(with = FlexibleIntSerializer::class)
     val cacheRead: Int? = null,
+    @Serializable(with = FlexibleIntSerializer::class)
     val cacheWrite: Int? = null,
 )
 
-/** 会话上下文窗口用量与费用。 */
+/** Context window usage and cost totals for a session. */
 @Serializable
 data class SessionUsage(
+    @Serializable(with = FlexibleIntSerializer::class)
     val used: Int,
+    @Serializable(with = FlexibleIntSerializer::class)
     val size: Int,
     val cost: Cost? = null,
     val tokens: TokenTotals? = null,
@@ -2307,11 +2358,12 @@ data class ComputerUse(
 @Serializable
 data class RewoundView(
     /** Number of user turns set aside, which Put back returns to the thread. */
+    @Serializable(with = FlexibleIntSerializer::class)
     val turns: Int,
 )
 
-/** 会话完整视图（随 `sessions.open` / `sessions.snapshot` 返回并由 `session.update` 补丁增量更新）。 */
-@Serializable
+/** Full session view returned by `sessions.open` / `sessions.snapshot` and updated via `session.update` patches. */
+@Serializable(with = SessionViewSerializer::class)
 data class SessionView(
     val id: String,
     val agentId: String,
@@ -2348,21 +2400,130 @@ data class SessionView(
     val cacheDrop: PromptCacheDrop? = null,
 )
 
+/**
+ * Resilient serializer for [SessionView]: malformed or evolved optional sub-objects degrade safely
+ * to null or empty lists instead of breaking `sessions.open` / `sessions.snapshot` / `session.update`.
+ */
+private object SessionViewSerializer : KSerializer<SessionView> {
+    override val descriptor: SerialDescriptor = buildClassSerialDescriptor("SessionView")
+
+    private inline fun <reified T> decodeOptional(obj: JsonObject, key: String): T? {
+        val el = obj[key] ?: return null
+        if (el is JsonNull) return null
+        return runCatching { ModelJson.decodeFromJsonElement<T>(el) }.getOrNull()
+    }
+
+    private inline fun <reified T> decodeListLenient(obj: JsonObject, key: String): List<T> {
+        val arr = obj[key] as? JsonArray ?: return emptyList()
+        return arr.mapNotNull { item ->
+            if (item is JsonNull) null else runCatching { ModelJson.decodeFromJsonElement<T>(item) }.getOrNull()
+        }
+    }
+
+    private inline fun <reified T> decodeNullableListLenient(obj: JsonObject, key: String): List<T>? {
+        val el = obj[key] ?: return null
+        if (el is JsonNull) return null
+        val arr = el as? JsonArray ?: return null
+        return arr.mapNotNull { item ->
+            if (item is JsonNull) null else runCatching { ModelJson.decodeFromJsonElement<T>(item) }.getOrNull()
+        }
+    }
+
+    override fun serialize(encoder: Encoder, value: SessionView) {
+        val jsonEncoder = encoder as? JsonEncoder
+            ?: throw SerializationException("SessionView only supports JSON encoding")
+        val map = LinkedHashMap<String, JsonElement>()
+        map["id"] = JsonPrimitive(value.id)
+        map["agentId"] = JsonPrimitive(value.agentId)
+        map["projectPath"] = JsonPrimitive(value.projectPath)
+        map["status"] = JsonPrimitive(value.status.rawValue)
+        value.title?.let { map["title"] = JsonPrimitive(it) }
+        map["config"] = ModelJson.encodeToJsonElement(value.config)
+        map["commands"] = ModelJson.encodeToJsonElement(value.commands)
+        value.usage?.let { map["usage"] = ModelJson.encodeToJsonElement(it) }
+        value.error?.let { map["error"] = ModelJson.encodeToJsonElement(it) }
+        value.turnStartedAt?.let { map["turnStartedAt"] = JsonPrimitive(it) }
+        value.turnStartUsed?.let { map["turnStartUsed"] = JsonPrimitive(it) }
+        map["createdAt"] = JsonPrimitive(value.createdAt)
+        map["updatedAt"] = JsonPrimitive(value.updatedAt)
+        value.parentId?.let { map["parentId"] = JsonPrimitive(it) }
+        map["origin"] = JsonPrimitive(value.origin.rawValue)
+        value.subagent?.let { map["subagent"] = ModelJson.encodeToJsonElement(it) }
+        value.routine?.let { map["routine"] = ModelJson.encodeToJsonElement(it) }
+        value.bot?.let { map["bot"] = ModelJson.encodeToJsonElement(it) }
+        map["queue"] = ModelJson.encodeToJsonElement(value.queue)
+        map["queuePaused"] = JsonPrimitive(value.queuePaused)
+        value.background?.let { map["background"] = ModelJson.encodeToJsonElement(it) }
+        value.computer?.let { map["computer"] = ModelJson.encodeToJsonElement(it) }
+        value.speed?.let { map["speed"] = ModelJson.encodeToJsonElement(it) }
+        value.lastRequest?.let { map["lastRequest"] = ModelJson.encodeToJsonElement(it) }
+        value.sideChat?.let { map["sideChat"] = ModelJson.encodeToJsonElement(it) }
+        value.heldOutside?.let { map["heldOutside"] = JsonPrimitive(it) }
+        value.rewound?.let { map["rewound"] = ModelJson.encodeToJsonElement(it) }
+        value.noRewind?.let { map["noRewind"] = JsonPrimitive(it) }
+        value.cacheDrop?.let { map["cacheDrop"] = ModelJson.encodeToJsonElement(it) }
+        jsonEncoder.encodeJsonElement(JsonObject(map))
+    }
+
+    override fun deserialize(decoder: Decoder): SessionView {
+        val jsonDecoder = decoder as? JsonDecoder
+            ?: throw SerializationException("SessionView only supports JSON decoding")
+        val obj = jsonDecoder.decodeJsonElement() as? JsonObject
+            ?: throw SerializationException("SessionView must be a JSON object")
+        val id = obj.str("id") ?: throw SerializationException("SessionView missing id")
+        val agentId = obj.str("agentId") ?: throw SerializationException("SessionView missing agentId")
+        val projectPath = obj.str("projectPath") ?: ""
+        val status = SessionStatus.fromRaw(obj.str("status"))
+        return SessionView(
+            id = id,
+            agentId = agentId,
+            projectPath = projectPath,
+            status = status,
+            title = obj.str("title"),
+            config = decodeListLenient(obj, "config"),
+            commands = decodeListLenient(obj, "commands"),
+            usage = decodeOptional(obj, "usage"),
+            error = decodeOptional(obj, "error"),
+            turnStartedAt = obj.double("turnStartedAt"),
+            turnStartUsed = obj.flexInt("turnStartUsed"),
+            createdAt = obj.double("createdAt") ?: 0.0,
+            updatedAt = obj.double("updatedAt") ?: 0.0,
+            parentId = obj.str("parentId"),
+            origin = obj.str("origin")?.let { SessionOrigin.fromRaw(it) } ?: SessionOrigin.USER,
+            subagent = decodeOptional(obj, "subagent"),
+            routine = decodeOptional(obj, "routine"),
+            bot = decodeOptional(obj, "bot"),
+            queue = decodeListLenient(obj, "queue"),
+            queuePaused = obj.bool("queuePaused") ?: false,
+            background = decodeNullableListLenient(obj, "background"),
+            computer = decodeOptional(obj, "computer"),
+            speed = decodeOptional(obj, "speed"),
+            lastRequest = decodeOptional(obj, "lastRequest"),
+            sideChat = decodeOptional(obj, "sideChat"),
+            heldOutside = obj.bool("heldOutside"),
+            rewound = decodeOptional(obj, "rewound"),
+            noRewind = obj.bool("noRewind"),
+            cacheDrop = decodeOptional(obj, "cacheDrop"),
+        )
+    }
+}
+
 // ============================================================================
-// 输出速度、模型请求历史与侧边问答（对照 ModelRequests.swift / SideChat.swift）
+// Output speed, model request inspection, and side chat
 // ============================================================================
 
-/** 模型输出速度统计。 */
+/** Model output speed statistics. */
 @Serializable
 data class OutputSpeed(
     val last: Sample,
-    /** 最近最多 12 次请求的速率，从旧到新。 */
+    /** Up to the 12 most recent request speeds, oldest first. */
     val recent: List<Reading> = emptyList(),
     val turn: Totals,
     val session: Totals,
 ) {
     @Serializable
     data class Sample(
+        @Serializable(with = FlexibleIntSerializer::class)
         val tokens: Int,
         val ms: Double,
         val approx: Boolean = false,
@@ -2371,16 +2532,19 @@ data class OutputSpeed(
 
     @Serializable
     data class Reading(
-        /** Token/秒。 */
+        /** Tokens per second. */
         val rate: Double,
         val approx: Boolean = false,
     )
 
     @Serializable
     data class Totals(
+        @Serializable(with = FlexibleIntSerializer::class)
         val tokens: Int,
         val ms: Double,
+        @Serializable(with = FlexibleIntSerializer::class)
         val requests: Int,
+        @Serializable(with = FlexibleIntSerializer::class)
         val approx: Int = 0,
         val since: Double? = null,
     ) {
@@ -2388,25 +2552,35 @@ data class OutputSpeed(
     }
 }
 
-/** 主线程最近一次模型请求的流式统计。 */
+/** Latest main-thread model request statistics. */
 @Serializable
 data class LastRequest(
     val at: Double,
+    @Serializable(with = FlexibleIntSerializer::class)
     val input: Int? = null,
+    @Serializable(with = FlexibleIntSerializer::class)
     val cacheRead: Int? = null,
+    @Serializable(with = FlexibleIntSerializer::class)
     val cacheWrite: Int? = null,
+    @Serializable(with = FlexibleIntSerializer::class)
     val output: Int? = null,
     val ms: Double? = null,
 )
 
-/** 单次请求的 Token 细分。 */
+/** Per-request token breakdown. */
 @Serializable
 data class RequestTokens(
+    @Serializable(with = FlexibleIntSerializer::class)
     val input: Int? = null,
+    @Serializable(with = FlexibleIntSerializer::class)
     val cacheRead: Int? = null,
+    @Serializable(with = FlexibleIntSerializer::class)
     val cacheWrite: Int? = null,
+    @Serializable(with = FlexibleIntSerializer::class)
     val cacheWrite1h: Int? = null,
+    @Serializable(with = FlexibleIntSerializer::class)
     val output: Int? = null,
+    @Serializable(with = FlexibleIntSerializer::class)
     val reasoning: Int? = null,
 ) {
     /** 全部输入 Token（含缓存读/写）；均未知时为 null。 */
@@ -2606,15 +2780,19 @@ data class SideChatEntry(
     @Serializable
     data class Saw(
         val source: String,
+        @Serializable(with = FlexibleIntSerializer::class)
         val compacted: Int = 0,
         val copy: Copy? = null,
         val fellBackFrom: String? = null,
     ) {
         @Serializable
         data class Copy(
+            @Serializable(with = FlexibleIntSerializer::class)
             val turns: Int,
+            @Serializable(with = FlexibleIntSerializer::class)
             val total: Int,
             val first: Boolean,
+            @Serializable(with = FlexibleIntSerializer::class)
             val bytes: Int,
         )
     }

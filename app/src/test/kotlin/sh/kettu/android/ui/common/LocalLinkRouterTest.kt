@@ -184,4 +184,29 @@ class LocalLinkRouterTest {
             ),
         )
     }
+
+    @Test
+    fun `routes kettu URIs directly to in-app deep link handling instead of Cannot open link`() {
+        val project = "/Users/alice/work/shop"
+
+        assertEquals(
+            LinkTapDecision.OpenKettuUri("kettu://artifact/art_01M8YG41KWYR99RSENN8EMKZHW"),
+            routeLinkTap("kettu://artifact/art_01M8YG41KWYR99RSENN8EMKZHW", projectPath = project),
+        )
+        assertEquals(
+            LinkTapDecision.OpenKettuUri("kettu://artifact/art_01M8YG41KWYR99RSENN8EMKZHW/page/p1"),
+            routeLinkTap(
+                rawUrl = "  kettu://artifact/art_01M8YG41KWYR99RSENN8EMKZHW/page/p1  ",
+                projectPath = null,
+            ),
+        )
+        assertEquals(
+            LinkTapDecision.OpenKettuUri("kettu://unknown/path"),
+            routeLinkTap("kettu://unknown/path", projectPath = project),
+        )
+        assertEquals(
+            LinkTapDecision.OpenProjectFile("reports/summary.html", null),
+            routeLinkTap("reports/summary.html", projectPath = project),
+        )
+    }
 }

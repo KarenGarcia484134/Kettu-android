@@ -361,4 +361,57 @@ class MarkdownMathParserTest {
             ),
         )
     }
+
+    @Test
+    fun `parses bare and markdown kettu links and trims trailing prose punctuation`() {
+        val url = "kettu://artifact/art_01M8YG41KWYR99RSENN8EMKZHW"
+
+        assertEquals(
+            listOf(
+                InlineMdNode.Text("Open "),
+                InlineMdNode.Link(url, url),
+                InlineMdNode.Text("."),
+            ),
+            parseInlineMarkdown("Open $url."),
+        )
+        assertEquals(
+            listOf(
+                InlineMdNode.Text("查看"),
+                InlineMdNode.Link(url, url),
+                InlineMdNode.Text("，非常清晰。"),
+            ),
+            parseInlineMarkdown("查看$url，非常清晰。"),
+        )
+        assertEquals(
+            listOf(
+                InlineMdNode.Text("Report: "),
+                InlineMdNode.Link("Q4 Deck", "$url/slide/2-summary"),
+            ),
+            parseInlineMarkdown("Report: [Q4 Deck]($url/slide/2-summary)"),
+        )
+        // Bare scheme with no host/path stays plain text, and links inside inline code stay code.
+        assertEquals(
+            listOf(InlineMdNode.Text("Empty kettu:// stays text")),
+            parseInlineMarkdown("Empty kettu:// stays text"),
+        )
+        assertEquals(
+            listOf(InlineMdNode.Code(url)),
+            parseInlineMarkdown("`$url`"),
+        )
+    }
+
+    @Test
+    fun `extracts clickable kettu and web links from plain user chat messages without parsing markdown emphasis`() {
+        val artUrl = "kettu://artifact/art_01M8YG41KWYR99RSENN8EMKZHW"
+        assertEquals(
+            listOf(
+                InlineMdNode.Text("**raw** "),
+                InlineMdNode.Link(artUrl, artUrl),
+                InlineMdNode.Text(" and "),
+                InlineMdNode.Link("View", artUrl),
+                InlineMdNode.Text(" (\$10)"),
+            ),
+            parsePlainTextLinks("**raw** $artUrl and [View]($artUrl) (\$10)"),
+        )
+    }
 }

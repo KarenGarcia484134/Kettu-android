@@ -28,12 +28,15 @@ import sh.kettu.kit.client.TerminalClient
 import sh.kettu.kit.client.archiveDoneBotRequests
 import sh.kettu.kit.client.bindBotChannel
 import sh.kettu.kit.client.botChannelsList
+import sh.kettu.kit.client.botTargets
 import sh.kettu.kit.client.bots
 import sh.kettu.kit.client.cancelBotRequest
 import sh.kettu.kit.client.cancelUpdate
 import sh.kettu.kit.client.checkForUpdate
 import sh.kettu.kit.client.configureBotChannel
 import sh.kettu.kit.client.confirmUpdate
+import sh.kettu.kit.client.createBot
+import sh.kettu.kit.client.deleteBot
 import sh.kettu.kit.client.detachBotSession
 import sh.kettu.kit.client.dismissUpdate
 import sh.kettu.kit.client.downloadUpdate
@@ -47,6 +50,7 @@ import sh.kettu.kit.client.startBotChannelPairing
 import sh.kettu.kit.client.tasks
 import sh.kettu.kit.client.testBotChannel
 import sh.kettu.kit.client.unwatchLoad
+import sh.kettu.kit.client.updateBot
 import sh.kettu.kit.client.updateProject
 import sh.kettu.kit.client.updateProjectIcon
 import sh.kettu.kit.client.updateStatus
@@ -55,9 +59,12 @@ import sh.kettu.kit.core.HostChannel
 import sh.kettu.kit.core.HostRpcException
 import sh.kettu.kit.model.AgentOptions
 import sh.kettu.kit.model.AgentStatus
+import sh.kettu.kit.model.BotChanges
 import sh.kettu.kit.model.BotChannelBinding
 import sh.kettu.kit.model.BotChannelTestResult
 import sh.kettu.kit.model.BotChannelView
+import sh.kettu.kit.model.BotDraft
+import sh.kettu.kit.model.BotHostTarget
 import sh.kettu.kit.model.BotList
 import sh.kettu.kit.model.BotPairingCode
 import sh.kettu.kit.model.BotRequest
@@ -98,7 +105,10 @@ import sh.kettu.kit.remote.ChannelMessage
 import sh.kettu.kit.remote.ClosingReason
 import sh.kettu.kit.remote.ConnectionFailure
 import sh.kettu.kit.remote.ConnectionState
+import sh.kettu.kit.remote.DirectAddress
 import sh.kettu.kit.remote.HostReach
+import sh.kettu.kit.remote.HostRelay
+import sh.kettu.kit.remote.HostRelayPreference
 import sh.kettu.kit.remote.KnownHost
 import sh.kettu.kit.remote.OwnRelay
 import sh.kettu.kit.remote.OwnRelayEndpoint
@@ -131,10 +141,16 @@ data class HostUiState(
     val ownRelay: String? = null,
     /** Short display name (host or host:port) for the own relay; null when none. */
     val ownRelayName: String? = null,
+    /** Whether the configured owner-hosted relay endpoint carries a TLS SPKI certificate pin. */
+    val ownRelayPinned: Boolean = false,
     /** Whether this host can also be reached through official Kettu relays. */
     val usesKettuRelay: Boolean = true,
     /** Whether the official relay can currently be used for this host (host supports + account signed in + toggle on). */
     val officialRelayActive: Boolean = usesKettuRelay,
+    /** Per-host relay route preference (auto, own, or official). */
+    val relayRoutePreference: HostRelayPreference = HostRelayPreference.AUTO,
+    /** Direct LAN/VPN addresses last reported by this host. */
+    val directAddresses: List<DirectAddress> = emptyList(),
     /** 最近一次连接失败或离线时的中继归因。 */
     val missedProblem: RelayProblem? = null,
     /** Structured failure reason for the latest failed connection/reconnection attempt. */
@@ -157,6 +173,7 @@ data class HostUiState(
     val bots: List<BotView> = emptyList(),
     val botRequests: List<BotRequest> = emptyList(),
     val botChannels: List<BotChannelView> = emptyList(),
+    val botTargets: List<BotHostTarget> = emptyList(),
     val projects: List<Project> = emptyList(),
     val agents: List<AgentStatus> = emptyList(),
     val agentOptions: List<AgentOptions> = emptyList(),
@@ -169,6 +186,14 @@ data class HostUiState(
     val loaded: Boolean = false,
     val actionError: String? = null,
 ) {
+    /** True when both an official Kettu relay and an owner-hosted relay are available for this host. */
+    val hasDualRelay: Boolean
+        get() = ownRelay != null && usesKettuRelay
+
+    /** Current direct LAN/VPN address if connected directly, or the first saved direct address. */
+    val primaryDirectAddress: DirectAddress?
+        get() = (reach as? HostReach.Direct)?.address ?: directAddresses.firstOrNull()
+
     /** Looks up a project's custom icon by its primary folder path, or null for the default folder. */
     fun projectIcon(path: String?): ProjectIcon? {
         if (path.isNullOrBlank()) return null
@@ -440,6 +465,7 @@ class HostModel(
     private var loadRenewJob: Job? = null
     private var savesDrafts = true
     private var notificationChoices: NotificationChoices? = null
+    private var notificationChoicesPreloadJob: Job? = null
     /** Target key (`hostId\nagentId\nprojectPath`) associated with the held prepared session. */
     private var preparedKey: String? = null
     /** Reference counts of screens currently claiming a prepared session per target key. */
@@ -461,17 +487,23 @@ class HostModel(
     val relayId: String?
         get() = currentKnownHost.relay?.id
 
-    /** 当前主机是否配置在自建中继上。 */
+    private fun currentRelayMain(): String =
+        app?.regions?.main ?: Relay.MAIN
+
+    private fun usesOfficialRelay(relay: HostRelay?, main: String): Boolean =
+        relay != null && relay.officialUrls(main).isNotEmpty()
+
     /** Owner-hosted relay endpoint configured on this computer, if any. */
     val ownRelayEndpoint: OwnRelayEndpoint?
-        get() = currentKnownHost.relay?.ownEndpoint(Relay.MAIN)
+        get() = currentKnownHost.relay?.ownEndpoint(currentRelayMain())
 
+    /** True when this host uses an owner-hosted relay exclusively (no official relay URLs). */
     val isOwnRelay: Boolean
-        get() = currentKnownHost.relay?.isOwn(Relay.MAIN) == true
+        get() = currentKnownHost.relay?.isOwn(currentRelayMain()) == true
 
     private val initialOwnEndpoint: OwnRelayEndpoint? = ownRelayEndpoint
     private val initialOwnOrigin: String? = initialOwnEndpoint?.url
-    private val initialUsesKettu: Boolean = !(currentKnownHost.relay?.isOwn(Relay.MAIN) ?: false)
+    private val initialUsesKettu: Boolean = usesOfficialRelay(currentKnownHost.relay, currentRelayMain())
 
     private fun computeOfficialRelayActive(usesKettu: Boolean): Boolean {
         val currentApp = app ?: return usesKettu
@@ -480,13 +512,21 @@ class HostModel(
         return usesKettu && signedIn && !ui.localMode && ui.relayEnabled
     }
 
+    /** Updates this computer's per-host relay route preference (auto, own, or official). */
+    fun setRelayRoutePreference(preference: HostRelayPreference) {
+        _state.update { it.copy(relayRoutePreference = preference) }
+        remote?.setRelayRoutePreference(preference)
+    }
+
     /** Recomputes effective official-relay eligibility when account sign-in or device relay settings change. */
     fun refreshRelayPolicy() {
+        val snapshot = currentRegionSnapshot()
+        val main = currentRelayMain()
         _state.update { cur ->
             val active = computeOfficialRelayActive(cur.usesKettuRelay)
             if (cur.officialRelayActive == active) return@update cur
             val updated = cur.copy(officialRelayActive = active)
-            updated.copy(reachLabel = updated.displayReachLabel())
+            updated.copy(reachLabel = updated.displayReachLabel(snapshot, main))
         }
     }
 
@@ -503,8 +543,11 @@ class HostModel(
             reachLabel = if (remote == null) KettuStrings.t("LAN") else "",
             ownRelay = initialOwnOrigin,
             ownRelayName = initialOwnOrigin?.let { OwnRelay.name(it) },
+            ownRelayPinned = !initialOwnEndpoint?.pin.isNullOrBlank(),
             usesKettuRelay = initialUsesKettu,
             officialRelayActive = computeOfficialRelayActive(initialUsesKettu),
+            relayRoutePreference = currentKnownHost.relayRoutePreference,
+            directAddresses = currentKnownHost.addresses,
         ),
     )
     val state: StateFlow<HostUiState> = _state.asStateFlow()
@@ -537,9 +580,6 @@ class HostModel(
 
     private fun currentRegionSnapshot(): RelayRegionService.Snapshot =
         app?.regionSnapshot?.value ?: RelayRegionService.Snapshot()
-
-    private fun currentRelayMain(): String =
-        app?.regions?.main ?: Relay.MAIN
 
     private fun observeRegionSnapshot() {
         val snapshotFlow = app?.regionSnapshot ?: return
@@ -575,6 +615,9 @@ class HostModel(
         if (stale) {
             scheduleRefresh()
         }
+        sessionModels.values.toList().forEach { model ->
+            runCatching { model.onHostResumed() }
+        }
         if (_state.value.updateStatus != null || _state.value.isRestartingForUpdate) {
             scope.launch { refreshUpdateStatus() }
         }
@@ -592,6 +635,7 @@ class HostModel(
     internal fun onSessionShown(sessionId: String) {
         if (shownSessionIds.add(sessionId)) {
             syncShownSessions()
+            runCatching { app?.syncWidgetsAndLiveNotifications() }
         }
     }
 
@@ -599,6 +643,7 @@ class HostModel(
     internal fun onSessionHidden(sessionId: String) {
         if (shownSessionIds.remove(sessionId)) {
             syncShownSessions()
+            runCatching { app?.syncWidgetsAndLiveNotifications() }
         }
         trimOldSessionModels()
     }
@@ -694,10 +739,11 @@ class HostModel(
                 if (shouldRefreshIfOnline) {
                     runCatching { model.onHostReconnected() }
                 } else {
-                    runCatching { model.flushOfflineOutbox() }
+                    runCatching { model.onHostResumed() }
                 }
             }
             maybeBackfillDaemonAccount()
+            preloadNotificationChoicesIfNeeded()
             app?.onHostConnectedForPairing(this)
         } else {
             daemonBackfillJob?.cancel()
@@ -719,9 +765,10 @@ class HostModel(
 
         scope.launch {
             ch.hostState.collect { h ->
-                val ownEndpoint = h.relay?.ownEndpoint(Relay.MAIN)
+                val main = currentRelayMain()
+                val ownEndpoint = h.relay?.ownEndpoint(main)
                 val ownOrigin = ownEndpoint?.url
-                val usesOfficial = !(h.relay?.isOwn(Relay.MAIN) ?: false)
+                val usesOfficial = usesOfficialRelay(h.relay, main)
                 _state.update { cur ->
                     val updated = cur.copy(
                         name = h.name,
@@ -731,10 +778,13 @@ class HostModel(
                         accountId = h.accountId,
                         ownRelay = ownOrigin,
                         ownRelayName = ownOrigin?.let { OwnRelay.name(it) },
+                        ownRelayPinned = !ownEndpoint?.pin.isNullOrBlank(),
                         usesKettuRelay = usesOfficial,
                         officialRelayActive = computeOfficialRelayActive(usesOfficial),
+                        relayRoutePreference = h.relayRoutePreference,
+                        directAddresses = h.addresses,
                     )
-                    updated.copy(reachLabel = updated.displayReachLabel(currentRegionSnapshot(), currentRelayMain()))
+                    updated.copy(reachLabel = updated.displayReachLabel(currentRegionSnapshot(), main))
                 }
                 app?.syncOwnRelays()
             }
@@ -862,6 +912,9 @@ class HostModel(
             is ChannelMessage.Resync -> {
                 stayedOnlineSinceSync = false
                 scheduleRefresh()
+                sessionModels.values.toList().forEach { model ->
+                    runCatching { model.resync() }
+                }
             }
             else -> Unit
         }
@@ -1137,6 +1190,10 @@ class HostModel(
     /** Whether the session's page is open, which shows it while the app is in front. */
     fun isShowing(sessionId: String): Boolean = sessionModels[sessionId]?.isOnScreen == true
 
+    /** Cached per-host notification choices for synchronous checks such as Live Updates reduction. */
+    val cachedNotificationChoices: NotificationChoices
+        get() = notificationChoices ?: NotificationChoices()
+
     /**
      * This device's notification choices on this computer, read once and kept as Settings changes
      * them; the computer's defaults stand in while they cannot be read.
@@ -1152,8 +1209,20 @@ class HostModel(
             .getOrDefault(NotificationChoices())
     }
 
+    private fun preloadNotificationChoicesIfNeeded() {
+        if (notificationChoices != null || remote == null) return
+        if (notificationChoicesPreloadJob?.isActive == true) return
+        notificationChoicesPreloadJob = scope.launch {
+            notificationChoices()
+            if (notificationChoices != null) {
+                runCatching { app?.syncWidgetsAndLiveNotifications() }
+            }
+        }
+    }
+
     fun rememberNotificationChoices(choices: NotificationChoices) {
         notificationChoices = choices
+        runCatching { app?.syncWidgetsAndLiveNotifications() }
     }
 
     /**
@@ -1618,6 +1687,50 @@ class HostModel(
             options
         }
 
+    /** Creates a new Bot on this host and updates cached state immediately. */
+    suspend fun createBot(draft: BotDraft): Result<BotView> =
+        runCatching {
+            val created = client.createBot(draft)
+            hostCache.apply(HostEventMessage.BotChanged(created))
+            publishCache()
+            persistLists()
+            created
+        }
+
+    /** Updates an existing Bot on this host and updates cached state immediately. */
+    suspend fun updateBot(botId: String, changes: BotChanges): Result<BotView> =
+        runCatching {
+            val updated = client.updateBot(botId, changes)
+            if (changes.avatar != null) {
+                botAvatarCache.keys.removeAll { it.startsWith("$botId:") }
+            }
+            hostCache.apply(HostEventMessage.BotChanged(updated))
+            publishCache()
+            persistLists()
+            updated
+        }
+
+    /** Deletes a Bot on this host, removes it from cache immediately, and refreshes sessions. */
+    suspend fun deleteBot(botId: String, keepSessions: Boolean = true): Result<Unit> =
+        runCatching {
+            client.deleteBot(botId, keepSessions = keepSessions)
+            botAvatarCache.keys.removeAll { it.startsWith("$botId:") }
+            hostCache.apply(HostEventMessage.BotRemoved(botId))
+            publishCache()
+            persistLists()
+            scheduleRefresh()
+        }
+
+    /** Refreshes available local and paired computer project targets (`bots.listTargets`). */
+    suspend fun refreshBotTargets(botId: String? = null): Result<List<BotHostTarget>> =
+        runCatching {
+            val targets = client.botTargets(botId)
+            if (botId.isNullOrBlank()) {
+                _state.update { it.copy(botTargets = targets) }
+            }
+            targets
+        }
+
     /** Sends a prompt (and optional attachment content blocks) to a Bot's isolated main conversation. */
     suspend fun sendBotMain(
         botId: String,
@@ -1803,6 +1916,7 @@ class HostModel(
         loadRenewJob?.cancel()
         refreshJob?.cancel()
         updateAdminRefreshJob?.cancel()
+        notificationChoicesPreloadJob?.cancel()
         scope.cancel()
         remote?.stop()
     }

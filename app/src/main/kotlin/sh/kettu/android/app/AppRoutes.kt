@@ -124,7 +124,12 @@ sealed interface AppRoute {
     @Serializable data class PlanLimits(val hostId: String, val cardKey: String) : AppRoute
     @Serializable data class Marketplace(val hostId: String, val tab: MarketTabKind = MarketTabKind.Discover) : AppRoute
     @Serializable data class WorkflowDetail(val hostId: String, val workflowId: String) : AppRoute
-    @Serializable data class Artifact(val hostId: String, val artifactId: String, val initialSheet: String? = null) : AppRoute
+    @Serializable data class Artifact(
+        val hostId: String,
+        val artifactId: String,
+        val initialSheet: String? = null,
+        val initialPlace: String? = null,
+    ) : AppRoute
     @Serializable data object You : AppRoute
     @Serializable data class YouPage(val page: YouSubPage) : AppRoute
     @Serializable data object Language : AppRoute

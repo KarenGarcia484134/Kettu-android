@@ -500,7 +500,22 @@ data class RelayRegionStatus(
     val name: String? = null,
     val names: Map<String, String> = emptyMap(),
     val rtt: Int? = null,
-)
+) {
+    /**
+     * Resolves the host-reported localized region label for [languageTag], falling back to [name].
+     * Returns null when the host omitted both localized labels and a fallback display name.
+     */
+    fun localizedName(languageTag: String = java.util.Locale.getDefault().toLanguageTag()): String? {
+        val fallback = name?.trim()?.takeIf { it.isNotEmpty() }
+        if (fallback == null && names.isEmpty()) return null
+        val resolved = sh.kettu.kit.remote.RelayRegions.localizedName(
+            fallback = fallback ?: "",
+            names = names,
+            languageTag = languageTag,
+        ).trim()
+        return resolved.takeIf { it.isNotEmpty() }
+    }
+}
 
 /** Overall official relay state reported by the host. */
 sealed class RelayReport {
@@ -604,13 +619,73 @@ data class RemoteAccessStatus(
     /** 主机已保存的自建中继密钥末尾字符（即便当前切到其他中继模式也会保留）。 */
     val ownRelayKeyEnd: String? = null,
 ) {
-    /** 判断某已配对设备是否属于与当前主机不同的 Kettu 账号。 */
+    /** Returns whether [device] belongs to a different Kettu account than this host. */
     fun isOtherAccount(device: PairedDevice): Boolean {
         val mine = account ?: return false
         val theirs = device.account ?: return false
         return mine != theirs
     }
+
+    /**
+     * Returns paired devices on the same account that are currently offline, excluding
+     * [excludingDeviceId] when provided.
+     */
+    fun offlinePairedDevices(excludingDeviceId: String? = null): List<PairedDevice> {
+        val onlineIds = online.toHashSet()
+        return devices.filter { device ->
+            device.id != excludingDeviceId && !isOtherAccount(device) && device.id !in onlineIds
+        }
+    }
 }
+
+/**
+ * Evaluates whether turning off one relay on a dual-relay host risks stranding offline paired
+ * devices that have not yet synced the alternate relay route.
+ */
+data class RelayDisableWarning(
+    val target: Target,
+    val offlineDevices: List<PairedDevice>,
+) {
+    /** Which relay is about to be turned off on a dual-relay host. */
+    enum class Target {
+        OFFICIAL,
+        OWN,
+    }
+
+    companion object {
+        /**
+         * Returns a warning when both official and own relays are currently enabled and at least
+         * one same-account paired device (excluding [excludingDeviceId]) is offline.
+         */
+        fun evaluate(
+            target: Target,
+            officialEnabled: Boolean,
+            ownEnabled: Boolean,
+            status: RemoteAccessStatus,
+            excludingDeviceId: String? = null,
+        ): RelayDisableWarning? {
+            if (!officialEnabled || !ownEnabled) return null
+            val offline = status.offlinePairedDevices(excludingDeviceId)
+            if (offline.isEmpty()) return null
+            return RelayDisableWarning(target = target, offlineDevices = offline)
+        }
+    }
+}
+
+/** Convenience entry point mirroring Desktop/iOS/HarmonyOS `evaluateRelayDisableWarning`. */
+fun evaluateRelayDisableWarning(
+    target: RelayDisableWarning.Target,
+    officialEnabled: Boolean,
+    ownEnabled: Boolean,
+    status: RemoteAccessStatus,
+    excludingDeviceId: String? = null,
+): RelayDisableWarning? = RelayDisableWarning.evaluate(
+    target = target,
+    officialEnabled = officialEnabled,
+    ownEnabled = ownEnabled,
+    status = status,
+    excludingDeviceId = excludingDeviceId,
+)
 
 private object RemoteAccessStatusSerializer : KSerializer<RemoteAccessStatus> {
     override val descriptor = buildClassSerialDescriptor("RemoteAccessStatus")

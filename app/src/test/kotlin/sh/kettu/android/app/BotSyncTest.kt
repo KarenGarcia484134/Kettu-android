@@ -29,11 +29,15 @@ import sh.kettu.kit.model.BotAvatar
 import sh.kettu.kit.model.BotAvatarPalette
 import sh.kettu.kit.model.BotAvatarPreset
 import sh.kettu.kit.model.BotChangeEntry
+import sh.kettu.kit.model.BotChanges
 import sh.kettu.kit.model.BotChannelBinding
 import sh.kettu.kit.model.BotChannelCapabilities
 import sh.kettu.kit.model.BotChannelConfig
 import sh.kettu.kit.model.BotChannelConnectionState
 import sh.kettu.kit.model.BotChannelView
+import sh.kettu.kit.model.BotDraft
+import sh.kettu.kit.model.BotHostProject
+import sh.kettu.kit.model.BotHostTarget
 import sh.kettu.kit.model.BotRequest
 import sh.kettu.kit.model.BotRequestSource
 import sh.kettu.kit.model.BotRequestSourceKind
@@ -460,6 +464,99 @@ class BotSyncTest {
             )
             assertTrue(answerAllows(changeReq, "confirm", mapOf("keepSessions" to true)))
             assertFalse(answerAllows(changeReq, "decline", emptyMap()))
+        } finally {
+            hostModel.stop()
+            cache.close()
+        }
+    }
+
+    @Test
+    fun `HostModel create, update, delete Bot sync state immediately and format unknown_method cleanly`(@TempDir tempDir: File) = runBlocking {
+        val cache = DeviceCache(folder = tempDir, delayMillis = 10L)
+        val recordedCalls = mutableListOf<Pair<String, JsonObject>>()
+        val createdView = sampleBot(id = "bot-new", name = "Dev Manager", handle = "dev")
+        val renamedView = createdView.copy(name = "Release Coordinator", handle = "release")
+        val targetList = listOf(
+            BotHostTarget(
+                hostId = null,
+                name = "Test Mac",
+                platform = "darwin",
+                online = true,
+                isSelf = true,
+                projects = listOf(BotHostProject(path = "/work/kettu", name = "kettu")),
+            ),
+        )
+        val channel = FakeHostChannel { method, params ->
+            recordedCalls.add(method to params)
+            when (method) {
+                "sessions.list" -> KettuJson.encodeToJsonElement(emptyList<SessionSummary>())
+                "projects.list" -> KettuJson.encodeToJsonElement(listOf(Project("/work/kettu", "kettu")))
+                "agents.list" -> KettuJson.encodeToJsonElement(emptyList<AgentStatus>())
+                "agents.options" -> KettuJson.encodeToJsonElement(emptyList<AgentOptions>())
+                "tasks.list" -> KettuJson.encodeToJsonElement(emptyList<TaskSummary>())
+                "bots.list" -> buildJsonObject {
+                    put("bots", KettuJson.encodeToJsonElement(emptyList<BotView>()))
+                    put("requests", KettuJson.encodeToJsonElement(emptyList<BotRequest>()))
+                    put("channels", KettuJson.encodeToJsonElement(emptyList<BotChannelView>()))
+                }
+                "bots.listTargets" -> buildJsonObject {
+                    put("targets", KettuJson.encodeToJsonElement(targetList))
+                }
+                "bots.create" -> KettuJson.encodeToJsonElement(createdView)
+                "bots.update" -> KettuJson.encodeToJsonElement(renamedView)
+                "bots.delete" -> buildJsonObject {}
+                else -> null
+            }
+        }
+        val knownHost = testKnownHost()
+        val hostModel = HostModel(
+            knownHost = knownHost,
+            channel = channel,
+            deviceCache = cache,
+            dispatcher = Dispatchers.Unconfined,
+        )
+        try {
+            assertTrue(hostModel.state.value.bots.isEmpty())
+
+            // Create updates state immediately.
+            val createRes = hostModel.createBot(BotDraft(name = "Dev Manager", handle = "dev"))
+            assertTrue(createRes.isSuccess)
+            assertEquals(listOf("bot-new"), hostModel.state.value.bots.map { it.id })
+            assertEquals("Dev Manager", hostModel.state.value.bots.single().name)
+
+            // Rename/update syncs immediately across state consumers.
+            val updateRes = hostModel.updateBot(
+                "bot-new",
+                BotChanges(name = "Release Coordinator", handle = "release"),
+            )
+            assertTrue(updateRes.isSuccess)
+            assertEquals("Release Coordinator", hostModel.state.value.bots.single().name)
+            assertEquals("release", hostModel.state.value.bots.single().handle)
+
+            // Targets refresh populates state.botTargets.
+            val targetsRes = hostModel.refreshBotTargets()
+            assertTrue(targetsRes.isSuccess)
+            assertEquals(1, hostModel.state.value.botTargets.size)
+
+            // Delete removes Bot immediately and passes keepSessions explicitly.
+            val deleteRes = hostModel.deleteBot("bot-new", keepSessions = false)
+            assertTrue(deleteRes.isSuccess)
+            assertTrue(hostModel.state.value.bots.isEmpty())
+            val deleteCall = recordedCalls.last { it.first == "bots.delete" }
+            assertEquals("bot-new", deleteCall.second["botId"]?.jsonPrimitive?.content)
+            assertEquals("false", deleteCall.second["keepSessions"]?.jsonPrimitive?.content)
+
+            // Older host unknown_method / method_not_found produces explicit localized upgrade guidance.
+            val prevLocale = KettuStrings.currentLocale
+            try {
+                KettuStrings.currentLocale = "en"
+                val unknownWords = failureWords(HostRpcException("unknown_method", "Unknown method"), "Test Mac")
+                assertEquals("Test Mac can't do this yet. Update Kettu on it, then try again.", unknownWords)
+                val notFoundWords = failureWords(HostRpcException("method_not_found", "Not found"), "Test Mac")
+                assertEquals("Test Mac can't do this yet. Update Kettu on it, then try again.", notFoundWords)
+            } finally {
+                KettuStrings.currentLocale = prevLocale
+            }
         } finally {
             hostModel.stop()
             cache.close()

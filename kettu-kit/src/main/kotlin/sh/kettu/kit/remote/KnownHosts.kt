@@ -4,6 +4,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.KSerializer
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.descriptors.PrimitiveKind
 import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
@@ -28,35 +29,55 @@ object Base64ByteArraySerializer : KSerializer<ByteArray> {
         Base64.getDecoder().decode(decoder.decodeString())
 }
 
+/** Per-host relay route preference controlling whether automatic, own, or official relays are used. */
+@Serializable
+enum class HostRelayPreference(val rawValue: String) {
+    @SerialName("auto")
+    AUTO("auto"),
+
+    @SerialName("own")
+    OWN("own"),
+
+    @SerialName("official")
+    OFFICIAL("official");
+
+    companion object {
+        fun fromRawValue(value: String?): HostRelayPreference =
+            entries.firstOrNull { it.rawValue == value } ?: AUTO
+    }
+}
+
 /**
- * 本设备已知的一台 Kettu 主机：记录其名称、握手校验公钥、最近可达直连地址、中继信息、
- * 推送验签公钥以及所属账号 ID（用于多账号折叠隔离）。
+ * Known Kettu host record storing identity, reachability addresses, relay routing,
+ * push verification key, account scope, and per-host relay route preference.
  */
 @Serializable
 data class KnownHost(
     val name: String,
-    /** 主机 X25519 静态公钥（32 字节）。 */
+    /** Host X25519 static public key (32 bytes). */
     @Serializable(with = Base64ByteArraySerializer::class)
     val publicKey: ByteArray,
-    /** 主机最近一次 welcome 公布的直连地址列表，拨号时并发尝试。 */
+    /** Direct LAN/VPN addresses announced by the latest welcome. */
     val addresses: List<DirectAddress> = emptyList(),
-    /** 主机操作系统平台（如 `darwin`、`linux`、`win32`）。 */
+    /** Host OS platform identifier (e.g. darwin, linux, win32). */
     val platform: String? = null,
-    /** 主机端 Kettu 版本号。 */
+    /** Host Kettu version string. */
     val version: String? = null,
-    /** 主机给本设备起的名称。 */
+    /** Name assigned by the host to this device. */
     val deviceName: String? = null,
-    /** 主机是否已移除本设备；为 true 时不再自动拨号，重新配对可清除。 */
+    /** True when the host removed this device; stops automatic reconnects until re-paired. */
     val wasRemoved: Boolean = false,
-    /** 主机所在中继 ID 与中继地址列表；仅直连主机为 null。 */
+    /** Host relay routing metadata; null for direct-only hosts. */
     val relay: HostRelay? = null,
-    /** 最近一次成功连通的中继源地址，下次优先尝试。 */
+    /** Most recent relay origin that successfully connected. */
     val lastRelay: String? = null,
-    /** 主机 Ed25519 签名公钥（用于端到端推送验签），首次读取通知状态后缓存。 */
+    /** Host Ed25519 signing public key used to verify end-to-end push notices. */
     @Serializable(with = Base64ByteArraySerializer::class)
     val signingKey: ByteArray? = null,
-    /** 关联的 Kettu 账号 ID；直连或自建中继等无账号绑定主机为 null。 */
+    /** Associated Kettu account ID; null for local/own-relay hosts not bound to an account. */
     val accountId: String? = null,
+    /** Per-host relay route preference (auto, own, or official); defaults to auto. */
+    val relayRoutePreference: HostRelayPreference = HostRelayPreference.AUTO,
 ) {
     /** 主机唯一标识：公钥 SHA-256 前 16 字节小写十六进制（与主机端设备 ID 算法一致）。 */
     val id: String
@@ -80,7 +101,8 @@ data class KnownHost(
             lastRelay == other.lastRelay &&
             ((signingKey == null && other.signingKey == null) ||
                 (signingKey != null && other.signingKey != null && signingKey.contentEquals(other.signingKey))) &&
-            accountId == other.accountId
+            accountId == other.accountId &&
+            relayRoutePreference == other.relayRoutePreference
     }
 
     override fun hashCode(): Int {
@@ -95,6 +117,7 @@ data class KnownHost(
         result = 31 * result + (lastRelay?.hashCode() ?: 0)
         result = 31 * result + (signingKey?.contentHashCode() ?: 0)
         result = 31 * result + (accountId?.hashCode() ?: 0)
+        result = 31 * result + relayRoutePreference.hashCode()
         return result
     }
 
