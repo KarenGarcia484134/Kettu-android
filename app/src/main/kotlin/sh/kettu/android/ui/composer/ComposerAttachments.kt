@@ -423,7 +423,7 @@ internal fun readBoundedBytes(input: InputStream, maxBytes: Int): ByteArray {
         if (read < 0) break
         total += read
         if (total > maxBytes) {
-            throw IllegalStateException("Attachment exceeds the 20 MB limit.")
+            throw IllegalStateException(KettuStrings.t("Attachment exceeds the 20 MB limit."))
         }
         out.write(buffer, 0, read)
     }

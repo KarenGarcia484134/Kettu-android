@@ -228,6 +228,40 @@ class AccountService(
         return list.mapNotNull { AccountClient.fromJson(it) }
     }
 
+    /**
+     * 更新当前已登录客户端在账号服务端的元数据（`PATCH /api/v1/me/clients/current`）。
+     * 仅发送规范化后非空的字段；若没有任何有效字段则直接返回 null 不发起网络请求。
+     */
+    suspend fun updateCurrentClient(
+        accessToken: String,
+        patch: CurrentClientPatch,
+    ): AccountClient? {
+        val entries = LinkedHashMap<String, JsonElement>()
+        AccountClientMetadata.normalizeClientName(patch.name)?.let { entries["name"] = JsonPrimitive(it) }
+        AccountClientMetadata.normalizeClientField(patch.version)?.let { entries["version"] = JsonPrimitive(it) }
+        AccountClientMetadata.normalizeClientField(patch.os)?.let { entries["os"] = JsonPrimitive(it) }
+        AccountClientMetadata.normalizeClientField(patch.arch)?.let { entries["arch"] = JsonPrimitive(it) }
+        AccountClientMetadata.normalizeDeviceId(patch.deviceId)?.let { entries["deviceId"] = JsonPrimitive(it) }
+        if (entries.isEmpty()) return null
+
+        val rawBody = KettuJson.encodeToString(JsonObject.serializer(), JsonObject(entries))
+            .toByteArray(Charsets.UTF_8)
+        val body = send(
+            AccountHttpRequest(
+                url = "$normalizedBase/api/v1/me/clients/current",
+                method = "PATCH",
+                headers = mapOf(
+                    "Authorization" to "Bearer $accessToken",
+                    "Content-Type" to "application/json",
+                ),
+                body = rawBody,
+                contentType = "application/json",
+            ),
+            path = "/api/v1/me/clients/current",
+        )
+        return body?.obj("client")?.let { AccountClient.fromJson(it) }
+    }
+
     /** 在账号服务端强制下线指定客户端（`DELETE /api/v1/me/clients/{id}`）。 */
     suspend fun signOutClient(id: String, accessToken: String) {
         val encodedId = percentEncodeQuery(id)

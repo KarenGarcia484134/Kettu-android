@@ -51,9 +51,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -66,6 +64,7 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import sh.kettu.android.app.HostUiState
 import sh.kettu.android.app.KettuStrings
+import sh.kettu.android.app.answerKey
 import sh.kettu.android.theme.KettuIcon
 import sh.kettu.android.theme.KettuIconView
 import sh.kettu.android.theme.KettuType
@@ -74,13 +73,26 @@ import sh.kettu.android.ui.common.AttentionDot
 import sh.kettu.android.ui.common.KettuButton
 import sh.kettu.android.ui.common.KettuButtonStyle
 import sh.kettu.android.ui.common.KettuCard
+import sh.kettu.android.ui.common.KettuGlassStyle
 import sh.kettu.android.ui.common.KettuMarkdown
 import sh.kettu.android.ui.common.KettuSegmentedControl
 import sh.kettu.android.ui.common.KettuSwitch
 import sh.kettu.android.ui.common.KettuTag
+import sh.kettu.android.ui.common.isRejectRequestDecision
+import sh.kettu.android.ui.common.kettuGlass
+import sh.kettu.android.ui.common.rememberKettuHaptics
 import sh.kettu.android.ui.hosts.HostBanner
 import sh.kettu.android.ui.routines.RoutineChangeRequestBody
 import sh.kettu.android.ui.routines.routineChangeActionTitle
+import sh.kettu.android.ui.session.McpChangeDock
+import sh.kettu.android.ui.session.SshAccessDockBody
+import sh.kettu.android.ui.session.SshExecDockBody
+import sh.kettu.android.ui.session.SshRolloutDockBody
+import sh.kettu.android.ui.session.isSshCanaryFailed
+import sh.kettu.android.ui.session.mcpChangeHeadline
+import sh.kettu.android.ui.session.sshAccessHeadline
+import sh.kettu.android.ui.session.sshExecHeadline
+import sh.kettu.android.ui.session.sshRolloutHeadline
 import sh.kettu.kit.model.BotChangeEntry
 import sh.kettu.kit.model.ControlAskEntry
 import sh.kettu.kit.model.ControlSurface
@@ -139,26 +151,31 @@ fun RequestDock(
     onJumpToEntry: ((String) -> Unit)? = null,
     hostState: HostUiState? = null,
     onOpenRoutine: ((String) -> Unit)? = null,
+    onEditBotChange: ((sh.kettu.android.ui.bots.NewBotPrefill) -> Unit)? = null,
+    sessionId: String? = null,
 ) {
     if (requests.isEmpty()) return
     val colors = Palette.colors
-    val haptic = LocalHapticFeedback.current
+    val haptics = rememberKettuHaptics()
     val safeIndex = activeIndex.coerceIn(0, requests.lastIndex)
     val current = requests[safeIndex]
 
-    Surface(
+    val dockShape = RoundedCornerShape(30.dp)
+    Box(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 10.dp, vertical = 6.dp),
-        shape = RoundedCornerShape(18.dp),
-        color = colors.card,
-        border = BorderStroke(0.5.dp, colors.line),
-        shadowElevation = 2.dp,
+            .padding(horizontal = 8.dp, vertical = 2.dp)
+            .kettuGlass(
+                shape = dockShape,
+                style = KettuGlassStyle.Tray,
+                borderColor = colors.attRing,
+                borderWidth = 1.dp,
+            ),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
+                .padding(horizontal = 16.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             // Header row: icon, full wrapped headline, and pager / countdown / Reply instead.
@@ -182,7 +199,7 @@ fun RequestDock(
                     )
                 }
                 Text(
-                    text = requestHeadline(current),
+                    text = requestHeadline(current, hostState?.name),
                     style = KettuType.rowTitle.copy(fontSize = 15.sp),
                     color = colors.ink,
                     softWrap = true,
@@ -195,11 +212,11 @@ fun RequestDock(
                         index = safeIndex,
                         count = requests.size,
                         onPrev = {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            haptics.segmentTick()
                             onSelectIndex((safeIndex - 1 + requests.size) % requests.size)
                         },
                         onNext = {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            haptics.segmentTick()
                             onSelectIndex((safeIndex + 1) % requests.size)
                         },
                     )
@@ -210,7 +227,8 @@ fun RequestDock(
                             expiresAtMs = expires,
                             isSettings = current is ThreadRequest.SettingsChange ||
                                 current is ThreadRequest.RoutineChange ||
-                                current is ThreadRequest.BotChange,
+                                current is ThreadRequest.BotChange ||
+                                current is ThreadRequest.McpChange,
                         )
                     } else if (supportsReplyInstead(current)) {
                         Row(
@@ -251,7 +269,8 @@ fun RequestDock(
                                 expiresAtMs = expires,
                                 isSettings = current is ThreadRequest.SettingsChange ||
                                     current is ThreadRequest.RoutineChange ||
-                                    current is ThreadRequest.BotChange,
+                                    current is ThreadRequest.BotChange ||
+                                    current is ThreadRequest.McpChange,
                             )
                         } else {
                             Spacer(Modifier.width(1.dp))
@@ -281,7 +300,7 @@ fun RequestDock(
             AnimatedContent(
                 targetState = current,
                 transitionSpec = { fadeIn() togetherWith fadeOut() },
-                contentKey = { it.id },
+                contentKey = { it.answerKey },
                 label = "requestDockBody",
             ) { req ->
                 RequestInteractiveContent(
@@ -297,6 +316,8 @@ fun RequestDock(
                     onJumpToEntry = onJumpToEntry,
                     hostState = hostState,
                     onOpenRoutine = onOpenRoutine,
+                    onEditBotChange = onEditBotChange,
+                    sessionId = sessionId,
                 )
             }
 
@@ -318,6 +339,8 @@ fun InlinePendingRequestCard(
     modifier: Modifier = Modifier,
     hostState: HostUiState? = null,
     onOpenRoutine: ((String) -> Unit)? = null,
+    onEditBotChange: ((sh.kettu.android.ui.bots.NewBotPrefill) -> Unit)? = null,
+    sessionId: String? = null,
 ) {
     val colors = Palette.colors
     Column(
@@ -335,7 +358,7 @@ fun InlinePendingRequestCard(
                 modifier = Modifier.padding(top = 2.dp),
             )
             Text(
-                text = requestHeadline(request),
+                text = requestHeadline(request, hostState?.name),
                 style = KettuType.buttonSmall,
                 color = colors.ink,
                 softWrap = true,
@@ -373,6 +396,7 @@ private fun answersOnCard(request: ThreadRequest): Boolean = when (request) {
     is ThreadRequest.WorkflowProposal,
     is ThreadRequest.GenUi,
     -> false
+    is ThreadRequest.BotWorkRequest -> request.entry.workHostId == null
     else -> true
 }
 
@@ -381,7 +405,7 @@ private fun answersOnCard(request: ThreadRequest): Boolean = when (request) {
 // ============================================================================
 
 @Composable
-private fun RequestInteractiveContent(
+internal fun RequestInteractiveContent(
     request: ThreadRequest,
     compact: Boolean,
     onAnswer: (decision: String, payload: Map<String, Any?>) -> Unit,
@@ -394,18 +418,29 @@ private fun RequestInteractiveContent(
     onJumpToEntry: ((String) -> Unit)? = null,
     hostState: HostUiState? = null,
     onOpenRoutine: ((String) -> Unit)? = null,
+    onEditBotChange: ((sh.kettu.android.ui.bots.NewBotPrefill) -> Unit)? = null,
+    sessionId: String? = null,
 ) {
+    val haptics = rememberKettuHaptics()
+    val hapticOnAnswer: (String, Map<String, Any?>) -> Unit = { decision, payload ->
+        if (isRejectRequestDecision(decision)) {
+            haptics.reject()
+        } else {
+            haptics.confirm()
+        }
+        onAnswer(decision, payload)
+    }
     when (request) {
-        is ThreadRequest.Permission -> PermissionRequestBody(request, compact, onAnswer)
-        is ThreadRequest.Questions -> QuestionsRequestBody(request, compact, onAnswer)
-        is ThreadRequest.PlanApproval -> PlanApprovalRequestBody(request, compact, onAnswer, onOpenSession)
-        is ThreadRequest.Elicitation -> ElicitationRequestBody(request, compact, onAnswer)
-        is ThreadRequest.DeviceAccess -> DeviceAccessRequestBody(request, compact, onAnswer)
-        is ThreadRequest.ProjectMcp -> ProjectMcpRequestBody(request, compact, onAnswer)
-        is ThreadRequest.HostAccess -> HostAccessRequestBody(request, compact, onAnswer)
-        is ThreadRequest.MemoryProposal -> MemoryProposalRequestBody(request, compact, onAnswer)
-        is ThreadRequest.ControlStep -> ControlStepRequestBody(request, compact, onAnswer)
-        is ThreadRequest.ProjectHooks -> ProjectHooksRequestBody(request, compact, onAnswer)
+        is ThreadRequest.Permission -> PermissionRequestBody(request, compact, hapticOnAnswer)
+        is ThreadRequest.Questions -> QuestionsRequestBody(request, compact, hapticOnAnswer)
+        is ThreadRequest.PlanApproval -> PlanApprovalRequestBody(request, compact, hapticOnAnswer, onOpenSession)
+        is ThreadRequest.Elicitation -> ElicitationRequestBody(request, compact, hapticOnAnswer)
+        is ThreadRequest.DeviceAccess -> DeviceAccessRequestBody(request, compact, hapticOnAnswer)
+        is ThreadRequest.ProjectMcp -> ProjectMcpRequestBody(request, compact, hapticOnAnswer)
+        is ThreadRequest.HostAccess -> HostAccessRequestBody(request, compact, hapticOnAnswer)
+        is ThreadRequest.MemoryProposal -> MemoryProposalRequestBody(request, compact, hapticOnAnswer)
+        is ThreadRequest.ControlStep -> ControlStepRequestBody(request, compact, hapticOnAnswer)
+        is ThreadRequest.ProjectHooks -> ProjectHooksRequestBody(request, compact, hapticOnAnswer)
         is ThreadRequest.ProblemReport -> ProblemReportRequestBody(
             request = request,
             compact = compact,
@@ -418,21 +453,55 @@ private fun RequestInteractiveContent(
                 if (onProblemReportSave != null) onProblemReportSave(request) else onOpenSession?.invoke()
             },
             onEdit = { onProblemReportEdit?.invoke(request) },
-            onDecline = { onAnswer("skipped", emptyMap()) },
+            onDecline = { hapticOnAnswer("skipped", emptyMap()) },
         )
-        is ThreadRequest.MarketPublish -> MarketPublishRequestBody(request, compact, onAnswer)
-        is ThreadRequest.SettingsChange -> SettingsChangeRequestBody(request, compact, onAnswer)
-        is ThreadRequest.SurfaceAccess -> SurfaceAccessRequestBody(request, compact, onAnswer)
-        is ThreadRequest.WorkflowProposal -> WorkflowProposalRequestBody(request, compact, onAnswer)
-        is ThreadRequest.BotChange -> BotChangeRequestBody(request, compact, onAnswer)
+        is ThreadRequest.MarketPublish -> MarketPublishRequestBody(request, compact, hapticOnAnswer)
+        is ThreadRequest.SettingsChange -> SettingsChangeRequestBody(request, compact, hapticOnAnswer)
+        is ThreadRequest.SurfaceAccess -> SurfaceAccessRequestBody(request, compact, hapticOnAnswer)
+        is ThreadRequest.WorkflowProposal -> WorkflowProposalRequestBody(request, compact, hapticOnAnswer)
+        is ThreadRequest.BotChange -> BotChangeRequestBody(
+            request = request,
+            compact = compact,
+            onAnswer = hapticOnAnswer,
+            onEditFirst = onEditBotChange,
+            sessionId = sessionId,
+        )
+        is ThreadRequest.BotTargetAccess -> BotTargetAccessRequestBody(request, compact, hapticOnAnswer)
+        is ThreadRequest.BotSshAccess -> BotSshAccessRequestBody(request, compact, hapticOnAnswer)
+        is ThreadRequest.BotChannelReply -> BotChannelReplyRequestBody(request, compact, hapticOnAnswer)
+        is ThreadRequest.BotWorkRequest -> BotWorkRequestBody(request, compact, hapticOnAnswer, onOpenSession)
+        is ThreadRequest.BotDelivery -> BotDeliveryRequestBody(request, compact, hapticOnAnswer)
         is ThreadRequest.RoutineChange -> RoutineChangeRequestBody(
             entry = request.entry,
             compact = compact,
-            onAnswer = onAnswer,
+            onAnswer = hapticOnAnswer,
             hostState = hostState,
             onOpenRoutine = onOpenRoutine,
         )
-        is ThreadRequest.GenUi -> GenUiRequestBody(request, onAnswer, onJumpToEntry, onOpenSession)
+        is ThreadRequest.McpChange -> McpChangeDock(
+            entry = request.entry,
+            hostState = hostState,
+            compact = compact,
+            onAnswer = hapticOnAnswer,
+        )
+        is ThreadRequest.GenUi -> GenUiRequestBody(request, hapticOnAnswer, onJumpToEntry, onOpenSession)
+        is ThreadRequest.SshAccess -> SshAccessDockBody(
+            entry = request.entry,
+            hostName = hostState?.name,
+            compact = compact,
+            onAnswer = hapticOnAnswer,
+        )
+        is ThreadRequest.SshExec -> SshExecDockBody(
+            entry = request.entry,
+            hostName = hostState?.name,
+            compact = compact,
+            onAnswer = hapticOnAnswer,
+        )
+        is ThreadRequest.SshRollout -> SshRolloutDockBody(
+            entry = request.entry,
+            compact = compact,
+            onAnswer = hapticOnAnswer,
+        )
     }
 }
 
@@ -1575,6 +1644,16 @@ private fun MemoryProposalRequestBody(
     val body = entry.draft?.body
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        val scopeBadge = if (entry.layer == MemoryWriteEntry.Layer.BOT) {
+            KettuStrings.t("Bot memory · proposed from an outside chat")
+        } else {
+            KettuStrings.t("Global memory always asks")
+        }
+        KettuTag(
+            text = scopeBadge,
+            color = colors.ink2,
+            background = colors.subtle,
+        )
         RequestResourceRow(icon = KettuIcon.Brain, title = title)
         if (!entry.draft?.description.isNullOrBlank()) {
             Text(entry.draft!!.description, style = KettuType.facts, color = colors.ink2)
@@ -2222,7 +2301,7 @@ enum class RequestStatusTone { Waiting, Allowed, Declined, Failed }
 // ============================================================================
 
 @Composable
-private fun RequestPagerBar(
+internal fun RequestPagerBar(
     index: Int,
     count: Int,
     onPrev: () -> Unit,
@@ -3062,9 +3141,18 @@ private fun supportsReplyInstead(request: ThreadRequest): Boolean = when (reques
     is ThreadRequest.SettingsChange,
     is ThreadRequest.SurfaceAccess,
     is ThreadRequest.BotChange,
+    is ThreadRequest.BotTargetAccess,
+    is ThreadRequest.BotSshAccess,
+    is ThreadRequest.BotWorkRequest,
     is ThreadRequest.RoutineChange,
+    is ThreadRequest.McpChange,
     is ThreadRequest.GenUi,
+    is ThreadRequest.SshAccess,
+    is ThreadRequest.SshExec,
+    is ThreadRequest.SshRollout,
     -> true
+    is ThreadRequest.BotChannelReply,
+    is ThreadRequest.BotDelivery,
     is ThreadRequest.Questions,
     is ThreadRequest.PlanApproval,
     is ThreadRequest.Elicitation,
@@ -3074,13 +3162,19 @@ private fun supportsReplyInstead(request: ThreadRequest): Boolean = when (reques
     -> false
 }
 
-private fun requestExpiresAt(request: ThreadRequest): Double? = when (request) {
+internal fun requestExpiresAt(request: ThreadRequest): Double? = when (request) {
     is ThreadRequest.DeviceAccess -> request.entry.expiresAt
     is ThreadRequest.HostAccess -> request.entry.expiresAt
     is ThreadRequest.SettingsChange -> request.entry.expiresAt
     is ThreadRequest.SurfaceAccess -> request.entry.expiresAt
     is ThreadRequest.BotChange -> request.entry.expiresAt.takeIf { it > 0.0 }
+    is ThreadRequest.BotTargetAccess -> request.entry.expiresAt.takeIf { it > 0.0 }
+    is ThreadRequest.BotSshAccess -> request.entry.expiresAt.takeIf { it > 0.0 }
     is ThreadRequest.RoutineChange -> request.entry.expiresAt.takeIf { it > 0.0 }
+    is ThreadRequest.McpChange -> request.entry.expiresAt.takeIf { it > 0.0 }
+    is ThreadRequest.SshAccess -> request.entry.expiresAt.takeIf { it > 0.0 }
+    is ThreadRequest.SshExec -> request.entry.expiresAt?.takeIf { it > 0.0 }
+    is ThreadRequest.SshRollout -> request.entry.expiresAt?.takeIf { it > 0.0 }
     else -> null
 }
 
@@ -3105,8 +3199,17 @@ internal fun requestIcon(request: ThreadRequest): KettuIcon = when (request) {
     is ThreadRequest.SurfaceAccess -> if (request.entry.surface == SurfaceAccessEntry.Surface.TERMINAL) KettuIcon.Terminal else KettuIcon.Browser
     is ThreadRequest.WorkflowProposal -> KettuIcon.Workflow
     is ThreadRequest.BotChange -> KettuIcon.Bot
+    is ThreadRequest.BotTargetAccess -> KettuIcon.FolderOpen
+    is ThreadRequest.BotSshAccess -> KettuIcon.Terminal
+    is ThreadRequest.BotChannelReply -> KettuIcon.Send
+    is ThreadRequest.BotWorkRequest -> toolKindIcon(request.entry.toolKind)
+    is ThreadRequest.BotDelivery -> KettuIcon.Bot
     is ThreadRequest.RoutineChange -> KettuIcon.Routines
+    is ThreadRequest.McpChange -> KettuIcon.Mcp
     is ThreadRequest.GenUi -> KettuIcon.Shapes
+    is ThreadRequest.SshAccess -> KettuIcon.ServerStack
+    is ThreadRequest.SshExec -> KettuIcon.Terminal
+    is ThreadRequest.SshRollout -> if (isSshCanaryFailed(request.entry.canaryResult)) KettuIcon.Alert else KettuIcon.CheckCircle
 }
 
 internal fun toolKindIcon(kind: ToolEntry.Kind): KettuIcon = when (kind) {
@@ -3142,7 +3245,7 @@ private fun setupStepLabel(step: HostRequestEntry.SetupStep): String = when (ste
     HostRequestEntry.SetupStep.SCREEN_RECORDING -> KettuStrings.t("Screen recording permission")
 }
 
-internal fun requestHeadline(request: ThreadRequest): String = when (request) {
+internal fun requestHeadline(request: ThreadRequest, computerName: String? = null): String = when (request) {
     is ThreadRequest.Permission -> request.tool.label?.trim()?.takeIf { it.isNotEmpty() }
         ?: request.tool.title.trim().takeIf { it.isNotEmpty() }
         ?: KettuStrings.t(permissionActionTagKey(request.tool.toolKind))
@@ -3161,10 +3264,18 @@ internal fun requestHeadline(request: ThreadRequest): String = when (request) {
         is HostRequestEntry.Subject.App -> KettuStrings.tf("Use %@", s.name)
         HostRequestEntry.Subject.ComputerSetup -> KettuStrings.t("Set up computer use")
     }
-    is ThreadRequest.MemoryProposal -> when (request.entry.action) {
-        MemoryWriteEntry.Action.REMEMBER -> KettuStrings.t("Save to global memory")
-        MemoryWriteEntry.Action.UPDATE -> KettuStrings.t("Update global memory")
-        MemoryWriteEntry.Action.FORGET -> KettuStrings.t("Forget global memory")
+    is ThreadRequest.MemoryProposal -> if (request.entry.layer == MemoryWriteEntry.Layer.BOT) {
+        when (request.entry.action) {
+            MemoryWriteEntry.Action.REMEMBER -> KettuStrings.tf("Remember %@ in Bot memory", request.entry.title)
+            MemoryWriteEntry.Action.UPDATE -> KettuStrings.tf("Change %@ in Bot memory", request.entry.title)
+            MemoryWriteEntry.Action.FORGET -> KettuStrings.tf("Forget %@ from Bot memory", request.entry.title)
+        }
+    } else {
+        when (request.entry.action) {
+            MemoryWriteEntry.Action.REMEMBER -> KettuStrings.t("Save to global memory")
+            MemoryWriteEntry.Action.UPDATE -> KettuStrings.t("Update global memory")
+            MemoryWriteEntry.Action.FORGET -> KettuStrings.t("Forget global memory")
+        }
     }
     is ThreadRequest.ControlStep -> controlStepLabel(request.entry.step)
     is ThreadRequest.ProjectHooks -> KettuStrings.tf("%lld project hooks", request.entry.hooks.size)
@@ -3191,8 +3302,262 @@ internal fun requestHeadline(request: ThreadRequest): String = when (request) {
         BotChangeEntry.Action.DELETE -> KettuStrings.t("Delete Bot")
         BotChangeEntry.Action.ROLE_EDIT -> KettuStrings.t("Update Bot role")
     }
+    is ThreadRequest.BotTargetAccess -> request.entry.requestedProjectName?.takeIf { it.isNotBlank() }
+        ?: request.entry.hostName.ifBlank { KettuStrings.t("Target access") }
+    is ThreadRequest.BotSshAccess -> request.entry.alias.ifBlank {
+        request.entry.endpoint.ifBlank { KettuStrings.t("SSH access") }
+    }
+    is ThreadRequest.BotChannelReply -> request.entry.chatTitle?.takeIf { it.isNotBlank() }
+        ?: request.entry.channelTitle.ifBlank { KettuStrings.t("Channel reply") }
+    is ThreadRequest.BotWorkRequest -> request.entry.toolTitle.ifBlank {
+        request.entry.workSessionTitle.ifBlank { KettuStrings.t("Work approval") }
+    }
+    is ThreadRequest.BotDelivery -> request.entry.title.ifBlank {
+        request.entry.projectName.ifBlank { KettuStrings.t("Code delivery") }
+    }
     is ThreadRequest.RoutineChange -> routineChangeActionTitle(request.entry.action)
+    is ThreadRequest.McpChange -> mcpChangeHeadline(request.entry, computerName)
     is ThreadRequest.GenUi -> request.entry.title.ifBlank { KettuStrings.t("Interactive UI") }
+    is ThreadRequest.SshAccess -> sshAccessHeadline(request.entry, computerName)
+    is ThreadRequest.SshExec -> sshExecHeadline(request.entry)
+    is ThreadRequest.SshRollout -> sshRolloutHeadline(request.entry)
+}
+
+@Composable
+private fun BotTargetAccessRequestBody(
+    request: ThreadRequest.BotTargetAccess,
+    compact: Boolean,
+    onAnswer: (String, Map<String, Any?>) -> Unit,
+) {
+    val entry = request.entry
+    val targetTitle = entry.requestedProjectName?.takeIf { it.isNotBlank() }
+        ?: entry.requestedProjectPath?.takeIf { it.isNotBlank() }
+        ?: entry.hostName
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        RequestResourceRow(
+            icon = KettuIcon.FolderOpen,
+            title = targetTitle.ifBlank { KettuStrings.t("Target access") },
+            subtitle = entry.hostName.takeIf { it.isNotBlank() && it != targetTitle },
+        )
+        if (entry.reason.isNotBlank()) RequestReasonQuote(entry.reason)
+        val payload = buildMap<String, Any?> {
+            entry.requestedProjectPath?.let { put("projectPaths", listOf(it)) }
+            put("level", entry.requestedLevel)
+        }
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            KettuButton(
+                text = KettuStrings.t("Decline"),
+                onClick = { onAnswer("decline", emptyMap()) },
+                style = KettuButtonStyle.Subtle,
+                modifier = Modifier.weight(1f),
+                compact = compact,
+            )
+            KettuButton(
+                text = KettuStrings.t("Allow once"),
+                onClick = { onAnswer("allow_once", payload) },
+                style = KettuButtonStyle.Primary,
+                modifier = Modifier.weight(1f),
+                compact = compact,
+            )
+            KettuButton(
+                text = KettuStrings.t("Always allow"),
+                onClick = { onAnswer("allow_permanent", payload) },
+                style = KettuButtonStyle.Subtle,
+                modifier = Modifier.weight(1f),
+                compact = compact,
+            )
+        }
+    }
+}
+
+@Composable
+private fun BotSshAccessRequestBody(
+    request: ThreadRequest.BotSshAccess,
+    compact: Boolean,
+    onAnswer: (String, Map<String, Any?>) -> Unit,
+) {
+    val entry = request.entry
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        RequestResourceRow(
+            icon = KettuIcon.Terminal,
+            title = entry.alias.ifBlank { entry.endpoint },
+            subtitle = entry.endpoint.takeIf { it.isNotBlank() && it != entry.alias },
+        )
+        if (entry.reason.isNotBlank()) RequestReasonQuote(entry.reason)
+        val payload = mapOf<String, Any?>("level" to entry.level)
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            KettuButton(
+                text = KettuStrings.t("Decline"),
+                onClick = { onAnswer("decline", emptyMap()) },
+                style = KettuButtonStyle.Subtle,
+                modifier = Modifier.weight(1f),
+                compact = compact,
+            )
+            KettuButton(
+                text = KettuStrings.t("Allow once"),
+                onClick = { onAnswer("allow_once", payload) },
+                style = KettuButtonStyle.Primary,
+                modifier = Modifier.weight(1f),
+                compact = compact,
+            )
+            KettuButton(
+                text = KettuStrings.t("Always allow"),
+                onClick = { onAnswer("allow_permanent", payload) },
+                style = KettuButtonStyle.Subtle,
+                modifier = Modifier.weight(1f),
+                compact = compact,
+            )
+        }
+    }
+}
+
+@Composable
+private fun BotChannelReplyRequestBody(
+    request: ThreadRequest.BotChannelReply,
+    compact: Boolean,
+    onAnswer: (String, Map<String, Any?>) -> Unit,
+) {
+    val colors = Palette.colors
+    val entry = request.entry
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        RequestResourceRow(
+            icon = KettuIcon.Send,
+            title = entry.chatTitle?.takeIf { it.isNotBlank() } ?: entry.channelTitle,
+            subtitle = entry.sendAs,
+        )
+        if (entry.body.isNotBlank()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = if (compact) 100.dp else 160.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(colors.subtle)
+                    .verticalScroll(rememberScrollState())
+                    .padding(10.dp),
+            ) {
+                Text(text = entry.body, style = KettuType.facts, color = colors.ink)
+            }
+        }
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            KettuButton(
+                text = KettuStrings.t("Keep in Kettu"),
+                onClick = { onAnswer("keep", emptyMap()) },
+                style = KettuButtonStyle.Subtle,
+                modifier = Modifier.weight(1f),
+                compact = compact,
+            )
+            KettuButton(
+                text = KettuStrings.t("Send"),
+                onClick = { onAnswer("send", emptyMap()) },
+                style = KettuButtonStyle.Primary,
+                icon = KettuIcon.Send,
+                modifier = Modifier.weight(1.2f),
+                compact = compact,
+            )
+        }
+    }
+}
+
+@Composable
+private fun BotWorkRequestBody(
+    request: ThreadRequest.BotWorkRequest,
+    compact: Boolean,
+    onAnswer: (String, Map<String, Any?>) -> Unit,
+    onOpenSession: (() -> Unit)?,
+) {
+    val entry = request.entry
+    val options = entry.permission?.options.orEmpty()
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        RequestResourceRow(
+            icon = toolKindIcon(entry.toolKind),
+            title = entry.toolTitle.ifBlank { KettuStrings.t("Work approval") },
+            subtitle = entry.workSessionTitle.takeIf { it.isNotBlank() },
+        )
+        if (!entry.reason.isNullOrBlank()) RequestReasonQuote(entry.reason!!)
+        if (entry.workHostId == null && options.isNotEmpty()) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                val denyOpt = options.firstOrNull { !it.kind.allows }
+                val allowOpt = options.firstOrNull { it.kind.allows }
+                if (denyOpt != null) {
+                    KettuButton(
+                        text = denyOpt.name.ifBlank { KettuStrings.t("Decline") },
+                        onClick = { onAnswer(denyOpt.kind.rawValue, mapOf("optionId" to denyOpt.id)) },
+                        style = KettuButtonStyle.Subtle,
+                        modifier = Modifier.weight(1f),
+                        compact = compact,
+                    )
+                }
+                if (allowOpt != null) {
+                    KettuButton(
+                        text = allowOpt.name.ifBlank { KettuStrings.t("Allow once") },
+                        onClick = { onAnswer(allowOpt.kind.rawValue, mapOf("optionId" to allowOpt.id)) },
+                        style = KettuButtonStyle.Primary,
+                        modifier = Modifier.weight(1.2f),
+                        compact = compact,
+                    )
+                }
+            }
+        } else if (onOpenSession != null) {
+            KettuButton(
+                text = KettuStrings.t("Open session"),
+                onClick = onOpenSession,
+                style = KettuButtonStyle.Primary,
+                modifier = Modifier.fillMaxWidth(),
+                compact = compact,
+            )
+        }
+    }
+}
+
+@Composable
+private fun BotDeliveryRequestBody(
+    request: ThreadRequest.BotDelivery,
+    compact: Boolean,
+    onAnswer: (String, Map<String, Any?>) -> Unit,
+) {
+    val entry = request.entry
+    val delivery = entry.delivery
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        RequestResourceRow(
+            icon = KettuIcon.Bot,
+            title = entry.title.ifBlank { entry.projectName },
+            subtitle = entry.branch,
+        )
+        if (delivery.summary.isNotBlank()) RequestReasonQuote(delivery.summary)
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            KettuButton(
+                text = KettuStrings.t("Discard"),
+                onClick = { onAnswer("discard", emptyMap()) },
+                style = KettuButtonStyle.Subtle,
+                modifier = Modifier.weight(1f),
+                compact = compact,
+            )
+            if (delivery.isUnfinished) {
+                KettuButton(
+                    text = KettuStrings.t("Continue"),
+                    onClick = { onAnswer("continue", emptyMap()) },
+                    style = KettuButtonStyle.Primary,
+                    modifier = Modifier.weight(1.2f),
+                    compact = compact,
+                )
+            } else {
+                KettuButton(
+                    text = KettuStrings.t("Push PR"),
+                    onClick = { onAnswer("push_pr", emptyMap()) },
+                    style = KettuButtonStyle.Primary,
+                    modifier = Modifier.weight(1f),
+                    compact = compact,
+                )
+                KettuButton(
+                    text = KettuStrings.t("Merge"),
+                    onClick = { onAnswer("merge", emptyMap()) },
+                    style = KettuButtonStyle.Subtle,
+                    modifier = Modifier.weight(1f),
+                    compact = compact,
+                )
+            }
+        }
+    }
 }
 
 /** Confirmation body for a Bot self-management proposal (create, update, delete, or role edit). */
@@ -3201,10 +3566,14 @@ private fun BotChangeRequestBody(
     request: ThreadRequest.BotChange,
     compact: Boolean,
     onAnswer: (String, Map<String, Any?>) -> Unit,
+    onEditFirst: ((sh.kettu.android.ui.bots.NewBotPrefill) -> Unit)? = null,
+    sessionId: String? = null,
 ) {
     val colors = Palette.colors
     val entry = request.entry
     val fields = entry.bot
+    val grants = fields.grants.orEmpty()
+    val widerIndices = entry.proposer?.widerGrantIndices.orEmpty().toSet()
     var keepSessions by remember(request.id) { mutableStateOf(fields.keepSessions ?: true) }
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -3214,16 +3583,40 @@ private fun BotChangeRequestBody(
                 append(" (@${fields.handle})")
             }
         }
-        RequestResourceRow(
-            icon = KettuIcon.Bot,
-            title = targetLabel,
-            subtitle = when (entry.action) {
-                BotChangeEntry.Action.CREATE -> KettuStrings.t("New")
-                BotChangeEntry.Action.UPDATE -> KettuStrings.t("Update")
-                BotChangeEntry.Action.DELETE -> KettuStrings.t("Delete")
-                BotChangeEntry.Action.ROLE_EDIT -> "ROLE.md"
-            },
-        )
+        val subtitleParts = buildList {
+            add(
+                when (entry.action) {
+                    BotChangeEntry.Action.CREATE -> KettuStrings.t("New (create)")
+                    BotChangeEntry.Action.UPDATE -> KettuStrings.t("Update")
+                    BotChangeEntry.Action.DELETE -> KettuStrings.t("Delete")
+                    BotChangeEntry.Action.ROLE_EDIT -> "ROLE.md"
+                },
+            )
+            entry.proposer?.botName?.takeIf { it.isNotBlank() }?.let { proposer ->
+                add(KettuStrings.tf("Proposed by %@", proposer))
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(modifier = Modifier.weight(1f)) {
+                RequestResourceRow(
+                    icon = KettuIcon.Bot,
+                    title = targetLabel,
+                    subtitle = subtitleParts.joinToString(" · "),
+                )
+            }
+            if (widerIndices.isNotEmpty()) {
+                sh.kettu.android.ui.bots.BotMiniTag(
+                    text = KettuStrings.t("Wider than proposer"),
+                    fg = colors.att,
+                    bg = colors.attTint,
+                    border = colors.attRing,
+                )
+            }
+        }
         val preview = when {
             entry.action == BotChangeEntry.Action.ROLE_EDIT && !fields.roleMarkdown.isNullOrBlank() -> fields.roleMarkdown
             fields.description.isNotBlank() -> fields.description
@@ -3231,6 +3624,51 @@ private fun BotChangeRequestBody(
         }
         if (!preview.isNullOrBlank()) {
             RequestReasonQuote(preview)
+        }
+        if (grants.isNotEmpty()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(colors.subtle)
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                grants.take(4).forEachIndexed { idx, grant ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        KettuIconView(
+                            icon = sh.kettu.android.ui.bots.BotV2Labels.grantKindIcon(grant),
+                            size = 13.dp,
+                            tint = if (idx in widerIndices) colors.att else colors.ink2,
+                        )
+                        Text(
+                            text = sh.kettu.android.ui.bots.BotV2Labels.grantTitle(grant),
+                            style = KettuType.facts,
+                            color = colors.ink,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        when (grant) {
+                            is sh.kettu.kit.model.BotGrant.Ssh -> sh.kettu.android.ui.bots.BotSshLevelPill(grant.level)
+                            is sh.kettu.kit.model.BotGrant.Project -> sh.kettu.android.ui.bots.BotGrantLevelPill(grant.level)
+                            is sh.kettu.kit.model.BotGrant.Folder -> sh.kettu.android.ui.bots.BotGrantLevelPill(grant.level)
+                            is sh.kettu.kit.model.BotGrant.Computer -> sh.kettu.android.ui.bots.BotGrantLevelPill(grant.level)
+                        }
+                    }
+                }
+                if (grants.size > 4) {
+                    Text(
+                        text = KettuStrings.tf("+%lld more", (grants.size - 4).toLong()),
+                        style = KettuType.tag,
+                        color = colors.ink3,
+                    )
+                }
+            }
         }
         if (entry.action == BotChangeEntry.Action.DELETE) {
             Row(
@@ -3279,6 +3717,32 @@ private fun BotChangeRequestBody(
                 modifier = Modifier.weight(1f),
                 compact = compact,
             )
+            if (entry.action == BotChangeEntry.Action.CREATE && onEditFirst != null) {
+                KettuButton(
+                    text = KettuStrings.t("Edit first"),
+                    onClick = {
+                        onEditFirst(
+                            sh.kettu.android.ui.bots.NewBotPrefill(
+                                name = fields.name,
+                                handle = fields.handle,
+                                description = fields.description,
+                                avatar = fields.avatar,
+                                agentId = fields.agentId,
+                                model = fields.model,
+                                effort = fields.effort,
+                                roleMarkdown = fields.roleMarkdown.orEmpty(),
+                                grants = grants,
+                                changeRequestId = entry.id,
+                                changeSessionId = sessionId,
+                            ),
+                        )
+                    },
+                    style = KettuButtonStyle.Subtle,
+                    icon = KettuIcon.Edit,
+                    modifier = Modifier.weight(1.1f),
+                    compact = compact,
+                )
+            }
             KettuButton(
                 text = confirmText,
                 onClick = {
@@ -3291,7 +3755,7 @@ private fun BotChangeRequestBody(
                 },
                 style = confirmStyle,
                 icon = KettuIcon.Check,
-                modifier = Modifier.weight(1.4f),
+                modifier = Modifier.weight(1.3f),
                 compact = compact,
             )
         }

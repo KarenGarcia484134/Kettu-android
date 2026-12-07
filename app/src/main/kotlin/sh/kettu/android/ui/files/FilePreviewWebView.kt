@@ -5,6 +5,7 @@ import android.graphics.Color as AndroidColor
 import android.os.Handler
 import android.os.Looper
 import android.view.View
+import android.view.ViewGroup
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -116,6 +117,11 @@ internal fun FilePreviewWebView(
         factory = { ctx ->
             try {
                 WebView(ctx).apply {
+                    // 显式指定 MATCH_PARENT，避免 Compose 默认 WRAP_CONTENT 触发 Chromium 0px 布局高度白屏
+                    layoutParams = ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                    )
                     setBackgroundColor(if (isSvg) AndroidColor.TRANSPARENT else AndroidColor.WHITE)
                     settings.apply {
                         javaScriptEnabled = !isSvg

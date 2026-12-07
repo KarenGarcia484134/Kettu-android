@@ -31,7 +31,11 @@ import sh.kettu.kit.core.strVal
 import sh.kettu.kit.remote.DiscoveryTranscript
 import sh.kettu.kit.remote.PairGroup
 import java.util.Locale
+import kotlin.math.ceil
+import kotlin.math.floor
+import kotlin.math.max
 import kotlin.math.round
+import kotlin.math.roundToLong
 
 // ============================================================================
 // 主机设置、远程访问、更新、诊断报告、Harness 环境与记忆模型
@@ -79,13 +83,80 @@ data class HostSettings(
     val idleSessions: IdleSessions? = null,
     /** Workflow 并发执行设置（无 Workflow 能力的主机为 null）。 */
     val workflow: Workflow? = null,
+    /** Read-only cloud availability reported by the host; absent from older hosts (treated as enabled). */
+    val cloud: Cloud? = null,
+    /** Read-only computer use settings reported by the host; absent from older or headless hosts. */
+    val computerUse: ComputerUse? = null,
+    /** Detailed records window on the host; absent from older hosts (treated as off). */
+    val diagnostics: Diagnostics? = null,
 ) {
+    /** Effective host cloud availability, defaulting to true when older hosts omit `cloud`. */
+    val cloudEnabled: Boolean get() = cloud?.enabled ?: true
+
+    /** Effective host computer use settings, defaulting to off when absent from older or headless hosts. */
+    val effectiveComputerUse: ComputerUse get() = computerUse ?: ComputerUse.DEFAULT
+
+    @Serializable
+    data class Cloud(
+        /** Whether Kettu's cloud services are turned on for this host; read-only for paired devices. */
+        val enabled: Boolean,
+    )
+
+    /** Read-only computer use settings of the host; changes stay local to the computer. */
+    @Serializable(with = HostSettingsComputerUseSerializer::class)
+    data class ComputerUse(
+        val enabled: Boolean,
+        /** Apps the user allowed for every session on the host. */
+        val allowedApps: List<App> = emptyList(),
+        /** Whether a click or key in the app an agent uses pauses the agent until handed back. */
+        val pauseOnUse: Boolean = true,
+        /** Global accelerator that stops computer use from anywhere; empty means the platform default. */
+        val stopShortcut: String = "",
+    ) {
+        /** An app always allowed for computer use on the host. */
+        @Serializable
+        data class App(
+            /** Bundle identifier on macOS, or lowercased executable file name on Windows and Linux. */
+            val id: String,
+            val name: String,
+        )
+
+        companion object {
+            val DEFAULT = ComputerUse(enabled = false, allowedApps = emptyList(), pauseOnUse = true, stopShortcut = "")
+        }
+    }
+
+    @Serializable
+    data class Diagnostics(
+        /** Unix milliseconds until detailed records stay on; null when off. */
+        val verboseUntil: Double? = null,
+    ) {
+        /** Whether detailed records are currently on at [nowMs] (Unix milliseconds). */
+        fun isVerboseActive(nowMs: Double): Boolean {
+            val until = verboseUntil ?: return false
+            return until.isFinite() && until > nowMs
+        }
+
+        /** Whole hours remaining while detailed records are on, rounded up; null when off. */
+        fun verboseHoursLeft(nowMs: Double): Int? {
+            val until = verboseUntil ?: return null
+            if (!until.isFinite() || until <= nowMs) return null
+            return max(1, ceil((until - nowMs) / (60.0 * 60.0 * 1000.0)).toInt())
+        }
+
+        companion object {
+            /** How long enabling detailed records lasts on the host (24 hours), in milliseconds. */
+            const val VERBOSE_DURATION_MS: Double = 24.0 * 60.0 * 60.0 * 1000.0
+        }
+    }
     @Serializable
     data class General(
-        /** 是否使用轻量模型自动为未命名会话生成标题。 */
+        /** Whether a light background model generates titles for unnamed sessions. */
         val sessionTitles: Boolean = true,
-        /** Kettu 轻量后台请求使用的模型策略（0.1.13 之前为 null）。 */
+        /** Light task model strategy (null on hosts older than 0.1.13). */
         val lightModel: LightModel? = null,
+        /** Whether the host predicts the next user message after a turn finishes (null on older hosts). */
+        val promptSuggestions: Boolean? = null,
     )
 
     /** Kettu 轻量任务（生成标题/分支名/提交说明/报告草稿）的模型选择策略。 */
@@ -251,6 +322,52 @@ data class HostSettings(
     }
 }
 
+private object HostSettingsComputerUseSerializer : KSerializer<HostSettings.ComputerUse> {
+    override val descriptor = buildClassSerialDescriptor("HostSettings.ComputerUse")
+
+    override fun serialize(encoder: Encoder, value: HostSettings.ComputerUse) {
+        val jsonEncoder = encoder as? JsonEncoder
+            ?: throw SerializationException("HostSettings.ComputerUse only supports JSON encoding")
+        val obj = buildJsonObject {
+            put("enabled", value.enabled)
+            put("allowedApps", ModelJson.encodeToJsonElement(value.allowedApps))
+            put("pauseOnUse", value.pauseOnUse)
+            put("stopShortcut", value.stopShortcut)
+        }
+        jsonEncoder.encodeJsonElement(obj)
+    }
+
+    override fun deserialize(decoder: Decoder): HostSettings.ComputerUse {
+        val jsonDecoder = decoder as? JsonDecoder
+            ?: throw SerializationException("HostSettings.ComputerUse only supports JSON decoding")
+        val obj = jsonDecoder.decodeJsonElement() as? JsonObject ?: return HostSettings.ComputerUse.DEFAULT
+        val enabled = obj.bool("enabled") ?: return HostSettings.ComputerUse.DEFAULT
+        val parsedApps = ArrayList<HostSettings.ComputerUse.App>()
+        val seen = HashSet<String>()
+        val rawApps = obj["allowedApps"] as? JsonArray
+        if (rawApps != null) {
+            for (item in rawApps) {
+                val itemObj = item as? JsonObject ?: continue
+                val id = itemObj.str("id") ?: continue
+                val name = itemObj.str("name") ?: continue
+                if (id.isEmpty() || id.length > 512 || name.length > 512) continue
+                if (seen.add(id)) {
+                    parsedApps.add(HostSettings.ComputerUse.App(id = id, name = name))
+                }
+            }
+        }
+        val pauseOnUse = obj.bool("pauseOnUse") ?: true
+        val rawShortcut = obj.str("stopShortcut")
+        val stopShortcut = if (rawShortcut != null && ComputerUseShortcut.isValid(rawShortcut)) rawShortcut else ""
+        return HostSettings.ComputerUse(
+            enabled = enabled,
+            allowedApps = parsedApps,
+            pauseOnUse = pauseOnUse,
+            stopShortcut = stopShortcut,
+        )
+    }
+}
+
 private object LightModelSerializer : KSerializer<HostSettings.LightModel> {
     override val descriptor = buildClassSerialDescriptor("HostSettings.LightModel")
     override fun serialize(encoder: Encoder, value: HostSettings.LightModel) {
@@ -332,6 +449,9 @@ data class HostSettingsPatch(
     fun sessionTitles(on: Boolean): HostSettingsPatch =
         setting("general", buildJsonObject { put("sessionTitles", on) })
 
+    fun promptSuggestions(on: Boolean): HostSettingsPatch =
+        setting("general", buildJsonObject { put("promptSuggestions", on) })
+
     fun lightModel(model: HostSettings.LightModel): HostSettingsPatch =
         setting("general", buildJsonObject { put("lightModel", ModelJson.encodeToJsonElement(model)) })
 
@@ -363,6 +483,19 @@ data class HostSettingsPatch(
 
     fun automaticUpdates(mode: String): HostSettingsPatch =
         setting("updates", buildJsonObject { put("automatic", mode) })
+
+    /** Turns detailed records on until [until] (Unix milliseconds), or off when null. */
+    fun verboseUntil(until: Double?): HostSettingsPatch =
+        setting(
+            "diagnostics",
+            buildJsonObject {
+                if (until != null && until.isFinite()) {
+                    put("verboseUntil", until.roundToLong())
+                } else {
+                    put("verboseUntil", JsonNull)
+                }
+            },
+        )
 
     fun disabledAgents(ids: List<String>): HostSettingsPatch =
         replacing("disabledAgents", JsonArray(ids.map { JsonPrimitive(it) }))
@@ -982,6 +1115,14 @@ data class HostDetails(
     val ownRelay: Boolean? = null,
     val dualRelay: Boolean? = null,
     val relayMeasure: Boolean? = null,
+    /** Whether the host supports `paths.drives`; absent from older hosts. */
+    val drives: Boolean? = null,
+    /** Whether the host reports computer use state (`computer.status` and read-only `computerUse` settings). */
+    val computerUse: Boolean? = null,
+    /** The host's log folder path; absent from older hosts or hosts without file logs. */
+    val logsPath: String? = null,
+    /** Whether the host supports `diagnostics.*` RPCs, `diagnostics.verboseUntil`, and `diagnostics.changed` events. */
+    val diagnostics: Boolean? = null,
 )
 
 /** 远程更新时机确认可选动作，与主机端 `UpdateConfirmationAction` 协议严格一致。 */
@@ -1505,11 +1646,216 @@ data class PathCompletion(
     )
 }
 
-/** 问题报告日志时间范围。 */
-enum class ReportRange(val rawValue: String) {
-    HOUR("hour"),
-    TODAY("today"),
-    TWO_DAYS("twoDays"),
+// ============================================================================
+// Remote Host Diagnostics & Debug Mode
+// ============================================================================
+
+/** Steps to reproduce being recorded on the host, in Unix milliseconds. */
+@Serializable
+data class ReportRecording(
+    val startedAt: Double,
+    val endsAt: Double,
+) {
+    /** Formats elapsed recording time as `m:ss`, clamped to `0:00` if clocks differ. */
+    fun elapsedText(nowMs: Double): String {
+        val elapsedMs = nowMs - startedAt
+        val totalSeconds = if (elapsedMs.isFinite()) max(0, floor(elapsedMs / 1000.0).toInt()) else 0
+        val minutes = totalSeconds / 60
+        val seconds = totalSeconds % 60
+        return "$minutes:${if (seconds < 10) "0" else ""}$seconds"
+    }
+}
+
+/** A finished recording's time span in Unix milliseconds, matching a `span` report range. */
+@Serializable
+data class RecordedSpan(
+    val from: Double,
+    val to: Double,
+)
+
+/** A debug run's open local ports on the host, as reported in diagnostics status. */
+@Serializable(with = HostDebugStatusSerializer::class)
+data class HostDebugStatus(
+    val on: Boolean = false,
+    val cdp: CDP? = null,
+    val inspectors: List<Inspector> = emptyList(),
+    val file: String? = null,
+) {
+    /** The renderer's Chrome DevTools Protocol port, pipe, failure, or null until known. */
+    sealed class CDP {
+        data class Port(val port: Int) : CDP()
+        data object Pipe : CDP()
+        data object Failed : CDP()
+    }
+
+    /** One process's Node.js inspector listening on 127.0.0.1. */
+    @Serializable
+    data class Inspector(
+        val name: String,
+        val url: String,
+    ) {
+        val id: String get() = name
+    }
+
+    /** Loopback address when [cdp] is a numeric port; null otherwise. */
+    val cdpAddress: String?
+        get() = (cdp as? CDP.Port)?.let { "127.0.0.1:${it.port}" }
+
+    companion object {
+        val OFF = HostDebugStatus()
+    }
+}
+
+private object HostDebugStatusSerializer : KSerializer<HostDebugStatus> {
+    override val descriptor = buildClassSerialDescriptor("HostDebugStatus")
+
+    override fun serialize(encoder: Encoder, value: HostDebugStatus) {
+        val jsonEncoder = encoder as? JsonEncoder
+            ?: throw SerializationException("HostDebugStatus only supports JSON encoding")
+        val obj = buildJsonObject {
+            put("on", value.on)
+            when (val cdp = value.cdp) {
+                is HostDebugStatus.CDP.Port -> put("cdp", cdp.port)
+                HostDebugStatus.CDP.Pipe -> put("cdp", "pipe")
+                HostDebugStatus.CDP.Failed -> put("cdp", "failed")
+                null -> put("cdp", JsonNull)
+            }
+            put("inspectors", ModelJson.encodeToJsonElement(value.inspectors))
+            put("file", value.file?.let { JsonPrimitive(it) } ?: JsonNull)
+        }
+        jsonEncoder.encodeJsonElement(obj)
+    }
+
+    override fun deserialize(decoder: Decoder): HostDebugStatus {
+        val jsonDecoder = decoder as? JsonDecoder
+            ?: throw SerializationException("HostDebugStatus only supports JSON decoding")
+        val obj = jsonDecoder.decodeJsonElement() as? JsonObject
+            ?: throw SerializationException("HostDebugStatus must be a JSON object")
+        val on = obj.bool("on") ?: throw SerializationException("HostDebugStatus missing on")
+        val cdpEl = obj["cdp"]
+        val cdp: HostDebugStatus.CDP? = when {
+            cdpEl == null || cdpEl is JsonNull -> null
+            cdpEl is JsonPrimitive && !cdpEl.isString -> {
+                val rawNum = cdpEl.content.toDoubleOrNull()
+                if (rawNum != null && rawNum.isFinite() && rawNum == floor(rawNum) && rawNum in Int.MIN_VALUE.toDouble()..Int.MAX_VALUE.toDouble()) {
+                    HostDebugStatus.CDP.Port(rawNum.toInt())
+                } else {
+                    null
+                }
+            }
+            cdpEl is JsonPrimitive && cdpEl.isString -> when (cdpEl.content) {
+                "pipe" -> HostDebugStatus.CDP.Pipe
+                "failed" -> HostDebugStatus.CDP.Failed
+                else -> null
+            }
+            else -> null
+        }
+        val inspectors = obj["inspectors"]
+            ?.takeIf { it !is JsonNull }
+            ?.let { runCatching { ModelJson.decodeFromJsonElement<List<HostDebugStatus.Inspector>>(it) }.getOrNull() }
+            ?: emptyList()
+        val file = obj.str("file")
+        return HostDebugStatus(on = on, cdp = cdp, inspectors = inspectors, file = file)
+    }
+}
+
+/**
+ * The host's live diagnostics state and which diagnostics actions this host supports. Turning
+ * debug mode on stays strictly local on the host computer itself and is never exposed remotely.
+ */
+@Serializable(with = HostDiagnosticsStatusSerializer::class)
+data class HostDiagnosticsStatus(
+    val recording: ReportRecording? = null,
+    val debug: HostDebugStatus = HostDebugStatus.OFF,
+    val canRecord: Boolean = false,
+    val canClearVerbose: Boolean = false,
+    val canRestartNormally: Boolean = false,
+) {
+    /** Whether the DevTools Protocol row should appear when debug mode is on. */
+    val showsCDP: Boolean get() = debug.cdp != null || canRestartNormally
+
+    /** Whether the debug ports list has any rows to show. */
+    val showsDebugPorts: Boolean get() = debug.on && (showsCDP || debug.inspectors.isNotEmpty())
+}
+
+private object HostDiagnosticsStatusSerializer : KSerializer<HostDiagnosticsStatus> {
+    override val descriptor = buildClassSerialDescriptor("HostDiagnosticsStatus")
+
+    override fun serialize(encoder: Encoder, value: HostDiagnosticsStatus) {
+        val jsonEncoder = encoder as? JsonEncoder
+            ?: throw SerializationException("HostDiagnosticsStatus only supports JSON encoding")
+        val obj = buildJsonObject {
+            put("recording", value.recording?.let { ModelJson.encodeToJsonElement(it) } ?: JsonNull)
+            put("debug", ModelJson.encodeToJsonElement(value.debug))
+            put("canRecord", value.canRecord)
+            put("canClearVerbose", value.canClearVerbose)
+            put("canRestartNormally", value.canRestartNormally)
+        }
+        jsonEncoder.encodeJsonElement(obj)
+    }
+
+    override fun deserialize(decoder: Decoder): HostDiagnosticsStatus {
+        val jsonDecoder = decoder as? JsonDecoder
+            ?: throw SerializationException("HostDiagnosticsStatus only supports JSON decoding")
+        val obj = jsonDecoder.decodeJsonElement() as? JsonObject
+            ?: throw SerializationException("HostDiagnosticsStatus must be a JSON object")
+        val debugEl = obj["debug"] ?: throw SerializationException("HostDiagnosticsStatus missing debug")
+        val debug = ModelJson.decodeFromJsonElement<HostDebugStatus>(debugEl)
+        val canRecord = obj.bool("canRecord") ?: throw SerializationException("HostDiagnosticsStatus missing canRecord")
+        val canClearVerbose = obj.bool("canClearVerbose")
+            ?: throw SerializationException("HostDiagnosticsStatus missing canClearVerbose")
+        val canRestartNormally = obj.bool("canRestartNormally")
+            ?: throw SerializationException("HostDiagnosticsStatus missing canRestartNormally")
+        val recording = obj["recording"]
+            ?.takeIf { it !is JsonNull }
+            ?.let { ModelJson.decodeFromJsonElement<ReportRecording>(it) }
+        return HostDiagnosticsStatus(
+            recording = recording,
+            debug = debug,
+            canRecord = canRecord,
+            canClearVerbose = canClearVerbose,
+            canRestartNormally = canRestartNormally,
+        )
+    }
+}
+
+/** Answer to `diagnostics.stopRecording`: updated diagnostics state and the recorded span, if any. */
+@Serializable
+data class DiagnosticsStopRecordingResult(
+    val status: HostDiagnosticsStatus,
+    val span: RecordedSpan? = null,
+)
+
+/** What a problem report covers: a named range ending now, or the span of a recording. */
+sealed class ReportRange {
+    data object HOUR : ReportRange()
+    data object TODAY : ReportRange()
+    data object TWO_DAYS : ReportRange()
+    data class Span(val from: Double, val to: Double) : ReportRange()
+
+    val rawValue: String
+        get() = when (this) {
+            HOUR -> "hour"
+            TODAY -> "today"
+            TWO_DAYS -> "twoDays"
+            is Span -> "span"
+        }
+
+    fun toJson(): JsonObject = when (this) {
+        HOUR -> buildJsonObject { put("kind", "hour") }
+        TODAY -> buildJsonObject { put("kind", "today") }
+        TWO_DAYS -> buildJsonObject { put("kind", "twoDays") }
+        is Span -> buildJsonObject {
+            put("kind", "span")
+            put("from", from.roundToLong())
+            put("to", to.roundToLong())
+        }
+    }
+
+    companion object {
+        /** Named ranges offered in the problem report form. */
+        val namedCases: List<ReportRange> = listOf(HOUR, TODAY, TWO_DAYS)
+    }
 }
 
 /** 问题报告附加日志开关。 */
@@ -1571,6 +1917,7 @@ sealed class HostAdminEvent {
     data class DeviceJoined(val device: JoinedDevice) : HostAdminEvent()
     data class SharingChanged(val status: SharingStatus) : HostAdminEvent()
     data class UpdatesChanged(val status: HostUpdateStatus) : HostAdminEvent()
+    data class DiagnosticsChanged(val status: HostDiagnosticsStatus) : HostAdminEvent()
 
     companion object {
         fun fromJson(json: JsonObject): HostAdminEvent? = when (json.str("type")) {
@@ -1594,6 +1941,9 @@ sealed class HostAdminEvent {
             "updates.changed" -> json["status"]
                 ?.let { runCatching { ModelJson.decodeFromJsonElement<HostUpdateStatus>(it) }.getOrNull() }
                 ?.let { UpdatesChanged(it) }
+            "diagnostics.changed" -> json["status"]
+                ?.let { runCatching { ModelJson.decodeFromJsonElement<HostDiagnosticsStatus>(it) }.getOrNull() }
+                ?.let { DiagnosticsChanged(it) }
             else -> null
         }
     }
@@ -1735,18 +2085,24 @@ data class HarnessUninstall(
 // 主机记忆系统（MemoryTypes.swift）
 // ============================================================================
 
-/** 记忆作用域：全局用户记忆，或指定项目目录记忆。 */
+/** Memory storage scope: user-wide global memory, a project directory, or a Bot's own memory. */
 sealed class MemoryScope {
     data object Global : MemoryScope()
     data class Project(val path: String) : MemoryScope()
+    data class Bot(override val botId: String) : MemoryScope()
 
     val project: String? get() = (this as? Project)?.path
+    open val botId: String? get() = null
 
     fun toJson(): JsonObject = when (this) {
         Global -> buildJsonObject { put("layer", "global") }
         is Project -> buildJsonObject {
             put("layer", "project")
             put("project", path)
+        }
+        is Bot -> buildJsonObject {
+            put("layer", "bot")
+            put("botId", botId)
         }
     }
 }

@@ -1,0 +1,1141 @@
+package sh.kettu.android.ui.requests
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import sh.kettu.android.app.AppModel
+import sh.kettu.android.app.AppRoute
+import sh.kettu.android.app.HostUiState
+import sh.kettu.android.app.KettuStrings
+import sh.kettu.android.app.NeedBot
+import sh.kettu.android.app.NeedItem
+import sh.kettu.android.app.RequestStore
+import sh.kettu.android.app.SessionAnswers
+import sh.kettu.android.theme.AgentMark
+import sh.kettu.android.theme.HostSystemIcon
+import sh.kettu.android.theme.KettuIcon
+import sh.kettu.android.theme.KettuIconView
+import sh.kettu.android.theme.KettuType
+import sh.kettu.android.theme.Palette
+import sh.kettu.android.ui.bots.BotAvatarView
+import sh.kettu.android.ui.common.AttentionDot
+import sh.kettu.android.ui.common.HostLinkVisual
+import sh.kettu.android.ui.common.KettuButton
+import sh.kettu.android.ui.common.KettuButtonStyle
+import sh.kettu.android.ui.common.KettuGlassStyle
+import sh.kettu.android.ui.common.ModalBottomSheet
+import sh.kettu.android.ui.common.ProjectIconMark
+import sh.kettu.android.ui.common.SegmentStepState
+import sh.kettu.android.ui.common.WorkflowSegmentedRing
+import sh.kettu.android.ui.common.kettuGlass
+import sh.kettu.android.ui.common.kettuPressScale
+import sh.kettu.android.ui.hosts.HostBanner
+import sh.kettu.kit.client.retryStep
+import sh.kettu.kit.client.reviewRound
+import sh.kettu.kit.model.StepState
+import sh.kettu.kit.model.TaskNeed
+import sh.kettu.kit.model.TaskSummary
+import sh.kettu.kit.model.TaskView
+import sh.kettu.kit.model.ThreadRequest
+import kotlin.math.max
+
+/**
+ * Observes all paired hosts while the app is active, keeping global [RequestStore] routine lists,
+ * pending session requests, and waiting workflow task views fresh.
+ */
+@Composable
+internal fun RequestStoreObserver(
+    app: AppModel,
+    readingRequests: Boolean,
+) {
+    val appState by app.state.collectAsState()
+    val requestSnapshot by app.requests.state.collectAsState()
+    val hosts = appState.hosts
+    val hostStates = hosts.associate { it.id to it.state.collectAsState().value }
+
+    val onlineKey = hosts.joinToString(",") { "${it.id}:${hostStates[it.id]?.linkVisual}" }
+    LaunchedEffect(onlineKey) {
+        app.requests.syncRoutineHosts(hosts)
+    }
+
+    val askTargets = remember(readingRequests, hosts, hostStates, requestSnapshot.routinesByHost) {
+        if (readingRequests) app.requests.collectAskTargets(hosts, hostStates, requestSnapshot) else emptyList()
+    }
+    val taskTargets = remember(readingRequests, hosts, hostStates) {
+        if (readingRequests) app.requests.collectTaskTargets(hosts, hostStates) else emptyList()
+    }
+    val askKey = askTargets.joinToString("|") { "${it.first.id}/${it.second}@${it.third}" }
+    val taskKey = taskTargets.joinToString("|") { "${it.first.id}/${it.second}@${it.third}" }
+
+    LaunchedEffect(readingRequests, askKey) {
+        if (readingRequests && askTargets.isNotEmpty()) {
+            app.requests.refreshSessionAsks(askTargets)
+        }
+    }
+    LaunchedEffect(readingRequests, taskKey) {
+        if (readingRequests && taskTargets.isNotEmpty()) {
+            app.requests.refreshTaskViews(taskTargets)
+        }
+    }
+}
+
+/** Collects the global live [NeedItem] list across every paired host (ignoring hostFilter). */
+@Composable
+internal fun rememberGlobalNeedItems(app: AppModel): Pair<List<NeedItem>, Map<String, HostUiState>> {
+    val appState by app.state.collectAsState()
+    val requestSnapshot by app.requests.state.collectAsState()
+    val hosts = appState.hosts
+    val hostStates = hosts.associate { it.id to it.state.collectAsState().value }
+    val answersByHost = hosts.associate { it.id to it.answers.state.collectAsState().value }
+    val items = remember(hosts, hostStates, answersByHost, requestSnapshot) {
+        app.requests.collectItems(
+            hosts = hosts,
+            hostStates = hostStates,
+            answersByHost = answersByHost,
+            snapshot = requestSnapshot,
+        )
+    }
+    return items to hostStates
+}
+
+/**
+ * Floating fox-orange-ringed translucent bar mounted directly above the bottom tab bar on every
+ * tab root whenever ≥1 request awaits input across any paired computer.
+ */
+@Composable
+internal fun FloatingRequestBar(
+    app: AppModel,
+    visible: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val appState by app.state.collectAsState()
+    val requestSnapshot by app.requests.state.collectAsState()
+    val (items, hostStates) = rememberGlobalNeedItems(app)
+    val shouldShow = visible && items.isNotEmpty()
+    val density = LocalDensity.current
+
+    DisposableEffect(shouldShow) {
+        if (!shouldShow) {
+            app.requests.setBarHeightDp(0f)
+        }
+        onDispose {
+            app.requests.setBarHeightDp(0f)
+        }
+    }
+
+    AnimatedVisibility(
+        visible = shouldShow,
+        enter = slideInVertically(initialOffsetY = { it / 2 }) + fadeIn(),
+        exit = slideOutVertically(targetOffsetY = { it / 2 }) + fadeOut(),
+        modifier = modifier,
+    ) {
+        if (items.isNotEmpty()) {
+            RequestBarPill(
+                items = items,
+                hostStates = hostStates,
+                activeHostFilter = appState.hostFilter,
+                snapshot = requestSnapshot,
+                onClick = { app.requests.openSheet() },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp)
+                    .onSizeChanged { size ->
+                        val dp = with(density) { size.height.toDp().value }
+                        app.requests.setBarHeightDp(dp + 8f)
+                    },
+            )
+        }
+    }
+}
+
+@Composable
+private fun RequestBarPill(
+    items: List<NeedItem>,
+    hostStates: Map<String, HostUiState>,
+    activeHostFilter: String?,
+    snapshot: RequestStore.Snapshot,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = Palette.colors
+    val shape = RoundedCornerShape(30.dp)
+    val single = items.singleOrNull()
+
+    Box(
+        modifier = modifier
+            .kettuPressScale(pressedScale = 0.97f)
+            .kettuGlass(
+                shape = shape,
+                style = KettuGlassStyle.Tray,
+                borderColor = colors.attRing,
+                borderWidth = 1.dp,
+            )
+            .clickable(onClick = onClick),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 12.dp, end = 16.dp, top = 10.dp, bottom = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            if (single != null) {
+                Box {
+                    NeedItemMark(item = single, bot = single.bot(hostStates), size = 30.dp)
+                    AttentionDot(
+                        size = 9.dp,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .offset(x = 3.dp, y = (-3).dp),
+                    )
+                }
+            } else {
+                // Up to 3 overlapping source marks
+                val shown = items.take(3)
+                Box(modifier = Modifier.width((30 + (shown.size - 1) * 18).dp)) {
+                    shown.forEachIndexed { idx, item ->
+                        Box(
+                            modifier = Modifier
+                                .offset(x = (idx * 18).dp)
+                                .border(1.5.dp, colors.card, CircleShape)
+                                .clip(CircleShape),
+                        ) {
+                            NeedItemMark(item = item, bot = item.bot(hostStates), size = 28.dp)
+                        }
+                    }
+                }
+            }
+
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(1.dp),
+            ) {
+                Text(
+                    text = if (single != null) {
+                        single.name(hostStates)
+                    } else {
+                        KettuStrings.tf("%d need you", items.size)
+                    },
+                    style = KettuType.rowTitle.copy(fontSize = 15.sp),
+                    color = colors.ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+
+                if (single != null) {
+                    val otherHost = activeHostFilter != null && activeHostFilter != single.host.id
+                    val line = needItemSummaryLine(single, snapshot)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        if (otherHost) {
+                            HostSystemIcon(
+                                system = single.hostState.platform,
+                                size = 11.dp,
+                                tint = colors.ink2,
+                            )
+                            Text(
+                                text = "${single.hostState.name} · $line",
+                                style = KettuType.facts.copy(fontSize = 13.5.sp),
+                                color = colors.ink2,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        } else {
+                            KettuIconView(
+                                icon = needItemIcon(single, snapshot),
+                                size = 14.dp,
+                                tint = colors.attDot,
+                            )
+                            Text(
+                                text = line,
+                                style = KettuType.facts.copy(fontSize = 13.5.sp),
+                                color = colors.ink2,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                } else {
+                    Text(
+                        text = items.joinToString(" · ") { it.name(hostStates) },
+                        style = KettuType.facts.copy(fontSize = 13.5.sp),
+                        color = colors.ink2,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            KettuIconView(
+                icon = KettuIcon.ChevronUp,
+                size = 15.dp,
+                tint = colors.ink3,
+            )
+        }
+    }
+}
+
+/**
+ * Swipeable modal bottom sheet answering EVERY pending request across all paired computers
+ * in-place, auto-advancing on answer and auto-closing when the queue becomes empty.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun RequestSheetHost(
+    app: AppModel,
+    tabRootInFront: Boolean,
+    onNavigate: (AppRoute) -> Unit,
+) {
+    val requestSnapshot by app.requests.state.collectAsState()
+    val appState by app.state.collectAsState()
+    val (items, hostStates) = rememberGlobalNeedItems(app)
+
+    LaunchedEffect(tabRootInFront) {
+        if (!tabRootInFront && requestSnapshot.sheetOpen) {
+            app.requests.closeSheet()
+        }
+    }
+    LaunchedEffect(items.isEmpty(), requestSnapshot.sheetOpen) {
+        if (requestSnapshot.sheetOpen && items.isEmpty()) {
+            app.requests.closeSheet()
+        }
+    }
+
+    if (!requestSnapshot.sheetOpen || items.isEmpty()) return
+
+    val colors = Palette.colors
+    val haptic = LocalHapticFeedback.current
+    val scope = rememberCoroutineScope()
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    var shownId by remember { mutableStateOf<String?>(items.firstOrNull()?.id) }
+    var place by remember { mutableIntStateOf(0) }
+
+    val itemIds = items.map { it.id }
+    val resolvedIndex = itemIds.indexOf(shownId).takeIf { it >= 0 }
+        ?: place.coerceIn(0, max(0, items.lastIndex))
+
+    val pagerState = rememberPagerState(
+        initialPage = resolvedIndex,
+        pageCount = { items.size },
+    )
+
+    // Keep pager synchronized when items arrive or disappear after being answered.
+    LaunchedEffect(itemIds) {
+        if (itemIds.isEmpty()) {
+            app.requests.closeSheet()
+            return@LaunchedEffect
+        }
+        val currentIdx = itemIds.indexOf(shownId)
+        val nextIdx = if (currentIdx >= 0) currentIdx else place.coerceIn(0, itemIds.lastIndex)
+        shownId = itemIds[nextIdx]
+        place = nextIdx
+        if (pagerState.currentPage != nextIdx) {
+            pagerState.animateScrollToPage(nextIdx)
+        }
+    }
+
+    // Update tracked shownId/place when the user swipes horizontally between requests.
+    LaunchedEffect(pagerState.currentPage, itemIds) {
+        val page = pagerState.currentPage
+        if (page in itemIds.indices) {
+            shownId = itemIds[page]
+            place = page
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = { app.requests.closeSheet() },
+        sheetState = sheetState,
+        containerColor = colors.app,
+        dragHandle = null,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(bottom = 12.dp),
+        ) {
+            // Sheet header: "Needs you" + < 1 / N > pager
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 18.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = KettuStrings.t("Needs you"),
+                    style = KettuType.navTitle.copy(fontSize = 18.sp),
+                    color = colors.ink,
+                    modifier = Modifier.weight(1f),
+                )
+                if (items.size > 1) {
+                    RequestPagerBar(
+                        index = pagerState.currentPage.coerceIn(0, items.lastIndex),
+                        count = items.size,
+                        onPrev = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            val target = (pagerState.currentPage - 1 + items.size) % items.size
+                            scope.launch { pagerState.animateScrollToPage(target) }
+                        },
+                        onNext = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            val target = (pagerState.currentPage + 1) % items.size
+                            scope.launch { pagerState.animateScrollToPage(target) }
+                        },
+                    )
+                }
+            }
+            HorizontalDivider(thickness = 0.5.dp, color = colors.line)
+
+            HorizontalPager(
+                state = pagerState,
+                key = { page -> items.getOrNull(page)?.id ?: page },
+                modifier = Modifier.fillMaxWidth(),
+            ) { page ->
+                val item = items.getOrNull(page) ?: return@HorizontalPager
+                RequestSheetPage(
+                    item = item,
+                    hostStates = hostStates,
+                    activeHostFilter = appState.hostFilter,
+                    snapshot = requestSnapshot,
+                    onOpen = {
+                        app.requests.closeSheet()
+                        onNavigate(item.openRoute(hostStates))
+                    },
+                    onOpenRoutine = { routineId ->
+                        app.requests.closeSheet()
+                        onNavigate(AppRoute.RoutineDetail(item.host.id, routineId))
+                    },
+                    onAnswered = {
+                        item.sessionId?.let { app.requests.invalidateSession(item.host.id, it) }
+                        item.host.scheduleRefresh()
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun RequestSheetPage(
+    item: NeedItem,
+    hostStates: Map<String, HostUiState>,
+    activeHostFilter: String?,
+    snapshot: RequestStore.Snapshot,
+    onOpen: () -> Unit,
+    onOpenRoutine: (String) -> Unit,
+    onAnswered: () -> Unit,
+) {
+    val colors = Palette.colors
+    val scope = rememberCoroutineScope()
+    val hostAnswers by item.host.answers.state.collectAsState()
+    val sessionAnswers = item.sessionId?.let { hostAnswers[it] } ?: SessionAnswers()
+    val bot = item.bot(hostStates)
+    val connected = item.hostState.linkVisual == HostLinkVisual.Online
+    val elsewhere = activeHostFilter != null && activeHostFilter != item.host.id
+
+    // Periodically tick relative age while the sheet is visible.
+    var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(30_000L)
+            nowMs = System.currentTimeMillis()
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(max = 560.dp)
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        // NeedHead
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 6.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.Top,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Box(modifier = Modifier.padding(top = 2.dp)) {
+                NeedItemMark(item = item, bot = bot, size = 32.dp)
+                AttentionDot(
+                    size = 9.dp,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .offset(x = 3.dp, y = (-3).dp),
+                )
+            }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = bot?.name ?: item.title,
+                        style = KettuType.rowTitle,
+                        color = colors.ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (item.node?.pinnedAt != null) {
+                        KettuIconView(icon = KettuIcon.Pin, size = 12.dp, tint = colors.faint)
+                    }
+                    Text(
+                        text = formatRequestMeta(item, nowMs),
+                        style = KettuType.facts,
+                        color = colors.ink3,
+                    )
+                }
+
+                // Facts row (project, parent/bot/routine, host)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    when (val kind = item.kind) {
+                        is NeedItem.Kind.Session -> {
+                            if (bot != null) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    modifier = Modifier.weight(1f, fill = false),
+                                ) {
+                                    KettuIconView(icon = KettuIcon.Bot, size = 12.dp, tint = colors.ink3)
+                                    Text(
+                                        text = item.title,
+                                        style = KettuType.facts,
+                                        color = colors.ink3,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            } else if (item.parentTitle != null) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    modifier = Modifier.weight(1f, fill = false),
+                                ) {
+                                    KettuIconView(icon = KettuIcon.Subsession, size = 12.dp, tint = colors.ink3)
+                                    Text(
+                                        text = item.parentTitle,
+                                        style = KettuType.facts,
+                                        color = colors.ink3,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            } else if (kind.summary.scratch) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    KettuIconView(icon = KettuIcon.Chat, size = 12.dp, tint = colors.ink3)
+                                    Text(
+                                        text = KettuStrings.t("No project"),
+                                        style = KettuType.facts,
+                                        color = colors.ink3,
+                                        maxLines = 1,
+                                    )
+                                }
+                            } else {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    modifier = Modifier.weight(1f, fill = false),
+                                ) {
+                                    ProjectIconMark(
+                                        icon = item.hostState.projectIcon(kind.summary.projectPath),
+                                        size = 13.dp,
+                                        defaultTint = colors.ink3,
+                                    )
+                                    Text(
+                                        text = item.hostState.projectName(kind.summary.projectPath),
+                                        style = KettuType.facts,
+                                        color = colors.ink3,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                        is NeedItem.Kind.Task -> {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.weight(1f, fill = false),
+                            ) {
+                                ProjectIconMark(
+                                    icon = item.hostState.projectIcon(kind.task.projectPath),
+                                    size = 13.dp,
+                                    defaultTint = colors.ink3,
+                                )
+                                Text(
+                                    text = item.hostState.projectName(kind.task.projectPath),
+                                    style = KettuType.facts,
+                                    color = colors.ink3,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        is NeedItem.Kind.Run -> {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.weight(1f, fill = false),
+                            ) {
+                                val path = kind.routine.projectPath
+                                if (!path.isNullOrBlank()) {
+                                    ProjectIconMark(
+                                        icon = item.hostState.projectIcon(path),
+                                        size = 13.dp,
+                                        defaultTint = colors.ink3,
+                                    )
+                                    Text(
+                                        text = item.hostState.projectName(path),
+                                        style = KettuType.facts,
+                                        color = colors.ink3,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                } else {
+                                    KettuIconView(icon = KettuIcon.Chat, size = 12.dp, tint = colors.ink3)
+                                    Text(
+                                        text = KettuStrings.t("No project"),
+                                        style = KettuType.facts,
+                                        color = colors.ink3,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.weight(1f))
+
+                    if (elsewhere || hostStates.size > 1) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            HostSystemIcon(
+                                system = item.hostState.platform,
+                                size = 11.dp,
+                                tint = colors.ink3,
+                            )
+                            Text(
+                                text = item.hostState.name,
+                                style = KettuType.facts,
+                                color = colors.ink3,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Request body
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = colors.card,
+            border = BorderStroke(0.5.dp, colors.line),
+            modifier = Modifier
+                .fillMaxWidth()
+                .alpha(if (connected) 1f else 0.6f),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                when (val kind = item.kind) {
+                    is NeedItem.Kind.Session -> {
+                        val suggestion = snapshot.suggestionFor(item.host.id, kind.summary.id)
+                        val waiting = snapshot.waitingRequestsFor(item.host.id, kind.summary.id, sessionAnswers)
+                        if (suggestion != null) {
+                            Row(
+                                verticalAlignment = Alignment.Top,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                KettuIconView(icon = KettuIcon.Workflow, size = 16.dp, tint = colors.attDot)
+                                Text(
+                                    text = KettuStrings.tf(
+                                        "Suggests running %@ as a workflow",
+                                        suggestion.title ?: suggestion.task,
+                                    ),
+                                    style = KettuType.rowTitle.copy(fontSize = 14.5.sp),
+                                    color = colors.ink,
+                                )
+                            }
+                        } else if (waiting.isNotEmpty()) {
+                            val req = waiting.first()
+                            SheetThreadRequestBody(
+                                request = req,
+                                failure = sessionAnswers.failure(req),
+                                hostState = item.hostState,
+                                connected = connected,
+                                onAnswer = { decision, payload ->
+                                    if (!connected) return@SheetThreadRequestBody
+                                    item.host.answers.answer(
+                                        sessionId = kind.summary.id,
+                                        request = req,
+                                        decision = decision,
+                                        payload = payload,
+                                        onAnswered = { onAnswered() },
+                                    )
+                                },
+                                onOpenSession = onOpen,
+                                onOpenRoutine = onOpenRoutine,
+                            )
+                        } else {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                KettuIconView(icon = KettuIcon.Clock, size = 15.dp, tint = colors.attDot)
+                                Text(
+                                    text = needItemSummaryLine(item, snapshot),
+                                    style = KettuType.facts,
+                                    color = colors.ink2,
+                                )
+                            }
+                        }
+                    }
+                    is NeedItem.Kind.Run -> {
+                        val waiting = snapshot.waitingRequestsFor(item.host.id, kind.sessionId, sessionAnswers)
+                        if (waiting.isNotEmpty()) {
+                            val req = waiting.first()
+                            SheetThreadRequestBody(
+                                request = req,
+                                failure = sessionAnswers.failure(req),
+                                hostState = item.hostState,
+                                connected = connected,
+                                onAnswer = { decision, payload ->
+                                    if (!connected) return@SheetThreadRequestBody
+                                    item.host.answers.answer(
+                                        sessionId = kind.sessionId,
+                                        request = req,
+                                        decision = decision,
+                                        payload = payload,
+                                        onAnswered = { onAnswered() },
+                                    )
+                                },
+                                onOpenSession = onOpen,
+                                onOpenRoutine = onOpenRoutine,
+                            )
+                        } else {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                KettuIconView(icon = KettuIcon.Clock, size = 15.dp, tint = colors.attDot)
+                                Text(
+                                    text = needItemSummaryLine(item, snapshot),
+                                    style = KettuType.facts,
+                                    color = colors.ink2,
+                                )
+                            }
+                        }
+                    }
+                    is NeedItem.Kind.Task -> {
+                        val view = snapshot.taskViewFor(item.host.id, kind.task.id)
+                        val need = item.taskNeed(view)
+                        var busy by remember(kind.task.id) { mutableStateOf(false) }
+                        var taskError by remember(kind.task.id) { mutableStateOf<String?>(null) }
+
+                        Row(
+                            verticalAlignment = Alignment.Top,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            KettuIconView(icon = KettuIcon.Review, size = 16.dp, tint = colors.attDot)
+                            Text(
+                                text = taskNeedSummaryLine(need, view, kind.task, connected),
+                                style = KettuType.rowTitle.copy(fontSize = 14.5.sp),
+                                color = colors.ink,
+                            )
+                        }
+
+                        when (need) {
+                            is TaskNeed.Review -> {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    KettuButton(
+                                        text = KettuStrings.t("Approve"),
+                                        style = KettuButtonStyle.Primary,
+                                        enabled = connected && !busy,
+                                        onClick = {
+                                            busy = true
+                                            taskError = null
+                                            scope.launch {
+                                                runCatching {
+                                                    item.host.client.reviewRound(
+                                                        taskId = kind.task.id,
+                                                        roundId = need.roundId,
+                                                        approve = true,
+                                                        note = null,
+                                                    )
+                                                }.onSuccess {
+                                                    item.host.scheduleRefresh()
+                                                    onAnswered()
+                                                }.onFailure {
+                                                    taskError = it.message ?: KettuStrings.t("Could not approve step")
+                                                }
+                                                busy = false
+                                            }
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    KettuButton(
+                                        text = KettuStrings.t("Open task"),
+                                        style = KettuButtonStyle.Subtle,
+                                        onClick = onOpen,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                            }
+                            is TaskNeed.Stuck -> {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    KettuButton(
+                                        text = KettuStrings.t("Retry step"),
+                                        style = KettuButtonStyle.Primary,
+                                        enabled = connected && !busy,
+                                        onClick = {
+                                            busy = true
+                                            taskError = null
+                                            scope.launch {
+                                                runCatching {
+                                                    item.host.client.retryStep(
+                                                        taskId = kind.task.id,
+                                                        stepId = need.stepId,
+                                                        note = null,
+                                                    )
+                                                }.onSuccess {
+                                                    item.host.scheduleRefresh()
+                                                    onAnswered()
+                                                }.onFailure {
+                                                    taskError = it.message ?: KettuStrings.t("Could not retry step")
+                                                }
+                                                busy = false
+                                            }
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    KettuButton(
+                                        text = KettuStrings.t("Open task"),
+                                        style = KettuButtonStyle.Subtle,
+                                        onClick = onOpen,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                            }
+                            else -> {
+                                KettuButton(
+                                    text = KettuStrings.t("Open task"),
+                                    icon = KettuIcon.External,
+                                    style = KettuButtonStyle.Primary,
+                                    onClick = onOpen,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                        }
+
+                        if (taskError != null) {
+                            HostBanner(text = taskError!!)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Footer link ("Open session" / "Open <Bot>" / "Open run") — tasks already have Open task button
+        val footerText = when (item.kind) {
+            is NeedItem.Kind.Session -> if (bot != null) {
+                KettuStrings.tf("Open %@", bot.name)
+            } else {
+                KettuStrings.t("Open session")
+            }
+            is NeedItem.Kind.Run -> KettuStrings.t("Open run")
+            is NeedItem.Kind.Task -> null
+        }
+        if (footerText != null) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable(onClick = onOpen)
+                    .padding(vertical = 12.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = footerText,
+                    style = KettuType.button,
+                    color = colors.primaryInk,
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+                KettuIconView(
+                    icon = KettuIcon.ChevronRight,
+                    size = 13.dp,
+                    tint = colors.primaryInk,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SheetThreadRequestBody(
+    request: ThreadRequest,
+    failure: String?,
+    hostState: HostUiState,
+    connected: Boolean,
+    onAnswer: (decision: String, payload: Map<String, Any?>) -> Unit,
+    onOpenSession: () -> Unit,
+    onOpenRoutine: (String) -> Unit,
+) {
+    val colors = Palette.colors
+    Row(
+        verticalAlignment = Alignment.Top,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .padding(top = 1.dp)
+                .size(22.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .background(colors.attTint),
+            contentAlignment = Alignment.Center,
+        ) {
+            KettuIconView(icon = requestIcon(request), size = 13.dp, tint = colors.attDot)
+        }
+        Text(
+            text = requestHeadline(request, hostState.name),
+            style = KettuType.rowTitle.copy(fontSize = 14.5.sp),
+            color = colors.ink,
+            softWrap = true,
+            modifier = Modifier.weight(1f),
+        )
+    }
+
+    RequestInteractiveContent(
+        request = request,
+        compact = false,
+        onAnswer = { decision, payload ->
+            if (connected) onAnswer(decision, payload)
+        },
+        onOpenSession = onOpenSession,
+        hostState = hostState,
+        onOpenRoutine = onOpenRoutine,
+    )
+
+    if (failure != null) {
+        HostBanner(text = failure)
+    }
+}
+
+/** Source mark for a pending request: Bot avatar, agent bubble, or segmented task ring. */
+@Composable
+internal fun NeedItemMark(
+    item: NeedItem,
+    bot: NeedBot?,
+    size: Dp = 30.dp,
+) {
+    val colors = Palette.colors
+    if (bot != null && bot.bot != null) {
+        BotAvatarView(
+            avatar = bot.bot.avatar,
+            name = bot.name,
+            size = size,
+            host = item.host,
+            botId = bot.botId,
+        )
+    } else {
+        when (val kind = item.kind) {
+            is NeedItem.Kind.Session -> {
+                Box(
+                    modifier = Modifier
+                        .size(size)
+                        .clip(CircleShape)
+                        .background(colors.subtle),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    AgentMark(agentId = kind.summary.agentId, size = size * 0.56f)
+                }
+            }
+            is NeedItem.Kind.Task -> {
+                WorkflowSegmentedRing(
+                    steps = kind.task.steps.map { step ->
+                        when (step.state) {
+                            StepState.DONE -> SegmentStepState.Done
+                            StepState.RUNNING -> SegmentStepState.Running
+                            StepState.NEEDS_YOU -> SegmentStepState.Waiting
+                            StepState.ERROR -> SegmentStepState.Failed
+                            else -> SegmentStepState.Pending
+                        }
+                    },
+                    size = size,
+                )
+            }
+            is NeedItem.Kind.Run -> {
+                Box(
+                    modifier = Modifier
+                        .size(size)
+                        .clip(CircleShape)
+                        .background(colors.subtle),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    AgentMark(agentId = kind.routine.agentId, size = size * 0.56f)
+                }
+            }
+        }
+    }
+}
+
+/** Single-line summary of what a [NeedItem] is asking for. */
+internal fun needItemSummaryLine(item: NeedItem, snapshot: RequestStore.Snapshot): String {
+    val connected = item.hostState.linkVisual == HostLinkVisual.Online
+    when (val kind = item.kind) {
+        is NeedItem.Kind.Task -> {
+            val view = snapshot.taskViewFor(item.host.id, kind.task.id)
+            return taskNeedSummaryLine(item.taskNeed(view), view, kind.task, connected)
+        }
+        is NeedItem.Kind.Session -> {
+            snapshot.suggestionFor(item.host.id, kind.summary.id)?.let { s ->
+                return KettuStrings.tf("Suggests a workflow: %@", s.title ?: s.task)
+            }
+            val ask = snapshot.waitingRequestsFor(item.host.id, kind.summary.id).firstOrNull()
+            if (ask != null) return requestHeadline(ask, item.hostState.name)
+            return if (connected) KettuStrings.t("Reading the request…") else KettuStrings.t("Waiting for you (board)")
+        }
+        is NeedItem.Kind.Run -> {
+            val ask = snapshot.waitingRequestsFor(item.host.id, kind.sessionId).firstOrNull()
+            if (ask != null) return requestHeadline(ask, item.hostState.name)
+            return if (connected) KettuStrings.t("Reading the request…") else KettuStrings.t("Waiting for you (board)")
+        }
+    }
+}
+
+internal fun needItemIcon(item: NeedItem, snapshot: RequestStore.Snapshot): KettuIcon {
+    if (item.kind is NeedItem.Kind.Task) return KettuIcon.Review
+    val sid = item.sessionId ?: return KettuIcon.Clock
+    if (snapshot.suggestionFor(item.host.id, sid) != null) return KettuIcon.Workflow
+    return snapshot.waitingRequestsFor(item.host.id, sid).firstOrNull()?.let { requestIcon(it) }
+        ?: KettuIcon.Clock
+}
+
+internal fun taskNeedSummaryLine(
+    need: TaskNeed?,
+    view: TaskView?,
+    task: TaskSummary,
+    connected: Boolean,
+): String {
+    fun stepName(stepId: String): String =
+        task.steps.firstOrNull { it.id == stepId }?.name
+            ?: view?.workflow?.steps?.firstOrNull { it.id == stepId }?.name
+            ?: stepId
+
+    return when (need) {
+        is TaskNeed.Review -> KettuStrings.tf("%@ is waiting for your review", stepName(need.stepId))
+        is TaskNeed.Person -> KettuStrings.tf("Your turn: %@", stepName(need.stepId))
+        is TaskNeed.Stuck -> KettuStrings.tf("%@ is stuck", stepName(need.stepId))
+        is TaskNeed.Blocked -> KettuStrings.tf("%@ can’t start", stepName(need.stepId))
+        is TaskNeed.EndMerge -> KettuStrings.t("The task’s branch didn’t merge at the end")
+        else -> if (connected) KettuStrings.t("Reading what it waits for…") else KettuStrings.t("Waiting for you (board)")
+    }
+}
+
+private fun formatRequestMeta(item: NeedItem, nowMs: Long): String {
+    val ago = formatCompactRelativeMs(item.askedAt.toLong(), nowMs)
+    if (item.kind is NeedItem.Kind.Task) {
+        val total = item.kind.task.steps.size
+        val done = item.kind.task.steps.count { it.state == StepState.DONE }
+        if (total > 0) return "$done/$total · $ago"
+    }
+    return ago
+}
+
+internal fun formatCompactRelativeMs(epochMs: Long, nowMs: Long = System.currentTimeMillis()): String {
+    if (epochMs <= 0L) return ""
+    val diffSec = max(0L, (nowMs - epochMs) / 1000L)
+    return when {
+        diffSec < 60L -> KettuStrings.t("Now")
+        diffSec < 3600L -> KettuStrings.tf("%dm", (diffSec / 60L).toInt())
+        diffSec < 86400L -> KettuStrings.tf("%dh", (diffSec / 3600L).toInt())
+        diffSec < 7 * 86400L -> KettuStrings.tf("%dd", (diffSec / 86400L).toInt())
+        else -> KettuStrings.tf("%dw", (diffSec / (7 * 86400L)).toInt())
+    }
+}

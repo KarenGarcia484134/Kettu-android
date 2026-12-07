@@ -267,7 +267,7 @@ fun BoardPanelScreen(
                 if (waitingAgents.isNotEmpty() || runningAgents.isNotEmpty() || runningTasks.isNotEmpty()) {
                     item(key = "now_head") {
                         KettuSectionHeader(
-                            title = KettuStrings.t("Now"),
+                            title = KettuStrings.t("Now (board section)"),
                             count = waitingAgents.size + runningAgents.size + runningTasks.size,
                             modifier = Modifier.padding(horizontal = 0.dp),
                         )
@@ -296,7 +296,7 @@ fun BoardPanelScreen(
                                             overflow = TextOverflow.Ellipsis,
                                         )
                                         Text(
-                                            text = KettuStrings.t("Waiting for you"),
+                                            text = KettuStrings.t("Waiting for you (board)"),
                                             style = KettuType.facts,
                                             color = colors.att,
                                         )
@@ -381,7 +381,7 @@ fun BoardPanelScreen(
                 if (endedAgents.isNotEmpty() || finishedTasks.isNotEmpty()) {
                     item(key = "earlier_head") {
                         KettuSectionHeader(
-                            title = KettuStrings.t("Earlier"),
+                            title = KettuStrings.t("Earlier (board section)"),
                             count = endedAgents.size + finishedTasks.size,
                             modifier = Modifier.padding(horizontal = 0.dp),
                         )
@@ -842,7 +842,7 @@ private fun SubSessionListRow(
             )
             val detail = buildList {
                 if (waiting) {
-                    add(KettuStrings.t("Waiting for you"))
+                    add(KettuStrings.t("Waiting for you (board)"))
                 } else if (running) {
                     add(formatElapsedSince(summary.turnStartedAt ?: summary.createdAt))
                 } else {
@@ -1845,18 +1845,20 @@ private fun ModelRequestRowCard(
 // ============================================================================
 
 private fun formatElapsedSince(startedAtMs: Double): String {
-    if (startedAtMs <= 0.0) return "0s"
+    val isZh = KettuStrings.isChinese()
+    if (startedAtMs <= 0.0) return if (isZh) "0 秒" else "0s"
     val sec = ((System.currentTimeMillis() - startedAtMs.toLong()) / 1000L).coerceAtLeast(0L)
     return when {
-        sec < 60L -> "${sec}s"
-        sec < 3600L -> "${sec / 60L}m ${sec % 60L}s"
-        else -> "${sec / 3600L}h ${(sec % 3600L) / 60L}m"
+        sec < 60L -> if (isZh) "${sec} 秒" else "${sec}s"
+        sec < 3600L -> if (isZh) "${sec / 60L} 分 ${sec % 60L} 秒" else "${sec / 60L}m ${sec % 60L}s"
+        else -> if (isZh) "${sec / 3600L} 小时 ${(sec % 3600L) / 60L} 分钟" else "${sec / 3600L}h ${(sec % 3600L) / 60L}m"
     }
 }
 
 private fun formatShortClock(epochMs: Double): String {
     if (epochMs <= 0.0) return ""
-    val fmt = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
+    val locale = if (KettuStrings.isChinese()) Locale.SIMPLIFIED_CHINESE else Locale.US
+    val fmt = SimpleDateFormat("MM-dd HH:mm", locale)
     return fmt.format(Date(epochMs.toLong()))
 }
 

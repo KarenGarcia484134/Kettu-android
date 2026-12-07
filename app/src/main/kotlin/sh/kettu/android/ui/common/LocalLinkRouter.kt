@@ -1,6 +1,7 @@
 package sh.kettu.android.ui.common
 
 import sh.kettu.android.app.HostModel
+import sh.kettu.android.app.KettuStrings
 import sh.kettu.android.ui.session.inferImageMimeType
 import sh.kettu.kit.client.readMediaWithFallback
 import sh.kettu.kit.model.KettuLink
@@ -165,6 +166,7 @@ internal fun createRemoteMediaViewerImage(
     title: String,
     sessionId: String?,
 ): ViewerImage = ViewerImage(
+    id = "media:${host.id}:$projectPath:$path",
     mimeType = inferImageMimeType(title),
     title = title,
     load = {
@@ -186,10 +188,10 @@ internal suspend fun loadRemoteMediaImageBytes(
 ): ByteArray {
     return when (val read = host.client.readMediaWithFallback(projectPath, path, sessionId = sessionId)) {
         is MediaRead.Granted -> read.bytes.takeIf { it.isNotEmpty() }
-            ?: throw IllegalStateException("The picture has no content")
-        MediaRead.NotFound -> throw IllegalStateException("Media file not found")
-        MediaRead.Forbidden -> throw IllegalStateException("Media file is not accessible")
-        MediaRead.NotMedia -> throw IllegalStateException("File is not a supported image")
-        is MediaRead.Unsupported -> throw IllegalStateException("Unsupported media response: ${read.kind}")
+            ?: throw IllegalStateException(KettuStrings.t("The picture has no content"))
+        MediaRead.NotFound -> throw IllegalStateException(KettuStrings.t("Media file not found"))
+        MediaRead.Forbidden -> throw IllegalStateException(KettuStrings.t("Media file is not accessible"))
+        MediaRead.NotMedia -> throw IllegalStateException(KettuStrings.t("File is not a supported image"))
+        is MediaRead.Unsupported -> throw IllegalStateException(KettuStrings.tf("Unsupported media response: %@", read.kind))
     }
 }

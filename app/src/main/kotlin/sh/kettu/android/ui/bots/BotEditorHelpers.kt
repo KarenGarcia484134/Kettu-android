@@ -48,12 +48,7 @@ internal object BotStarterTemplates {
             description = KettuStrings.t("Dispatches features, bug fixes & release tasks"),
             avatar = BotAvatar.Preset(BotAvatarPreset.Architect, BotAvatarPalette.FOX),
             scope = PermissionScope(level = PermissionScope.Level.COMMANDS, web = true),
-            limits = BotLimits(
-                maxConcurrent = 4,
-                maxDaily = 50,
-                timeLimitMinutes = 60,
-                maxUnattendedRounds = 10,
-            ),
+            limits = BotLimits.STANDARD,
             roleMarkdown = """
                 # Dev Manager
                 - Break incoming requests into focused project sessions and report concise progress.
@@ -68,12 +63,7 @@ internal object BotStarterTemplates {
             description = KettuStrings.t("Reviews diffs for security, races & edge cases"),
             avatar = BotAvatar.Preset(BotAvatarPreset.Owl, BotAvatarPalette.INDIGO),
             scope = PermissionScope(level = PermissionScope.Level.READ, web = false),
-            limits = BotLimits(
-                maxConcurrent = 3,
-                maxDaily = 50,
-                timeLimitMinutes = 60,
-                maxUnattendedRounds = 10,
-            ),
+            limits = BotLimits.STANDARD,
             roleMarkdown = """
                 # PR Reviewer
                 - Inspect pull requests strictly in read-only mode.
@@ -88,12 +78,7 @@ internal object BotStarterTemplates {
             description = KettuStrings.t("Monitors failed builds & prepares minimal fixes"),
             avatar = BotAvatar.Preset(BotAvatarPreset.Sentinel, BotAvatarPalette.AMBER),
             scope = PermissionScope(level = PermissionScope.Level.EDIT, web = true),
-            limits = BotLimits(
-                maxConcurrent = 2,
-                maxDaily = 40,
-                timeLimitMinutes = 30,
-                maxUnattendedRounds = 8,
-            ),
+            limits = BotLimits.STANDARD,
             roleMarkdown = """
                 # CI On-Call
                 - Triage failing builds and flaky tests across managed repositories.
@@ -105,15 +90,29 @@ internal object BotStarterTemplates {
 
 /** Curated default background palette paired with each origami animal preset. */
 internal fun defaultPaletteForPreset(preset: BotAvatarPreset): BotAvatarPalette = when (preset) {
-    BotAvatarPreset.Architect -> BotAvatarPalette.FOX
+    BotAvatarPreset.Fox -> BotAvatarPalette.FOX
     BotAvatarPreset.Owl -> BotAvatarPalette.INDIGO
-    BotAvatarPreset.Sentinel -> BotAvatarPalette.AMBER
-    BotAvatarPreset.Scribe -> BotAvatarPalette.SAGE
-    BotAvatarPreset.Courier -> BotAvatarPalette.ROSE
-    BotAvatarPreset.Compass -> BotAvatarPalette.CYAN
-    BotAvatarPreset.Anvil -> BotAvatarPalette.SLATE
-    BotAvatarPreset.Spark -> BotAvatarPalette.PLUM
+    BotAvatarPreset.Penguin -> BotAvatarPalette.AMBER
+    BotAvatarPreset.Bear -> BotAvatarPalette.SAGE
+    BotAvatarPreset.Rabbit -> BotAvatarPalette.ROSE
+    BotAvatarPreset.Lion -> BotAvatarPalette.CYAN
+    BotAvatarPreset.Elephant -> BotAvatarPalette.SLATE
+    BotAvatarPreset.Whale -> BotAvatarPalette.PLUM
+    BotAvatarPreset.Turtle -> BotAvatarPalette.SAGE
+    BotAvatarPreset.Snail -> BotAvatarPalette.AMBER
+    BotAvatarPreset.Bat -> BotAvatarPalette.INDIGO
+    BotAvatarPreset.Lamb -> BotAvatarPalette.ROSE
     is BotAvatarPreset.Other -> BotAvatarPalette.FOX
+}
+
+/** Resolves the initial preset and palette for [BotEditorSheet] across edit, template, and blank modes. */
+internal fun initialBotEditorAvatar(
+    editingBot: BotView?,
+    initialTemplate: BotStarterTemplate?,
+): BotAvatar.Preset = when (val existing = editingBot?.avatar) {
+    is BotAvatar.Preset -> existing
+    null -> initialTemplate?.avatar ?: BotAvatar.Preset(BotAvatarPreset.Architect, BotAvatarPalette.FOX)
+    else -> BotAvatar.Preset(BotAvatarPreset.Architect, BotAvatarPalette.FOX)
 }
 
 /** Converts a display name into a valid lowercase @handle aligned with host slugifyBotHandle. */

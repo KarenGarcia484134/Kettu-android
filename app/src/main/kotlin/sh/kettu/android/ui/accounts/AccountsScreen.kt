@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -76,7 +77,10 @@ import sh.kettu.android.ui.common.KettuButtonStyle
 import sh.kettu.android.ui.common.KettuCard
 import sh.kettu.android.ui.common.KettuSegmentedControl
 import sh.kettu.android.ui.common.KettuTag
+import sh.kettu.android.ui.common.LocalTopBarOverlayPadding
+import sh.kettu.android.ui.common.LocalTopBarScrollReporter
 import sh.kettu.android.ui.common.UsageLimitViewToggle
+import sh.kettu.android.ui.common.rememberLazyListScrolledState
 import sh.kettu.kit.client.readCockpitAccounts
 import sh.kettu.kit.client.readCockpitAccountsAnalytics
 import sh.kettu.kit.client.redeemCockpitResetCredit
@@ -418,11 +422,25 @@ fun AccountsTabScreen(app: AppModel) {
         snapshot?.accounts?.filter { it.platform == selectedPlatform }.orEmpty()
     }
 
+    val topBarOverlayPad = LocalTopBarOverlayPadding.current
+    val reportTopBarScrolled = LocalTopBarScrollReporter.current
+    val listState = rememberLazyListState()
+    val listScrolled by rememberLazyListScrolledState(listState)
+    LaunchedEffect(listScrolled, reportTopBarScrolled) {
+        reportTopBarScrolled?.invoke(listScrolled)
+    }
+
     LazyColumn(
+        state = listState,
         modifier = Modifier
             .fillMaxSize()
             .background(colors.app),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 108.dp),
+        contentPadding = PaddingValues(
+            start = 16.dp,
+            end = 16.dp,
+            top = topBarOverlayPad + 10.dp,
+            bottom = 112.dp,
+        ),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         // Header row: title + connection status + refresh button

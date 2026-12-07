@@ -191,7 +191,7 @@ class HomeLimitResetFormatTest {
                 zoneId = utc,
             )
             assertTrue(missingLabelLine != null && missingLabelLine.second)
-            assertEquals("\u8BA1\u5212 \u9650\u989D\u5DF2\u7528\u5B8C", missingLabelLine!!.first)
+            assertEquals("套餐 限额已用完", missingLabelLine!!.first)
         }
     }
 }

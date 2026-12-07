@@ -1,6 +1,7 @@
 package sh.kettu.android.app
 
 import android.content.Context
+import android.graphics.BitmapFactory
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
@@ -24,6 +25,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -36,6 +38,7 @@ import sh.kettu.android.system.CrashReports
 import sh.kettu.android.system.KettuAppIcon
 import sh.kettu.android.system.KettuKeepAliveService
 import sh.kettu.android.system.KettuNotificationManager
+import sh.kettu.android.system.LivePendingApproval
 import sh.kettu.android.system.LiveSessionDigest
 import sh.kettu.android.system.LiveSessionSnapshot
 import sh.kettu.android.system.LiveUpdateMarkdown
@@ -46,6 +49,7 @@ import sh.kettu.android.system.NotificationActionReceiver
 import sh.kettu.android.theme.AppearanceMode
 import sh.kettu.android.theme.TextSizeStep
 import sh.kettu.android.ui.common.KettuToast
+import sh.kettu.android.ui.common.SiteIconRegistry
 import sh.kettu.android.ui.files.FilePreviewKind
 import sh.kettu.android.ui.files.FilePreviewPreferencesBackend
 import sh.kettu.android.ui.files.FilePreviewPreferencesStore
@@ -70,12 +74,31 @@ import sh.kettu.kit.client.accountAttach
 import sh.kettu.kit.client.outline
 import sh.kettu.kit.client.removeDevice
 import sh.kettu.kit.client.sessionOutputs
+import sh.kettu.kit.core.KettuJson
+import sh.kettu.kit.model.ComposerPreferences
 import sh.kettu.kit.model.DeviceCache
 import sh.kettu.kit.model.DraftStore
+import sh.kettu.kit.model.ExternalNavRoute
+import sh.kettu.kit.model.ExternalNavTab
+import sh.kettu.kit.model.ExternalNavigationAction
+import sh.kettu.kit.model.ExternalNavigationPlanner
+import sh.kettu.kit.model.ExternalSessionContext
+import sh.kettu.kit.model.HomeDisplayStorageKeys
+import sh.kettu.kit.model.HomeProjectLayout
+import sh.kettu.kit.model.HomeProjectSort
+import sh.kettu.kit.model.HomeProjectStyle
+import sh.kettu.kit.model.HomeSequenceOrder
+import sh.kettu.kit.model.homeProjectFoldKey
 import sh.kettu.kit.model.HostAdminEvent
 import sh.kettu.kit.model.KettuLink
+import sh.kettu.kit.model.PlanLimit
+import sh.kettu.kit.model.PlanLimitDisplayMode
+import sh.kettu.kit.model.RunningSendMode
 import sh.kettu.kit.model.SessionAttention
 import sh.kettu.kit.model.SessionOrigin
+import sh.kettu.kit.model.SessionStatus
+import sh.kettu.kit.model.SessionView
+import sh.kettu.kit.model.SiteIconStore
 import sh.kettu.kit.push.HostAttention
 import sh.kettu.kit.remote.ACCOUNT_ATTACH_FEATURE
 import sh.kettu.kit.remote.AccountComputer
@@ -102,6 +125,7 @@ import sh.kettu.kit.remote.RemoteChannel
 import sh.kettu.kit.remote.SecretStore
 import sh.kettu.kit.remote.Welcome
 import java.io.File
+import java.util.Locale
 
 /** 应用顶层阶段：首次引导或主界面。 */
 enum class AppPhase { Welcome, Main }
@@ -121,20 +145,37 @@ data class AppUiState(
     val homeGroupMode: HomeGroupMode = HomeGroupMode.Status,
     val showFinishedSubAgents: Boolean = false,
     val foldedParents: Set<String> = emptySet(),
-    val collapsedHomeGroups: Set<String> = emptySet(),
-    val usageLimitView: UsageLimitView = UsageLimitView.Used,
+    /** 首页分组等折叠状态映射（主机组键为 `host:$hostId`，展开树项目键为 `project:$hostId/$path`）。 */
+    val homeFolds: Map<String, Boolean> = emptyMap(),
+    /** 本机保存的主机自定义顺序（仅影响当前设备上的展示顺序，不回写远端主机）。 */
+    val hostOrder: List<String> = emptyList(),
+    /** 首页项目布局偏好：按电脑分组（默认）或平铺列表。 */
+    val homeProjectLayout: HomeProjectLayout = HomeProjectLayout.COMPUTER,
+    /** 首页项目浏览样式偏好：两层项目列表（默认）或桌面同款展开树。 */
+    val homeProjectStyle: HomeProjectStyle = HomeProjectStyle.DRILLDOWN,
+    /** 首页项目排序偏好：自定义拖拽（默认）、最近活跃或按名称。 */
+    val homeProjectSort: HomeProjectSort = HomeProjectSort.CUSTOM,
+    /** 首页是否显示尚无任何会话的空项目（默认开启）。 */
+    val homeShowEmptyProjects: Boolean = true,
+    /** 平铺模式下本机保存的跨主机项目自定义拖拽顺序（key 为 `hostId/projectPath` 或 `hostId/:none`）。 */
+    val homeFlatProjectOrder: List<String> = emptyList(),
     val pinnedBots: Set<String> = emptySet(),
     val botSortMode: BotSortMode = BotSortMode.LastConversation,
+    /** Per-device ordered Bot keys (`"$hostId/$botId"`) for Home's horizontal Bots strip. */
+    val homeBotOrder: List<String> = emptyList(),
     val localMode: Boolean = false,
     val relayEnabled: Boolean = true,
     val preferredRelay: RelayPreference = RelayPreference.Automatic,
     val appearance: AppearanceMode = AppearanceMode.System,
     val textSizeStep: TextSizeStep? = null,
-    val showTabBarLabels: Boolean = true,
+    val showTabBarLabels: Boolean = false,
     val language: String = "system",
     val languageVersion: Int = 0,
     val appIcon: KettuAppIcon = KettuAppIcon.Default,
     val chosenDeviceName: String? = null,
+    val planLimitDisplayMode: PlanLimitDisplayMode = PlanLimitDisplayMode.USED,
+    val returnToSend: Boolean = false,
+    val runningSendMode: RunningSendMode = RunningSendMode.QUEUE,
     val toast: KettuToast? = null,
     val starDismissed: Boolean = false,
     val pendingAuthConfirmUrl: String? = null,
@@ -142,6 +183,21 @@ data class AppUiState(
     val openedPairingLink: OpenedPairingLink? = null,
     val hosts: List<HostModel> = emptyList(),
     val otherAccountHostCount: Int = 0,
+) {
+    /** 实时配额与账号页复用的口径视图，与 [planLimitDisplayMode] 保持单一数据源同步。 */
+    val usageLimitView: UsageLimitView
+        get() = if (planLimitDisplayMode == PlanLimitDisplayMode.LEFT) UsageLimitView.Left else UsageLimitView.Used
+
+    /** 查询首页指定折叠键当前是否处于展开状态（未记录时采用 [defaultOpen]）。 */
+    fun isHomeFoldOpen(key: String, defaultOpen: Boolean = true): Boolean = homeFolds[key] ?: defaultOpen
+}
+
+/** Contextual navigation replacement dispatched by [ExternalNavigationPlanner]. */
+data class ExternalNavCommand(
+    val id: Long = System.nanoTime(),
+    val section: AppSection,
+    val stack: List<AppRoute>,
+    val needsBackfill: Boolean = false,
 )
 
 /** A pairing link another app opened: its code, or null for a link without one. */
@@ -206,6 +262,22 @@ class AppModel(val context: Context) {
     val knownHostStore = KnownHostStore(File(context.filesDir, "known_hosts.json"))
     val deviceCache = DeviceCache(File(context.cacheDir, "kettu_device_cache"))
     val drafts = DraftStore(File(context.filesDir, "drafts"))
+    val siteIcons: SiteIconStore = run {
+        val validator: (ByteArray) -> Boolean = { bytes ->
+            runCatching {
+                val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                opts.outWidth > 0 && opts.outHeight > 0
+            }.getOrDefault(false)
+        }
+        val httpClient = SiteIconStore.defaultHttpClient()
+        SiteIconStore(
+            folder = File(context.cacheDir, "favicons"),
+            validate = validator,
+            scope = scope,
+            fetch = SiteIconStore.okHttpFetcher(client = httpClient, validate = validator),
+        )
+    }
     val lock = AppLockController(context)
     val notifications = KettuNotificationManager(context)
     val liveUpdates = LiveUpdatesController(
@@ -216,6 +288,7 @@ class AppModel(val context: Context) {
     val crashReports = CrashReports(context)
     val updater = AppUpdateController(context)
     val fleetUpdates = FleetUpdateController(this)
+    val requests = RequestStore(scope)
     val pairingRequests: PairingRequestsController = PairingRequestsController(
         scope = scope,
         hostsProvider = { hostModels.values.map { HostModelPairingHandle(it) } },
@@ -240,12 +313,11 @@ class AppModel(val context: Context) {
     val account = KettuAccount(
         service = accountService,
         store = AccountStore(secretBridge),
-        client = AccountClientInfo(
-            name = Build.MODEL ?: "Android",
-            os = "Android ${Build.VERSION.RELEASE}",
-            arch = Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a",
-            version = BuildConfig.VERSION_NAME,
-        ),
+        clientProvider = {
+            buildAccountClientInfo(
+                chosenDeviceName = prefs.getString("chosenDeviceName", null),
+            )
+        },
         language = { if (KettuStrings.isChinese()) "zh-CN" else "en" },
     )
     val regions = RelayRegionService(
@@ -273,6 +345,17 @@ class AppModel(val context: Context) {
     private val _navigationQueue = MutableStateFlow<AppRoute?>(null)
     val pendingRoute: StateFlow<AppRoute?> = _navigationQueue.asStateFlow()
 
+    private val _externalNavQueue = MutableStateFlow<ExternalNavCommand?>(null)
+    val pendingExternalNav: StateFlow<ExternalNavCommand?> = _externalNavQueue.asStateFlow()
+
+    /** Latest tab stacks reported by the active Compose navigation host for warm-launch preservation. */
+    @Volatile
+    private var activeTabStacks: Map<AppSection, List<AppRoute>> = emptyMap()
+
+    /** Session awaiting silent parent backfill after a cold-start external launch. */
+    @Volatile
+    private var pendingBackfillSession: Pair<String, String>? = null
+
     /** 等待系统浏览器 OAuth 重定向回调的挂起点。 */
     private var pendingOAuthCallback: CompletableDeferred<String>? = null
     private var oauthResumeCancelJob: Job? = null
@@ -290,9 +373,12 @@ class AppModel(val context: Context) {
     private val liveOutputsFetchedPlanByKey = LinkedHashMap<String, String>()
     private val liveOutputsFetchedTerminalByKey = LinkedHashMap<String, String>()
     private val liveDigestInFlightKeys = LinkedHashSet<String>()
+    /** 记录各会话最新待审批请求的快捷操作载荷与可读摘要，供流体云展开卡片挂载快捷审批按钮。 */
+    private val livePendingApprovalsByKey = java.util.concurrent.ConcurrentHashMap<String, LivePendingApproval>()
 
     init {
         KettuStrings.currentLocale = _state.value.language
+        SiteIconRegistry.attach(siteIcons)
         crashReports.install()
         notifications.ensureChannels()
         wireNotificationQuickAnswer()
@@ -314,24 +400,51 @@ class AppModel(val context: Context) {
             knownHostStore.hosts.isNotEmpty() ||
             // An onboarding left midway after signing in comes back to its step.
             (account.status.value is AccountStatus.SignedIn && !prefs.contains(ONBOARDING_STEPS))
+        val savedComputerFilter = prefs.getString(KEY_COMPUTER_FILTER, null)
+            ?.takeIf { id -> knownHostStore.hosts.any { it.id == id } }
+        val savedBotOrder = prefs.getString(KEY_HOME_BOT_ORDER, null)
+            ?.split('\n')
+            ?.filter { it.isNotBlank() }
+            .orEmpty()
         return AppUiState(
             phase = if (welcomeDone) AppPhase.Main else AppPhase.Welcome,
+            hostFilter = savedComputerFilter,
             homeGroupMode = if (prefs.getString("homeGroupMode", "status") == "project") HomeGroupMode.Project else HomeGroupMode.Status,
             showFinishedSubAgents = prefs.getBoolean("showFinishedSubAgents", false),
             foldedParents = prefs.getStringSet("foldedParents", emptySet())?.toSet() ?: emptySet(),
-            collapsedHomeGroups = prefs.getStringSet("collapsedHomeGroups", emptySet())?.toSet() ?: emptySet(),
-            usageLimitView = if (prefs.getString("usageLimitView", "used") == "left") UsageLimitView.Left else UsageLimitView.Used,
+            homeFolds = readBooleanMapPref(KEY_HOME_FOLDS),
+            hostOrder = readStringListPref(HomeDisplayStorageKeys.HOST_ORDER),
+            homeProjectLayout = HomeProjectLayout.fromRawValue(
+                prefs.getString(HomeDisplayStorageKeys.PROJECT_LAYOUT, null),
+            ),
+            homeProjectStyle = HomeProjectStyle.fromRawValue(
+                prefs.getString(HomeDisplayStorageKeys.PROJECT_STYLE, null),
+            ),
+            homeProjectSort = HomeProjectSort.fromRawValue(
+                prefs.getString(HomeDisplayStorageKeys.PROJECT_SORT, null),
+            ),
+            homeShowEmptyProjects = prefs.getBoolean(HomeDisplayStorageKeys.SHOW_EMPTY_PROJECTS, true),
+            homeFlatProjectOrder = readStringListPref(HomeDisplayStorageKeys.FLAT_PROJECT_ORDER),
             pinnedBots = botPrefsStore.pinnedBots(),
             botSortMode = botPrefsStore.sortMode(),
+            homeBotOrder = savedBotOrder,
             localMode = prefs.getBoolean("localMode", false),
             relayEnabled = prefs.getBoolean("relayEnabled", true),
             preferredRelay = loadNormalizedOfficialPreference(),
             appearance = AppearanceMode.fromKey(prefs.getString("appearance", "system")),
             textSizeStep = if (prefs.contains("textSizeStep")) TextSizeStep.fromIndex(prefs.getInt("textSizeStep", 3)) else null,
-            showTabBarLabels = prefs.getBoolean("showTabBarLabels", true),
+            showTabBarLabels = prefs.getBoolean(KEY_SHOW_TAB_BAR_LABELS, false),
             language = prefs.getString("language", "system") ?: "system",
             appIcon = AppIconSwitcher.current(context),
             chosenDeviceName = prefs.getString("chosenDeviceName", null),
+            planLimitDisplayMode = PlanLimitDisplayMode.resolve(
+                prefs.getString(PlanLimitDisplayMode.STORAGE_KEY, null)
+                    ?: prefs.getString("usageLimitView", null),
+            ),
+            returnToSend = prefs.getBoolean(ComposerPreferences.RETURN_TO_SEND_KEY, false),
+            runningSendMode = RunningSendMode.resolve(
+                prefs.getString(RunningSendMode.STORAGE_KEY, null),
+            ),
             starDismissed = prefs.getBoolean("starDismissed", false),
         )
     }
@@ -354,6 +467,12 @@ class AppModel(val context: Context) {
         NotificationActionReceiver.onLiveUpdateDismissed = { dismissedKey ->
             scope.launch {
                 liveUpdateReducer.dismissTransient(dismissedKey)
+                syncWidgetsAndLiveNotifications()
+            }
+        }
+        // 当用户切换「允许前需生物识别验证」开关时，立即同步刷新流体云展开卡上的「允许一次」按钮可见性
+        scope.launch {
+            lock.confirmApprovals.drop(1).collect {
                 syncWidgetsAndLiveNotifications()
             }
         }
@@ -384,6 +503,16 @@ class AppModel(val context: Context) {
             }
             val hostName = host.state.value.name
             if (attention.kind == HostAttention.Kind.PERMISSION) {
+                // 缓存主会话最新待审批摘要与 allowOnce 载荷，以便流体云展开卡同步挂载快捷「拒绝 / 允许一次」按钮
+                val approvalKey = "${host.id}:${attention.sessionId}"
+                val cleanBody = attention.body.trim().takeIf { it.isNotEmpty() }
+                if (attention.allowOnce != null || cleanBody != null) {
+                    livePendingApprovalsByKey[approvalKey] = LivePendingApproval(
+                        allowOnce = attention.allowOnce,
+                        summary = cleanBody,
+                    )
+                    syncWidgetsAndLiveNotifications()
+                }
                 notifications.showApprovalNotification(
                     hostId = host.id,
                     hostName = hostName,
@@ -439,6 +568,10 @@ class AppModel(val context: Context) {
                 // Retry offline/failed hosts immediately once the user signs in or switches accounts.
                 if (signedIn && newAccountId != lastAccountId) {
                     hostModels.values.toList().forEach { it.remote?.retry() }
+                }
+                // 应用启动恢复登录态、完成登录或切换账号后，按快照去重同步本机最新客户端元数据。
+                if (signedIn) {
+                    scope.launch { account.syncClientMetadata() }
                 }
                 lastAccountId = newAccountId
             }
@@ -503,9 +636,14 @@ class AppModel(val context: Context) {
         }
 
         val otherCount = groups.otherAccounts.values.sumOf { it.size }
-        _state.update {
-            it.copy(
-                hosts = hostModels.values.toList(),
+        _state.update { cur ->
+            val validFilter = cur.hostFilter?.takeIf { id -> hostModels.containsKey(id) }
+            if (validFilter != cur.hostFilter) {
+                prefs.edit().remove(KEY_COMPUTER_FILTER).apply()
+            }
+            cur.copy(
+                hosts = orderedVisibleHosts(cur.hostOrder),
+                hostFilter = validFilter,
                 otherAccountHostCount = otherCount,
             )
         }
@@ -614,7 +752,7 @@ class AppModel(val context: Context) {
         _state.update {
             it.copy(
                 phase = AppPhase.Main,
-                hosts = hostModels.values.toList(),
+                hosts = orderedVisibleHosts(it.hostOrder),
             )
         }
     }
@@ -648,7 +786,45 @@ class AppModel(val context: Context) {
     }
 
     fun setHostFilter(hostId: String?) {
-        _state.update { it.copy(hostFilter = hostId, computerMenuOpen = false) }
+        val valid = hostId?.takeIf { it.isNotBlank() && hostModels.containsKey(it) }
+        val editor = prefs.edit()
+        if (valid == null) editor.remove(KEY_COMPUTER_FILTER) else editor.putString(KEY_COMPUTER_FILTER, valid)
+        editor.apply()
+        _state.update { it.copy(hostFilter = valid, computerMenuOpen = false) }
+    }
+
+    /**
+     * Picks a computer (or null for All) from [ComputerPickerSheet] or quick menu:
+     * persists the filter across launches, and opens the host page immediately when that computer
+     * requires a Kettu desktop update.
+     */
+    fun pickComputer(hostId: String?) {
+        setHostFilter(hostId)
+        val picked = hostId?.let { hostModels[it] } ?: return
+        if (picked.state.value.needsKettuUpdate) {
+            navigateTo(AppRoute.Host(picked.id))
+        }
+    }
+
+    /** Persists a new per-device order for Home's horizontal Bots strip. */
+    fun setHomeBotOrder(keys: List<String>) {
+        val cleaned = keys.filter { it.isNotBlank() }.distinct()
+        prefs.edit().putString(KEY_HOME_BOT_ORDER, cleaned.joinToString("\n")).apply()
+        _state.update { it.copy(homeBotOrder = cleaned) }
+    }
+
+    /** Moves [key] immediately before [beforeKey] (or to end when null) in Home's Bots strip. */
+    fun moveHomeBot(key: String, beforeKey: String?, currentVisibleKeys: List<String>) {
+        if (key == beforeKey) return
+        val base = currentVisibleKeys.toMutableList()
+        val from = base.indexOf(key)
+        if (from < 0) return
+        val moved = base.removeAt(from)
+        val insertAt = if (beforeKey != null) base.indexOf(beforeKey).takeIf { it >= 0 } ?: base.size else base.size
+        base.add(insertAt, moved)
+        // Preserve any keys from temporarily hidden/offline hosts at the tail.
+        val tail = _state.value.homeBotOrder.filterNot { it in base }
+        setHomeBotOrder(base + tail)
     }
 
     fun setComputerMenuOpen(open: Boolean) {
@@ -667,16 +843,130 @@ class AppModel(val context: Context) {
         _state.update { it.copy(foldedParents = next) }
     }
 
-    fun toggleHomeGroup(groupKey: String) {
-        val next = _state.value.collapsedHomeGroups.toMutableSet()
-        if (!next.add(groupKey)) next.remove(groupKey)
-        prefs.edit().putStringSet("collapsedHomeGroups", HashSet(next)).apply()
-        _state.update { it.copy(collapsedHomeGroups = next) }
+    fun setUsageLimitView(view: UsageLimitView) {
+        setPlanLimitDisplayMode(
+            if (view == UsageLimitView.Left) PlanLimitDisplayMode.LEFT else PlanLimitDisplayMode.USED,
+        )
     }
 
-    fun setUsageLimitView(view: UsageLimitView) {
-        prefs.edit().putString("usageLimitView", if (view == UsageLimitView.Left) "left" else "used").apply()
-        _state.update { it.copy(usageLimitView = view) }
+    /** 按本机自定义主机顺序排列当前可见主机列表，一处修改同时联动首页、顶栏选择器与电脑管理页。 */
+    private fun orderedVisibleHosts(savedOrder: List<String> = _state.value.hostOrder): List<HostModel> =
+        HomeSequenceOrder.ordered(
+            items = hostModels.values.toList(),
+            savedOrder = savedOrder,
+            id = { it.id },
+        )
+
+    /** 持久化并更新首页项目布局偏好（按电脑分组 / 平铺列表）。 */
+    fun setHomeProjectLayout(layout: HomeProjectLayout) {
+        if (_state.value.homeProjectLayout == layout) return
+        prefs.edit().putString(HomeDisplayStorageKeys.PROJECT_LAYOUT, layout.rawValue).apply()
+        _state.update { it.copy(homeProjectLayout = layout) }
+    }
+
+    /** 持久化并更新首页项目浏览样式偏好（两层项目列表 / 展开树）。 */
+    fun setHomeProjectStyle(style: HomeProjectStyle) {
+        if (_state.value.homeProjectStyle == style) return
+        prefs.edit().putString(HomeDisplayStorageKeys.PROJECT_STYLE, style.rawValue).apply()
+        _state.update { it.copy(homeProjectStyle = style) }
+    }
+
+    /** 持久化并更新首页项目排序偏好（自定义 / 最近活跃 / 按名称）。 */
+    fun setHomeProjectSort(sort: HomeProjectSort) {
+        if (_state.value.homeProjectSort == sort) return
+        prefs.edit().putString(HomeDisplayStorageKeys.PROJECT_SORT, sort.rawValue).apply()
+        _state.update { it.copy(homeProjectSort = sort) }
+    }
+
+    /** 持久化并更新首页是否展示无会话空项目开关。 */
+    fun setHomeShowEmptyProjects(show: Boolean) {
+        if (_state.value.homeShowEmptyProjects == show) return
+        prefs.edit().putBoolean(HomeDisplayStorageKeys.SHOW_EMPTY_PROJECTS, show).apply()
+        _state.update { it.copy(homeShowEmptyProjects = show) }
+    }
+
+    /** 在首页编辑电脑顺序时重排当前可见主机，保留隐藏或其他账号主机的原槽位并同步联动全 App。 */
+    fun moveHost(fromIndex: Int, toIndex: Int) {
+        val current = _state.value
+        val shownIds = current.hosts.map { it.id }
+        val nextOrder = HomeSequenceOrder.move(
+            fromIndex = fromIndex,
+            toIndex = toIndex,
+            shownIds = shownIds,
+            savedOrder = current.hostOrder,
+        )
+        if (nextOrder == current.hostOrder) return
+        writeStringListPref(HomeDisplayStorageKeys.HOST_ORDER, nextOrder)
+        _state.update { cur ->
+            cur.copy(
+                hostOrder = nextOrder,
+                hosts = orderedVisibleHosts(nextOrder),
+            )
+        }
+    }
+
+    /** 在首页平铺模式编辑顺序时跨主机重排项目并写入本机持久化顺序。 */
+    fun moveFlatProject(shownIds: List<String>, fromIndex: Int, toIndex: Int) {
+        val current = _state.value
+        val nextOrder = HomeSequenceOrder.move(
+            fromIndex = fromIndex,
+            toIndex = toIndex,
+            shownIds = shownIds,
+            savedOrder = current.homeFlatProjectOrder,
+        )
+        if (nextOrder == current.homeFlatProjectOrder) return
+        writeStringListPref(HomeDisplayStorageKeys.FLAT_PROJECT_ORDER, nextOrder)
+        _state.update { it.copy(homeFlatProjectOrder = nextOrder) }
+    }
+
+    /** 将当前可见的平铺顺序写入本机自定义序列，避免从最近活跃或名称排序切入拖拽时列表跳变。 */
+    fun seedFlatProjectOrder(shownIds: List<String>) {
+        val current = _state.value
+        val nextOrder = HomeSequenceOrder.seed(shownIds = shownIds, savedOrder = current.homeFlatProjectOrder)
+        if (nextOrder == current.homeFlatProjectOrder) return
+        writeStringListPref(HomeDisplayStorageKeys.FLAT_PROJECT_ORDER, nextOrder)
+        _state.update { it.copy(homeFlatProjectOrder = nextOrder) }
+    }
+
+    /** 设置单个首页分组折叠状态并持久化（如主机分组键 `host:$hostId`）。 */
+    fun setHomeFold(key: String, open: Boolean) {
+        val current = _state.value.homeFolds
+        if (current[key] == open) return
+        val next = HashMap(current).apply { put(key, open) }
+        writeBooleanMapPref(KEY_HOME_FOLDS, next)
+        _state.update { it.copy(homeFolds = next) }
+    }
+
+    /** 批量更新首页多个分组的折叠状态（用于菜单内「全部折叠 / 全部展开」）。 */
+    fun setHomeFolds(updates: Map<String, Boolean>) {
+        if (updates.isEmpty()) return
+        val next = HashMap(_state.value.homeFolds).apply { putAll(updates) }
+        if (next == _state.value.homeFolds) return
+        writeBooleanMapPref(KEY_HOME_FOLDS, next)
+        _state.update { it.copy(homeFolds = next) }
+    }
+
+    /** 从 SharedPreferences 安全读取字符串序列（JSON 数组格式，兼容空值与异常数据）。 */
+    private fun readStringListPref(key: String): List<String> {
+        val raw = prefs.getString(key, null) ?: return emptyList()
+        return runCatching { KettuJson.decodeFromString<List<String>>(raw) }
+            .getOrElse { raw.split('\n').filter { it.isNotBlank() } }
+    }
+
+    /** 将字符串序列以 JSON 数组格式写入 SharedPreferences。 */
+    private fun writeStringListPref(key: String, value: List<String>) {
+        prefs.edit().putString(key, KettuJson.encodeToString(value)).apply()
+    }
+
+    /** 从 SharedPreferences 安全读取布尔映射（用于持久化 `homeFolds`）。 */
+    private fun readBooleanMapPref(key: String): Map<String, Boolean> {
+        val raw = prefs.getString(key, null) ?: return emptyMap()
+        return runCatching { KettuJson.decodeFromString<Map<String, Boolean>>(raw) }.getOrDefault(emptyMap())
+    }
+
+    /** 将布尔映射以 JSON 对象格式写入 SharedPreferences。 */
+    private fun writeBooleanMapPref(key: String, value: Map<String, Boolean>) {
+        prefs.edit().putString(key, KettuJson.encodeToString(value)).apply()
     }
 
     /** Toggles whether a Bot is pinned at the top of Bot lists on this device. */
@@ -774,19 +1064,29 @@ class AppModel(val context: Context) {
         _state.update { it.copy(textSizeStep = step) }
     }
 
-    /** 控制手机端底部悬浮导航栏是否展示图标下方的文字标签（默认仅图标，与 iOS 一致）。 */
+    /** Controls whether the phone floating bottom tab bar shows text labels beneath icons (defaults to icon-only). */
     fun setShowTabBarLabels(show: Boolean) {
-        prefs.edit().putBoolean("showTabBarLabels", show).apply()
+        prefs.edit().putBoolean(KEY_SHOW_TAB_BAR_LABELS, show).apply()
         _state.update { it.copy(showTabBarLabels = show) }
     }
 
-    /** 切换语言（跟随系统 / English / 简体中文），当场触发全量 Compose 重组无需重启。 */
+    /** 切换语言（跟随系统 / English / 简体中文）；仅在生效展示语言真正变化时触发全量重组与系统刷新。 */
     fun setLanguage(localeCode: String) {
+        val previousLocale = _state.value.language
+        if (previousLocale == localeCode && KettuStrings.currentLocale == localeCode) return
+        val displayChanged = effectiveLanguageChanged(previousLocale, localeCode)
         KettuStrings.currentLocale = localeCode
         prefs.edit().putString("language", localeCode).apply()
-        _state.update { it.copy(language = localeCode, languageVersion = it.languageVersion + 1) }
-        notifications.ensureChannels()
-        syncWidgetsAndLiveNotifications()
+        _state.update {
+            it.copy(
+                language = localeCode,
+                languageVersion = if (displayChanged) it.languageVersion + 1 else it.languageVersion,
+            )
+        }
+        if (displayChanged) {
+            notifications.ensureChannels()
+            syncWidgetsAndLiveNotifications()
+        }
     }
 
     fun setAppIcon(icon: KettuAppIcon) {
@@ -799,6 +1099,33 @@ class AppModel(val context: Context) {
         val trimmed = name?.trim()?.takeIf { it.isNotEmpty() }
         prefs.edit().putString("chosenDeviceName", trimmed).apply()
         _state.update { it.copy(chosenDeviceName = trimmed) }
+        if (account.status.value is AccountStatus.SignedIn) {
+            scope.launch { account.syncClientMetadata() }
+        }
+    }
+
+    /** Persists whether plan limit percentages and rings show Used or Left across app and widgets. */
+    fun setPlanLimitDisplayMode(mode: PlanLimitDisplayMode) {
+        if (_state.value.planLimitDisplayMode == mode &&
+            prefs.getString(PlanLimitDisplayMode.STORAGE_KEY, null) == mode.rawValue
+        ) {
+            return
+        }
+        prefs.edit().putString(PlanLimitDisplayMode.STORAGE_KEY, mode.rawValue).apply()
+        _state.update { it.copy(planLimitDisplayMode = mode) }
+        syncWidgetsAndLiveNotifications()
+    }
+
+    /** Persists device-local Return-key send behavior for message composers. */
+    fun setReturnToSend(enabled: Boolean) {
+        prefs.edit().putBoolean(ComposerPreferences.RETURN_TO_SEND_KEY, enabled).apply()
+        _state.update { it.copy(returnToSend = enabled) }
+    }
+
+    /** Persists device-local default action when sending while a turn is already running. */
+    fun setRunningSendMode(mode: RunningSendMode) {
+        prefs.edit().putString(RunningSendMode.STORAGE_KEY, mode.rawValue).apply()
+        _state.update { it.copy(runningSendMode = mode) }
     }
 
     fun dismissStar() {
@@ -827,6 +1154,240 @@ class AppModel(val context: Context) {
 
     fun consumePendingRoute() {
         _navigationQueue.value = null
+    }
+
+    fun consumePendingExternalNav() {
+        _externalNavQueue.value = null
+    }
+
+    /** Keeps [AppModel] informed of the active Compose back stacks for warm-launch preservation. */
+    fun updateActiveNavigationSnapshot(stacks: Map<AppSection, List<AppRoute>>) {
+        activeTabStacks = stacks.mapValues { it.value.toList() }
+    }
+
+    /**
+     * Opens a session from an external entry point (notification, Live Update, widget, deep link)
+     * with contextual back-stack synthesis via [ExternalNavigationPlanner].
+     */
+    fun openExternalSession(
+        hostId: String,
+        sessionId: String,
+        hintRoutine: Boolean = false,
+        routineIdHint: String? = null,
+        routineNameHint: String? = null,
+    ) {
+        if (_state.value.phase == AppPhase.Welcome && hostModels.isNotEmpty()) {
+            finishWelcome()
+        }
+        val context = buildExternalSessionContext(hostId, sessionId, routineIdHint = routineIdHint)
+        val projectStyle = _state.value.homeProjectStyle
+        val currentTab = _state.value.section.toExternalTab()
+        val currentStacks = activeTabStacks.entries.associate { (sec, list) ->
+            sec.toExternalTab() to list.map { it.toExternalRoute() }
+        }
+        when (
+            val action = ExternalNavigationPlanner.planSession(
+                currentTab = currentTab,
+                currentStacks = currentStacks,
+                hostId = hostId,
+                sessionId = sessionId,
+                context = context,
+                hintRoutine = hintRoutine,
+                projectStyle = projectStyle,
+            )
+        ) {
+            ExternalNavigationAction.KeepCurrent -> {
+                ensureTreeProjectExpandedForExternal(context)
+            }
+            is ExternalNavigationAction.Replace -> {
+                ensureTreeProjectExpandedForExternal(context)
+                pendingBackfillSession = if (action.needsBackfill) hostId to sessionId else null
+                val section = action.tab.toAppSection()
+                val routes = action.stack.map {
+                    it.toAppRoute(
+                        hostModels = hostModels,
+                        routineNameFallback = routineNameHint,
+                    )
+                }
+                _externalNavQueue.value = ExternalNavCommand(
+                    section = section,
+                    stack = routes,
+                    needsBackfill = action.needsBackfill,
+                )
+            }
+        }
+    }
+
+    /** Opens a workflow task from an external entry point with contextual project parent stack. */
+    fun openExternalTask(hostId: String, taskId: String) {
+        if (_state.value.phase == AppPhase.Welcome && hostModels.isNotEmpty()) {
+            finishWelcome()
+        }
+        val hostState = hostModels[hostId]?.state?.value
+        val task = hostState?.tasks?.firstOrNull { it.id == taskId }
+        val projectPath = task?.projectPath
+        val projectKnown = !projectPath.isNullOrEmpty() &&
+            hostState.projects.any { it.path == projectPath && it.archivedAt == null }
+        val projectStyle = _state.value.homeProjectStyle
+        val currentTab = _state.value.section.toExternalTab()
+        val currentStacks = activeTabStacks.entries.associate { (sec, list) ->
+            sec.toExternalTab() to list.map { it.toExternalRoute() }
+        }
+        when (
+            val action = ExternalNavigationPlanner.planTask(
+                currentTab = currentTab,
+                currentStacks = currentStacks,
+                hostId = hostId,
+                taskId = taskId,
+                projectPath = projectPath,
+                projectKnown = projectKnown,
+                projectStyle = projectStyle,
+            )
+        ) {
+            ExternalNavigationAction.KeepCurrent -> {
+                if (projectStyle == HomeProjectStyle.TREE && !projectPath.isNullOrEmpty() && projectKnown) {
+                    setHomeFold(homeProjectFoldKey(hostId, projectPath), true)
+                }
+            }
+            is ExternalNavigationAction.Replace -> {
+                if (projectStyle == HomeProjectStyle.TREE && !projectPath.isNullOrEmpty() && projectKnown) {
+                    setHomeFold(homeProjectFoldKey(hostId, projectPath), true)
+                }
+                pendingBackfillSession = null
+                _externalNavQueue.value = ExternalNavCommand(
+                    section = action.tab.toAppSection(),
+                    stack = action.stack.map { it.toAppRoute(hostModels = hostModels) },
+                    needsBackfill = false,
+                )
+            }
+        }
+    }
+
+    /** Opens Usage tab (pushing a host-scoped page when the active computer filter points elsewhere). */
+    fun openExternalUsage(hostId: String? = null) {
+        if (_state.value.phase == AppPhase.Welcome && hostModels.isNotEmpty()) {
+            finishWelcome()
+        }
+        val pushScoped = ExternalNavigationPlanner.needsHostScopedPush(hostId, _state.value.hostFilter)
+        val stack = if (pushScoped && hostId != null) listOf(AppRoute.Usage(hostId)) else emptyList()
+        _externalNavQueue.value = ExternalNavCommand(section = AppSection.Usage, stack = stack)
+    }
+
+    /** Opens Routines tab (pushing a host-scoped page when the active computer filter points elsewhere). */
+    fun openExternalRoutines(hostId: String? = null) {
+        if (_state.value.phase == AppPhase.Welcome && hostModels.isNotEmpty()) {
+            finishWelcome()
+        }
+        val pushScoped = ExternalNavigationPlanner.needsHostScopedPush(hostId, _state.value.hostFilter)
+        val stack = if (pushScoped && hostId != null) listOf(AppRoute.Routines(hostId)) else emptyList()
+        _externalNavQueue.value = ExternalNavCommand(section = AppSection.Routines, stack = stack)
+    }
+
+    /**
+     * Silently inserts the resolved parent (Project, NoProject, Bot, Task, or Routine) behind a
+     * cold-start session once its [SessionView] or summary finishes loading.
+     */
+    fun backfillExternalSessionIfNeeded(
+        hostId: String,
+        sessionId: String,
+        view: SessionView? = null,
+        routineIdHint: String? = null,
+    ) {
+        val pending = pendingBackfillSession ?: return
+        if (pending.first != hostId || pending.second != sessionId) return
+        val context = buildExternalSessionContext(
+            hostId = hostId,
+            sessionId = sessionId,
+            view = view,
+            routineIdHint = routineIdHint,
+        ) ?: return
+        val section = _state.value.section
+        val projectStyle = _state.value.homeProjectStyle
+        ensureTreeProjectExpandedForExternal(context)
+        val currentStack = activeTabStacks[section].orEmpty()
+        val backfilled = ExternalNavigationPlanner.backfillSession(
+            tab = section.toExternalTab(),
+            currentStack = currentStack.map { it.toExternalRoute() },
+            context = context,
+            projectStyle = projectStyle,
+        )
+        pendingBackfillSession = null
+        if (backfilled != null) {
+            _externalNavQueue.value = ExternalNavCommand(
+                section = section,
+                stack = backfilled.map { it.toAppRoute(hostModels = hostModels) },
+                needsBackfill = false,
+            )
+        }
+    }
+
+    /** 展开树模式下从外部入口打开普通项目/无项目会话时，自动展开对应项目以便返回首页即见上下文。 */
+    private fun ensureTreeProjectExpandedForExternal(context: ExternalSessionContext?) {
+        if (_state.value.homeProjectStyle != HomeProjectStyle.TREE || context == null) return
+        when (context.origin) {
+            SessionOrigin.USER, SessionOrigin.SUBAGENT, SessionOrigin.UNKNOWN, SessionOrigin.TASK -> {
+                if (context.scratch) {
+                    setHomeFold(homeProjectFoldKey(context.hostId, null), true)
+                } else if (context.projectPath.isNotEmpty() && context.projectKnown) {
+                    setHomeFold(homeProjectFoldKey(context.hostId, context.projectPath), true)
+                }
+            }
+            else -> Unit
+        }
+    }
+
+    private fun buildExternalSessionContext(
+        hostId: String,
+        sessionId: String,
+        view: SessionView? = null,
+        routineIdHint: String? = null,
+    ): ExternalSessionContext? {
+        val hostState = hostModels[hostId]?.state?.value
+        val summary = hostState?.sessions?.firstOrNull { it.id == sessionId }
+        val routineMatch = requests.state.value.routinesByHost[hostId].orEmpty().firstOrNull { r ->
+            r.activeRun?.sessionId == sessionId || r.lastRun?.sessionId == sessionId
+        }
+        if (summary == null && view == null && routineMatch == null && routineIdHint == null) return null
+
+        val origin = summary?.origin ?: view?.origin ?: if (routineMatch != null || routineIdHint != null) {
+            SessionOrigin.ROUTINE
+        } else {
+            SessionOrigin.USER
+        }
+        val projectPath = summary?.projectPath ?: view?.projectPath ?: routineMatch?.projectPath.orEmpty()
+        val scratch = summary?.scratch ?: (projectPath.isEmpty() && origin != SessionOrigin.ROUTINE && origin != SessionOrigin.BOT_WORK)
+        val parentId = summary?.parentId ?: view?.parentId
+        val taskId = summary?.task?.taskId
+        val botRef = summary?.bot
+        val botHomeId = botRef?.homeHostId ?: hostId
+        val botId = botRef?.botId
+        val botKnown = !botId.isNullOrEmpty() && (
+            hostModels[botHomeId]?.state?.value?.bot(botId) != null ||
+                hostState?.bot(botId) != null
+            )
+        val projectKnown = !scratch && projectPath.isNotEmpty() &&
+            hostState?.projects?.any { it.path == projectPath && it.archivedAt == null } == true
+
+        return ExternalSessionContext(
+            hostId = hostId,
+            sessionId = sessionId,
+            origin = origin,
+            projectPath = projectPath,
+            scratch = scratch,
+            parentId = parentId,
+            taskId = taskId,
+            botId = botId,
+            botHomeHostId = botHomeId,
+            routineId = routineIdHint ?: routineMatch?.id,
+            projectKnown = projectKnown,
+            botKnown = botKnown,
+        )
+    }
+
+    /** Total waiting permissions across all paired hosts, minus any [excludedCount] for the current scope. */
+    fun waitingPermissionCountElsewhere(excludedCount: Int): Int {
+        val total = hostModels.values.sumOf { it.state.value.cachedPermissionCount() }
+        return ExternalNavigationPlanner.waitingPermissionCountElsewhere(total, excludedCount)
     }
 
     /** Notifies the pairing controller when a host comes online so it can fetch pending discovery requests. */
@@ -961,7 +1522,11 @@ class AppModel(val context: Context) {
                         if (arg != null) KettuStrings.tf(key, arg) else KettuStrings.t(key)
                     }
                     if (notice != null) showToast(notice)
-                    navigateTo(resolution.route)
+                    when (val target = resolution.route) {
+                        is AppRoute.Session -> openExternalSession(target.ref.hostId, target.ref.sessionId)
+                        is AppRoute.Task -> openExternalTask(target.ref.hostId, target.ref.taskId)
+                        else -> navigateTo(target)
+                    }
                 }
                 is KettuLinkResolution.Notice -> {
                     val msg = resolution.arg?.let { KettuStrings.tf(resolution.messageKey, it) }
@@ -1273,6 +1838,7 @@ class AppModel(val context: Context) {
     /** Removes a paired host, clears its offline caches, and unregisters its own relay from probing. */
     fun removeHost(hostId: String) {
         pairingRequests.onHostDropped(hostId)
+        requests.removeHost(hostId)
         clearLiveUpdateStateForHost(hostId)
         hostModels.remove(hostId)?.let {
             it.stopSavingDrafts()
@@ -1281,14 +1847,32 @@ class AppModel(val context: Context) {
         knownHostStore.remove(hostId)
         deviceCache.remove(hostId)
         drafts.remove(hostId)
-        val prefix = "project:$hostId:"
-        val remainingGroups = _state.value.collapsedHomeGroups.filterNot { it.startsWith(prefix) }.toSet()
-        if (remainingGroups.size != _state.value.collapsedHomeGroups.size) {
-            prefs.edit().putStringSet("collapsedHomeGroups", HashSet(remainingGroups)).apply()
-            _state.update { it.copy(collapsedHomeGroups = remainingGroups) }
-        }
         val remainingPinnedBots = botPrefsStore.removeHost(hostId)
-        _state.update { it.copy(pinnedBots = remainingPinnedBots) }
+        val curState = _state.value
+        val nextHostOrder = HomeSequenceOrder.removing(hostId, curState.hostOrder)
+        if (nextHostOrder != curState.hostOrder) {
+            writeStringListPref(HomeDisplayStorageKeys.HOST_ORDER, nextHostOrder)
+        }
+        val nextFlatOrder = HomeSequenceOrder.removingPrefix("$hostId/", curState.homeFlatProjectOrder)
+        if (nextFlatOrder != curState.homeFlatProjectOrder) {
+            writeStringListPref(HomeDisplayStorageKeys.FLAT_PROJECT_ORDER, nextFlatOrder)
+        }
+        val hostFoldKey = "host:$hostId"
+        val projectFoldPrefix = "project:$hostId/"
+        val nextHomeFolds = curState.homeFolds.filterKeys { key ->
+            key != hostFoldKey && !key.startsWith(projectFoldPrefix)
+        }
+        if (nextHomeFolds != curState.homeFolds) {
+            writeBooleanMapPref(KEY_HOME_FOLDS, nextHomeFolds)
+        }
+        _state.update {
+            it.copy(
+                pinnedBots = remainingPinnedBots,
+                hostOrder = nextHostOrder,
+                homeFlatProjectOrder = nextFlatOrder,
+                homeFolds = nextHomeFolds,
+            )
+        }
         rebuildVisibleHosts(removedHostIds = listOf(hostId))
     }
 
@@ -1340,11 +1924,19 @@ class AppModel(val context: Context) {
 
         val snapshots = ArrayList<LiveSessionSnapshot>()
         val presentKeys = LinkedHashSet<String>()
+        val waitingKeys = LinkedHashSet<String>()
         for (h in allHosts) {
             val hostState = h.state.value
             val choices = h.cachedNotificationChoices
             val agentNames = hostState.agents.associate { it.id to it.name }
             for (s in hostState.sessions) {
+                val key = "${h.id}:${s.id}"
+                val isSessionWaiting = s.permissionCount > 0 || s.status == SessionStatus.AWAITING_PERMISSION
+                if (isSessionWaiting) {
+                    waitingKeys.add(key)
+                } else {
+                    livePendingApprovalsByKey.remove(key)
+                }
                 val snap = LiveSessionSnapshot(
                     hostId = h.id,
                     hostName = hostState.name,
@@ -1367,11 +1959,13 @@ class AppModel(val context: Context) {
                     isShowingInForeground = h.isShowing(s.id),
                     choices = choices,
                     hostOnline = h.isOnline,
+                    pendingApproval = if (isSessionWaiting) livePendingApprovalsByKey[key] else null,
                 )
                 snapshots.add(snap)
                 presentKeys.add(snap.key)
             }
         }
+        livePendingApprovalsByKey.keys.retainAll(waitingKeys)
 
         pruneLiveDigests(presentKeys)
         val liveFeatureEnabled = notifications.enabled && notifications.liveUpdatesEnabled && notifications.hasPermission()
@@ -1385,6 +1979,7 @@ class AppModel(val context: Context) {
                     appInForeground = appInForeground,
                     showLockScreenDetails = notifications.showLockScreenDetails,
                     nowMs = nowMs,
+                    requireBiometricForAllow = lock.confirmApprovals.value,
                 )
             } else {
                 liveUpdateReducer.reset()
@@ -1435,41 +2030,105 @@ class AppModel(val context: Context) {
             waitingRequests = totalWaiting,
         )
 
-        val topItems = (waitingSessions + runningSessions).distinctBy { it.second.id }.take(2).map { (h, s) ->
-            WidgetSessionItem(
-                title = s.title.orEmpty().ifBlank { KettuStrings.t("Untitled session") },
-                hostName = h.state.value.name,
-                waiting = s.permissionCount > 0,
-                running = s.status.isRunning,
-            )
+        val waitingTasks = allHosts.flatMap { h ->
+            val hostState = h.state.value
+            hostState.tasks
+                .filter { it.needsYou && it.archivedAt == null }
+                .map { h to it }
         }
+        val runningTasks = allHosts.flatMap { h ->
+            val hostState = h.state.value
+            hostState.tasks
+                .filter { it.running && !it.needsYou && it.archivedAt == null }
+                .map { h to it }
+        }
+        val sessionWidgetItems = (waitingSessions + runningSessions)
+            .distinctBy { "${it.first.id}:${it.second.id}" }
+            .map { (h, s) ->
+                val planSummary = s.plan
+                WidgetSessionItem(
+                    title = s.title.orEmpty().ifBlank { KettuStrings.t("Untitled session") },
+                    hostName = h.state.value.name,
+                    waiting = s.permissionCount > 0,
+                    running = s.status.isRunning,
+                    hostId = h.id,
+                    sessionId = s.id,
+                    isTask = false,
+                    agentId = s.agentId,
+                    planDone = planSummary?.done ?: 0,
+                    planTotal = planSummary?.total ?: 0,
+                )
+            }
+        val taskWidgetItems = (waitingTasks + runningTasks)
+            .distinctBy { "${it.first.id}:${it.second.id}" }
+            .map { (h, t) ->
+                WidgetSessionItem(
+                    title = t.title.ifBlank { t.workflowName.ifBlank { KettuStrings.t("Task") } },
+                    hostName = h.state.value.name,
+                    waiting = t.needsYou,
+                    running = t.running,
+                    hostId = h.id,
+                    sessionId = t.id,
+                    isTask = true,
+                    planDone = t.steps.count { it.state == sh.kettu.kit.model.StepState.DONE },
+                    planTotal = t.steps.size,
+                )
+            }
+        val topItems = (
+            sessionWidgetItems.filter { it.waiting } +
+                taskWidgetItems.filter { it.waiting } +
+                sessionWidgetItems.filterNot { it.waiting } +
+                taskWidgetItems.filterNot { it.waiting }
+            ).take(3)
+
         val planAccounts = allHosts
-            .flatMap { it.state.value.agents }
-            .filter { it.limits.isNotEmpty() }
+            .flatMap { h -> h.state.value.agents.map { h to it } }
+            .filter { (_, agent) -> agent.limits.isNotEmpty() }
             .take(4)
-            .map { agent ->
-                val tightest = agent.limits.maxByOrNull { it.usedPercent ?: 0.0 }
+            .map { (h, agent) ->
+                val resolved = sh.kettu.kit.model.WidgetWindowResolver.resolve(
+                    limits = agent.limits,
+                    selection = null,
+                    now = nowMs.toDouble(),
+                )
+                val primary = resolved.primaryWindow
+                val tightest = primary?.limit ?: agent.limits.maxByOrNull {
+                    if (it.state == PlanLimit.State.REACHED) 100.0 else (it.usedPercent ?: 0.0)
+                }
+                val usedPct = when {
+                    primary != null -> if (primary.reached) 100 else primary.percent.coerceIn(0, 100)
+                    tightest == null -> 0
+                    tightest.state == PlanLimit.State.REACHED -> 100
+                    else -> (tightest.usedPercent ?: 0.0).toInt().coerceIn(0, 100)
+                }
                 WidgetPlanAccount(
                     name = agent.name,
                     plan = agent.account?.tier ?: agent.account?.label.orEmpty(),
                     windowLabel = tightest?.label ?: "Weekly",
-                    percent = tightest?.usedPercent?.toInt() ?: 0,
+                    percent = usedPct,
                     resetText = tightest?.resetsAt?.let { formatResetCountdown(it) }.orEmpty(),
+                    hostId = h.id,
+                    agentId = agent.id,
+                    limits = agent.limits,
                 )
             }
+        val planDisplayMode = _state.value.planLimitDisplayMode.rawValue
         scope.launch(Dispatchers.IO) {
             WidgetSnapshotStore.saveSessions(
                 context,
                 WidgetSessionsSnapshot(
-                    waitingCount = totalWaiting,
-                    runningCount = runningSessions.size,
+                    waitingCount = totalWaiting + waitingTasks.size,
+                    runningCount = runningSessions.size + runningTasks.size,
                     topSessions = topItems,
                 ),
             )
             if (planAccounts.isNotEmpty()) {
                 WidgetSnapshotStore.savePlan(
                     context,
-                    WidgetPlanSnapshot(accounts = planAccounts),
+                    WidgetPlanSnapshot(
+                        accounts = planAccounts,
+                        displayMode = planDisplayMode,
+                    ),
                 )
             }
         }
@@ -1578,6 +2237,7 @@ class AppModel(val context: Context) {
         liveOutputsFetchedPlanByKey.keys.removeAll { it.startsWith(prefix) }
         liveOutputsFetchedTerminalByKey.keys.removeAll { it.startsWith(prefix) }
         liveDigestInFlightKeys.removeAll { it.contains(prefix) }
+        livePendingApprovalsByKey.keys.removeAll { it.startsWith(prefix) }
     }
 
     private fun clearAllLiveDigests() {
@@ -1586,6 +2246,7 @@ class AppModel(val context: Context) {
         liveOutputsFetchedPlanByKey.clear()
         liveOutputsFetchedTerminalByKey.clear()
         liveDigestInFlightKeys.clear()
+        livePendingApprovalsByKey.clear()
     }
 
     private fun formatResetCountdown(resetsAtMs: Double): String {
@@ -1593,24 +2254,48 @@ class AppModel(val context: Context) {
         if (remainSec <= 0L) return ""
         val hours = remainSec / 3600L
         val mins = (remainSec % 3600L) / 60L
+        val isZh = KettuStrings.isChinese()
         return when {
-            hours >= 24L -> "${hours / 24L}d ${hours % 24L}h"
-            hours > 0L -> "${hours}h ${mins}m"
-            else -> "${mins.coerceAtLeast(1L)}m"
+            hours >= 24L -> {
+                val days = hours / 24L
+                val remHours = hours % 24L
+                if (isZh) {
+                    if (remHours > 0L) "${days} 天 ${remHours} 小时" else "${days} 天"
+                } else {
+                    "${days}d ${remHours}h"
+                }
+            }
+            hours > 0L -> if (isZh) {
+                if (mins > 0L) "${hours} 小时 ${mins} 分钟" else "${hours} 小时"
+            } else {
+                "${hours}h ${mins}m"
+            }
+            else -> {
+                val m = mins.coerceAtLeast(1L)
+                if (isZh) "${m} 分钟" else "${m}m"
+            }
         }
     }
 
-    /** 清理本机缓存目录（仅删本机副本，不影响电脑上的会话与设置）。 */
+    /** Clears a local cache bucket (only local copies; never affects remote sessions or settings). */
     fun clearCache(kind: String) {
         when (kind) {
             "sessions" -> deviceCache.removeAll()
             "artifacts" -> File(context.cacheDir, "artifacts").deleteRecursively()
-            "favicons" -> File(context.cacheDir, "image_cache").deleteRecursively()
+            "favicons" -> {
+                File(context.cacheDir, "image_cache").deleteRecursively()
+                File(context.cacheDir, "favicons").deleteRecursively()
+                scope.launch { SiteIconRegistry.clear() }
+            }
         }
         showToast(KettuStrings.t("Cleared"))
     }
 
     fun cacheSizeBytes(kind: String): Long {
+        if (kind == "favicons") {
+            return directoryBytes(File(context.cacheDir, "image_cache")) +
+                directoryBytes(File(context.cacheDir, "favicons"))
+        }
         val target = when (kind) {
             "sessions" -> File(context.cacheDir, "kettu_device_cache")
             "artifacts" -> File(context.cacheDir, "artifacts")
@@ -1627,10 +2312,120 @@ class AppModel(val context: Context) {
     companion object {
         const val DEMO_HOST_ID = "demo-local-host"
         private const val ONBOARDING_STEPS = "onboardingSteps"
+        private const val KEY_COMPUTER_FILTER = "computerFilter"
+        private const val KEY_HOME_BOT_ORDER = "homeBotOrder"
+        private const val KEY_HOME_FOLDS = "homeFolds"
         private const val KEY_PINNED_BOTS = "pinnedBots"
         private const val KEY_BOT_SORT_MODE = "botSortMode"
+        private const val KEY_SHOW_TAB_BAR_LABELS = "showTabBarLabelsV2"
         private const val OFFLINE_AUTO_HEAL_COOLDOWN_MS = 60_000L
         private const val COLD_START_LINK_WAIT_MS = 2_500L
         private val PAIRING_HOSTS = setOf("kettu.sh", "app.kettu.sh")
     }
 }
+
+private fun AppSection.toExternalTab(): ExternalNavTab = when (this) {
+    AppSection.Sessions -> ExternalNavTab.SESSIONS
+    AppSection.Artifacts -> ExternalNavTab.ARTIFACTS
+    AppSection.Routines -> ExternalNavTab.ROUTINES
+    AppSection.Usage,
+    AppSection.Accounts -> ExternalNavTab.USAGE
+}
+
+private fun ExternalNavTab.toAppSection(): AppSection = when (this) {
+    ExternalNavTab.SESSIONS -> AppSection.Sessions
+    ExternalNavTab.ARTIFACTS -> AppSection.Artifacts
+    ExternalNavTab.ROUTINES -> AppSection.Routines
+    ExternalNavTab.USAGE -> AppSection.Usage
+}
+
+private fun AppRoute.toExternalRoute(): ExternalNavRoute = when (this) {
+    is AppRoute.Project -> ExternalNavRoute.Project(hostId, path)
+    is AppRoute.NoProject -> ExternalNavRoute.NoProject(hostId)
+    is AppRoute.Session -> ExternalNavRoute.Session(ref.hostId, ref.sessionId)
+    is AppRoute.Task -> ExternalNavRoute.Task(ref.hostId, ref.taskId)
+    is AppRoute.BotPage -> ExternalNavRoute.Bot(hostId, botId)
+    is AppRoute.BotChat -> ExternalNavRoute.Bot(hostId, botId)
+    is AppRoute.RoutineDetail -> ExternalNavRoute.Routine(hostId, routineId)
+    is AppRoute.RoutineRun -> ExternalNavRoute.RoutineRun(runRef.hostId, runRef.sessionId)
+    else -> ExternalNavRoute.Other
+}
+
+private fun ExternalNavRoute.toAppRoute(
+    hostModels: Map<String, HostModel>,
+    routineNameFallback: String? = null,
+): AppRoute = when (this) {
+    is ExternalNavRoute.Project -> AppRoute.Project(hostId, path)
+    is ExternalNavRoute.NoProject -> AppRoute.NoProject(hostId)
+    is ExternalNavRoute.Session -> AppRoute.Session(SessionRef(hostId, sessionId))
+    is ExternalNavRoute.Task -> AppRoute.Task(TaskRef(hostId, taskId))
+    is ExternalNavRoute.Bot -> AppRoute.BotPage(hostId, botId)
+    is ExternalNavRoute.Routine -> AppRoute.RoutineDetail(hostId, routineId)
+    is ExternalNavRoute.RoutineRun -> {
+        val routines = hostModels[hostId]?.app?.requests?.state?.value?.routinesByHost?.get(hostId).orEmpty()
+        val matched = routines.firstOrNull {
+            it.activeRun?.sessionId == sessionId || it.lastRun?.sessionId == sessionId
+        }
+        AppRoute.RoutineRun(
+            RoutineRunRef(
+                hostId = hostId,
+                routineId = matched?.id.orEmpty(),
+                sessionId = sessionId,
+                routineName = matched?.name ?: routineNameFallback ?: KettuStrings.t("Routine"),
+                runTime = matched?.activeRun?.time ?: matched?.lastRun?.time,
+            ),
+        )
+    }
+    ExternalNavRoute.Other -> AppRoute.Overview
+}
+
+/** 判断切换语言偏好后，界面实际生效的展示语言或区域标签是否发生变化。 */
+internal fun effectiveLanguageChanged(
+    previousLocale: String,
+    nextLocale: String,
+    systemLocale: Locale = Locale.getDefault(),
+): Boolean = resolveEffectiveLanguageKey(previousLocale, systemLocale) !=
+    resolveEffectiveLanguageKey(nextLocale, systemLocale)
+
+/** 将语言偏好归一化为实际生效的展示语言键，避免中文系统下 system 与 zh-CN 互相误判为语言切换。 */
+private fun resolveEffectiveLanguageKey(
+    localeCode: String,
+    systemLocale: Locale,
+): String = when (localeCode) {
+    "en" -> "en"
+    "zh-CN", "zh-Hans", "zh" -> "zh-Hans"
+    "zh-TW", "zh-HK", "zh-MO", "zh-Hant" -> "zh-Hant"
+    else -> {
+        if (!systemLocale.language.startsWith("zh")) {
+            "en"
+        } else {
+            val tag = systemLocale.toLanguageTag().lowercase(Locale.US)
+            val isTraditional = tag.contains("hant") ||
+                systemLocale.country.equals("TW", ignoreCase = true) ||
+                systemLocale.country.equals("HK", ignoreCase = true) ||
+                systemLocale.country.equals("MO", ignoreCase = true)
+            if (isTraditional) "zh-Hant" else "zh-Hans"
+        }
+    }
+}
+
+/** 获取当前设备对外展示的有效名称：优先用户自定义名称，否则回退至设备型号或 `"Android"`。 */
+internal fun effectiveDeviceName(
+    chosen: String?,
+    deviceModel: String? = Build.MODEL,
+): String = chosen?.trim()?.takeIf { it.isNotEmpty() }
+    ?: (deviceModel?.trim()?.takeIf { it.isNotEmpty() } ?: "Android")
+
+/** 构造向账号服务上报的本机客户端元数据（`name`/`os`/`arch`/`version`）。 */
+internal fun buildAccountClientInfo(
+    chosenDeviceName: String?,
+    deviceModel: String? = Build.MODEL,
+    androidRelease: String? = Build.VERSION.RELEASE,
+    supportedAbis: Array<String>? = Build.SUPPORTED_ABIS,
+    versionName: String? = BuildConfig.VERSION_NAME,
+): AccountClientInfo = AccountClientInfo(
+    name = effectiveDeviceName(chosenDeviceName, deviceModel),
+    os = androidRelease?.trim()?.takeIf { it.isNotEmpty() }?.let { "Android $it" } ?: "Android",
+    arch = supportedAbis?.firstOrNull()?.trim()?.takeIf { it.isNotEmpty() } ?: "arm64-v8a",
+    version = versionName?.trim()?.takeIf { it.isNotEmpty() },
+)

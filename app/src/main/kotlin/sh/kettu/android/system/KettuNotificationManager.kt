@@ -47,6 +47,37 @@ class KettuNotificationManager(private val context: Context) {
 
         private const val LIVE_NOTIFICATION_ID = 90001
 
+        /** 计算指定会话独立通知的稳定 ID，便于快捷操作后精准撤回。 */
+        fun sessionNotificationId(hostId: String, sessionId: String): Int =
+            "$hostId:$sessionId".hashCode()
+
+        /** 构造通知栏 / 流体云展开卡上的「允许一次 / 拒绝」广播 PendingIntent。 */
+        fun quickActionPendingIntent(
+            context: Context,
+            action: String,
+            hostId: String,
+            sessionId: String,
+            requestId: String,
+            optionId: String?,
+            notifId: Int,
+            requestCode: Int,
+        ): PendingIntent {
+            val intent = Intent(context, NotificationActionReceiver::class.java).apply {
+                this.action = action
+                putExtra(EXTRA_HOST_ID, hostId)
+                putExtra(EXTRA_SESSION_ID, sessionId)
+                putExtra(EXTRA_REQUEST_ID, requestId)
+                if (optionId != null) putExtra(EXTRA_OPTION_ID, optionId)
+                putExtra(EXTRA_NOTIFICATION_ID, notifId)
+            }
+            return PendingIntent.getBroadcast(
+                context,
+                requestCode,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+        }
+
         /** Opens a session of a computer in Kettu. */
         fun sessionIntent(context: Context, hostId: String, sessionId: String): Intent =
             Intent(context, MainActivity::class.java).apply {
@@ -154,6 +185,9 @@ class KettuNotificationManager(private val context: Context) {
 
     /** Returns true on Android 16 (API 36) and later where Promoted Live Updates are supported. */
     fun supportsPromotedLiveUpdates(): Boolean = LiveUpdatesController.supportsPromotedLiveUpdates()
+
+    /** 检测当前设备的 ColorOS / OxygenOS / realme UI 流体云环境。 */
+    fun oemLiveEnvironment(): OemLiveEnvironment = OemLiveUpdates.detect()
 
     /** Checks whether Android currently allows promoted live update notifications for Kettu. */
     fun canPostPromotedNotifications(): Boolean = LiveUpdatesController.canPostPromotedNotifications(context)
@@ -425,7 +459,7 @@ class KettuNotificationManager(private val context: Context) {
 
     private fun key(hostId: String, sessionId: String) = "$hostId:$sessionId"
 
-    private fun notificationId(hostId: String, sessionId: String) = key(hostId, sessionId).hashCode()
+    private fun notificationId(hostId: String, sessionId: String) = sessionNotificationId(hostId, sessionId)
 
     private fun post(hostId: String, sessionId: String, kind: HostAttention.Kind, notification: Notification) {
         shown[key(hostId, sessionId)] = Shown(kind)
@@ -510,7 +544,15 @@ class NotificationActionReceiver : BroadcastReceiver() {
             )
             return
         }
-        NotificationManagerCompat.from(context).cancel(notifId)
+        // 来自流体云（LIVE_PROMOTED_NOTIFICATION_ID）的快捷审批不可暴力取消整张实时活动，
+        // 避免打断 KettuKeepAliveService 单岛挂靠；顺带撤回该会话重复普通横幅，由状态更新平滑切换流体云。
+        if (notifId == LiveUpdatesController.LIVE_PROMOTED_NOTIFICATION_ID) {
+            NotificationManagerCompat.from(context).cancel(
+                KettuNotificationManager.sessionNotificationId(hostId, sessionId),
+            )
+        } else {
+            NotificationManagerCompat.from(context).cancel(notifId)
+        }
         onQuickAnswer?.invoke(
             hostId,
             sessionId,

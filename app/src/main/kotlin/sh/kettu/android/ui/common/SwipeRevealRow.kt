@@ -20,8 +20,11 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
@@ -70,12 +73,14 @@ fun SwipeRevealRow(
     content: @Composable (isRevealed: Boolean, close: () -> Unit) -> Unit,
 ) {
     val density = LocalDensity.current
+    val haptics = rememberKettuHaptics()
     val scope = rememberCoroutineScope()
     val leadingWidthPx = with(density) { (actionWidth * leadingActions.size).toPx() }
     val trailingWidthPx = with(density) { (actionWidth * trailingActions.size).toPx() }
     val maxOverscrollPx = with(density) { 20.dp.toPx() }
 
     val offsetX = remember(itemKey) { Animatable(0f) }
+    var thresholdCrossedSide by remember(itemKey) { mutableIntStateOf(0) }
     val settleSpring = remember {
         spring<Float>(
             dampingRatio = Spring.DampingRatioNoBouncy,
@@ -115,6 +120,23 @@ fun SwipeRevealRow(
             }
             else -> raw
         }.coerceIn(minBound, maxBound)
+        // Fire semantic threshold haptic once when crossing into the reveal zone.
+        if (trailingWidthPx > 0f && damped <= -trailingWidthPx * 0.4f) {
+            if (thresholdCrossedSide != -1) {
+                thresholdCrossedSide = -1
+                haptics.threshold()
+            }
+        } else if (leadingWidthPx > 0f && damped >= leadingWidthPx * 0.4f) {
+            if (thresholdCrossedSide != 1) {
+                thresholdCrossedSide = 1
+                haptics.threshold()
+            }
+        } else if (
+            (thresholdCrossedSide == -1 && damped > -trailingWidthPx * 0.25f) ||
+            (thresholdCrossedSide == 1 && damped < leadingWidthPx * 0.25f)
+        ) {
+            thresholdCrossedSide = 0
+        }
         scope.launch {
             offsetX.snapTo(damped)
         }
@@ -180,6 +202,11 @@ fun SwipeRevealRow(
                     orientation = Orientation.Horizontal,
                     state = dragState,
                     onDragStarted = {
+                        thresholdCrossedSide = when {
+                            trailingWidthPx > 0f && offsetX.value <= -trailingWidthPx * 0.4f -> -1
+                            leadingWidthPx > 0f && offsetX.value >= leadingWidthPx * 0.4f -> 1
+                            else -> 0
+                        }
                         // 开始拖拽当前行时，立即收起列表中之前展开的其他行
                         if (openedKey != null && openedKey != itemKey) {
                             onOpenedKeyChange(null)

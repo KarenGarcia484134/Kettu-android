@@ -672,7 +672,7 @@ fun DevicesPanelScreen(
                             .aspectRatio(aspect, matchHeightConstraintsFirst = true)
                             .clip(RoundedCornerShape(18.dp))
                             .background(Color.Black)
-                            .border(1.dp, colors.lineStrong, RoundedCornerShape(18.dp))
+                            .border(0.5.dp, colors.lineStrong, RoundedCornerShape(18.dp))
                             .onSizeChanged { canvasPxSize = it }
                             .pointerInput(activeDeviceId, agentOperating) {
                                 if (activeDeviceId == null || agentOperating) return@pointerInput
@@ -1037,7 +1037,7 @@ private fun hardwareButtonIcon(button: MobileDeviceButton): KettuIcon = when (bu
 }
 
 private fun hardwareButtonLabel(button: MobileDeviceButton): String = when (button) {
-    MobileDeviceButton.HOME -> KettuStrings.t("Home")
+    MobileDeviceButton.HOME -> KettuStrings.t("Home (button)")
     MobileDeviceButton.BACK -> KettuStrings.t("Back")
     MobileDeviceButton.RECENTS -> KettuStrings.t("Recents")
     MobileDeviceButton.LOCK -> KettuStrings.t("Lock")

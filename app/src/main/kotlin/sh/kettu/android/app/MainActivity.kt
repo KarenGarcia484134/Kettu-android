@@ -66,9 +66,15 @@ import sh.kettu.kit.push.PushNotice
  */
 class MainActivity : AppCompatActivity() {
 
-    private companion object {
+    companion object {
         /** The saved instance state's key for the tab in front. */
-        const val SECTION = "section"
+        private const val SECTION = "section"
+
+        /** Deep-link extras used by Glance widgets and shortcuts. */
+        const val EXTRA_TASK_ID = "task_id"
+        const val EXTRA_OPEN_USAGE_HOST_ID = "open_usage_host_id"
+        const val EXTRA_OPEN_ROUTINES_HOST_ID = "open_routines_host_id"
+        const val EXTRA_OPEN_NEW_SESSION = "open_new_session"
     }
 
     private val appModel: AppModel
@@ -248,10 +254,30 @@ class MainActivity : AppCompatActivity() {
             appModel.navigateTo(AppRoute.Overview)
             return
         }
+        if (intent.getBooleanExtra(EXTRA_OPEN_NEW_SESSION, false)) {
+            val preferredHost = intent.getStringExtra(KettuNotificationManager.EXTRA_HOST_ID)?.takeIf { it.isNotBlank() }
+            appModel.navigateTo(AppRoute.NewSession(NewSessionTarget(hostId = preferredHost)))
+            return
+        }
+        if (intent.hasExtra(EXTRA_OPEN_USAGE_HOST_ID)) {
+            val usageHostId = intent.getStringExtra(EXTRA_OPEN_USAGE_HOST_ID)?.takeIf { it.isNotBlank() }
+            appModel.openExternalUsage(usageHostId)
+            return
+        }
+        if (intent.hasExtra(EXTRA_OPEN_ROUTINES_HOST_ID)) {
+            val routinesHostId = intent.getStringExtra(EXTRA_OPEN_ROUTINES_HOST_ID)?.takeIf { it.isNotBlank() }
+            appModel.openExternalRoutines(routinesHostId)
+            return
+        }
         val hostId = intent.getStringExtra(KettuNotificationManager.EXTRA_HOST_ID)
+        val taskId = intent.getStringExtra(EXTRA_TASK_ID)
+        if (!hostId.isNullOrBlank() && !taskId.isNullOrBlank()) {
+            appModel.openExternalTask(hostId, taskId)
+            return
+        }
         val sessionId = intent.getStringExtra(KettuNotificationManager.EXTRA_SESSION_ID)
         if (!hostId.isNullOrBlank() && !sessionId.isNullOrBlank()) {
-            appModel.navigateTo(AppRoute.Session(SessionRef(hostId, sessionId)))
+            appModel.openExternalSession(hostId, sessionId)
         }
     }
 }

@@ -228,7 +228,7 @@ class ProblemReportActionsTest {
         assertEquals("不提交", KettuStrings.t("Don't send"))
         assertEquals("发送给 Kettu", KettuStrings.t("Send to Kettu"))
         assertEquals("存到本地", KettuStrings.t("Save locally"))
-        assertEquals("正在发送…", KettuStrings.t("Sending…"))
+        assertEquals("发送中…", KettuStrings.t("Sending…"))
         assertEquals(
             "Studio 没有登录 Kettu 账号。改为分享文件。",
             formatProblemReportFailure(ReportNotSubmittedException("signed_out"), "Studio"),

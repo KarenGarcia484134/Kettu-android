@@ -69,7 +69,7 @@ class GenUiHtmlSandboxTest {
             assertEquals("交互界面", KettuStrings.t("Interactive UI"))
             assertEquals("等待中", KettuStrings.t("Waiting"))
             assertEquals("已提交", KettuStrings.t("Submitted"))
-            assertEquals("已关闭", KettuStrings.t("Dismissed"))
+            assertEquals("已忽略", KettuStrings.t("Dismissed"))
             assertEquals("查看参数", KettuStrings.t("View params"))
             assertEquals("隐藏参数", KettuStrings.t("Hide params"))
             assertEquals("存为产物", KettuStrings.t("Save as Artifact"))

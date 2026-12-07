@@ -72,7 +72,11 @@ internal fun resolveNewSessionOptions(
         null
     }
     if (liveConfig != null) {
-        return liveConfig.showing(picks = picks, levels = known?.levels.orEmpty())
+        return liveConfig.showing(
+            picks = picks,
+            levels = known?.levels.orEmpty(),
+            noLevels = known?.noLevels.orEmpty(),
+        )
     }
     return known?.startConfig(picks = picks).orEmpty()
 }
@@ -333,12 +337,15 @@ internal class NewSessionPreparedSessionController(
             agentOptions = hostState?.agentOptions.orEmpty(),
             picks = _state.value.optionPicks,
         )
-        val levels = hostState?.agentOptions?.firstOrNull { it.agentId == agentId }?.levels.orEmpty()
+        val agentEntry = hostState?.agentOptions?.firstOrNull { it.agentId == agentId }
+        val levels = agentEntry?.levels.orEmpty()
+        val noLevels = agentEntry?.noLevels.orEmpty()
         val before = _state.value.optionPicks
         val nextPicks = applyConfigOptionPick(
             picks = before,
             options = activeOptions,
             levels = levels,
+            noLevels = noLevels,
             optionId = optionId,
             value = value,
         )

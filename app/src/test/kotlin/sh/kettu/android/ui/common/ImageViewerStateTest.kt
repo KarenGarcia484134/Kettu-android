@@ -67,4 +67,35 @@ class ImageViewerStateTest {
         assertEquals(3..7, viewerPagesToKeep(currentPage = 5, pageCount = 10))
         assertEquals(7..9, viewerPagesToKeep(currentPage = 9, pageCount = 10))
     }
+
+    @Test
+    fun `resolveStableViewerPage tracks anchored image ID across list updates`() {
+        fun img(id: String) = ViewerImage(id = id, mimeType = "image/png", load = { ByteArray(0) })
+        val before = listOf(img("a"), img("b"), img("c"))
+        assertEquals(1, resolveStableViewerPage(before, anchoredImageId = "b", fallbackIndex = 0))
+
+        // Background update inserts a new image before "b" and appends another after "c".
+        val updated = listOf(img("x"), img("a"), img("b"), img("c"), img("d"))
+        assertEquals(2, resolveStableViewerPage(updated, anchoredImageId = "b", fallbackIndex = 1))
+
+        // If anchored image was removed, falls back cleanly within bounds.
+        val pruned = listOf(img("a"), img("c"))
+        assertEquals(1, resolveStableViewerPage(pruned, anchoredImageId = "b", fallbackIndex = 2))
+    }
+
+    @Test
+    fun `shouldResetViewerPageState only resets when switching to a different image ID`() {
+        assertFalse(shouldResetViewerPageState(previousImageId = null, nextImageId = "a"))
+        assertFalse(shouldResetViewerPageState(previousImageId = "a", nextImageId = "a"))
+        assertFalse(shouldResetViewerPageState(previousImageId = "a", nextImageId = null))
+        assertTrue(shouldResetViewerPageState(previousImageId = "a", nextImageId = "b"))
+    }
+
+    @Test
+    fun `viewerImageIdsToKeep retains stable IDs around active page`() {
+        fun img(id: String) = ViewerImage(id = id, mimeType = "image/png", load = { ByteArray(0) })
+        val list = listOf(img("0"), img("1"), img("2"), img("3"), img("4"), img("5"))
+        assertEquals(setOf("1", "2", "3", "4", "5"), viewerImageIdsToKeep(list, currentPage = 3, radius = 2))
+        assertEquals(setOf("2", "3", "4"), viewerImageIdsToKeep(list, currentPage = 3, radius = 1))
+    }
 }

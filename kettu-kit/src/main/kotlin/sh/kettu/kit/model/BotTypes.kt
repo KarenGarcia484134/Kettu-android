@@ -17,81 +17,126 @@ import kotlinx.serialization.json.JsonDecoder
 import kotlinx.serialization.json.JsonEncoder
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.put
+import sh.kettu.kit.core.jsonObjNullable
 import sh.kettu.kit.core.str
+import sh.kettu.kit.core.strVal
 import java.util.Locale
 
 // ============================================================================
-// Kettu Bots protocol models (aligned with src/shared/bots.ts and plugin-bot-channels.ts)
+// Kettu Bots protocol models (aligned with Bots v2 host contract & legacy compat)
 // ============================================================================
 
-/** Flagship origami animal presets for Bot avatars (never reusing agent vendor logos). */
+/**
+ * 12 flat origami animal presets for Bot avatars (never reusing agent vendor logos),
+ * with automatic decoding and static aliases for the 7 legacy preset IDs.
+ */
 @Serializable(with = BotAvatarPresetSerializer::class)
 sealed class BotAvatarPreset {
-    data object Architect : BotAvatarPreset()
+    data object Whale : BotAvatarPreset()
+    data object Fox : BotAvatarPreset()
+    data object Elephant : BotAvatarPreset()
+    data object Penguin : BotAvatarPreset()
+    data object Rabbit : BotAvatarPreset()
+    data object Bear : BotAvatarPreset()
     data object Owl : BotAvatarPreset()
-    data object Sentinel : BotAvatarPreset()
-    data object Scribe : BotAvatarPreset()
-    data object Courier : BotAvatarPreset()
-    data object Compass : BotAvatarPreset()
-    data object Anvil : BotAvatarPreset()
-    data object Spark : BotAvatarPreset()
+    data object Lion : BotAvatarPreset()
+    data object Turtle : BotAvatarPreset()
+    data object Snail : BotAvatarPreset()
+    data object Bat : BotAvatarPreset()
+    data object Lamb : BotAvatarPreset()
     data class Other(val value: String) : BotAvatarPreset()
 
     val rawValue: String
         get() = when (this) {
-            Architect -> "architect"
+            Whale -> "whale"
+            Fox -> "fox"
+            Elephant -> "elephant"
+            Penguin -> "penguin"
+            Rabbit -> "rabbit"
+            Bear -> "bear"
             Owl -> "owl"
-            Sentinel -> "sentinel"
-            Scribe -> "scribe"
-            Courier -> "courier"
-            Compass -> "compass"
-            Anvil -> "anvil"
-            Spark -> "spark"
+            Lion -> "lion"
+            Turtle -> "turtle"
+            Snail -> "snail"
+            Bat -> "bat"
+            Lamb -> "lamb"
             is Other -> value
         }
 
-    /** Bundled origami animal basename mapped from each flagship preset. */
-    val animalName: String
+    /** Normalized known origami animal (unknown IDs fall back to [Fox]). */
+    val resolvedAnimal: BotAvatarPreset
         get() = when (this) {
-            Architect -> "fox"
-            Owl -> "owl"
-            Sentinel -> "penguin"
-            Scribe -> "bear"
-            Courier -> "rabbit"
-            Compass -> "shiba"
-            Anvil -> "cat"
-            Spark -> "koala"
-            is Other -> "fox"
+            is Other -> {
+                val mapped = fromRaw(value)
+                if (mapped is Other) Fox else mapped
+            }
+            else -> this
         }
 
-    companion object {
-        val ALL_PRESETS: List<BotAvatarPreset> = listOf(
-            Architect,
-            Owl,
-            Sentinel,
-            Scribe,
-            Courier,
-            Compass,
-            Anvil,
-            Spark,
-        )
+    /** Canonical English animal name used for rendering and accessibility. */
+    val animalName: String
+        get() = resolvedAnimal.rawValue
 
-        fun fromRaw(raw: String?): BotAvatarPreset = when (raw) {
-            "architect" -> Architect
-            "owl" -> Owl
-            "sentinel" -> Sentinel
-            "scribe" -> Scribe
-            "courier" -> Courier
-            "compass" -> Compass
-            "anvil" -> Anvil
-            "spark" -> Spark
-            null, "" -> Architect
-            else -> Other(raw)
+    /** Legacy asset-basename helper matching iOS `BotAvatar-<animal>`. */
+    val assetName: String
+        get() = "BotAvatar-$animalName"
+
+    companion object {
+        /** Legacy preset aliases mapped to their canonical Bots v2 origami animals. */
+        val Architect: BotAvatarPreset get() = Fox
+        val Sentinel: BotAvatarPreset get() = Penguin
+        val Scribe: BotAvatarPreset get() = Bear
+        val Courier: BotAvatarPreset get() = Rabbit
+        val Compass: BotAvatarPreset get() = Lion
+        val Anvil: BotAvatarPreset get() = Elephant
+        val Spark: BotAvatarPreset get() = Whale
+
+        /**
+         * All 12 built-in origami animal presets in canonical order.
+         * Computed on access so referencing a subclass singleton first never traps a `null`
+         * `INSTANCE` inside `ALL_PRESETS` during class initialization.
+         */
+        val ALL_PRESETS: List<BotAvatarPreset>
+            get() = listOf(
+                Whale,
+                Fox,
+                Elephant,
+                Penguin,
+                Rabbit,
+                Bear,
+                Owl,
+                Lion,
+                Turtle,
+                Snail,
+                Bat,
+                Lamb,
+            )
+
+        /** Decodes both canonical 12 animal IDs and the 7 legacy preset IDs, preserving unknown IDs in [Other]. */
+        fun fromRaw(raw: String?): BotAvatarPreset {
+            val trimmed = raw?.trim().orEmpty()
+            if (trimmed.isEmpty()) return Fox
+            return when (trimmed.lowercase(Locale.ROOT)) {
+                "whale", "spark" -> Whale
+                "fox", "architect" -> Fox
+                "elephant", "anvil" -> Elephant
+                "penguin", "sentinel" -> Penguin
+                "rabbit", "courier" -> Rabbit
+                "bear", "scribe" -> Bear
+                "owl" -> Owl
+                "lion", "compass" -> Lion
+                "turtle" -> Turtle
+                "snail" -> Snail
+                "bat" -> Bat
+                "lamb" -> Lamb
+                else -> Other(trimmed)
+            }
         }
     }
 }
@@ -103,8 +148,14 @@ private object BotAvatarPresetSerializer : KSerializer<BotAvatarPreset> {
     override fun serialize(encoder: Encoder, value: BotAvatarPreset) =
         encoder.encodeString(value.rawValue)
 
-    override fun deserialize(decoder: Decoder): BotAvatarPreset =
-        BotAvatarPreset.fromRaw(decoder.decodeString())
+    override fun deserialize(decoder: Decoder): BotAvatarPreset {
+        val raw = if (decoder is JsonDecoder) {
+            decoder.decodeJsonElement().strVal()
+        } else {
+            decoder.decodeString()
+        }
+        return BotAvatarPreset.fromRaw(raw)
+    }
 }
 
 /** Curated background palettes shared by preset and monogram Bot avatars. */
@@ -120,8 +171,10 @@ enum class BotAvatarPalette(val rawValue: String) {
     PLUM("plum");
 
     companion object {
-        fun fromRaw(raw: String?): BotAvatarPalette =
-            entries.firstOrNull { it.rawValue == raw } ?: FOX
+        fun fromRaw(raw: String?): BotAvatarPalette {
+            val normalized = raw?.trim()?.lowercase(Locale.ROOT) ?: return FOX
+            return entries.firstOrNull { it.rawValue == normalized } ?: FOX
+        }
     }
 }
 
@@ -132,8 +185,14 @@ private object BotAvatarPaletteSerializer : KSerializer<BotAvatarPalette> {
     override fun serialize(encoder: Encoder, value: BotAvatarPalette) =
         encoder.encodeString(value.rawValue)
 
-    override fun deserialize(decoder: Decoder): BotAvatarPalette =
-        BotAvatarPalette.fromRaw(decoder.decodeString())
+    override fun deserialize(decoder: Decoder): BotAvatarPalette {
+        val raw = if (decoder is JsonDecoder) {
+            decoder.decodeJsonElement().strVal()
+        } else {
+            decoder.decodeString()
+        }
+        return BotAvatarPalette.fromRaw(raw)
+    }
 }
 
 /** Bot avatar descriptor: bundled origami preset, monogram tile, or custom uploaded image. */
@@ -147,7 +206,7 @@ sealed class BotAvatar {
     )
 
     data class Preset(
-        val preset: BotAvatarPreset = BotAvatarPreset.Architect,
+        val preset: BotAvatarPreset = BotAvatarPreset.Fox,
         val palette: BotAvatarPalette = BotAvatarPalette.FOX,
     ) : BotAvatar()
 
@@ -162,7 +221,9 @@ sealed class BotAvatar {
     ) : BotAvatar()
 
     companion object {
-        val DEFAULT: BotAvatar = Preset(BotAvatarPreset.Architect, BotAvatarPalette.FOX)
+        /** Computed on access to avoid initializing `BotAvatar.Preset` during `BotAvatar.<clinit>`. */
+        val DEFAULT: BotAvatar
+            get() = Preset(BotAvatarPreset.Fox, BotAvatarPalette.FOX)
     }
 }
 
@@ -282,13 +343,108 @@ private object BotChannelConnectionStateSerializer : KSerializer<BotChannelConne
         BotChannelConnectionState.fromRaw(decoder.decodeString())
 }
 
-/** Per-Bot lightweight binding to an installed plugin Bot channel (`plugin:<pluginId>:<channelId>`). */
-@Serializable
-data class BotChannelBinding(
+/**
+ * 单个 Bot 在已安装渠道插件上的绑定配置（`plugin:<pluginId>:<channelId>`），`maxLevel` 可由用户放开至 [BotGrantLevel.FULL]。
+ */
+@Serializable(with = BotChannelBindingSerializer::class)
+class BotChannelBinding(
     val enabled: Boolean = false,
     val replyMode: String? = null,
+    val replyLength: String? = null,
     val scope: List<String>? = null,
-)
+    val maxLevel: BotGrantLevel? = null,
+    val start: BotChatStart? = null,
+    val project: BotChannelProject? = null,
+) {
+
+    fun copy(
+        enabled: Boolean = this.enabled,
+        replyMode: String? = this.replyMode,
+        replyLength: String? = this.replyLength,
+        scope: List<String>? = this.scope,
+        maxLevel: BotGrantLevel? = this.maxLevel,
+        start: BotChatStart? = this.start,
+        project: BotChannelProject? = this.project,
+    ): BotChannelBinding = BotChannelBinding(
+        enabled = enabled,
+        replyMode = replyMode,
+        replyLength = replyLength,
+        scope = scope,
+        maxLevel = maxLevel,
+        start = start,
+        project = project,
+    )
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is BotChannelBinding) return false
+        return enabled == other.enabled &&
+            replyMode == other.replyMode &&
+            replyLength == other.replyLength &&
+            scope == other.scope &&
+            maxLevel == other.maxLevel &&
+            start == other.start &&
+            project == other.project
+    }
+
+    override fun hashCode(): Int {
+        var result = enabled.hashCode()
+        result = 31 * result + (replyMode?.hashCode() ?: 0)
+        result = 31 * result + (replyLength?.hashCode() ?: 0)
+        result = 31 * result + (scope?.hashCode() ?: 0)
+        result = 31 * result + (maxLevel?.hashCode() ?: 0)
+        result = 31 * result + (start?.hashCode() ?: 0)
+        result = 31 * result + (project?.hashCode() ?: 0)
+        return result
+    }
+
+    override fun toString(): String =
+        "BotChannelBinding(enabled=$enabled, replyMode=$replyMode, replyLength=$replyLength, " +
+            "scope=$scope, maxLevel=$maxLevel, start=$start, project=$project)"
+}
+
+private object BotChannelBindingSerializer : KSerializer<BotChannelBinding> {
+    @Serializable
+    private data class Surrogate(
+        val enabled: Boolean = false,
+        val replyMode: String? = null,
+        val replyLength: String? = null,
+        val scope: List<String>? = null,
+        val maxLevel: BotGrantLevel? = null,
+        val start: BotChatStart? = null,
+        val project: BotChannelProject? = null,
+    )
+
+    override val descriptor: SerialDescriptor = Surrogate.serializer().descriptor
+
+    override fun serialize(encoder: Encoder, value: BotChannelBinding) {
+        Surrogate.serializer().serialize(
+            encoder,
+            Surrogate(
+                enabled = value.enabled,
+                replyMode = value.replyMode,
+                replyLength = value.replyLength,
+                scope = value.scope,
+                maxLevel = value.maxLevel,
+                start = value.start,
+                project = value.project,
+            ),
+        )
+    }
+
+    override fun deserialize(decoder: Decoder): BotChannelBinding {
+        val raw = Surrogate.serializer().deserialize(decoder)
+        return BotChannelBinding(
+            enabled = raw.enabled,
+            replyMode = raw.replyMode,
+            replyLength = raw.replyLength,
+            scope = raw.scope,
+            maxLevel = raw.maxLevel,
+            start = raw.start,
+            project = raw.project,
+        )
+    }
+}
 
 /** Per-Bot channel bindings keyed by `plugin:<pluginId>:<channelId>`. */
 typealias BotChannelsConfig = Map<String, BotChannelBinding>
@@ -329,6 +485,7 @@ data class BotChannelCapabilities(
     val pairing: Boolean? = null,
     val replyModes: List<String>? = null,
     val scopes: Boolean? = null,
+    val sharedApp: Boolean? = null,
 )
 
 /** Host-level shared configuration for one plugin Bot channel (persisted once across all Bots). */
@@ -368,10 +525,26 @@ data class BotChannelView(
     val detail: String? = null,
     val connectedAt: Long? = null,
     val pairingCode: BotPairingCode? = null,
+    val mode: BotChannelMode? = null,
+    val connection: BotChannelConnectionSpec? = null,
+    val connections: List<BotChannelConnectionView>? = null,
 ) {
+    val id: String get() = channelKey
+
+    /** Effective operating mode for this channel (defaults to [BotChannelMode.SHARED] on legacy hosts). */
+    val effectiveMode: BotChannelMode
+        get() = mode ?: if (connection != null) BotChannelMode.CONNECTIONS else BotChannelMode.SHARED
+
+    /** Returns the dedicated 1:1 connection snapshot for [botId], if present. */
+    fun connection(botId: String): BotChannelConnectionView? =
+        connections?.firstOrNull { it.botId == botId }
+
     /** Resolves the localized channel title for the active locale with English and ID fallback. */
     fun localizedTitle(locale: String): String =
         resolvePluginText(title, pluginTitle.ifBlank { channelId.ifBlank { channelKey } }, locale)
+
+    /** Alias matching iOS `shownTitle(locale:)`. */
+    fun shownTitle(locale: String): String = localizedTitle(locale)
 
     /** Resolves the localized channel description, or null if none was provided. */
     fun localizedDescription(locale: String): String? {
@@ -380,18 +553,27 @@ data class BotChannelView(
         return resolvePluginText(map, "", locale).takeIf { it.isNotBlank() }
     }
 
+    /** Alias matching iOS `shownDescription(locale:)`. */
+    fun shownDescription(locale: String): String? = localizedDescription(locale)
+
     /** Compact badge text used on Bot rows, headers, and dispatch cards. */
     val displayShortLabel: String
         get() = shortLabel.trim().takeIf { it.isNotEmpty() }
             ?: channelId.trim().uppercase(Locale.ROOT).take(6).takeIf { it.isNotEmpty() }
             ?: pluginTitle.trim().take(6).ifEmpty { "CH" }
 
+    /** Compact badge label falling back to localized title, matching iOS `badgeLabel(locale:)`. */
+    fun badgeLabel(locale: String): String =
+        shortLabel.trim().takeIf { it.isNotEmpty() } ?: localizedTitle(locale)
+
     /** Formats `howToAsk` with the given Bot handle replacing `{{handle}}`. */
-    fun formatHowToAsk(handle: String): String =
-        howToAsk.replace(Regex("""\{\{\s*handle\s*\}\}"""), handle)
+    fun formatHowToAsk(handle: String): String {
+        val safeHandle = handle.ifEmpty { "bot" }
+        return howToAsk.replace(Regex("""\{\{\s*handle\s*\}\}"""), safeHandle)
+    }
 
     companion object {
-        /** Picks the best matching text for a BCP-47 locale tag, matching desktop's `pluginText`. */
+        /** Picks the best matching text for a BCP-47 locale tag. */
         fun resolvePluginText(texts: Map<String, String>, fallback: String, locale: String): String {
             if (texts.isEmpty()) return fallback
             val normalized = locale.replace('_', '-')
@@ -412,7 +594,67 @@ data class BotChannelTestResult(
     val ok: Boolean = false,
     val label: String? = null,
     val error: String? = null,
+    val conflict: Boolean? = null,
 )
+
+/** Partial update payload for `bots.channelConfigure`. */
+data class BotChannelConfigPatch(
+    val enabled: Boolean? = null,
+    val defaultBotId: String? = null,
+    val clearDefaultBotId: Boolean = false,
+    val ownerIds: List<String>? = null,
+    val allowGroupMention: Boolean? = null,
+    val allowedChatIds: List<String>? = null,
+) {
+    fun toJsonObject(): JsonObject = buildJsonObject {
+        if (enabled != null) put("enabled", enabled)
+        if (clearDefaultBotId) {
+            put("defaultBotId", JsonNull)
+        } else if (defaultBotId != null) {
+            put("defaultBotId", defaultBotId)
+        }
+        if (ownerIds != null) put("ownerIds", buildJsonArray { ownerIds.forEach { add(JsonPrimitive(it)) } })
+        if (allowGroupMention != null) put("allowGroupMention", allowGroupMention)
+        if (allowedChatIds != null) {
+            put("allowedChatIds", buildJsonArray { allowedChatIds.forEach { add(JsonPrimitive(it)) } })
+        }
+    }
+}
+
+/** Partial update payload for `bots.channelBind`. */
+data class BotChannelBindingPatch(
+    val enabled: Boolean? = null,
+    val replyMode: String? = null,
+    val replyLength: String? = null,
+    val scope: List<String>? = null,
+    val maxLevel: BotGrantLevel? = null,
+    val start: BotChatStart? = null,
+    /** When true, explicitly encodes `"start": null` to inherit the Bot's default agent/model. */
+    val clearStart: Boolean = false,
+    val project: BotChannelProject? = null,
+    /** When true, explicitly encodes `"project": null` to run in the Bot's own space. */
+    val clearProject: Boolean = false,
+) {
+    fun toJsonObject(): JsonObject = buildJsonObject {
+        if (enabled != null) put("enabled", enabled)
+        if (replyMode != null) put("replyMode", replyMode)
+        if (replyLength != null) put("replyLength", replyLength)
+        if (scope != null) put("scope", buildJsonArray { scope.forEach { add(JsonPrimitive(it)) } })
+        if (maxLevel != null) {
+            put("maxLevel", maxLevel.rawValue)
+        }
+        if (clearStart) {
+            put("start", JsonNull)
+        } else if (start != null) {
+            put("start", start.toJsonObject())
+        }
+        if (clearProject) {
+            put("project", JsonNull)
+        } else if (project != null) {
+            put("project", project.toJsonObject())
+        }
+    }
+}
 
 /** Target authorization mode controlling which computers and projects a Bot may dispatch to. */
 @Serializable(with = BotTargetModeSerializer::class)
@@ -524,6 +766,7 @@ data class BotAuthorizedHost(
     val hostName: String? = null,
     val projectMode: BotHostProjectMode = BotHostProjectMode.SELECTED_PROJECTS,
     val projects: List<BotAuthorizedProject> = emptyList(),
+    val extraFolders: List<BotAuthorizedFolder>? = null,
 ) {
     /** Serializes with an explicit JSON null for `hostId` when targeting the local Home Host. */
     fun toJsonObject(): JsonObject = buildJsonObject {
@@ -547,6 +790,16 @@ data class BotAuthorizedHost(
                 }
             },
         )
+        if (extraFolders != null) {
+            put(
+                "extraFolders",
+                buildJsonArray {
+                    for (folder in extraFolders) {
+                        add(folder.toJsonObject())
+                    }
+                },
+            )
+        }
     }
 }
 
@@ -568,12 +821,57 @@ private object BotAuthorizedHostSerializer : KSerializer<BotAuthorizedHost> {
         val projects = rawProjects?.mapNotNull { elem ->
             runCatching { ModelJson.decodeFromJsonElement<BotAuthorizedProject>(elem) }.getOrNull()
         } ?: emptyList()
+        val rawFolders = obj["extraFolders"] as? JsonArray
+        val extraFolders = rawFolders?.mapNotNull { elem ->
+            runCatching { ModelJson.decodeFromJsonElement<BotAuthorizedFolder>(elem) }.getOrNull()
+        }
         return BotAuthorizedHost(
             hostId = obj.str("hostId"),
             hostName = obj.str("hostName"),
             projectMode = BotHostProjectMode.fromRaw(obj.str("projectMode")),
             projects = projects,
+            extraFolders = extraFolders,
         )
+    }
+}
+
+/** Payload for `bots.dispatch` to start or queue a Bot work session on a local or paired computer. */
+data class BotDispatchParams(
+    val botId: String,
+    /** Null encodes as explicit JSON `null` to target the Bot's local Home Host. */
+    val targetHostId: String? = null,
+    val projectPath: String,
+    val title: String,
+    val prompt: String,
+    val agentId: String? = null,
+    val model: String? = null,
+    /** When true, explicitly encodes `"model": null`. */
+    val clearModel: Boolean = false,
+    val worktree: Boolean? = null,
+    val sourceSessionId: String? = null,
+    val sourceHostId: String? = null,
+    /** When true, explicitly encodes `"sourceHostId": null`. */
+    val clearSourceHostId: Boolean = false,
+) {
+    fun toJsonObject(): JsonObject = buildJsonObject {
+        put("botId", botId)
+        if (targetHostId == null) put("targetHostId", JsonNull) else put("targetHostId", targetHostId)
+        put("projectPath", projectPath)
+        put("title", title)
+        put("prompt", prompt)
+        if (agentId != null) put("agentId", agentId)
+        if (clearModel) {
+            put("model", JsonNull)
+        } else if (model != null) {
+            put("model", model)
+        }
+        if (worktree != null) put("worktree", worktree)
+        if (sourceSessionId != null) put("sourceSessionId", sourceSessionId)
+        if (clearSourceHostId) {
+            put("sourceHostId", JsonNull)
+        } else if (sourceHostId != null) {
+            put("sourceHostId", sourceHostId)
+        }
     }
 }
 
@@ -618,20 +916,36 @@ private object BotTargetRefSerializer : KSerializer<BotTargetRef> {
     }
 }
 
-/** Per-Bot configurable runtime guardrails. */
+/** 单个 Bot 可选的防跑飞运行限额；各项为 null 表示无限制。 */
 @Serializable
 data class BotLimits(
-    val maxConcurrent: Int = 3,
-    val maxDaily: Int = 50,
-    val timeLimitMinutes: Int = 60,
-    val maxUnattendedRounds: Int = 10,
+    /** 该 Bot 最多同时运行的工作会话数；null 表示无限制。 */
+    val maxConcurrent: Int? = null,
+    /** 该 Bot 每日最多派发的无人值守工作会话数；null 表示无限制。 */
+    val maxDaily: Int? = null,
+    /** 触发类工作会话的单次运行时长上限（分钟）；null 表示无限制。 */
+    val timeLimitMinutes: Int? = null,
+    /** 无人值守来回唤醒次数上限；null 表示无限制。 */
+    val maxUnattendedRounds: Int? = null,
 ) {
+    /**
+     * 显式编码四个限额字段（null 编码为 JsonNull），避免 `KettuJson` / `ModelJson` 的
+     * `explicitNulls = false` 在用户从有限值改回「无限制（null）」时丢弃该字段。
+     */
+    fun toJsonObject(): JsonObject = jsonObjNullable(
+        "maxConcurrent" to maxConcurrent,
+        "maxDaily" to maxDaily,
+        "timeLimitMinutes" to timeLimitMinutes,
+        "maxUnattendedRounds" to maxUnattendedRounds,
+    )
+
     companion object {
+        /** 默认配置：四项限额全部无限制（null）。 */
         val STANDARD: BotLimits = BotLimits()
     }
 }
 
-/** Full Bot view sent by the Home Host, combining configuration, ROLE.md, and live counts. */
+/** Full Bot view sent by the Home Host, combining configuration, ROLE.md, grants, chats, and live counts. */
 @Serializable
 data class BotView(
     val id: String,
@@ -642,26 +956,46 @@ data class BotView(
     val agentId: String = "claude-code",
     val model: String? = null,
     val effort: String? = null,
+    @Serializable(with = TolerantBotGrantListSerializer::class)
+    val grants: List<BotGrant>? = null,
     val authorizedHosts: List<BotAuthorizedHost>? = null,
     val unassignedTargetPolicy: BotUnassignedTargetPolicy? = null,
     val targetMode: BotTargetMode? = null,
     val targets: List<BotTargetRef> = emptyList(),
     val scope: PermissionScope = PermissionScope.STANDARD,
+    val ownerPermissionMode: String? = null,
     val limits: BotLimits = BotLimits.STANDARD,
     @Serializable(with = BotChannelsConfigSerializer::class)
     val channels: BotChannelsConfig? = null,
+    val webhooks: List<BotWebhook>? = null,
     val paused: Boolean = false,
     val mainSessionId: String? = null,
+    val defaultChatId: String? = null,
+    val chats: List<BotChat>? = null,
+    val chatLevel: BotGrantLevel? = null,
+    val notify: BotNotify? = null,
+    val collab: BotCollab? = null,
+    val roleChangedAt: Double? = null,
+    val createdBy: BotCreatedBy? = null,
+    val lastWorkAt: Double? = null,
+    val idleDismissedAt: Double? = null,
     val createdAt: Double = 0.0,
     val updatedAt: Double = 0.0,
     val roleMarkdown: String = "",
     val status: BotStatus = BotStatus.IDLE,
+    val unread: Boolean = false,
     val activeCount: Int = 0,
     val needsYouCount: Int = 0,
     val pendingHostCount: Int = 0,
     val todayCount: Int = 0,
     val memoryCount: Int = 0,
     val lastActivityAt: Double? = null,
+    val webhookBaseUrl: String? = null,
+    val webhookDeliveries: List<BotWebhookDelivery>? = null,
+    val channelReplies: List<BotChannelReplyWait>? = null,
+    val handoffs: List<BotHandoffView>? = null,
+    val grantAsks: List<BotGrantAsk>? = null,
+    val pausedCalls: List<BotPausedCall>? = null,
 ) {
     /** Effective aggregate status, ensuring paused flag is reflected when idle. */
     val effectiveStatus: BotStatus
@@ -671,6 +1005,220 @@ data class BotView(
             paused || status == BotStatus.PAUSED -> BotStatus.PAUSED
             else -> BotStatus.IDLE
         }
+
+    /** Returns this Bot's binding for [channelKey], if present. */
+    fun binding(channelKey: String): BotChannelBinding? = channels?.get(channelKey)
+
+    /** True when private mode is enabled (hidden from other Bots, direct chats only). */
+    val isPrivate: Boolean get() = collab?.isPrivate == true
+
+    /**
+     * Effective unified resource grants. On legacy hosts that do not send `grants`, derives
+     * equivalent grants from `authorizedHosts` and `scope`.
+     */
+    val effectiveGrants: List<BotGrant>
+        get() {
+            if (grants != null) return grants
+            val fallbackLevel = when (scope.level) {
+                PermissionScope.Level.READ -> BotGrantLevel.READ
+                PermissionScope.Level.EDIT -> BotGrantLevel.WRITE
+                PermissionScope.Level.COMMANDS -> BotGrantLevel.COMMANDS
+            }
+            val derived = mutableListOf<BotGrant>()
+            for (host in authorizedHosts.orEmpty()) {
+                if (host.projectMode == BotHostProjectMode.ALL_PROJECTS) {
+                    derived += BotGrant.Computer(
+                        hostId = host.hostId,
+                        hostName = host.hostName,
+                        level = fallbackLevel,
+                    )
+                } else {
+                    for (proj in host.projects) {
+                        derived += BotGrant.Project(
+                            hostId = host.hostId,
+                            hostName = host.hostName,
+                            path = proj.path,
+                            name = proj.name,
+                            level = fallbackLevel,
+                        )
+                    }
+                }
+                for (folder in host.extraFolders.orEmpty()) {
+                    derived += BotGrant.Folder(
+                        hostId = host.hostId,
+                        hostName = host.hostName,
+                        path = folder.path,
+                        name = folder.name,
+                        level = if (folder.access == BotFolderAccess.WRITE) BotGrantLevel.WRITE else BotGrantLevel.READ,
+                    )
+                }
+            }
+            return derived
+        }
+
+    /**
+     * Resolves the current dynamic default conversation (priority: `defaultChatId`, matching
+     * `mainSessionId`, legacy `main`, then most recently updated candidate). Channel chats never
+     * become the default conversation.
+     */
+    val defaultChat: BotChat?
+        get() {
+            val raw = chats.orEmpty()
+            val candidates = raw.filter { it.isDefaultCandidate }
+            if (defaultChatId != null) {
+                candidates.firstOrNull { it.id == defaultChatId }?.let { return it }
+            }
+            if (!mainSessionId.isNullOrEmpty()) {
+                candidates.firstOrNull { it.sessionId == mainSessionId }?.let { return it }
+            }
+            candidates.firstOrNull { it.kind == BotChatKind.MAIN }?.let { return it }
+            candidates.maxByOrNull { it.updatedAt }?.let { return it }
+            if (raw.none { !it.archived }) {
+                return BotChat(
+                    id = unusedMainChatId(raw),
+                    kind = BotChatKind.MAIN,
+                    sessionId = mainSessionId,
+                    title = "",
+                    archived = false,
+                    createdAt = createdAt,
+                    updatedAt = lastActivityAt ?: updatedAt,
+                )
+            }
+            return null
+        }
+
+    /** Returns true when [chat] is this Bot's current default conversation. */
+    fun isDefaultChat(chat: BotChat?): Boolean {
+        val current = defaultChat ?: return false
+        return chat != null && current.id == chat.id
+    }
+
+    /** Returns true when [chatId] identifies this Bot's current default conversation. */
+    fun isDefaultChat(chatId: String?): Boolean {
+        val current = defaultChat ?: return false
+        return chatId != null && current.id == chatId
+    }
+
+    /**
+     * All persistent conversations owned by this Bot with the current default chat placed first.
+     * Synthesizes a blank main slot only when there are no unarchived chats at all.
+     */
+    val allChats: List<BotChat>
+        get() {
+            val raw = chats.orEmpty()
+            if (raw.isEmpty()) {
+                return listOf(
+                    BotChat(
+                        id = "main",
+                        kind = BotChatKind.MAIN,
+                        sessionId = mainSessionId,
+                        title = "",
+                        archived = false,
+                        createdAt = createdAt,
+                        updatedAt = lastActivityAt ?: updatedAt,
+                    ),
+                )
+            }
+            val list = raw.toMutableList()
+            if (list.none { !it.archived }) {
+                val blank = BotChat(
+                    id = unusedMainChatId(list),
+                    kind = BotChatKind.MAIN,
+                    sessionId = mainSessionId,
+                    title = "",
+                    archived = false,
+                    createdAt = createdAt,
+                    updatedAt = lastActivityAt ?: updatedAt,
+                )
+                return listOf(blank) + list
+            }
+            if (!mainSessionId.isNullOrEmpty() &&
+                list.none { !it.archived && it.sessionId == mainSessionId }
+            ) {
+                val mainIdx = list.indexOfFirst { !it.archived && it.kind == BotChatKind.MAIN }
+                if (mainIdx >= 0) {
+                    list[mainIdx] = list[mainIdx].copy(sessionId = mainSessionId)
+                } else {
+                    list.add(
+                        0,
+                        BotChat(
+                            id = unusedMainChatId(list),
+                            kind = BotChatKind.MAIN,
+                            sessionId = mainSessionId,
+                            title = "",
+                            archived = false,
+                            createdAt = createdAt,
+                            updatedAt = lastActivityAt ?: updatedAt,
+                        ),
+                    )
+                }
+            }
+            val def = defaultChat
+            if (def != null) {
+                val idx = list.indexOfFirst { it.id == def.id }
+                if (idx > 0) {
+                    val head = list.removeAt(idx)
+                    list.add(0, head)
+                }
+            }
+            return list
+        }
+
+    /** Looks up a conversation by [chatId]. */
+    fun chat(id: String): BotChat? = allChats.firstOrNull { it.id == id }
+
+    /** Looks up the conversation backed by [sessionId]. */
+    fun chatForSessionId(sessionId: String?): BotChat? {
+        if (sessionId.isNullOrEmpty()) return null
+        return allChats.firstOrNull { it.sessionId == sessionId }
+    }
+
+    /** 返回对话允许的最高权限级别（外部渠道按入口 `maxLevel` 配置，缺省 `read`，可放开至 `full`）。 */
+    fun chatCeiling(chat: BotChat?): BotGrantLevel {
+        if (chat == null || !chat.isOutsideGroup) return BotGrantLevel.FULL
+        val key = chat.channel?.channelKey ?: return BotGrantLevel.FULL
+        return channels?.get(key)?.maxLevel ?: BotGrantLevel.READ
+    }
+
+    /** Effective grant level for [chat], never exceeding [chatCeiling]. */
+    fun effectiveChatLevel(chat: BotChat?): BotGrantLevel {
+        val ceiling = chatCeiling(chat)
+        val raw = chat?.level
+            ?: (if (chat?.isOutsideGroup == true) ceiling else chatLevel)
+            ?: DEFAULT_CHAT_LEVEL
+        return BotGrantLevel.minLevel(raw, ceiling)
+    }
+
+    /** Most recent known work timestamp combining persisted `lastWorkAt` and live `lastActivityAt`. */
+    val lastWorkTimestamp: Double?
+        get() {
+            val persisted = lastWorkAt?.takeIf { it > 0.0 }
+            val live = lastActivityAt?.takeIf { it > 0.0 }
+            return when {
+                persisted != null && live != null -> maxOf(persisted, live)
+                else -> persisted ?: live
+            }
+        }
+
+    /** Returns true when this Bot qualifies for the 30-day idle cleanup suggestion. */
+    fun isIdleEligible(now: Double, hasRoutine: Boolean, isChannelDefault: Boolean = false): Boolean {
+        if (activeCount > 0 || pendingHostCount > 0) return false
+        if (status == BotStatus.RUNNING || status == BotStatus.NEEDS_YOU) return false
+        if (hasRoutine || isChannelDefault) return false
+        if (!webhooks.isNullOrEmpty()) return false
+        if (channels?.values?.any { it.enabled } == true) return false
+        val lastWork = lastWorkTimestamp
+        val dismissed = idleDismissedAt
+        if (dismissed != null && dismissed > 0.0 && (lastWork == null || lastWork <= dismissed)) {
+            return false
+        }
+        val ref = lastWork ?: createdAt.takeIf { it > 0.0 } ?: return false
+        return now - ref >= IDLE_THRESHOLD_MS
+    }
+
+    /** Total items waiting for owner attention (work requests, group replies, and grant asks). */
+    val totalWaitingCount: Int
+        get() = needsYouCount + (channelReplies?.size ?: 0) + (grantAsks?.size ?: 0)
 
     /** Most recent activity timestamp, falling back to `updatedAt`. */
     val sortTimestamp: Double get() = lastActivityAt ?: updatedAt
@@ -689,6 +1237,20 @@ data class BotView(
         get() = channels?.filterValues { it.enabled }?.keys ?: emptySet()
 
     companion object {
+        /** 30 days in milliseconds before a quiet Bot becomes eligible for idle cleanup. */
+        const val IDLE_THRESHOLD_MS: Double = 30.0 * 24.0 * 60.0 * 60.0 * 1000.0
+
+        /** Default permission level for newly created Bot chats. */
+        val DEFAULT_CHAT_LEVEL: BotGrantLevel = BotGrantLevel.COMMANDS
+
+        private fun unusedMainChatId(chats: List<BotChat>): String {
+            val ids = chats.mapTo(HashSet()) { it.id }
+            if ("main" !in ids) return "main"
+            var index = ids.size
+            while ("main-$index" in ids) index += 1
+            return "main-$index"
+        }
+
         /** Sorts Bots for Home's pinned contacts section: waiting approval, active, then recency. */
         fun homeOrdered(bots: List<BotView>): List<BotView> =
             bots.sortedWith(
@@ -703,29 +1265,37 @@ data class BotView(
 /** Payload for creating a new Bot via `bots.create`. */
 data class BotDraft(
     val name: String,
-    val handle: String,
+    val handle: String? = null,
     val description: String? = null,
     val avatar: BotAvatar? = null,
     val agentId: String = "claude-code",
     val model: String? = null,
     val effort: String? = null,
+    val grants: List<BotGrant>? = null,
     val authorizedHosts: List<BotAuthorizedHost>? = null,
     val unassignedTargetPolicy: BotUnassignedTargetPolicy? = null,
     val targetMode: BotTargetMode? = null,
     val targets: List<BotTargetRef>? = null,
     val scope: PermissionScope? = null,
+    val ownerPermissionMode: String? = null,
     val limits: BotLimits? = null,
+    val channels: BotChannelsConfig? = null,
     val roleMarkdown: String? = null,
+    val createdBy: BotCreatedBy? = null,
+    val chatLevel: BotGrantLevel? = null,
 ) {
     /** Encodes fields matching the host `bots.create` validator contract. */
     fun toJsonObject(): JsonObject = buildJsonObject {
         put("name", name)
-        put("handle", handle)
+        if (handle != null) put("handle", handle)
         if (description != null) put("description", description)
         if (avatar != null) put("avatar", ModelJson.encodeToJsonElement(BotAvatar.serializer(), avatar))
         put("agentId", agentId)
         model?.takeIf { it.isNotBlank() }?.let { put("model", it) }
         effort?.takeIf { it.isNotBlank() }?.let { put("effort", it) }
+        if (grants != null) {
+            put("grants", buildJsonArray { grants.forEach { add(it.toJsonObject()) } })
+        }
         if (authorizedHosts != null) {
             put("authorizedHosts", buildJsonArray { authorizedHosts.forEach { add(it.toJsonObject()) } })
         }
@@ -735,8 +1305,15 @@ data class BotDraft(
             put("targets", buildJsonArray { targets.forEach { add(it.toJsonObject()) } })
         }
         if (scope != null) put("scope", ModelJson.encodeToJsonElement(PermissionScope.serializer(), scope))
-        if (limits != null) put("limits", ModelJson.encodeToJsonElement(BotLimits.serializer(), limits))
+        if (ownerPermissionMode != null) put("ownerPermissionMode", ownerPermissionMode)
+        // 显式写入 JsonNull，确保传给宿主机的无限制字段不被 explicitNulls=false 丢弃
+        if (limits != null) put("limits", limits.toJsonObject())
+        if (channels != null) {
+            put("channels", ModelJson.encodeToJsonElement(BotChannelsConfigSerializer, channels))
+        }
         if (roleMarkdown != null) put("roleMarkdown", roleMarkdown)
+        if (createdBy != null) put("createdBy", ModelJson.encodeToJsonElement(BotCreatedBy.serializer(), createdBy))
+        if (chatLevel != null) put("chatLevel", chatLevel.rawValue)
     }
 }
 
@@ -751,14 +1328,20 @@ data class BotChanges(
     val effort: String? = null,
     val clearModel: Boolean = false,
     val clearEffort: Boolean = false,
+    val grants: List<BotGrant>? = null,
     val authorizedHosts: List<BotAuthorizedHost>? = null,
     val unassignedTargetPolicy: BotUnassignedTargetPolicy? = null,
     val targetMode: BotTargetMode? = null,
     val targets: List<BotTargetRef>? = null,
     val scope: PermissionScope? = null,
+    val ownerPermissionMode: String? = null,
     val limits: BotLimits? = null,
+    val channels: BotChannelsConfig? = null,
     val roleMarkdown: String? = null,
     val paused: Boolean? = null,
+    val chatLevel: BotGrantLevel? = null,
+    val notify: BotNotify? = null,
+    val collab: BotCollab? = null,
 ) {
     /** Encodes only populated keys accepted by the host `bots.update` validator. */
     fun toJsonObject(): JsonObject = buildJsonObject {
@@ -777,6 +1360,9 @@ data class BotChanges(
         } else {
             effort?.takeIf { it.isNotBlank() }?.let { put("effort", it) }
         }
+        if (grants != null) {
+            put("grants", buildJsonArray { grants.forEach { add(it.toJsonObject()) } })
+        }
         if (authorizedHosts != null) {
             put("authorizedHosts", buildJsonArray { authorizedHosts.forEach { add(it.toJsonObject()) } })
         }
@@ -786,9 +1372,17 @@ data class BotChanges(
             put("targets", buildJsonArray { targets.forEach { add(it.toJsonObject()) } })
         }
         if (scope != null) put("scope", ModelJson.encodeToJsonElement(PermissionScope.serializer(), scope))
-        if (limits != null) put("limits", ModelJson.encodeToJsonElement(BotLimits.serializer(), limits))
+        if (ownerPermissionMode != null) put("ownerPermissionMode", ownerPermissionMode)
+        // 显式写入 JsonNull，确保传给宿主机的无限制字段不被 explicitNulls=false 丢弃
+        if (limits != null) put("limits", limits.toJsonObject())
+        if (channels != null) {
+            put("channels", ModelJson.encodeToJsonElement(BotChannelsConfigSerializer, channels))
+        }
         if (roleMarkdown != null) put("roleMarkdown", roleMarkdown)
         if (paused != null) put("paused", paused)
+        if (chatLevel != null) put("chatLevel", chatLevel.rawValue)
+        if (notify != null) put("notify", ModelJson.encodeToJsonElement(BotNotify.serializer(), notify))
+        if (collab != null) put("collab", ModelJson.encodeToJsonElement(BotCollab.serializer(), collab))
     }
 }
 
@@ -826,6 +1420,7 @@ data class BotHostTarget(
     @SerialName("self")
     val isSelf: Boolean = false,
     val projects: List<BotHostProject> = emptyList(),
+    val extraFolders: List<BotAuthorizedFolder>? = null,
     val agents: List<BotHostAgent> = emptyList(),
     val load: BotHostLoad? = null,
 ) {
@@ -840,6 +1435,7 @@ sealed class BotRequestStatus {
     data object WaitingHost : BotRequestStatus()
     data object Running : BotRequestStatus()
     data object WaitingUser : BotRequestStatus()
+    data object ApprovalTimeout : BotRequestStatus()
     data object Delivered : BotRequestStatus()
     data object Failed : BotRequestStatus()
     data object Cancelled : BotRequestStatus()
@@ -853,12 +1449,17 @@ sealed class BotRequestStatus {
             WaitingHost -> "waiting_host"
             Running -> "running"
             WaitingUser -> "waiting_user"
+            ApprovalTimeout -> "approval_timeout"
             Delivered -> "delivered"
             Failed -> "failed"
             Cancelled -> "cancelled"
             Expired -> "expired"
             is Other -> value
         }
+
+    /** True while this request occupies one of the Bot's concurrency slots. */
+    val holdsSlot: Boolean
+        get() = this == Running || this == WaitingUser
 
     /** True while the request is actively executing or waiting for user approval. */
     val isWorking: Boolean
@@ -875,6 +1476,7 @@ sealed class BotRequestStatus {
             "waiting_host" -> WaitingHost
             "running" -> Running
             "waiting_user" -> WaitingUser
+            "approval_timeout" -> ApprovalTimeout
             "delivered" -> Delivered
             "failed" -> Failed
             "cancelled" -> Cancelled
@@ -903,6 +1505,7 @@ sealed class BotRequestSourceKind {
     data object Handoff : BotRequestSourceKind()
     data object Channel : BotRequestSourceKind()
     data object Routine : BotRequestSourceKind()
+    data object Webhook : BotRequestSourceKind()
     data class Other(val value: String) : BotRequestSourceKind()
 
     val rawValue: String
@@ -912,12 +1515,17 @@ sealed class BotRequestSourceKind {
             Handoff -> "handoff"
             Channel -> "channel"
             Routine -> "routine"
+            Webhook -> "webhook"
             is Other -> value
         }
 
-    /** True when triggered by an external plugin channel or scheduled routine rather than in-app chat. */
+    /** True when triggered by an external channel plugin, webhook, or scheduled routine rather than in-app chat. */
     val isExternal: Boolean
-        get() = this == Channel || this == Routine
+        get() = when (this) {
+            Channel, Routine, Webhook -> true
+            is Other -> value.isNotEmpty()
+            Main, Mention, Handoff -> false
+        }
 
     companion object {
         fun fromRaw(raw: String?): BotRequestSourceKind = when (raw) {
@@ -926,6 +1534,7 @@ sealed class BotRequestSourceKind {
             "handoff" -> Handoff
             "channel" -> Channel
             "routine" -> Routine
+            "webhook" -> Webhook
             else -> Other(raw ?: "main")
         }
     }
@@ -956,15 +1565,19 @@ data class BotRequestSource(
     val threadId: String? = null,
     val messageId: String? = null,
     val senderLabel: String? = null,
+    val webhookId: String? = null,
+    val webhookKey: String? = null,
+    val handoffId: String? = null,
     val routineId: String? = null,
     val runId: String? = null,
+    val asked: String? = null,
     val externalUrl: String? = null,
     val repliedAt: Double? = null,
 ) {
     /** Compact external channel badge text supplied by the originating channel plugin. */
     val badgeLabel: String?
-        get() = channelShortLabel?.takeIf { it.isNotBlank() }
-            ?: channelTitle?.takeIf { it.isNotBlank() }
+        get() = channelShortLabel?.trim()?.takeIf { it.isNotEmpty() }
+            ?: channelTitle?.trim()?.takeIf { it.isNotEmpty() }
 }
 
 /** Single dispatched work session or offline pending item tracked in the Home Host ledger. */
@@ -980,9 +1593,19 @@ data class BotRequest(
     val targetPlatform: String = "darwin",
     val projectPath: String = "",
     val projectName: String = "",
+    val extraFolder: Boolean? = null,
+    val folderAccess: BotFolderAccess? = null,
+    val workspace: Boolean? = null,
+    val parentRequestId: String? = null,
+    val handedOff: Boolean? = null,
+    val handoffChain: List<String>? = null,
+    val handoffOrigin: String? = null,
     val agentId: String = "claude-code",
     val model: String? = null,
+    val effort: String? = null,
     val scope: PermissionScope = PermissionScope.STANDARD,
+    val permissionMode: String? = null,
+    val level: BotGrantLevel? = null,
     val worktree: Boolean = false,
     val branch: String? = null,
     val sessionId: String? = null,
@@ -995,7 +1618,58 @@ data class BotRequest(
     val startedAt: Double? = null,
     val endedAt: Double? = null,
     val archivedAt: Double? = null,
-)
+    val workedMs: Double? = null,
+    val waitingSince: Double? = null,
+    val waitingUserSince: Double? = null,
+    val askedAt: Double? = null,
+    val releasedAt: Double? = null,
+    val cutAt: Double? = null,
+    val reconnectedAt: Double? = null,
+    val interruptions: Int? = null,
+    val taskId: String? = null,
+    val attempt: Int? = null,
+    val supersededBy: String? = null,
+    val waitsFor: String? = null,
+    val waitsForWriter: Boolean? = null,
+    val queuedSince: Double? = null,
+    val queueAt: Double? = null,
+    val inPlace: Boolean? = null,
+    val waitingTitle: String? = null,
+    val escalatedEntryId: String? = null,
+    val escalatedSessionId: String? = null,
+    val delivery: BotDelivery? = null,
+) {
+    /** Queue ordering key (smaller appears earlier; `moveToFront` assigns a smaller `queueAt`). */
+    val queueOrderKey: Double get() = queueAt ?: createdAt
+
+    /** Task grouping identifier shared across retries of the same logical work item. */
+    val groupTaskId: String get() = taskId ?: id
+
+    companion object {
+        /**
+         * Collapses multiple attempts of the same task into a single primary row (latest attempt)
+         * plus an `earlier[latest.id]` map sorted newest-attempt-first.
+         */
+        fun groupedAttempts(requests: List<BotRequest>): Pair<List<BotRequest>, Map<String, List<BotRequest>>> {
+            val byTask = LinkedHashMap<String, MutableList<BotRequest>>()
+            for (req in requests) {
+                byTask.getOrPut(req.groupTaskId) { mutableListOf() }.add(req)
+            }
+            val rows = mutableListOf<BotRequest>()
+            val earlier = LinkedHashMap<String, List<BotRequest>>()
+            for (req in requests) {
+                val group = byTask[req.groupTaskId] ?: continue
+                val latest = group.firstOrNull { it.supersededBy == null } ?: group.last()
+                if (latest.id != req.id) continue
+                rows += req
+                val rest = group.filter { it.id != latest.id }
+                    .sortedByDescending { it.attempt ?: 1 }
+                if (rest.isNotEmpty()) earlier[req.id] = rest
+            }
+            return rows to earlier
+        }
+    }
+}
 
 /** Bot ownership metadata carried on SessionSummary and SessionView. */
 @Serializable
@@ -1049,7 +1723,7 @@ data class BotList(
     }
 }
 
-/** Result returned by bots.sendMain. */
+/** Result returned by bots.sendMain and bots.sendChat. */
 @Serializable
 data class BotSendMainResult(
     val sessionId: String,
@@ -1097,6 +1771,10 @@ data class BotHandoffEntry(
     val prompt: String = "",
     val status: Status = Status.SENT,
     val summary: String? = null,
+    val dispatches: List<BotHandoffDispatchRef>? = null,
+    val fromBot: Boolean? = null,
+    val title: String? = null,
+    val endedAt: Double? = null,
     val after: String? = null,
 ) {
     @Serializable(with = BotHandoffStatusSerializer::class)
@@ -1132,6 +1810,7 @@ data class BotChangeEntry(
     val bot: CardFields,
     val before: CardFields? = null,
     val sessions: Int? = null,
+    val proposer: BotProposerInfo? = null,
     val expiresAt: Double = 0.0,
     val outcome: Outcome? = null,
     val device: FromDevice? = null,
@@ -1164,6 +1843,9 @@ data class BotChangeEntry(
         val agentId: String = "claude-code",
         val model: String? = null,
         val effort: String? = null,
+        @Serializable(with = TolerantBotGrantListSerializer::class)
+        val grants: List<BotGrant>? = null,
+        val authorizedHosts: List<BotAuthorizedHost>? = null,
         val targets: List<BotTargetRef> = emptyList(),
         val scope: PermissionScope = PermissionScope.STANDARD,
         val limits: BotLimits = BotLimits.STANDARD,

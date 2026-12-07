@@ -22,7 +22,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedTextField
@@ -62,7 +61,9 @@ import sh.kettu.android.theme.KettuMonoFont
 import sh.kettu.android.theme.KettuType
 import sh.kettu.android.theme.LocalLanguageVersion
 import sh.kettu.android.theme.Palette
+import sh.kettu.android.ui.common.DotMatrix
 import sh.kettu.android.ui.common.KettuButton
+import sh.kettu.android.ui.common.DotMatrix
 import sh.kettu.android.ui.common.KettuButtonStyle
 import sh.kettu.android.ui.common.KettuCard
 import sh.kettu.android.ui.common.KettuSwitch
@@ -757,11 +758,7 @@ private fun BotPluginChannelCard(
                         horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
                     ) {
                         if (testing) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(13.dp),
-                                strokeWidth = 1.8.dp,
-                                color = colors.control,
-                            )
+                            DotMatrix(size = 13.dp, color = colors.control, animated = true)
                         } else {
                             KettuIconView(icon = KettuIcon.Check, size = 14.dp, tint = colors.ink)
                         }
@@ -788,11 +785,7 @@ private fun BotPluginChannelCard(
                             horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
                         ) {
                             if (pairing) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(13.dp),
-                                    strokeWidth = 1.8.dp,
-                                    color = colors.primaryInk,
-                                )
+                                DotMatrix(size = 13.dp, color = colors.primaryInk, animated = true)
                             } else {
                                 KettuIconView(icon = KettuIcon.Key, size = 14.dp, tint = colors.primaryInk)
                             }

@@ -8,12 +8,9 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -27,6 +24,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -35,24 +33,27 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -64,22 +65,36 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.layout.SubcomposeLayout
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import sh.kettu.android.app.AppModel
@@ -87,11 +102,41 @@ import sh.kettu.android.app.AppRoute
 import sh.kettu.android.app.BotComposerController
 import sh.kettu.android.app.HostModel
 import sh.kettu.android.app.KettuStrings
+import sh.kettu.android.app.MarketTabKind
 import sh.kettu.android.app.SessionAnswers
 import sh.kettu.android.app.SessionRef
 import sh.kettu.android.app.resolveBotActiveModelLabel
 import sh.kettu.android.app.resolveBotComposerOptions
+import sh.kettu.android.app.resolveBotModeOption
 import sh.kettu.android.app.waitingRequests
+import sh.kettu.android.ui.common.AlertDialog
+import sh.kettu.android.ui.composer.ComposerActionControls
+import sh.kettu.android.ui.composer.ComposerFooterMetric
+import sh.kettu.android.ui.composer.ComposerFooterMetricsRow
+import sh.kettu.android.ui.composer.ComposerFooterMetricsTier
+import sh.kettu.android.ui.composer.ComposerModeIconButton
+import sh.kettu.android.ui.composer.ComposerPlusButton
+import sh.kettu.android.ui.composer.HostSystemIconWithSignal
+import sh.kettu.android.ui.composer.PermissionModeSheet
+import sh.kettu.android.ui.composer.SessionInfoSheet
+import sh.kettu.android.ui.composer.TrayConnectionBadge
+import sh.kettu.android.ui.composer.TwoPartTrayPlaceLayout
+import sh.kettu.android.ui.composer.buildComposerFooterModel
+import sh.kettu.android.ui.composer.buildPromptCacheFooterIndicator
+import sh.kettu.android.ui.composer.nextPromptCacheTickDelayMs
+import sh.kettu.android.ui.composer.resolveComposerActionControls
+import sh.kettu.android.ui.composer.resolveComposerFooterTierPlan
+import sh.kettu.kit.model.BotChat
+import sh.kettu.kit.model.BotChatKind
+import sh.kettu.kit.model.BotGrantLevel
+import sh.kettu.kit.model.BotHostProjectMode
+import sh.kettu.kit.model.BotPermissionMode
+import sh.kettu.kit.model.BotTargetMode
+import sh.kettu.kit.model.ComposerTrayFoldPolicy
+import sh.kettu.kit.model.holding
+import sh.kettu.kit.model.resolvePromptCacheSnapshot
+import sh.kettu.kit.model.tightest
+import java.util.UUID
 import sh.kettu.android.theme.KettuIcon
 import sh.kettu.android.theme.KettuIconView
 import sh.kettu.android.theme.KettuMonoFont
@@ -102,22 +147,33 @@ import sh.kettu.android.ui.common.AttentionCountBadge
 import sh.kettu.android.ui.common.AttentionDot
 import sh.kettu.android.ui.common.DotMatrix
 import sh.kettu.android.ui.common.DropdownMenu
+import sh.kettu.android.ui.common.rememberKettuHaptics
 import sh.kettu.android.ui.common.HostLinkVisual
 import sh.kettu.android.ui.common.ImageViewerDialog
 import sh.kettu.android.ui.common.KettuButton
 import sh.kettu.android.ui.common.KettuButtonStyle
 import sh.kettu.android.ui.common.KettuCard
+import sh.kettu.android.ui.common.KettuDialogTextField
+import sh.kettu.android.ui.common.KettuGlassIconButton
+import sh.kettu.android.ui.common.KettuGlassStyle
 import sh.kettu.android.ui.common.KettuSegmentedControl
 import sh.kettu.android.ui.common.KettuSwitch
 import sh.kettu.android.ui.common.LinkConfirmationDialog
+import sh.kettu.android.ui.common.LocalKettuHazeState
 import sh.kettu.android.ui.common.ModalBottomSheet
+import sh.kettu.android.ui.common.ProjectFolderMark
 import sh.kettu.android.ui.common.ViewerImage
-import sh.kettu.android.ui.common.bottomSafeWithImePadding
-import sh.kettu.android.ui.common.rememberBottomCornerMetrics
+import sh.kettu.android.ui.common.kettuGlass
+import sh.kettu.android.ui.common.kettuHazeSource
+import sh.kettu.android.ui.common.rememberBottomRowHorizontalPadding
+import sh.kettu.android.ui.common.rememberImeVisibleState
+import sh.kettu.android.ui.common.rememberKettuHazeState
 import sh.kettu.android.ui.common.shareImage
 import sh.kettu.android.ui.composer.AttachmentPickMode
 import sh.kettu.android.ui.composer.ComposerAttachmentCardsStrip
+import sh.kettu.android.ui.composer.ComposerBottomBackdrop
 import sh.kettu.android.ui.composer.HorizontalFitOrCompact
+import sh.kettu.android.ui.composer.KettuGlassComposerTray
 import sh.kettu.android.ui.composer.ModelComposerPill
 import sh.kettu.android.ui.composer.ModelPickerSheet
 import sh.kettu.android.ui.composer.PlusSheetActionRow
@@ -135,11 +191,20 @@ import sh.kettu.android.ui.session.ArtifactRow
 import sh.kettu.android.ui.session.CompactionCard
 import sh.kettu.android.ui.session.ControlNoteRow
 import sh.kettu.android.ui.session.ConversationImage
+import sh.kettu.android.ui.session.ChangesCard
 import sh.kettu.android.ui.session.GitEventRow
+import sh.kettu.android.ui.session.McpChangeTimelineItem
 import sh.kettu.android.ui.session.NoticeCard
+import sh.kettu.android.ui.session.mcpChangeHeadline
 import sh.kettu.android.ui.session.PluginDenialCard
 import sh.kettu.android.ui.session.SessionTimelineItem
+import sh.kettu.android.ui.session.SshAccessTimelineItem
+import sh.kettu.android.ui.session.SshAlertCard
+import sh.kettu.android.ui.session.SshExecTimelineItem
 import sh.kettu.android.ui.session.SubagentCard
+import sh.kettu.android.ui.session.sshAccessHeadline
+import sh.kettu.android.ui.session.sshExecHeadline
+import sh.kettu.android.ui.session.sshRolloutHeadline
 import sh.kettu.android.ui.session.TakeoverDivider
 import sh.kettu.android.ui.session.TaskDeliveryCard
 import sh.kettu.android.ui.session.ThreadRequestTimelineCard
@@ -172,6 +237,11 @@ import sh.kettu.kit.model.OpenRequests
 import sh.kettu.kit.model.ProjectIcon
 import sh.kettu.kit.model.QueuePresentationState
 import sh.kettu.kit.model.QueuedPrompt
+import sh.kettu.kit.model.ReturnKeyAction
+import sh.kettu.kit.model.ReturnKeyModifiers
+import sh.kettu.kit.model.ReturnKeyPolicy
+import sh.kettu.kit.model.RunningSendMode
+import sh.kettu.kit.model.SshExecPhase
 import sh.kettu.kit.model.ThreadEntry
 import sh.kettu.kit.model.ThreadRequest
 import sh.kettu.kit.model.ToolEntry
@@ -206,6 +276,8 @@ fun BotChatScreen(
     app: AppModel,
     host: HostModel,
     botId: String,
+    chatId: String = "main",
+    draftQuote: String? = null,
     onBack: () -> Unit,
     onNavigate: (AppRoute) -> Unit,
 ) {
@@ -213,7 +285,7 @@ fun BotChatScreen(
     val langVersion = LocalLanguageVersion.current
     val colors = Palette.colors
     val context = LocalContext.current
-    val haptic = LocalHapticFeedback.current
+    val haptics = rememberKettuHaptics()
     val scope = rememberCoroutineScope()
 
     val appState by app.state.collectAsState()
@@ -229,9 +301,35 @@ fun BotChatScreen(
     val botRequests = remember(hostState.botRequests, bot.id) {
         hostState.botRequests.filter { it.botId == bot.id && it.archivedAt == null }
     }
+    val sessionsById = remember(hostState.sessions) { hostState.sessions.associateBy { it.id } }
 
-    // Resolve main session model lazily once bot.mainSessionId exists.
-    val mainSessionId = bot.mainSessionId
+    // Resolve target conversation (default, parallel user chat, channel DM/group, or blank chat).
+    val currentChat: BotChat? = remember(bot, chatId) {
+        bot.chat(chatId) ?: bot.defaultChat ?: bot.allChats.firstOrNull()
+    }
+    val activeChatId = currentChat?.id ?: chatId
+    val isDefaultChat = bot.isDefaultChat(currentChat)
+    val isOutsideGroup = currentChat?.isOutsideGroup == true
+    val activeChats = remember(bot.chats, bot.defaultChatId, bot.mainSessionId) {
+        bot.allChats.filterNot { it.archived }
+    }
+    val isSoleEmptyChat = activeChats.size == 1 && activeChats.first().sessionId == null
+    val canDismissCurrentChat = currentChat != null && !currentChat.archived &&
+        !(isSoleEmptyChat && currentChat.id == activeChats.first().id)
+    val canDeleteCurrentChat = currentChat != null &&
+        !(isSoleEmptyChat && currentChat.id == activeChats.first().id)
+    val chatTitle = currentChat?.let { chatDisplayTitle(it, bot, sessionsById) } ?: bot.name
+
+    // Resolve backing session model lazily once the chat has its sessionId.
+    val mainSessionId = currentChat?.sessionId ?: if (bot.chats.isNullOrEmpty()) bot.mainSessionId else null
+
+    // Visibility tracking: clears unread optimistically and re-registers once a blank chat creates its session.
+    val screenUuid = remember(host.id, botId, activeChatId) { UUID.randomUUID() }
+    DisposableEffect(host.id, botId, mainSessionId) {
+        host.botAppear(screenUuid, botId, mainSessionId)
+        onDispose { host.botDisappear(screenUuid) }
+    }
+
     val sessionModel = remember(host.id, mainSessionId) {
         mainSessionId?.let { host.sessionModel(it) }
     }
@@ -333,17 +431,19 @@ fun BotChatScreen(
     }
 
     var approvalIndex by remember(bot.id) { mutableIntStateOf(0) }
-    var showWorkSheet by remember(bot.id) { mutableStateOf(false) }
-    var workSheetInitialTab by remember(bot.id) { mutableStateOf(BotWorkbenchTab.Work) }
-    var showChannelsSheet by remember(bot.id) { mutableStateOf(false) }
-    var showEditorSheet by remember(bot.id) { mutableStateOf(false) }
-    var showProjectsSheet by remember(bot.id) { mutableStateOf(false) }
-    var showDeleteDialog by remember(bot.id) { mutableStateOf(false) }
     var showPlusSheet by remember(bot.id) { mutableStateOf(false) }
     var showModelPicker by remember(bot.id) { mutableStateOf(false) }
+    var showModePicker by remember(bot.id) { mutableStateOf(false) }
+    var showSessionInfo by remember(bot.id, mainSessionId) { mutableStateOf(false) }
+    var showProjectsSheet by remember(bot.id) { mutableStateOf(false) }
+    var showPausedCalls by remember(bot.id) { mutableStateOf(false) }
+    var renamingOpen by remember(bot.id, activeChatId) { mutableStateOf(false) }
+    var renameText by remember(bot.id, activeChatId) { mutableStateOf(currentChat?.title.orEmpty()) }
+    var deleteChatConfirm by remember(bot.id, activeChatId) { mutableStateOf(false) }
     var loadingModelOptions by remember(bot.id) { mutableStateOf(false) }
     var pendingExternalUrl by remember { mutableStateOf<String?>(null) }
     var viewingImages by remember { mutableStateOf<Pair<List<ViewerImage>, Int>?>(null) }
+    var appliedQuote by remember(host.id, bot.id, activeChatId, draftQuote) { mutableStateOf(false) }
 
     fun handleBotLink(url: String) {
         val trimmed = url.trim()
@@ -355,12 +455,33 @@ fun BotChatScreen(
         }
     }
 
-    // Pre-session composer controller (used before bot.mainSessionId exists).
-    val botComposer = remember(host.id, bot.id) { BotComposerController(botId = bot.id, host = host) }
+    // Pre-session composer controller (used before the chat has a backing sessionId).
+    val botComposer = remember(host.id, bot.id, activeChatId) { BotComposerController(botId = bot.id, host = host) }
     DisposableEffect(botComposer) {
         onDispose { botComposer.dispose() }
     }
     val preSessionState by botComposer.state.collectAsState()
+
+    // Apply incoming draftQuote once (e.g. arriving from "Tell <Bot>" on a read-only work session).
+    LaunchedEffect(draftQuote, sessionModel, appliedQuote) {
+        val quote = draftQuote?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
+        if (appliedQuote) return@LaunchedEffect
+        appliedQuote = true
+        if (sessionModel != null) {
+            if (sessionModel.state.value.draft.isBlank()) {
+                sessionModel.updateDraft(quote)
+            }
+        } else if (botComposer.state.value.draft.isBlank()) {
+            botComposer.updateDraft(quote)
+        }
+    }
+
+    // Ensure agent options are loaded for pre-session native Permission Mode & Model pills.
+    LaunchedEffect(host.id, bot.agentId, host.isOnline, hostState.agentOptions.isEmpty()) {
+        if (host.isOnline && hostState.agentOptions.isEmpty()) {
+            host.refreshAgentOptions()
+        }
+    }
 
     val hasMainSession = sessionModel != null && sessionState != null
     val activeDraft = if (hasMainSession) sessionState!!.draft else preSessionState.draft
@@ -402,6 +523,21 @@ fun BotChatScreen(
             it.id.contains("ultra", ignoreCase = true) && (it.value as? ConfigValue.Bool)?.value == true
         }
     }
+    val resolvedModeOption = remember(
+        bot,
+        currentChat,
+        sessionState?.configOptions,
+        hostState.agentOptions,
+        preSessionState.preSessionPicks,
+    ) {
+        resolveBotModeOption(
+            bot = bot,
+            chat = currentChat,
+            sessionOptions = sessionState?.configOptions.orEmpty(),
+            agentOptions = hostState.agentOptions,
+            preSessionPicks = preSessionState.preSessionPicks,
+        )
+    }
     val effortLabel = if (ultracodeOn) null else effortOption?.let(::shownEffortLabel)
 
     var queuePresentation by remember(bot.id, mainSessionId) {
@@ -419,7 +555,7 @@ fun BotChatScreen(
                 withContext(Dispatchers.IO) { readUriAttachment(appContext, uri, mode) }
             }
         }
-        val onAdded = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove) }
+        val onAdded = { haptics.contextClick() }
         if (sessionModel != null) {
             sessionModel.attachBatch(loads = loads, onAdded = onAdded)
         } else {
@@ -436,11 +572,15 @@ fun BotChatScreen(
     val expandedTools = remember(host.id, mainSessionId) { mutableStateMapOf<String, ToolEntry>() }
     var loadingToolIds by remember(host.id, mainSessionId) { mutableStateOf<Set<String>>(emptySet()) }
 
-    val timelineItems = remember(sessionState?.entries, sessionState?.suggestions) {
+    val timelineItems = remember(sessionState?.entries, sessionState?.suggestions, sessionState?.turnRunState) {
         if (sessionState == null) {
             emptyList()
         } else {
-            groupSessionTimeline(sessionState.entries, sessionState.suggestions)
+            groupSessionTimeline(
+                entries = sessionState.entries,
+                suggestions = sessionState.suggestions,
+                lastTurnRunState = sessionState.turnRunState,
+            )
         }
     }
 
@@ -465,14 +605,18 @@ fun BotChatScreen(
     fun sendBotMessage(steerNow: Boolean = false) {
         if (!hasDraftPayload || activeUploading > 0 || preSessionState.sending) return
         if (sessionModel != null) {
-            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            haptics.confirm()
             sessionModel.send(steerNow = steerNow)
         } else {
-            botComposer.sendFirstMessage(
+            botComposer.sendFirstChatMessage(
+                bot = bot,
+                chatId = activeChatId,
+                agentOptions = hostState.agentOptions,
                 onSuccess = {
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    haptics.confirm()
                 },
                 onFailure = { msg ->
+                    haptics.reject()
                     app.showToast(msg)
                 },
             )
@@ -490,57 +634,179 @@ fun BotChatScreen(
         }
     }
 
+    fun openModePicker() {
+        showModePicker = true
+        if (resolvedModeOption == null && host.isOnline) {
+            scope.launch { host.refreshAgentOptions() }
+        }
+    }
+
     val mainPendingRequests = sessionState?.pendingRequests.orEmpty()
     val isMainRunning = sessionState?.isRunning == true || preSessionState.sending
+    val tasksBadgeCount = bot.totalWaitingCount + botRequests.count { it.status == BotRequestStatus.Running }
+    val hazeState = rememberKettuHazeState()
+    val density = LocalDensity.current
+    var bottomTrayHeightPx by remember(bot.id, activeChatId) { mutableIntStateOf(0) }
+    val threadBottomPadding = with(density) { bottomTrayHeightPx.toDp() } + 10.dp
 
+    val activeAgent = remember(activeAgentId, hostState.agents) {
+        hostState.agents.firstOrNull { it.id == activeAgentId }
+    }
+    val activeModelOption = remember(resolvedModelOptions) {
+        resolvedModelOptions.firstOrNull { it.category == ConfigOption.Category.MODEL && !it.isBoolean }
+    }
+    val activeModelForLimits = remember(activeModelOption, sessionState?.summary?.model) {
+        activeModelOption ?: ConfigOption.modelOption(null, sessionState?.summary?.model)
+    }
+    val promptCacheSnapshot = remember(sessionState?.sessionView, sessionState?.summary, activeAgent?.account) {
+        resolvePromptCacheSnapshot(
+            session = sessionState?.sessionView,
+            summary = sessionState?.summary,
+            account = activeAgent?.account,
+        )
+    }
+    var cacheNowMs by remember(promptCacheSnapshot.expiry) {
+        mutableLongStateOf(System.currentTimeMillis())
+    }
+    LaunchedEffect(promptCacheSnapshot.expiry) {
+        val expiry = promptCacheSnapshot.expiry ?: return@LaunchedEffect
+        while (true) {
+            val now = System.currentTimeMillis()
+            cacheNowMs = now
+            val waitMs = nextPromptCacheTickDelayMs(expiry, now) ?: break
+            delay(waitMs)
+        }
+    }
+    val tightestLimitWindow = remember(activeAgent, activeModelForLimits, cacheNowMs) {
+        activeAgent?.limits
+            ?.holding(activeModelForLimits)
+            ?.tightest(cacheNowMs.toDouble())
+    }
+    val promptCacheIndicator = remember(
+        promptCacheSnapshot,
+        isMainRunning,
+        cacheNowMs,
+        KettuStrings.currentLocale,
+    ) {
+        buildPromptCacheFooterIndicator(
+            snapshot = promptCacheSnapshot,
+            running = isMainRunning,
+            nowMs = cacheNowMs,
+        )
+    }
+    val botFooterMetrics = remember(
+        tightestLimitWindow,
+        appState.planLimitDisplayMode,
+        sessionState?.sessionUsage,
+        promptCacheIndicator,
+        KettuStrings.currentLocale,
+    ) {
+        buildComposerFooterModel(
+            hostName = hostState.name,
+            projectFolder = "",
+            tightestLimit = tightestLimitWindow,
+            planDisplayMode = appState.planLimitDisplayMode,
+            usage = sessionState?.sessionUsage,
+            promptCache = promptCacheIndicator,
+        ).metrics
+    }
+    val botProjectsLabel = remember(bot, KettuStrings.currentLocale) {
+        botProjectsChipText(bot)
+    }
+
+    CompositionLocalProvider(LocalKettuHazeState provides hazeState) {
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(colors.app),
     ) {
-        // 1. Contact-style top bar
-        BotChatTopBar(
+        // 1. Clean v2 top bar (chatTitle + <Bot> · <Host>, Tasks panel button, equal-rights Model X menu)
+        BotChatTopBarV2(
             bot = bot,
             host = host,
-            hostChannels = hostChannels,
-            activeBadgeCount = botRequests.count { it.status.isWorking || it.status == BotRequestStatus.WaitingHost },
+            hostName = hostState.name,
+            chatTitle = chatTitle,
+            currentChat = currentChat,
+            isDefaultChat = isDefaultChat,
+            canDismissChat = canDismissCurrentChat,
+            canDeleteChat = canDeleteCurrentChat,
+            tasksBadgeCount = tasksBadgeCount,
             isOnline = host.isOnline,
             onBack = onBack,
-            onOpenDetails = {
-                workSheetInitialTab = BotWorkbenchTab.Details
-                showWorkSheet = true
-            },
-            onOpenChannels = { showChannelsSheet = true },
-            onOpenWorkDrawer = {
-                workSheetInitialTab = BotWorkbenchTab.Work
-                showWorkSheet = true
-            },
-            onEditBot = {
-                if (!host.isOnline) {
-                    app.showToast(KettuStrings.t("Computer is offline"))
-                } else {
-                    showEditorSheet = true
-                }
-            },
-            onOpenProjects = {
-                if (!host.isOnline) {
-                    app.showToast(KettuStrings.t("Computer is offline"))
-                } else {
-                    showProjectsSheet = true
-                }
-            },
+            onOpenBotHub = { onNavigate(AppRoute.BotPage(host.id, bot.id)) },
+            onOpenPanel = { sec -> onNavigate(AppRoute.BotPanel(host.id, bot.id, sec)) },
+            onOpenSettings = { tab -> onNavigate(AppRoute.BotSettings(host.id, bot.id, tab)) },
             onTogglePause = { host.setBotPaused(bot.id, !bot.paused) },
-            onDeleteBot = {
-                if (!host.isOnline) {
-                    app.showToast(KettuStrings.t("Computer is offline"))
-                } else {
-                    showDeleteDialog = true
+            onRenameChat = {
+                renameText = currentChat?.title.orEmpty()
+                renamingOpen = true
+            },
+            onSetDefaultChat = {
+                val cid = currentChat?.id ?: return@BotChatTopBarV2
+                scope.launch {
+                    host.setBotDefaultChat(bot.id, cid)
+                        .onSuccess { app.showToast(KettuStrings.t("Set as default chat")) }
+                        .onFailure { app.showToast(it.message ?: KettuStrings.t("Action failed")) }
                 }
             },
+            onArchiveChat = {
+                val cid = currentChat?.id ?: return@BotChatTopBarV2
+                scope.launch {
+                    host.archiveBotChat(bot.id, cid)
+                        .onSuccess {
+                            app.showToast(
+                                message = if (currentChat.kind == BotChatKind.CHANNEL) KettuStrings.t("Chat closed") else KettuStrings.t("Chat archived"),
+                                actionLabel = KettuStrings.t("Undo"),
+                                onAction = { scope.launch { host.restoreBotChat(bot.id, cid) } },
+                            )
+                            onBack()
+                        }
+                        .onFailure { app.showToast(it.message ?: KettuStrings.t("Action failed")) }
+                }
+            },
+            onRestoreChat = {
+                val cid = currentChat?.id ?: return@BotChatTopBarV2
+                scope.launch {
+                    host.restoreBotChat(bot.id, cid)
+                        .onSuccess { app.showToast(KettuStrings.t("Chat restored")) }
+                }
+            },
+            onDeleteChat = { deleteChatConfirm = true },
         )
 
-        // Paused banner with one-tap Resume
+        // Offline banner
+        if (!host.isOnline) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(colors.subtle)
+                    .padding(horizontal = 16.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                KettuIconView(icon = KettuIcon.WifiOff, size = 14.dp, tint = colors.ink3)
+                SelectionContainer(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = KettuStrings.tf("%@ is offline", hostState.name),
+                        style = KettuType.facts,
+                        color = colors.ink2,
+                    )
+                }
+                Text(
+                    text = KettuStrings.t("Retry"),
+                    style = KettuType.tag.copy(fontWeight = FontWeight.SemiBold),
+                    color = colors.control,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(7.dp))
+                        .clickable { host.remote?.retry() }
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                )
+            }
+        }
+
+        // Paused banner with Resume & held calls review
         if (bot.paused) {
+            val heldCount = bot.pausedCalls?.size ?: 0
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -552,10 +818,25 @@ fun BotChatScreen(
                 KettuIconView(icon = KettuIcon.Pause, size = 14.dp, tint = colors.warning)
                 SelectionContainer(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = KettuStrings.t("This Bot is paused and won't dispatch new work."),
+                        text = if (heldCount > 0) {
+                            KettuStrings.tf("Paused · %lld calls held", heldCount.toLong())
+                        } else {
+                            KettuStrings.t("This Bot is paused and won't dispatch new work.")
+                        },
                         style = KettuType.facts,
                         color = colors.warning,
                         maxLines = 2,
+                    )
+                }
+                if (heldCount > 0) {
+                    Text(
+                        text = KettuStrings.t("Review"),
+                        style = KettuType.buttonSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = colors.ink,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { showPausedCalls = true }
+                            .padding(horizontal = 6.dp, vertical = 4.dp),
                     )
                 }
                 Text(
@@ -570,58 +851,81 @@ fun BotChatScreen(
             }
         }
 
-        // 2. Main conversation thread or clean initial prompt view
+        // 2. Main conversation thread (Haze source) + floating glass docks & composer overlay
         Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth(),
         ) {
-            when {
-                mainSessionId == null -> {
-                    BotEmptyChatView(
-                        bot = bot,
-                        host = host,
-                        hostChannels = hostChannels,
-                    )
-                }
-                sessionState == null || (sessionState.thread == null && sessionState.error == null) -> {
-                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .imePadding()
+                    .kettuHazeSource(hazeState),
+            ) {
+                when {
+                    mainSessionId == null -> {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(bottom = threadBottomPadding),
                         ) {
-                            DotMatrix(size = 20.dp, color = colors.fox, animated = true)
-                            Text(
-                                text = KettuStrings.t("Opening conversation…"),
-                                style = KettuType.facts,
-                                color = colors.ink3,
+                            BotEmptyChatView(
+                                bot = bot,
+                                host = host,
+                                hostChannels = hostChannels,
                             )
                         }
                     }
-                }
-                timelineItems.isEmpty() -> {
-                    BotEmptyChatView(
-                        bot = bot,
-                        host = host,
-                        hostChannels = hostChannels,
-                    )
-                }
-                else -> {
-                    val activeSid = mainSessionId
-                    val openImage: (ConversationImage, ByteArray?) -> Unit = { picked, preloadedBytes ->
-                        viewingImages = buildViewerGallery(
-                            entries = sessionState.entries,
-                            expandedTools = expandedTools,
-                            picked = picked,
-                            preloadedFullBytes = preloadedBytes,
-                            loadBytes = { item -> loadConversationImageBytes(host, activeSid, item) },
-                        )
+                    sessionState == null || (sessionState.thread == null && sessionState.error == null) -> {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(bottom = threadBottomPadding),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                DotMatrix(size = 20.dp, color = colors.fox, animated = true)
+                                Text(
+                                    text = KettuStrings.t("Opening conversation…"),
+                                    style = KettuType.facts,
+                                    color = colors.ink3,
+                                )
+                            }
+                        }
                     }
-                    LazyColumn(
-                        state = listState,
-                        modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(top = 8.dp, bottom = 18.dp),
-                    ) {
+                    timelineItems.isEmpty() -> {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(bottom = threadBottomPadding),
+                        ) {
+                            BotEmptyChatView(
+                                bot = bot,
+                                host = host,
+                                hostChannels = hostChannels,
+                            )
+                        }
+                    }
+                    else -> {
+                        val activeSid = mainSessionId
+                        val openImage: (ConversationImage, ByteArray?) -> Unit = { picked, preloadedBytes ->
+                            viewingImages = buildViewerGallery(
+                                entries = sessionState.entries,
+                                expandedTools = expandedTools,
+                                picked = picked,
+                                preloadedFullBytes = preloadedBytes,
+                                loadBytes = { item -> loadConversationImageBytes(host, activeSid, item) },
+                            )
+                        }
+                        LazyColumn(
+                            state = listState,
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(top = 8.dp, bottom = threadBottomPadding),
+                        ) {
                         if (sessionState.hasOlder) {
                             item(key = "bot_load_older", contentType = "load_older") {
                                 Box(
@@ -687,6 +991,33 @@ fun BotChatScreen(
                                                 .onFailure { app.showToast(it.message ?: KettuStrings.t("Undo failed")) }
                                         }
                                     },
+                                    onOpenBotMemory = {
+                                        onNavigate(AppRoute.BotPanel(host.id, bot.id, BotPanelSection.Memory))
+                                    },
+                                    disclosures = sessionModel.disclosures,
+                                )
+
+                                is SessionTimelineItem.Changes -> ChangesCard(
+                                    item = item,
+                                    projectFolder = "",
+                                    disclosures = sessionModel.disclosures,
+                                    expandedTools = expandedTools,
+                                    loadingToolIds = loadingToolIds,
+                                    onFetchFullTool = { entryId ->
+                                        if (entryId !in loadingToolIds && host.isOnline) {
+                                            loadingToolIds = loadingToolIds + entryId
+                                            scope.launch {
+                                                runCatching {
+                                                    val json = host.client.entry(activeSid, entryId)
+                                                    (ThreadEntry.fromJson(json) as? ThreadEntry.Tool)?.entry
+                                                }.onSuccess { full ->
+                                                    if (full != null) expandedTools[entryId] = full
+                                                }
+                                                loadingToolIds = loadingToolIds - entryId
+                                            }
+                                        }
+                                    },
+                                    onOpenFile = { _, _ -> },
                                 )
 
                                 is SessionTimelineItem.WorkflowCard -> WorkflowSuggestionTimelineCard(
@@ -751,12 +1082,16 @@ fun BotChatScreen(
                                         is ThreadEntry.BotHandoff -> BotHandoffRow(
                                             entry = entry.entry,
                                             onOpenBot = {
-                                                onNavigate(AppRoute.BotChat(host.id, entry.entry.botId))
+                                                onNavigate(AppRoute.BotPage(host.id, entry.entry.botId))
                                             },
                                         )
 
                                         is ThreadEntry.BotChange -> BotChangeTimelineCard(
                                             entry = entry.entry,
+                                            sessionId = activeSid,
+                                            onEditFirst = { prefill ->
+                                                onNavigate(AppRoute.NewBot(host.id, prefill))
+                                            },
                                             onJumpToPending = if (entry.entry.outcome == null) {
                                                 {
                                                     val idx = mainPendingRequests.indexOfFirst { it.id == entry.id }
@@ -768,6 +1103,61 @@ fun BotChatScreen(
                                             } else {
                                                 null
                                             },
+                                        )
+
+                                        is ThreadEntry.BotReceipt -> BotReceiptCard(
+                                            entry = entry.entry,
+                                            host = host,
+                                            hostState = hostState,
+                                            onOpenWorkSession = { thid, sid -> openWorkSession(thid, sid) },
+                                            onOpenTask = { bid, rid ->
+                                                onNavigate(AppRoute.BotTaskDetail(host.id, bid, rid))
+                                            },
+                                        )
+
+                                        is ThreadEntry.BotDelivery -> BotDeliveryCard(
+                                            entry = entry.entry,
+                                            host = host,
+                                            hostState = hostState,
+                                            onOpenWorkSession = { thid, sid -> openWorkSession(thid, sid) },
+                                            onOpenTask = { bid, rid ->
+                                                onNavigate(AppRoute.BotTaskDetail(host.id, bid, rid))
+                                            },
+                                        )
+
+                                        is ThreadEntry.BotNotice -> BotNoticeCard(
+                                            entry = entry.entry,
+                                            hostState = hostState,
+                                            onOpenWorkSession = { thid, sid -> openWorkSession(thid, sid) },
+                                            onOpenTask = { bid, rid ->
+                                                onNavigate(AppRoute.BotTaskDetail(host.id, bid, rid))
+                                            },
+                                        )
+
+                                        is ThreadEntry.BotEvent -> BotEventLine(entry = entry.entry)
+
+                                        is ThreadEntry.BotTargetAccess -> BotTargetAccessCard(
+                                            entry = entry.entry,
+                                            sessionId = activeSid,
+                                            host = host,
+                                        )
+
+                                        is ThreadEntry.BotSshAccess -> BotSshAccessCard(
+                                            entry = entry.entry,
+                                            sessionId = activeSid,
+                                            host = host,
+                                        )
+
+                                        is ThreadEntry.BotChannelReply -> BotChannelReplyCard(
+                                            entry = entry.entry,
+                                            host = host,
+                                        )
+
+                                        is ThreadEntry.BotWorkRequest -> BotWorkRequestCard(
+                                            entry = entry.entry,
+                                            app = app,
+                                            host = host,
+                                            onOpenWorkSession = { thid, sid -> openWorkSession(thid, sid) },
                                         )
 
                                         is ThreadEntry.RoutineChange -> RoutineChangeTimelineCard(
@@ -788,6 +1178,30 @@ fun BotChatScreen(
                                             },
                                             onOpenRoutine = { routineId ->
                                                 onNavigate(AppRoute.RoutineDetail(host.id, routineId))
+                                            },
+                                        )
+
+                                        is ThreadEntry.McpChange -> McpChangeTimelineItem(
+                                            entry = entry.entry,
+                                            agentName = hostState.agents.firstOrNull { it.id == activeAgentId }?.name
+                                                ?: activeAgentId,
+                                            hostState = hostState,
+                                            connected = host.isOnline,
+                                            answersInDock = true,
+                                            onJumpToPending = if (entry.entry.outcome == null) {
+                                                {
+                                                    val idx = mainPendingRequests.indexOfFirst { it.id == entry.id }
+                                                    if (idx >= 0) {
+                                                        sessionModel.setActiveRequestIndex(idx)
+                                                        sessionModel.setReplyInstead(false)
+                                                    }
+                                                }
+                                            } else {
+                                                null
+                                            },
+                                            onUndo = { sessionModel.undoMcpChange(entry.id) },
+                                            onOpenMarketplace = {
+                                                onNavigate(AppRoute.Marketplace(host.id, MarketTabKind.Installed))
                                             },
                                         )
 
@@ -842,6 +1256,58 @@ fun BotChatScreen(
                                                 onNavigate(AppRoute.Artifact(host.id, artifactId))
                                             },
                                             onToast = { app.showToast(it) },
+                                        )
+
+                                        is ThreadEntry.SshAccess -> SshAccessTimelineItem(
+                                            entry = entry.entry,
+                                            agentName = hostState.agents.firstOrNull { it.id == activeAgentId }?.name
+                                                ?: activeAgentId,
+                                            hostName = hostState.name,
+                                            connected = host.isOnline,
+                                            activeLeaseIds = hostState.activeSshLeaseIds,
+                                            answersInDock = true,
+                                            onJumpToPending = if (entry.entry.outcome == null) {
+                                                {
+                                                    val idx = mainPendingRequests.indexOfFirst { it.id == entry.id }
+                                                    if (idx >= 0) {
+                                                        sessionModel.setActiveRequestIndex(idx)
+                                                        sessionModel.setReplyInstead(false)
+                                                    }
+                                                }
+                                            } else {
+                                                null
+                                            },
+                                            onRevokeLease = { leaseId -> host.revokeSshLease(leaseId = leaseId) },
+                                            onToast = { app.showToast(it) },
+                                        )
+
+                                        is ThreadEntry.SshExec -> SshExecTimelineItem(
+                                            entry = entry.entry,
+                                            agentName = hostState.agents.firstOrNull { it.id == activeAgentId }?.name
+                                                ?: activeAgentId,
+                                            hostName = hostState.name,
+                                            connected = host.isOnline,
+                                            answersInDock = true,
+                                            onJumpToPending = if (
+                                                entry.entry.phase == SshExecPhase.PENDING_EXEC ||
+                                                entry.entry.phase == SshExecPhase.PENDING_ROLLOUT
+                                            ) {
+                                                {
+                                                    val idx = mainPendingRequests.indexOfFirst { it.id == entry.id }
+                                                    if (idx >= 0) {
+                                                        sessionModel.setActiveRequestIndex(idx)
+                                                        sessionModel.setReplyInstead(false)
+                                                    }
+                                                }
+                                            } else {
+                                                null
+                                            },
+                                            onToast = { app.showToast(it) },
+                                        )
+
+                                        is ThreadEntry.SshAlert -> SshAlertCard(
+                                            entry = entry.entry,
+                                            hostName = hostState.name,
                                         )
                                         is ThreadEntry.TurnEnd -> TurnEndRow(entry.entry)
                                         is ThreadEntry.Unsupported -> UnsupportedRow(entry.kind)
@@ -904,159 +1370,185 @@ fun BotChatScreen(
                                 }
                             }
                         }
+                        }
                     }
                 }
             }
-        }
 
-        // 3. Bottom thumb-zone Approval Dock for active bot_work waiting_user requests
-        AnimatedVisibility(
-            visible = waitingWorkApprovals.isNotEmpty(),
-            enter = expandVertically() + fadeIn(),
-            exit = shrinkVertically() + fadeOut(),
-        ) {
-            if (waitingWorkApprovals.isNotEmpty()) {
-                val safeIdx = approvalIndex.coerceIn(0, waitingWorkApprovals.lastIndex)
-                val currentItem = waitingWorkApprovals[safeIdx]
-                BotWorkApprovalDock(
-                    items = waitingWorkApprovals,
-                    activeIndex = safeIdx,
-                    openRequests = workOpenRequests[currentItem.key],
-                    onSelectIndex = { approvalIndex = it },
-                    onApprove = { req ->
-                        val target = currentItem.targetHost
-                        val sid = currentItem.workSessionId
-                        if (target != null && sid != null && req != null) {
-                            target.answers.answer(sid, req, "allow_once") {
-                                haptic.performHapticFeedback(HapticFeedbackType.Confirm)
-                            }
-                        } else {
-                            openWorkSession(currentItem.targetHost?.id, sid)
-                        }
-                    },
-                    onReject = { req ->
-                        val target = currentItem.targetHost
-                        val sid = currentItem.workSessionId
-                        if (target != null && sid != null && req != null) {
-                            target.answers.answer(sid, req, "reject_once") {
-                                haptic.performHapticFeedback(HapticFeedbackType.Confirm)
-                            }
-                        } else {
-                            openWorkSession(currentItem.targetHost?.id, sid)
-                        }
-                    },
-                    onOpen = {
-                        openWorkSession(currentItem.targetHost?.id, currentItem.workSessionId)
-                    },
-                )
-            }
-        }
-
-        // 4. Main-thread pending RequestDock (e.g. bot_change confirmation) or Bot Composer
-        if (mainPendingRequests.isNotEmpty() && sessionModel != null && sessionState != null && !sessionState.replyInsteadMode) {
-            Box(
+            // Floating bottom overlay: work approval dock + RequestDock or concentric glass BotComposerBar
+            Column(
                 modifier = Modifier
+                    .align(Alignment.BottomCenter)
                     .fillMaxWidth()
-                    .background(colors.tray)
-                    .bottomSafeWithImePadding(minBottomWhenNoNavBar = 14.dp)
-                    .padding(bottom = 4.dp),
+                    .imePadding()
+                    .onSizeChanged { bottomTrayHeightPx = it.height },
             ) {
-                RequestDock(
-                    requests = mainPendingRequests,
-                    activeIndex = sessionState.activeRequestIndex.coerceIn(0, mainPendingRequests.lastIndex),
-                    onSelectIndex = { sessionModel.setActiveRequestIndex(it) },
-                    replyInstead = sessionState.replyInsteadMode,
-                    onToggleReplyInstead = { sessionModel.setReplyInstead(it) },
-                    onAnswer = { req, decision, payload ->
-                        sessionModel.answerRequest(req, decision, payload) {
-                            haptic.performHapticFeedback(HapticFeedbackType.Confirm)
-                        }
-                    },
-                    failure = { req -> sessionState.answers.failure(req) },
-                    hostState = hostState,
-                    onOpenRoutine = { routineId ->
-                        onNavigate(AppRoute.RoutineDetail(host.id, routineId))
-                    },
-                )
+                // 3. Bottom thumb-zone Approval Dock for active bot_work waiting_user requests
+                AnimatedVisibility(
+                    visible = waitingWorkApprovals.isNotEmpty(),
+                    enter = expandVertically() + fadeIn(),
+                    exit = shrinkVertically() + fadeOut(),
+                ) {
+                    if (waitingWorkApprovals.isNotEmpty()) {
+                        val safeIdx = approvalIndex.coerceIn(0, waitingWorkApprovals.lastIndex)
+                        val currentItem = waitingWorkApprovals[safeIdx]
+                        BotWorkApprovalDock(
+                            items = waitingWorkApprovals,
+                            activeIndex = safeIdx,
+                            openRequests = workOpenRequests[currentItem.key],
+                            onSelectIndex = { approvalIndex = it },
+                            onApprove = { req ->
+                                val target = currentItem.targetHost
+                                val sid = currentItem.workSessionId
+                                if (target != null && sid != null && req != null) {
+                                    target.answers.answer(sid, req, "allow_once") {
+                                        haptics.confirm()
+                                    }
+                                } else {
+                                    openWorkSession(currentItem.targetHost?.id, sid)
+                                }
+                            },
+                            onReject = { req ->
+                                val target = currentItem.targetHost
+                                val sid = currentItem.workSessionId
+                                if (target != null && sid != null && req != null) {
+                                    target.answers.answer(sid, req, "reject_once") {
+                                        haptics.reject()
+                                    }
+                                } else {
+                                    openWorkSession(currentItem.targetHost?.id, sid)
+                                }
+                            },
+                            onOpen = {
+                                openWorkSession(currentItem.targetHost?.id, currentItem.workSessionId)
+                            },
+                        )
+                    }
+                }
+
+                // 4. Main-thread pending RequestDock or Liquid Glass BotComposerBar
+                if (mainPendingRequests.isNotEmpty() && sessionModel != null && sessionState != null && !sessionState.replyInsteadMode) {
+                    ComposerBottomBackdrop(
+                        fadeHeight = 14.dp,
+                        surfaceColor = colors.app,
+                        applyBottomInsets = true,
+                    ) {
+                        RequestDock(
+                            requests = mainPendingRequests,
+                            activeIndex = sessionState.activeRequestIndex.coerceIn(0, mainPendingRequests.lastIndex),
+                            onSelectIndex = { sessionModel.setActiveRequestIndex(it) },
+                            replyInstead = sessionState.replyInsteadMode,
+                            onToggleReplyInstead = { sessionModel.setReplyInstead(it) },
+                            onAnswer = { req, decision, payload ->
+                                sessionModel.answerRequest(req, decision, payload)
+                            },
+                            failure = { req -> sessionState.answers.failure(req) },
+                            hostState = hostState,
+                            onOpenRoutine = { routineId ->
+                                onNavigate(AppRoute.RoutineDetail(host.id, routineId))
+                            },
+                            onEditBotChange = { prefill ->
+                                onNavigate(AppRoute.NewBot(host.id, prefill))
+                            },
+                            sessionId = mainSessionId,
+                        )
+                    }
+                } else {
+                    BotComposerBar(
+                        botName = bot.name,
+                        hostName = hostState.name,
+                        hostPlatform = hostState.platform,
+                        linkVisual = hostState.linkVisual,
+                        botProjectsLabel = botProjectsLabel,
+                        footerMetrics = botFooterMetrics,
+                        onOpenSessionInfo = if (sessionModel != null) ({ showSessionInfo = true }) else null,
+                        onOpenBotProjects = if (host.isOnline) ({ showProjectsSheet = true }) else null,
+                        agentId = activeAgentId,
+                        modeOption = resolvedModeOption,
+                        modePickerOpen = showModePicker,
+                        onOpenModePicker = ::openModePicker,
+                        modelLabel = activeModelLabel,
+                        modelPickerOpen = showModelPicker,
+                        activeSpeed = activeSpeed,
+                        effortLabel = effortLabel,
+                        ultracodeOn = ultracodeOn,
+                        text = activeDraft,
+                        onTextChange = { incoming ->
+                            if (sessionModel != null) {
+                                sessionModel.updateDraft(incoming)
+                            } else {
+                                botComposer.updateDraft(incoming)
+                            }
+                        },
+                        attachments = activeAttachments,
+                        uploadingCount = activeUploading,
+                        attachmentErrors = activeAttachmentErrors,
+                        onRemoveAttachment = { attId ->
+                            if (sessionModel != null) {
+                                sessionModel.removeAttachment(attId)
+                            } else {
+                                botComposer.removeAttachment(attId)
+                            }
+                        },
+                        onDismissAttachmentErrors = {
+                            if (sessionModel != null) {
+                                sessionModel.dismissAttachmentErrors()
+                            } else {
+                                botComposer.dismissAttachmentErrors()
+                            }
+                        },
+                        hasMainSession = hasMainSession,
+                        hasDraftPayload = hasDraftPayload,
+                        sending = preSessionState.sending,
+                        isRunning = isMainRunning,
+                        isOnline = host.isOnline,
+                        replyInsteadBanner = sessionState?.replyInsteadMode == true && mainPendingRequests.isNotEmpty(),
+                        onBackToRequestCard = { sessionModel?.setReplyInstead(false) },
+                        unsentMessages = sessionState?.unsent.orEmpty(),
+                        onSendUnsentNow = { sessionModel?.flushOfflineOutbox() },
+                        onRetryUnsent = { sessionModel?.retryUnsent(it) },
+                        onEditUnsent = { sessionModel?.editUnsent(it) },
+                        onRemoveUnsent = { sessionModel?.removeUnsent(it) },
+                        queuedPrompts = sessionState?.queuedPrompts.orEmpty(),
+                        queuePaused = sessionState?.sessionView?.queuePaused == true,
+                        queueExpanded = queuePresentation.expanded,
+                        sendingQueuedPromptId = sessionState?.sendingQueuedPromptId,
+                        ownDeviceName = hostState.deviceName,
+                        sessionTitleLookup = { sid -> host.sessionSummary(sid)?.title },
+                        onToggleQueueExpanded = { queuePresentation = queuePresentation.toggle() },
+                        onCollapseQueue = { queuePresentation = queuePresentation.collapse() },
+                        onResumeQueue = { sessionModel?.resumeQueue() },
+                        onSendQueuedNow = { sessionModel?.sendQueuedNow(it) },
+                        onEditQueuedPrompt = { sessionModel?.editQueuedPrompt(it) },
+                        onRemoveQueuedPrompt = { sessionModel?.removeQueuedPrompt(it) },
+                        onOpenAttachMenu = {
+                            if (!host.isOnline) {
+                                app.showToast(KettuStrings.t("Computer is offline"))
+                            } else {
+                                haptics.contextClick()
+                                showPlusSheet = true
+                            }
+                        },
+                        onOpenModelPicker = ::openModelPicker,
+                        returnToSend = appState.returnToSend,
+                        runningSendMode = appState.runningSendMode,
+                        supportsSteering = hostState.agents.firstOrNull { it.id == activeAgentId }?.capabilities?.steering == true,
+                        onSend = { steerNow -> sendBotMessage(steerNow = steerNow) },
+                        onStop = {
+                            if (sessionModel != null) {
+                                sessionModel.stopTurn()
+                            } else {
+                                mainSessionId?.let { sid ->
+                                    scope.launch { runCatching { host.client.cancel(sid) } }
+                                }
+                            }
+                        },
+                        applyBottomInsets = true,
+                    )
+                }
             }
-        } else {
-            BotComposerBar(
-                botName = bot.name,
-                agentId = activeAgentId,
-                modelLabel = activeModelLabel,
-                activeSpeed = activeSpeed,
-                effortLabel = effortLabel,
-                ultracodeOn = ultracodeOn,
-                text = activeDraft,
-                onTextChange = { incoming ->
-                    if (sessionModel != null) {
-                        sessionModel.updateDraft(incoming)
-                    } else {
-                        botComposer.updateDraft(incoming)
-                    }
-                },
-                attachments = activeAttachments,
-                uploadingCount = activeUploading,
-                attachmentErrors = activeAttachmentErrors,
-                onRemoveAttachment = { attId ->
-                    if (sessionModel != null) {
-                        sessionModel.removeAttachment(attId)
-                    } else {
-                        botComposer.removeAttachment(attId)
-                    }
-                },
-                onDismissAttachmentErrors = {
-                    if (sessionModel != null) {
-                        sessionModel.dismissAttachmentErrors()
-                    } else {
-                        botComposer.dismissAttachmentErrors()
-                    }
-                },
-                hasMainSession = hasMainSession,
-                hasDraftPayload = hasDraftPayload,
-                sending = preSessionState.sending,
-                isRunning = isMainRunning,
-                isOnline = host.isOnline,
-                replyInsteadBanner = sessionState?.replyInsteadMode == true && mainPendingRequests.isNotEmpty(),
-                onBackToRequestCard = { sessionModel?.setReplyInstead(false) },
-                unsentMessages = sessionState?.unsent.orEmpty(),
-                onSendUnsentNow = { sessionModel?.flushOfflineOutbox() },
-                onRetryUnsent = { sessionModel?.retryUnsent(it) },
-                onEditUnsent = { sessionModel?.editUnsent(it) },
-                onRemoveUnsent = { sessionModel?.removeUnsent(it) },
-                queuedPrompts = sessionState?.queuedPrompts.orEmpty(),
-                queuePaused = sessionState?.sessionView?.queuePaused == true,
-                queueExpanded = queuePresentation.expanded,
-                sendingQueuedPromptId = sessionState?.sendingQueuedPromptId,
-                ownDeviceName = hostState.deviceName,
-                sessionTitleLookup = { sid -> host.sessionSummary(sid)?.title },
-                onToggleQueueExpanded = { queuePresentation = queuePresentation.toggle() },
-                onCollapseQueue = { queuePresentation = queuePresentation.collapse() },
-                onResumeQueue = { sessionModel?.resumeQueue() },
-                onSendQueuedNow = { sessionModel?.sendQueuedNow(it) },
-                onEditQueuedPrompt = { sessionModel?.editQueuedPrompt(it) },
-                onRemoveQueuedPrompt = { sessionModel?.removeQueuedPrompt(it) },
-                onOpenAttachMenu = {
-                    if (!host.isOnline) {
-                        app.showToast(KettuStrings.t("Computer is offline"))
-                    } else {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        showPlusSheet = true
-                    }
-                },
-                onOpenModelPicker = ::openModelPicker,
-                onSend = { steerNow -> sendBotMessage(steerNow = steerNow) },
-                onStop = {
-                    if (sessionModel != null) {
-                        sessionModel.stopTurn()
-                    } else {
-                        mainSessionId?.let { sid ->
-                            scope.launch { runCatching { host.client.cancel(sid) } }
-                        }
-                    }
-                },
-            )
         }
+    }
     }
 
     // Attachment plus sheet
@@ -1101,70 +1593,139 @@ fun BotChatScreen(
         )
     }
 
-    // Work ledger & details bottom sheet
-    if (showWorkSheet) {
-        BotWorkDrawerSheet(
-            bot = bot,
-            host = host,
-            requests = botRequests,
-            initialTab = workSheetInitialTab,
-            activeModelLabel = activeModelLabel,
-            resolveProjectIcon = ::resolveProjectIcon,
-            onOpenSession = { targetHostId, sid ->
-                showWorkSheet = false
-                openWorkSession(targetHostId, sid)
+    // Native Permission Mode picker (personal chats: any mode; outside group chats: capped at bot.chatCeiling)
+    if (showModePicker && resolvedModeOption != null) {
+        val ceiling = bot.chatCeiling(currentChat)
+        val isOutsideCapped = isOutsideGroup && ceiling != BotGrantLevel.FULL
+        PermissionModeSheet(
+            option = resolvedModeOption,
+            running = isMainRunning,
+            isAllowed = if (isOutsideCapped) {
+                { mode -> BotPermissionMode.isAllowed(activeAgentId, mode, ceiling) }
+            } else {
+                null
             },
-            onDetachSession = { targetHostId, sid ->
-                val targetHost = resolveTargetHost(targetHostId) ?: host
-                targetHost.detachBotSession(sid) {
-                    app.showToast(KettuStrings.t("Detached to normal session"))
+            footerNote = if (isOutsideCapped) {
+                KettuStrings.tf(
+                    "Outside group chats cap at %@. Adjust this channel’s max level in Entries.",
+                    BotV2Labels.grantLevelLabel(ceiling),
+                )
+            } else {
+                KettuStrings.t("Applies to this chat only. Resources and grants stay capped by Settings › Resources.")
+            },
+            footerActionLabel = if (isOutsideCapped) {
+                KettuStrings.t("Open Settings › Entries")
+            } else {
+                KettuStrings.t("Open Settings › Resources")
+            },
+            onFooterAction = {
+                onNavigate(
+                    AppRoute.BotSettings(
+                        hostId = host.id,
+                        botId = bot.id,
+                        tab = if (isOutsideCapped) BotSettingsTab.Entries else BotSettingsTab.Resources,
+                    ),
+                )
+            },
+            onSelect = { chosen ->
+                if (sessionModel != null) {
+                    sessionModel.setConfigOption(resolvedModeOption.id, ConfigValue.Text(chosen))
+                } else {
+                    botComposer.pickPreSessionOption(
+                        optionId = resolvedModeOption.id,
+                        value = ConfigValue.Text(chosen),
+                        agentId = activeAgentId,
+                        agentOptions = hostState.agentOptions,
+                    )
                 }
             },
-            onRetryRequest = { host.retryPendingBotRequest(it) },
-            onCancelRequest = { host.cancelBotRequest(it) },
-            onArchiveDone = {
-                host.archiveDoneBotRequests(bot.id) { archived ->
-                    if (archived > 0) {
-                        app.showToast(KettuStrings.tf("Archived %lld completed tasks", archived))
-                    }
-                }
-            },
-            onTogglePaused = { paused -> host.setBotPaused(bot.id, paused) },
-            onEditBot = {
-                showWorkSheet = false
-                showEditorSheet = true
-            },
-            onOpenProjects = {
-                showWorkSheet = false
-                showProjectsSheet = true
-            },
-            onDeleteBot = {
-                showWorkSheet = false
-                showDeleteDialog = true
-            },
-            onDismiss = { showWorkSheet = false },
+            onDismiss = { showModePicker = false },
         )
     }
 
-    if (showChannelsSheet) {
-        BotChannelsSheet(
-            app = app,
+    // Rename chat dialog
+    if (renamingOpen && currentChat != null) {
+        AlertDialog(
+            onDismissRequest = { renamingOpen = false },
+            containerColor = colors.card,
+            title = { Text(KettuStrings.t("Rename chat"), style = KettuType.navTitle, color = colors.ink) },
+            text = {
+                KettuDialogTextField(
+                    value = renameText,
+                    onValueChange = { renameText = it },
+                    placeholder = KettuStrings.t("Chat title"),
+                    singleLine = true,
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { renamingOpen = false }) {
+                    Text(KettuStrings.t("Cancel"), color = colors.ink2)
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val clean = renameText.trim()
+                        renamingOpen = false
+                        if (clean.isNotEmpty()) {
+                            scope.launch {
+                                host.renameBotChat(bot.id, currentChat.id, clean)
+                                    .onFailure { app.showToast(it.message ?: KettuStrings.t("Rename failed")) }
+                            }
+                        }
+                    },
+                ) {
+                    Text(KettuStrings.t("Save"), color = colors.control)
+                }
+            },
+        )
+    }
+
+    // Delete chat confirmation
+    if (deleteChatConfirm && currentChat != null) {
+        AlertDialog(
+            onDismissRequest = { deleteChatConfirm = false },
+            containerColor = colors.card,
+            title = { Text(KettuStrings.t("Delete chat?"), style = KettuType.navTitle, color = colors.ink) },
+            text = {
+                Text(
+                    text = KettuStrings.tf("This permanently deletes “%@”.", chatTitle),
+                    style = KettuType.body,
+                    color = colors.ink2,
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteChatConfirm = false }) {
+                    Text(KettuStrings.t("Cancel"), color = colors.ink2)
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val cid = currentChat.id
+                        deleteChatConfirm = false
+                        scope.launch {
+                            host.deleteBotChat(bot.id, cid)
+                                .onSuccess {
+                                    app.showToast(KettuStrings.t("Chat deleted"))
+                                    onBack()
+                                }
+                                .onFailure { app.showToast(it.message ?: KettuStrings.t("Delete failed")) }
+                        }
+                    },
+                ) {
+                    Text(KettuStrings.t("Delete"), color = colors.dangerStrong)
+                }
+            },
+        )
+    }
+
+    if (showSessionInfo && sessionModel != null) {
+        SessionInfoSheet(
+            sessionModel = sessionModel,
             host = host,
-            bot = bot,
             onNavigate = onNavigate,
-            onDismiss = { showChannelsSheet = false },
-        )
-    }
-
-    if (showEditorSheet) {
-        BotEditorSheet(
-            app = app,
-            initialHost = host,
-            editingBot = bot,
-            onSaved = { _, _ ->
-                app.showToast(KettuStrings.t("Bot updated"))
-            },
-            onDismiss = { showEditorSheet = false },
+            onDismiss = { showSessionInfo = false },
         )
     }
 
@@ -1172,25 +1733,20 @@ fun BotChatScreen(
         BotProjectsSheet(
             app = app,
             host = host,
-            mode = BotProjectsSheetMode.Live(
-                bot = bot,
-                onSaved = { app.showToast(KettuStrings.t("Bot updated")) },
-            ),
+            mode = BotProjectsSheetMode.Live(bot = bot),
             onDismiss = { showProjectsSheet = false },
         )
     }
 
-    if (showDeleteDialog) {
-        BotDeleteConfirmDialog(
+    if (showPausedCalls) {
+        BotPausedCallsSheet(
             bot = bot,
-            host = host,
-            onDeleted = {
-                showDeleteDialog = false
-                app.setBotPinned(host.id, bot.id, pinned = false)
-                app.showToast(KettuStrings.t("Bot deleted"))
-                onBack()
+            isOnline = host.isOnline,
+            onResume = {
+                showPausedCalls = false
+                host.setBotPaused(bot.id, false)
             },
-            onDismiss = { showDeleteDialog = false },
+            onDismiss = { showPausedCalls = false },
         )
     }
 
@@ -1222,39 +1778,31 @@ fun BotChatScreen(
     }
 }
 
-private enum class BotWorkbenchTab { Work, Details }
-
 @Composable
-private fun BotChatTopBar(
+private fun BotChatTopBarV2(
     bot: BotView,
     host: HostModel,
-    hostChannels: List<BotChannelView>,
-    activeBadgeCount: Int,
+    hostName: String,
+    chatTitle: String,
+    currentChat: BotChat?,
+    isDefaultChat: Boolean,
+    canDismissChat: Boolean,
+    canDeleteChat: Boolean,
+    tasksBadgeCount: Int,
     isOnline: Boolean,
     onBack: () -> Unit,
-    onOpenDetails: () -> Unit,
-    onOpenChannels: () -> Unit,
-    onOpenWorkDrawer: () -> Unit,
-    onEditBot: () -> Unit,
-    onOpenProjects: () -> Unit,
+    onOpenBotHub: () -> Unit,
+    onOpenPanel: (BotPanelSection) -> Unit,
+    onOpenSettings: (BotSettingsTab) -> Unit,
     onTogglePause: () -> Unit,
-    onDeleteBot: () -> Unit,
+    onRenameChat: () -> Unit,
+    onSetDefaultChat: () -> Unit,
+    onArchiveChat: () -> Unit,
+    onRestoreChat: () -> Unit,
+    onDeleteChat: () -> Unit,
 ) {
     val colors = Palette.colors
     var moreMenuExpanded by remember { mutableStateOf(false) }
-    val channels = remember(bot, hostChannels) { resolvedBotChannels(bot, hostChannels) }
-    val statusText = when (bot.effectiveStatus) {
-        BotStatus.NEEDS_YOU -> KettuStrings.tf("%lld waiting for approval", bot.needsYouCount.coerceAtLeast(1))
-        BotStatus.RUNNING -> KettuStrings.tf("%lld active", bot.activeCount.coerceAtLeast(1))
-        BotStatus.PAUSED -> KettuStrings.t("Paused")
-        BotStatus.IDLE -> KettuStrings.t("Ready")
-    }
-    val statusColor = when (bot.effectiveStatus) {
-        BotStatus.NEEDS_YOU -> colors.att
-        BotStatus.RUNNING -> colors.primaryInk
-        BotStatus.PAUSED -> colors.warning
-        BotStatus.IDLE -> colors.ink3
-    }
 
     Column(
         modifier = Modifier
@@ -1266,28 +1814,23 @@ private fun BotChatTopBar(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(54.dp)
-                .padding(horizontal = 12.dp),
+                .padding(horizontal = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Box(
-                modifier = Modifier
-                    .size(36.dp)
-                    .clip(CircleShape)
-                    .background(colors.card)
-                    .border(0.5.dp, colors.line, CircleShape)
-                    .clickable(onClick = onBack),
-                contentAlignment = Alignment.Center,
-            ) {
-                KettuIconView(icon = KettuIcon.Back, size = 18.dp, tint = colors.ink)
-            }
+            KettuGlassIconButton(
+                icon = KettuIcon.Back,
+                contentDescription = KettuStrings.t("Back"),
+                onClick = onBack,
+                hazeState = null,
+            )
 
             Row(
                 modifier = Modifier
                     .weight(1f)
                     .clip(RoundedCornerShape(10.dp))
-                    .clickable(onClick = onOpenDetails)
-                    .padding(vertical = 2.dp),
+                    .clickable(onClick = onOpenBotHub)
+                    .padding(horizontal = 4.dp, vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -1299,141 +1842,96 @@ private fun BotChatTopBar(
                     host = host,
                     status = bot.effectiveStatus,
                     showStatusDot = true,
+                    isPrivate = bot.isPrivate,
+                    offline = !isOnline,
                 )
 
                 Column(
                     modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                    verticalArrangement = Arrangement.spacedBy(1.dp),
                 ) {
                     Text(
-                        text = bot.name,
+                        text = chatTitle,
                         style = KettuType.rowTitle.copy(fontSize = 15.sp, fontWeight = FontWeight.SemiBold),
                         color = colors.ink,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    ) {
-                        Text(
-                            text = statusText,
-                            style = KettuType.tag.copy(fontWeight = FontWeight.Medium),
-                            color = statusColor,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        channels.take(3).forEach { channel ->
-                            BotChannelPill(
-                                shortLabel = channel.displayShortLabel,
-                                connectionState = channel.state,
-                                showStateDot = true,
-                            )
-                        }
-                    }
-                }
-            }
-
-            // External plugin channels configuration button
-            val channelsLabel = KettuStrings.t("Channels")
-            Box(
-                modifier = Modifier
-                    .size(36.dp)
-                    .semantics {
-                        contentDescription = channelsLabel
-                        role = Role.Button
-                    }
-                    .clip(CircleShape)
-                    .background(colors.card)
-                    .border(0.5.dp, colors.line, CircleShape)
-                    .clickable(onClick = onOpenChannels),
-                contentAlignment = Alignment.Center,
-            ) {
-                KettuIconView(icon = KettuIcon.Plug, size = 15.dp, tint = colors.ink)
-            }
-
-            // Work ledger drawer button; keep the active count badge outside the circular clip.
-            val workDrawerLabel = KettuStrings.t("Bot workbench")
-            Box(
-                modifier = Modifier.size(36.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Box(
-                    modifier = Modifier
-                        .matchParentSize()
-                        .semantics {
-                            contentDescription = workDrawerLabel
-                            role = Role.Button
-                        }
-                        .clip(CircleShape)
-                        .background(colors.card)
-                        .border(0.5.dp, colors.line, CircleShape)
-                        .clickable(onClick = onOpenWorkDrawer),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    KettuIconView(icon = KettuIcon.Panel, size = 16.dp, tint = colors.ink)
-                }
-                if (activeBadgeCount > 0) {
-                    AttentionCountBadge(
-                        count = activeBadgeCount,
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .offset(x = 4.dp, y = (-4).dp),
+                    Text(
+                        text = listOfNotNull(
+                            bot.name.takeIf { it.isNotBlank() },
+                            hostName.takeIf { it.isNotBlank() },
+                        ).joinToString(" · "),
+                        style = KettuType.tag,
+                        color = colors.ink3,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
 
-            // Bot options overflow menu (Edit, Managed projects, Pause/Resume, Delete)
-            val optionsLabel = KettuStrings.t("Bot options")
+            // Tasks panel shortcut button with corner count badge
+            KettuGlassIconButton(
+                icon = KettuIcon.TaskDaily,
+                contentDescription = KettuStrings.t("Tasks"),
+                onClick = { onOpenPanel(BotPanelSection.Tasks) },
+                iconSize = 17.dp,
+                badgeCount = tasksBadgeCount,
+                badgeCutoutColor = colors.app,
+                hazeState = null,
+            )
+
+            // Overflow menu button
             Box {
-                Box(
-                    modifier = Modifier
-                        .size(36.dp)
-                        .semantics {
-                            contentDescription = optionsLabel
-                            role = Role.Button
-                        }
-                        .clip(CircleShape)
-                        .background(colors.card)
-                        .border(0.5.dp, colors.line, CircleShape)
-                        .clickable { moreMenuExpanded = true },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    KettuIconView(icon = KettuIcon.More, size = 16.dp, tint = colors.ink)
-                }
+                KettuGlassIconButton(
+                    icon = KettuIcon.More,
+                    contentDescription = KettuStrings.t("Bot options"),
+                    onClick = { moreMenuExpanded = true },
+                    hazeState = null,
+                )
                 DropdownMenu(
                     expanded = moreMenuExpanded,
                     onDismissRequest = { moreMenuExpanded = false },
                     containerColor = colors.raised,
                 ) {
                     DropdownMenuItem(
-                        text = {
-                            Text(
-                                text = KettuStrings.t("Edit Bot"),
-                                style = KettuType.buttonSmall,
-                                color = colors.ink,
-                            )
-                        },
-                        leadingIcon = { KettuIconView(icon = KettuIcon.Edit, size = 15.dp, tint = colors.ink2) },
-                        enabled = isOnline,
+                        text = { Text(KettuStrings.t("Tasks"), style = KettuType.buttonSmall, color = colors.ink) },
+                        leadingIcon = { KettuIconView(icon = KettuIcon.TaskDaily, size = 15.dp, tint = colors.ink2) },
                         onClick = {
                             moreMenuExpanded = false
-                            onEditBot()
+                            onOpenPanel(BotPanelSection.Tasks)
                         },
                     )
                     DropdownMenuItem(
-                        text = {
-                            Text(
-                                text = KettuStrings.t("Managed projects"),
-                                style = KettuType.buttonSmall,
-                                color = colors.ink,
-                            )
-                        },
-                        leadingIcon = { KettuIconView(icon = KettuIcon.Folder, size = 15.dp, tint = colors.ink2) },
-                        enabled = isOnline,
+                        text = { Text(KettuStrings.t("Memory"), style = KettuType.buttonSmall, color = colors.ink) },
+                        leadingIcon = { KettuIconView(icon = KettuIcon.Brain, size = 15.dp, tint = colors.ink2) },
                         onClick = {
                             moreMenuExpanded = false
-                            onOpenProjects()
+                            onOpenPanel(BotPanelSection.Memory)
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(KettuStrings.t("Space"), style = KettuType.buttonSmall, color = colors.ink) },
+                        leadingIcon = { KettuIconView(icon = KettuIcon.Folder, size = 15.dp, tint = colors.ink2) },
+                        onClick = {
+                            moreMenuExpanded = false
+                            onOpenPanel(BotPanelSection.Space)
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(KettuStrings.t("Resources"), style = KettuType.buttonSmall, color = colors.ink) },
+                        leadingIcon = { KettuIconView(icon = KettuIcon.Shield, size = 15.dp, tint = colors.ink2) },
+                        onClick = {
+                            moreMenuExpanded = false
+                            onOpenSettings(BotSettingsTab.Resources)
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(KettuStrings.t("Bot settings"), style = KettuType.buttonSmall, color = colors.ink) },
+                        leadingIcon = { KettuIconView(icon = KettuIcon.Settings, size = 15.dp, tint = colors.ink2) },
+                        onClick = {
+                            moreMenuExpanded = false
+                            onOpenSettings(BotSettingsTab.Role)
                         },
                     )
                     DropdownMenuItem(
@@ -1457,24 +1955,64 @@ private fun BotChatTopBar(
                             onTogglePause()
                         },
                     )
-                    HorizontalDivider(thickness = 0.5.dp, color = colors.lineSubtle)
-                    DropdownMenuItem(
-                        text = {
-                            Text(
-                                text = KettuStrings.t("Delete Bot"),
-                                style = KettuType.buttonSmall,
-                                color = colors.dangerStrong,
+                    if (currentChat != null) {
+                        HorizontalDivider(thickness = 0.5.dp, color = colors.lineSubtle)
+                        if (isOnline && !currentChat.archived) {
+                            DropdownMenuItem(
+                                text = { Text(KettuStrings.t("Rename chat"), style = KettuType.buttonSmall, color = colors.ink) },
+                                leadingIcon = { KettuIconView(icon = KettuIcon.Edit, size = 15.dp, tint = colors.ink2) },
+                                onClick = {
+                                    moreMenuExpanded = false
+                                    onRenameChat()
+                                },
                             )
-                        },
-                        leadingIcon = {
-                            KettuIconView(icon = KettuIcon.Trash, size = 15.dp, tint = colors.dangerStrong)
-                        },
-                        enabled = isOnline,
-                        onClick = {
-                            moreMenuExpanded = false
-                            onDeleteBot()
-                        },
-                    )
+                        }
+                        if (isOnline && !isDefaultChat && currentChat.isDefaultCandidate) {
+                            DropdownMenuItem(
+                                text = { Text(KettuStrings.t("Set as default chat"), style = KettuType.buttonSmall, color = colors.ink) },
+                                leadingIcon = { KettuIconView(icon = KettuIcon.Home, size = 15.dp, tint = colors.ink2) },
+                                onClick = {
+                                    moreMenuExpanded = false
+                                    onSetDefaultChat()
+                                },
+                            )
+                        }
+                        if (isOnline && currentChat.archived) {
+                            DropdownMenuItem(
+                                text = { Text(KettuStrings.t("Restore"), style = KettuType.buttonSmall, color = colors.ink) },
+                                leadingIcon = { KettuIconView(icon = KettuIcon.Undo, size = 15.dp, tint = colors.ink2) },
+                                onClick = {
+                                    moreMenuExpanded = false
+                                    onRestoreChat()
+                                },
+                            )
+                        } else if (isOnline && canDismissChat) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = if (currentChat.kind == BotChatKind.CHANNEL) KettuStrings.t("Close chat") else KettuStrings.t("Archive"),
+                                        style = KettuType.buttonSmall,
+                                        color = colors.ink,
+                                    )
+                                },
+                                leadingIcon = { KettuIconView(icon = KettuIcon.Archive, size = 15.dp, tint = colors.ink2) },
+                                onClick = {
+                                    moreMenuExpanded = false
+                                    onArchiveChat()
+                                },
+                            )
+                        }
+                        if (isOnline && canDeleteChat) {
+                            DropdownMenuItem(
+                                text = { Text(KettuStrings.t("Delete chat"), style = KettuType.buttonSmall, color = colors.dangerStrong) },
+                                leadingIcon = { KettuIconView(icon = KettuIcon.Trash, size = 15.dp, tint = colors.dangerStrong) },
+                                onClick = {
+                                    moreMenuExpanded = false
+                                    onDeleteChat()
+                                },
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -1590,23 +2128,30 @@ private fun BotWorkApprovalDock(
         is ThreadRequest.Questions -> req.questions.firstOrNull()?.question
         is ThreadRequest.PlanApproval -> KettuStrings.t("Plan waiting for approval")
         is ThreadRequest.RoutineChange -> routineChangeTargetSummary(req.entry.action, req.entry.routine.name)
+        is ThreadRequest.McpChange -> mcpChangeHeadline(req.entry, item.targetHost?.state?.value?.name)
         is ThreadRequest.GenUi -> req.entry.title.ifBlank { KettuStrings.t("Interactive UI waiting") }
+        is ThreadRequest.SshAccess -> sshAccessHeadline(req.entry, item.targetHost?.state?.value?.name)
+        is ThreadRequest.SshExec -> sshExecHeadline(req.entry)
+        is ThreadRequest.SshRollout -> sshRolloutHeadline(req.entry)
         else -> item.summary
     }
 
-    Surface(
+    val dockShape = RoundedCornerShape(30.dp)
+    Box(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 6.dp),
-        shape = RoundedCornerShape(18.dp),
-        color = colors.card,
-        border = BorderStroke(1.dp, colors.attRing),
-        shadowElevation = 6.dp,
+            .padding(horizontal = 8.dp, vertical = 4.dp)
+            .kettuGlass(
+                shape = dockShape,
+                style = KettuGlassStyle.Tray,
+                borderColor = colors.attRing,
+                borderWidth = 1.dp,
+            ),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
+                .padding(horizontal = 16.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             // Header: dot + Waiting for approval + host/project + source badge + pager
@@ -1729,12 +2274,54 @@ private fun BotWorkApprovalDock(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
+/** Compact managed scope summary shown in the Bot composer tray row. */
+internal fun botProjectsChipText(bot: BotView): String {
+    val auth = bot.authorizedHosts
+    if (auth != null) {
+        if (auth.isEmpty()) return KettuStrings.t("0 computers")
+        if (auth.size == 1 && auth[0].hostId == null && auth[0].projectMode == BotHostProjectMode.ALL_PROJECTS) {
+            return KettuStrings.t("This computer")
+        }
+        if (auth.any { it.projectMode == BotHostProjectMode.ALL_PROJECTS }) {
+            return if (auth.size == 1) KettuStrings.t("1 computer") else KettuStrings.tf("%lld computers", auth.size)
+        }
+        val totalProjects = auth.sumOf { it.projects.size }
+        return when (totalProjects) {
+            0 -> KettuStrings.t("0 projects")
+            1 -> KettuStrings.t("1 project")
+            else -> KettuStrings.tf("%lld projects", totalProjects)
+        }
+    }
+    if (bot.targetMode == BotTargetMode.Local) {
+        return KettuStrings.t("This computer")
+    }
+    if (bot.targetMode == BotTargetMode.Selected && bot.targets.isEmpty()) {
+        return KettuStrings.t("0 projects")
+    }
+    val count = bot.targets.size
+    return when (count) {
+        0 -> KettuStrings.t("Any project")
+        1 -> KettuStrings.t("1 project")
+        else -> KettuStrings.tf("%lld projects", count)
+    }
+}
+
 @Composable
 private fun BotComposerBar(
     botName: String,
+    hostName: String,
+    hostPlatform: String?,
+    linkVisual: HostLinkVisual,
+    botProjectsLabel: String,
+    footerMetrics: List<ComposerFooterMetric>,
+    onOpenSessionInfo: (() -> Unit)?,
+    onOpenBotProjects: (() -> Unit)?,
     agentId: String,
+    modeOption: ConfigOption?,
+    modePickerOpen: Boolean,
+    onOpenModePicker: () -> Unit,
     modelLabel: String,
+    modelPickerOpen: Boolean,
     activeSpeed: ActiveSpeed?,
     effortLabel: String?,
     ultracodeOn: Boolean,
@@ -1771,24 +2358,41 @@ private fun BotComposerBar(
     onRemoveQueuedPrompt: (QueuedPrompt) -> Unit,
     onOpenAttachMenu: () -> Unit,
     onOpenModelPicker: () -> Unit,
+    returnToSend: Boolean = false,
+    runningSendMode: RunningSendMode = RunningSendMode.QUEUE,
+    supportsSteering: Boolean = false,
     onSend: (steerNow: Boolean) -> Unit,
     onStop: () -> Unit,
+    applyBottomInsets: Boolean = true,
 ) {
     val colors = Palette.colors
-    val haptic = LocalHapticFeedback.current
-    val cornerMetrics = rememberBottomCornerMetrics(minBottomWhenNoNavBar = 14.dp, baseHorizontal = 18.dp)
-    var showSteerMenu by remember { mutableStateOf(false) }
+    val haptics = rememberKettuHaptics()
+    val imeVisible by rememberImeVisibleState()
+    // 底行仅在屏幕底部圆角安全区展示，固定使用收起态水平圆角安全距，防止退场动画期间水平横跳
+    val footerHorizontalPadding = rememberBottomRowHorizontalPadding(
+        minBottomWhenNoNavBar = 14.dp,
+        baseHorizontal = 18.dp,
+        imeVisible = false,
+    )
+    val trayFooterHorizontalPadding = (footerHorizontalPadding - 8.dp).coerceAtLeast(14.dp)
+    val foldFooterForSoftIme = ComposerTrayFoldPolicy.shouldFoldFooter(softImeVisible = imeVisible)
 
     val uploading = uploadingCount > 0
     val canSendIdle = hasDraftPayload && !uploading && !sending && (isOnline || hasMainSession)
+    val effectiveRunningMode = runningSendMode.effectiveMode(supportsSteering = supportsSteering)
+    val steersByDefault = effectiveRunningMode == RunningSendMode.STEER
+    val canReturnSubmit = if (isRunning) {
+        hasDraftPayload && !uploading && !sending && hasMainSession
+    } else {
+        canSendIdle
+    }
 
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(colors.tray)
-            .bottomSafeWithImePadding(minBottomWhenNoNavBar = 14.dp),
+    ComposerBottomBackdrop(
+        modifier = Modifier.fillMaxWidth(),
+        fadeHeight = 16.dp,
+        surfaceColor = colors.app,
+        applyBottomInsets = applyBottomInsets,
     ) {
-        HorizontalDivider(color = colors.line, thickness = 0.5.dp)
 
         // 1. Reply-instead banner to jump back to an active main-thread request card
         AnimatedVisibility(
@@ -1849,7 +2453,7 @@ private fun BotComposerBar(
                 paused = queuePaused,
                 isRunning = isRunning,
                 expanded = queueExpanded,
-                imeVisible = cornerMetrics.imeVisible,
+                imeVisible = imeVisible,
                 sendingPromptId = sendingQueuedPromptId,
                 ownDeviceName = ownDeviceName,
                 sessionTitleLookup = sessionTitleLookup,
@@ -1862,16 +2466,28 @@ private fun BotComposerBar(
             )
         }
 
-        // 4. Rounded composer card matching the regular session ComposerTray tokens
+        // 4. Concentric 30dp / 25dp Liquid Glass composer tray with Bot bottom tray row
+        KettuGlassComposerTray(
+            modifier = Modifier.padding(top = 4.dp),
+            folded = foldFooterForSoftIme,
+            footer = {
+                BotComposerFooterRow(
+                    hostName = hostName,
+                    hostPlatform = hostPlatform,
+                    linkVisual = linkVisual,
+                    isOnline = isOnline,
+                    projectsLabel = botProjectsLabel,
+                    metrics = footerMetrics,
+                    horizontalPadding = trayFooterHorizontalPadding,
+                    onOpenSessionInfo = onOpenSessionInfo,
+                    onOpenProjects = onOpenBotProjects,
+                )
+            },
+        ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 10.dp)
-                .padding(top = 8.dp, bottom = 6.dp)
-                .clip(RoundedCornerShape(18.dp))
-                .background(colors.composerCard)
-                .border(0.5.dp, colors.line, RoundedCornerShape(18.dp))
-                .padding(horizontal = 12.dp, vertical = 10.dp),
+                .padding(start = 8.dp, end = 8.dp, top = 12.dp, bottom = 5.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             // 4.1 Selected image thumbnails, file cards, upload progress, and validation errors
@@ -1881,12 +2497,14 @@ private fun BotComposerBar(
                 errors = attachmentErrors,
                 onRemoveAttachment = onRemoveAttachment,
                 onDismissErrors = onDismissAttachmentErrors,
+                modifier = Modifier.padding(horizontal = 4.dp),
             )
 
             // 4.2 Adaptive multi-line text field
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .padding(horizontal = 6.dp)
                     .heightIn(min = 26.dp, max = 148.dp),
                 contentAlignment = Alignment.CenterStart,
             ) {
@@ -1894,6 +2512,7 @@ private fun BotComposerBar(
                     val hint = when {
                         !isOnline && hasMainSession -> KettuStrings.t("Offline — messages queue until reconnected")
                         !isOnline -> KettuStrings.t("Computer is offline")
+                        isRunning && hasMainSession && steersByDefault -> KettuStrings.t("Send into this turn…")
                         isRunning && hasMainSession -> KettuStrings.t("Queue a follow-up…")
                         else -> KettuStrings.tf("Message %@…", botName)
                     }
@@ -1911,46 +2530,74 @@ private fun BotComposerBar(
                     textStyle = KettuType.body.copy(color = colors.ink),
                     cursorBrush = SolidColor(colors.control),
                     maxLines = 6,
-                    modifier = Modifier.fillMaxWidth(),
+                    keyboardOptions = KeyboardOptions(
+                        imeAction = if (returnToSend) ImeAction.Send else ImeAction.Default,
+                    ),
+                    keyboardActions = KeyboardActions(
+                        onSend = {
+                            if (returnToSend && canReturnSubmit) {
+                                onSend(if (isRunning) steersByDefault else false)
+                            }
+                        },
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onPreviewKeyEvent { keyEvent ->
+                            if (keyEvent.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                            if (keyEvent.key != Key.Enter && keyEvent.key != Key.NumPadEnter) {
+                                return@onPreviewKeyEvent false
+                            }
+                            val action = ReturnKeyPolicy.resolveHardwareReturn(
+                                returnToSend = returnToSend,
+                                hasSubmitHandler = canReturnSubmit,
+                                isComposing = false,
+                                modifiers = ReturnKeyModifiers(
+                                    shift = keyEvent.isShiftPressed,
+                                    alt = keyEvent.isAltPressed,
+                                    meta = keyEvent.isMetaPressed,
+                                    ctrl = keyEvent.isCtrlPressed,
+                                ),
+                            )
+                            if (action == ReturnKeyAction.SUBMIT) {
+                                onSend(if (isRunning) steersByDefault else false)
+                                true
+                            } else {
+                                false
+                            }
+                        },
                 )
             }
 
-            // 4.3 Bottom control row: + attachment button, model selector pill, send/queue/stop buttons
+            // 4.3 Control row: bare +, bare icon-only mode, right-aligned bare model chip, trailing actions
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                // Leading + button (48dp touch target)
-                val addLabel = KettuStrings.t("Add attachments")
-                Box(
-                    modifier = Modifier
-                        .size(48.dp)
-                        .alpha(if (isOnline) 1f else 0.45f)
-                        .semantics {
-                            contentDescription = addLabel
-                            role = Role.Button
-                        }
-                        .clip(CircleShape)
-                        .clickable(onClick = onOpenAttachMenu),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(32.dp)
-                            .clip(CircleShape)
-                            .background(colors.subtle),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        KettuIconView(icon = KettuIcon.Plus, size = 16.dp, tint = colors.ink2)
-                    }
+                ComposerPlusButton(
+                    contentDescription = KettuStrings.t("Add attachments"),
+                    enabled = isOnline,
+                    onClick = onOpenAttachMenu,
+                )
+
+                if (modeOption != null) {
+                    val modeValue = (modeOption.value as? ConfigValue.Text)?.value.orEmpty()
+                    val modeName = modeOption.valueName
+                    ComposerModeIconButton(
+                        modeValue = modeValue,
+                        modeName = modeName,
+                        open = modePickerOpen,
+                        enabled = isOnline,
+                        onClick = onOpenModePicker,
+                    )
                 }
 
-                // Middle model selector pill (reusing regular session ModelComposerPill)
-                val pillsScroll = rememberScrollState()
-                BoxWithConstraints(modifier = Modifier.weight(1f)) {
+                BoxWithConstraints(
+                    modifier = Modifier.weight(1f),
+                    contentAlignment = Alignment.CenterEnd,
+                ) {
                     val availableWidth = maxWidth
-                    val pillContent: @Composable (Boolean) -> Unit = { compactSpeed ->
+                    val modelChip: @Composable (Boolean) -> Unit = { compactSpeed ->
                         ModelComposerPill(
                             agentId = agentId,
                             modelName = modelLabel,
@@ -1958,186 +2605,263 @@ private fun BotComposerBar(
                             effortLabel = effortLabel,
                             ultracodeOn = ultracodeOn,
                             compactSpeed = compactSpeed,
+                            online = isOnline,
+                            open = modelPickerOpen,
+                            enabled = isOnline,
                             onClick = onOpenModelPicker,
-                            modifier = Modifier.alpha(if (isOnline) 1f else 0.6f),
                         )
                     }
                     if (activeSpeed?.isSelect == true) {
                         HorizontalFitOrCompact(
                             availableWidth = availableWidth,
-                            modifier = Modifier.horizontalScroll(pillsScroll),
-                            full = { pillContent(false) },
-                            compact = { pillContent(true) },
+                            full = { modelChip(false) },
+                            compact = { modelChip(true) },
                         )
                     } else {
-                        Box(modifier = Modifier.horizontalScroll(pillsScroll)) {
-                            pillContent(false)
-                        }
+                        modelChip(false)
                     }
                 }
 
-                // Trailing action controls: sending spinner, running queue/stop, or idle send
-                when {
-                    sending -> {
+                if (sending) {
+                    Box(
+                        modifier = Modifier.size(width = 40.dp, height = 40.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
                         Box(
-                            modifier = Modifier.size(48.dp),
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(colors.inkFill),
                             contentAlignment = Alignment.Center,
                         ) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(18.dp),
-                                strokeWidth = 2.dp,
-                                color = colors.control,
+                            DotMatrix(
+                                size = 14.dp,
+                                color = colors.onFill,
+                                animated = true,
                             )
                         }
                     }
-                    isRunning -> {
-                        if (hasDraftPayload && !uploading && hasMainSession) {
-                            val queueLabel = KettuStrings.t("Queue next")
-                            Box {
-                                Box(
-                                    modifier = Modifier
-                                        .size(48.dp)
-                                        .semantics {
-                                            contentDescription = queueLabel
-                                            role = Role.Button
-                                        }
-                                        .clip(CircleShape)
-                                        .combinedClickable(
-                                            onClick = {
-                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                onSend(false)
-                                            },
-                                            onLongClick = {
-                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                showSteerMenu = true
-                                            },
-                                        ),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(34.dp)
-                                            .clip(CircleShape)
-                                            .background(colors.control),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        KettuIconView(icon = KettuIcon.Queue, size = 16.dp, tint = Color.White)
-                                    }
-                                }
-                                DropdownMenu(
-                                    expanded = showSteerMenu,
-                                    onDismissRequest = { showSteerMenu = false },
-                                    modifier = Modifier.background(colors.raised),
-                                ) {
-                                    DropdownMenuItem(
-                                        text = {
-                                            Column {
-                                                Text(
-                                                    text = KettuStrings.t("Queue next"),
-                                                    style = KettuType.body.copy(fontSize = 15.sp, fontWeight = FontWeight.Medium),
-                                                    color = colors.ink,
-                                                )
-                                                Text(
-                                                    text = KettuStrings.t("Send after current turn finishes"),
-                                                    style = KettuType.tag,
-                                                    color = colors.ink3,
-                                                )
-                                            }
-                                        },
-                                        leadingIcon = { KettuIconView(icon = KettuIcon.Queue, size = 16.dp, tint = colors.control) },
-                                        onClick = {
-                                            showSteerMenu = false
-                                            onSend(false)
-                                        },
-                                    )
-                                    DropdownMenuItem(
-                                        text = {
-                                            Column {
-                                                Text(
-                                                    text = KettuStrings.t("Steer now"),
-                                                    style = KettuType.body.copy(fontSize = 15.sp, fontWeight = FontWeight.Medium),
-                                                    color = colors.fox,
-                                                )
-                                                Text(
-                                                    text = KettuStrings.t("Interrupt and redirect this turn"),
-                                                    style = KettuType.tag,
-                                                    color = colors.ink3,
-                                                )
-                                            }
-                                        },
-                                        leadingIcon = { KettuIconView(icon = KettuIcon.Bolt, size = 16.dp, tint = colors.fox) },
-                                        onClick = {
-                                            showSteerMenu = false
-                                            onSend(true)
-                                        },
-                                    )
-                                }
-                            }
-                        }
-
-                        val stopLabel = KettuStrings.t("Stop")
-                        Box(
-                            modifier = Modifier
-                                .size(48.dp)
-                                .semantics {
-                                    contentDescription = stopLabel
-                                    role = Role.Button
-                                }
-                                .clip(CircleShape)
-                                .clickable {
-                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    onStop()
-                                },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(34.dp)
-                                    .clip(CircleShape)
-                                    .background(colors.dangerStrong),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(11.dp)
-                                        .clip(RoundedCornerShape(2.5.dp))
-                                        .background(Color.White),
-                                )
-                            }
-                        }
+                } else {
+                    val canSendPayload = if (isRunning) {
+                        !uploading && hasMainSession
+                    } else {
+                        canSendIdle
                     }
-                    else -> {
-                        val sendLabel = KettuStrings.t("Send")
-                        Box(
-                            modifier = Modifier
-                                .size(48.dp)
-                                .semantics {
-                                    contentDescription = sendLabel
-                                    role = Role.Button
-                                }
-                                .clip(CircleShape)
-                                .clickable(enabled = canSendIdle) {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    onSend(false)
-                                },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(34.dp)
-                                    .clip(CircleShape)
-                                    .background(if (canSendIdle) colors.control else colors.subtle),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                KettuIconView(
-                                    icon = KettuIcon.ArrowUp,
-                                    size = 18.dp,
-                                    tint = if (canSendIdle) Color.White else colors.disabled,
-                                )
-                            }
-                        }
+                    val actionState = resolveComposerActionControls(
+                        isRunning = isRunning,
+                        hasPayload = hasDraftPayload,
+                        canSendPayload = canSendPayload,
+                        steersByDefault = steersByDefault,
+                    )
+                    ComposerActionControls(
+                        state = actionState,
+                        steersByDefault = steersByDefault,
+                        onSendDefault = { onSend(if (isRunning) steersByDefault else false) },
+                        onSendExplicit = { steerNow -> onSend(steerNow) },
+                        onStop = {
+                            haptics.reject()
+                            onStop()
+                        },
+                    )
+                }
+            }
+        }
+        }
+    }
+}
+
+@Composable
+private fun BotComposerFooterRow(
+    hostName: String,
+    hostPlatform: String?,
+    linkVisual: HostLinkVisual,
+    isOnline: Boolean,
+    projectsLabel: String,
+    metrics: List<ComposerFooterMetric>,
+    horizontalPadding: Dp,
+    onOpenSessionInfo: (() -> Unit)?,
+    onOpenProjects: (() -> Unit)?,
+) {
+    val colors = Palette.colors
+    val trayTextStyle = KettuType.facts.copy(fontSize = 12.5.sp, lineHeight = 16.sp)
+    val isConnectingOrReconnecting = linkVisual == HostLinkVisual.Connecting || linkVisual == HostLinkVisual.Reconnecting
+    val projectDimmed = !isOnline && !isConnectingOrReconnecting
+
+    SubcomposeLayout(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 34.dp)
+            .padding(horizontal = horizontalPadding),
+    ) { constraints ->
+        val gapPx = 8.dp.roundToPx()
+        val minLeadingPx = 110.dp.roundToPx()
+        val minRowHeightPx = 34.dp.roundToPx()
+        val unconstrained = Constraints(
+            minWidth = 0,
+            maxWidth = Constraints.Infinity,
+            minHeight = 0,
+            maxHeight = constraints.maxHeight,
+        )
+
+        val hasCacheAlert = metrics.any { it is ComposerFooterMetric.Cache }
+        val hasLimit = metrics.any { it is ComposerFooterMetric.Limit }
+
+        val chosenTrailing: List<androidx.compose.ui.layout.Placeable>
+        val plan: sh.kettu.android.ui.composer.ComposerFooterTierPlan
+        val totalWidth: Int
+
+        if (!isOnline) {
+            val badgePlaceables = subcompose("bot_trailing_offline") {
+                TrayConnectionBadge(signal = linkVisual)
+            }.map { it.measure(unconstrained) }
+            val badgeWidth = badgePlaceables.maxOfOrNull { it.width } ?: 0
+            totalWidth = if (constraints.hasBoundedWidth) {
+                constraints.maxWidth
+            } else {
+                (badgeWidth + gapPx + minLeadingPx).coerceAtLeast(constraints.minWidth)
+            }
+            plan = resolveComposerFooterTierPlan(
+                totalWidthPx = totalWidth,
+                gapPx = gapPx,
+                minLeadingWidthPx = minLeadingPx,
+                tierWidthsPx = listOf(ComposerFooterMetricsTier.FULL to badgeWidth),
+            )
+            chosenTrailing = badgePlaceables
+        } else if (metrics.isEmpty()) {
+            totalWidth = if (constraints.hasBoundedWidth) {
+                constraints.maxWidth
+            } else {
+                minLeadingPx.coerceAtLeast(constraints.minWidth)
+            }
+            plan = sh.kettu.android.ui.composer.ComposerFooterTierPlan(
+                tier = ComposerFooterMetricsTier.FULL,
+                leadingWidthPx = totalWidth,
+                trailingWidthPx = 0,
+                leadingX = 0,
+                trailingX = totalWidth,
+            )
+            chosenTrailing = emptyList()
+        } else {
+            val fullShowsLimitName = !hasCacheAlert
+            val fullPlaceables = subcompose("bot_trailing_full") {
+                Box(
+                    modifier = Modifier
+                        .heightIn(min = 34.dp)
+                        .then(if (onOpenSessionInfo != null) Modifier.clickable(onClick = onOpenSessionInfo) else Modifier),
+                    contentAlignment = Alignment.CenterEnd,
+                ) {
+                    ComposerFooterMetricsRow(metrics = metrics, showLimitWindowName = fullShowsLimitName)
+                }
+            }.map { it.measure(unconstrained) }
+            val fullWidth = fullPlaceables.maxOfOrNull { it.width } ?: 0
+            totalWidth = if (constraints.hasBoundedWidth) {
+                constraints.maxWidth
+            } else {
+                (fullWidth + gapPx + minLeadingPx).coerceAtLeast(constraints.minWidth)
+            }
+
+            val measuredByTier = LinkedHashMap<ComposerFooterMetricsTier, List<androidx.compose.ui.layout.Placeable>>()
+            val tierWidths = ArrayList<Pair<ComposerFooterMetricsTier, Int>>(2)
+            measuredByTier[ComposerFooterMetricsTier.FULL] = fullPlaceables
+            tierWidths.add(ComposerFooterMetricsTier.FULL to fullWidth)
+
+            if (hasLimit && fullShowsLimitName && fullWidth + gapPx + minLeadingPx > totalWidth) {
+                val compactPlaceables = subcompose("bot_trailing_compact") {
+                    Box(
+                        modifier = Modifier
+                            .heightIn(min = 34.dp)
+                            .then(if (onOpenSessionInfo != null) Modifier.clickable(onClick = onOpenSessionInfo) else Modifier),
+                        contentAlignment = Alignment.CenterEnd,
+                    ) {
+                        ComposerFooterMetricsRow(metrics = metrics, showLimitWindowName = false)
+                    }
+                }.map { it.measure(unconstrained) }
+                val compactWidth = compactPlaceables.maxOfOrNull { it.width } ?: 0
+                measuredByTier[ComposerFooterMetricsTier.COMPACT_LIMIT] = compactPlaceables
+                tierWidths.add(ComposerFooterMetricsTier.COMPACT_LIMIT to compactWidth)
+            }
+
+            plan = resolveComposerFooterTierPlan(
+                totalWidthPx = totalWidth,
+                gapPx = gapPx,
+                minLeadingWidthPx = minLeadingPx,
+                tierWidthsPx = tierWidths,
+            )
+            chosenTrailing = measuredByTier[plan.tier] ?: fullPlaceables
+        }
+
+        val leadingPlaceables = if (plan.leadingWidthPx > 0) {
+            subcompose("bot_leading_place") {
+                TwoPartTrayPlaceLayout(gap = 10.dp) {
+                    Row(
+                        modifier = Modifier
+                            .heightIn(min = 34.dp)
+                            .then(if (onOpenSessionInfo != null) Modifier.clickable(onClick = onOpenSessionInfo) else Modifier),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        HostSystemIconWithSignal(
+                            platform = hostPlatform,
+                            signal = linkVisual,
+                        )
+                        Text(
+                            text = hostName,
+                            style = trayTextStyle,
+                            color = colors.ink2,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    val projectsA11y = KettuStrings.tf("Managed projects, %@", projectsLabel)
+                    Row(
+                        modifier = Modifier
+                            .heightIn(min = 34.dp)
+                            .semantics { contentDescription = projectsA11y }
+                            .then(if (onOpenProjects != null) Modifier.clickable(onClick = onOpenProjects) else Modifier),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        ProjectFolderMark(
+                            size = 15.dp,
+                            modifier = Modifier.alpha(if (projectDimmed) 0.5f else 1f),
+                        )
+                        Text(
+                            text = projectsLabel,
+                            style = trayTextStyle,
+                            color = colors.ink2,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                 }
+            }.map {
+                it.measure(
+                    Constraints(
+                        minWidth = 0,
+                        maxWidth = plan.leadingWidthPx,
+                        minHeight = 0,
+                        maxHeight = constraints.maxHeight,
+                    ),
+                )
+            }
+        } else {
+            emptyList()
+        }
+
+        val height = maxOf(
+            minRowHeightPx,
+            leadingPlaceables.maxOfOrNull { it.height } ?: 0,
+            chosenTrailing.maxOfOrNull { it.height } ?: 0,
+            constraints.minHeight,
+        )
+
+        layout(totalWidth, height) {
+            leadingPlaceables.forEach { p ->
+                p.placeRelative(plan.leadingX, (height - p.height) / 2)
+            }
+            chosenTrailing.forEach { p ->
+                val x = (totalWidth - p.width).coerceAtLeast(0)
+                p.placeRelative(x, (height - p.height) / 2)
             }
         }
     }
@@ -2183,385 +2907,6 @@ private fun BotAttachmentPlusSheet(
                 subtitle = KettuStrings.t("Upload files to the host"),
                 onClick = onPickFiles,
             )
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun BotWorkDrawerSheet(
-    bot: BotView,
-    host: HostModel,
-    requests: List<BotRequest>,
-    initialTab: BotWorkbenchTab,
-    activeModelLabel: String,
-    resolveProjectIcon: (targetHostId: String?, projectPath: String?) -> ProjectIcon?,
-    onOpenSession: (targetHostId: String?, sessionId: String) -> Unit,
-    onDetachSession: (targetHostId: String?, sessionId: String) -> Unit,
-    onRetryRequest: (String) -> Unit,
-    onCancelRequest: (String) -> Unit,
-    onArchiveDone: () -> Unit,
-    onTogglePaused: (Boolean) -> Unit,
-    onEditBot: () -> Unit,
-    onOpenProjects: () -> Unit,
-    onDeleteBot: () -> Unit,
-    onDismiss: () -> Unit,
-) {
-    val colors = Palette.colors
-    val hostState by host.state.collectAsState()
-    val isOnline = hostState.linkVisual == HostLinkVisual.Online
-    var tab by remember(bot.id, initialTab) { mutableStateOf(initialTab) }
-    val doneCount = remember(requests) { requests.count { it.status.isTerminal } }
-    val roleLineCount = remember(bot.roleMarkdown) {
-        if (bot.roleMarkdown.isBlank()) 0 else bot.roleMarkdown.lines().size
-    }
-
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        containerColor = colors.desk,
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(max = 600.dp)
-                .padding(horizontal = 16.dp, vertical = 6.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                BotAvatarView(
-                    avatar = bot.avatar,
-                    name = bot.name,
-                    size = 34.dp,
-                    botId = bot.id,
-                    host = host,
-                    status = bot.effectiveStatus,
-                    showStatusDot = true,
-                )
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                    Text(
-                        text = bot.name,
-                        style = KettuType.navTitle,
-                        color = colors.ink,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    val subtitleParts = buildList {
-                        if (bot.handle.isNotBlank()) add("@${bot.handle}")
-                        add(hostState.name)
-                    }
-                    Text(
-                        text = subtitleParts.joinToString(" · "),
-                        style = KettuType.tag,
-                        color = colors.ink3,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                if (tab == BotWorkbenchTab.Work && doneCount > 0 && isOnline) {
-                    Text(
-                        text = KettuStrings.t("Archive done"),
-                        style = KettuType.buttonSmall.copy(fontWeight = FontWeight.Medium),
-                        color = colors.control,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable(onClick = onArchiveDone)
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
-                    )
-                }
-            }
-
-            KettuSegmentedControl(
-                options = listOf(
-                    BotWorkbenchTab.Work to KettuStrings.t("Dispatched work"),
-                    BotWorkbenchTab.Details to KettuStrings.t("Details"),
-                ),
-                selected = tab,
-                onSelect = { tab = it },
-                modifier = Modifier.fillMaxWidth(),
-            )
-
-            when (tab) {
-                BotWorkbenchTab.Work -> {
-                    if (requests.isEmpty()) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 28.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = KettuStrings.t("No active dispatches yet."),
-                                style = KettuType.facts,
-                                color = colors.ink3,
-                            )
-                        }
-                    } else {
-                        LazyColumn(
-                            modifier = Modifier.fillMaxWidth(),
-                            contentPadding = PaddingValues(bottom = 22.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            items(requests, key = { it.id }) { req ->
-                                val asEntry = BotDispatchEntry(
-                                    id = req.id,
-                                    requestId = req.id,
-                                    botId = req.botId,
-                                    title = req.title,
-                                    targetHostId = req.targetHostId,
-                                    targetHostName = req.targetHostName,
-                                    targetPlatform = req.targetPlatform,
-                                    projectPath = req.projectPath,
-                                    projectName = req.projectName,
-                                    agentId = req.agentId,
-                                    model = req.model,
-                                    branch = req.branch,
-                                    scope = req.scope,
-                                    sessionId = req.sessionId,
-                                    status = req.status,
-                                    sourceKind = req.source.kind,
-                                    sourceLabel = req.source.badgeLabel ?: req.source.senderLabel,
-                                    repliedAt = req.source.repliedAt,
-                                    summary = req.summary,
-                                    error = req.error,
-                                )
-                                BotDispatchCard(
-                                    entry = asEntry,
-                                    projectIcon = resolveProjectIcon(req.targetHostId, req.projectPath),
-                                    onOpenSession = req.sessionId?.let { sid ->
-                                        { onOpenSession(req.targetHostId, sid) }
-                                    },
-                                    onDetachSession = req.sessionId?.let { sid ->
-                                        { onDetachSession(req.targetHostId, sid) }
-                                    },
-                                    onRetry = { onRetryRequest(req.id) },
-                                    onCancel = { onCancelRequest(req.id) },
-                                )
-                            }
-                        }
-                    }
-                }
-
-                BotWorkbenchTab.Details -> {
-                    LazyColumn(
-                        modifier = Modifier.fillMaxWidth(),
-                        contentPadding = PaddingValues(bottom = 24.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        item(key = "status-limits") {
-                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text(
-                                    text = KettuStrings.t("Status & limits"),
-                                    style = KettuType.section,
-                                    color = colors.ink3,
-                                    modifier = Modifier.padding(horizontal = 4.dp),
-                                )
-                                KettuCard(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    cornerRadius = 16.dp,
-                                    padding = PaddingValues(0.dp),
-                                ) {
-                                    BotDetailKvRow(
-                                        label = KettuStrings.t("Active"),
-                                        first = true,
-                                        onClick = null,
-                                    ) {
-                                        KettuSwitch(
-                                            checked = !bot.paused,
-                                            enabled = isOnline,
-                                            onCheckedChange = { active -> onTogglePaused(!active) },
-                                        )
-                                    }
-                                    BotDetailKvRow(
-                                        label = KettuStrings.t("Today's dispatches"),
-                                        first = false,
-                                        onClick = null,
-                                    ) {
-                                        Text(
-                                            text = "${bot.todayCount} / ${bot.limits.maxDaily}",
-                                            style = KettuType.facts,
-                                            color = colors.ink3,
-                                        )
-                                    }
-                                    BotDetailKvRow(
-                                        label = KettuStrings.t("Concurrent ceiling"),
-                                        first = false,
-                                        onClick = null,
-                                    ) {
-                                        Text(
-                                            text = "${bot.activeCount} / ${bot.limits.maxConcurrent}",
-                                            style = KettuType.facts,
-                                            color = colors.ink3,
-                                        )
-                                    }
-                                    BotDetailKvRow(
-                                        label = KettuStrings.t("Permission ceiling"),
-                                        first = false,
-                                        onClick = if (isOnline) onEditBot else null,
-                                    ) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                        ) {
-                                            Text(
-                                                text = permissionCeilingLabel(bot.scope.level),
-                                                style = KettuType.facts,
-                                                color = colors.ink,
-                                            )
-                                            if (isOnline) {
-                                                KettuIconView(icon = KettuIcon.ChevronRight, size = 12.dp, tint = colors.faint)
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        item(key = "scope-instructions") {
-                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text(
-                                    text = KettuStrings.t("Scope & instructions"),
-                                    style = KettuType.section,
-                                    color = colors.ink3,
-                                    modifier = Modifier.padding(horizontal = 4.dp),
-                                )
-                                KettuCard(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    cornerRadius = 16.dp,
-                                    padding = PaddingValues(0.dp),
-                                ) {
-                                    BotDetailKvRow(
-                                        label = KettuStrings.t("Managed projects"),
-                                        first = true,
-                                        onClick = if (isOnline) onOpenProjects else null,
-                                    ) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                        ) {
-                                            Text(
-                                                text = botManagedProjectsSummary(bot),
-                                                style = KettuType.facts,
-                                                color = colors.ink,
-                                            )
-                                            if (isOnline) {
-                                                KettuIconView(icon = KettuIcon.ChevronRight, size = 12.dp, tint = colors.faint)
-                                            }
-                                        }
-                                    }
-                                    BotDetailKvRow(
-                                        label = KettuStrings.t("Default model"),
-                                        first = false,
-                                        onClick = if (isOnline) onEditBot else null,
-                                    ) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                        ) {
-                                            Text(
-                                                text = activeModelLabel,
-                                                style = KettuType.facts,
-                                                color = colors.ink,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                            if (isOnline) {
-                                                KettuIconView(icon = KettuIcon.ChevronRight, size = 12.dp, tint = colors.faint)
-                                            }
-                                        }
-                                    }
-                                    BotDetailKvRow(
-                                        label = KettuStrings.t("Role instructions (ROLE.md)"),
-                                        first = false,
-                                        onClick = if (isOnline) onEditBot else null,
-                                    ) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                        ) {
-                                            Text(
-                                                text = if (roleLineCount > 0) {
-                                                    KettuStrings.tf("^[%lld line](inflect: true)", roleLineCount)
-                                                } else {
-                                                    KettuStrings.t("Empty")
-                                                },
-                                                style = KettuType.facts,
-                                                color = colors.ink3,
-                                            )
-                                            if (isOnline) {
-                                                KettuIconView(icon = KettuIcon.ChevronRight, size = 12.dp, tint = colors.faint)
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        item(key = "details-actions") {
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                KettuButton(
-                                    text = KettuStrings.t("Edit Bot"),
-                                    icon = KettuIcon.Edit,
-                                    style = KettuButtonStyle.Primary,
-                                    enabled = isOnline,
-                                    onClick = onEditBot,
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
-                                KettuButton(
-                                    text = KettuStrings.t("Delete Bot"),
-                                    icon = KettuIcon.Trash,
-                                    style = KettuButtonStyle.Danger,
-                                    enabled = isOnline,
-                                    onClick = onDeleteBot,
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun BotDetailKvRow(
-    label: String,
-    first: Boolean,
-    onClick: (() -> Unit)?,
-    value: @Composable () -> Unit,
-) {
-    val colors = Palette.colors
-    Column(modifier = Modifier.fillMaxWidth()) {
-        if (!first) {
-            HorizontalDivider(
-                thickness = 0.5.dp,
-                color = colors.lineSubtle,
-                modifier = Modifier.padding(start = 14.dp),
-            )
-        }
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 46.dp)
-                .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
-                .padding(horizontal = 14.dp, vertical = 11.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Text(
-                text = label,
-                style = KettuType.body.copy(fontSize = 14.5.sp),
-                color = colors.ink,
-                modifier = Modifier.weight(1f),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            value()
         }
     }
 }

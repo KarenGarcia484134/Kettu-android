@@ -93,7 +93,7 @@ class HostCacheSyncTest {
 
             assertEquals(listOf("/work/alpha"), cache.projects.map { it.path })
             assertEquals(1900.0, cache.projects.single().pinnedAt)
-            assertEquals(0, cache.projects.single().order)
+            assertEquals(0.0, cache.projects.single().order)
             assertEquals(listOf("s-alpha"), cache.summaries.keys.toList())
 
             // 落盘后模拟冷启动从磁盘恢复，已删除项目与会话不得复活

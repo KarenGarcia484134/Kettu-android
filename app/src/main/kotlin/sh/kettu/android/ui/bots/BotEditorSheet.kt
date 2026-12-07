@@ -169,26 +169,11 @@ internal fun BotEditorSheet(
             },
         )
     }
-    var preset by remember(editorKey) {
-        mutableStateOf(
-            when {
-                editingBot != null && editingBot.avatar is BotAvatar.Preset ->
-                    (editingBot.avatar as BotAvatar.Preset).preset
-                initialTemplate != null -> initialTemplate.avatar.preset
-                else -> BotAvatarPreset.Architect
-            },
-        )
+    val initialAvatar = remember(editorKey) {
+        initialBotEditorAvatar(editingBot = editingBot, initialTemplate = initialTemplate)
     }
-    var palette by remember(editorKey) {
-        mutableStateOf(
-            when {
-                editingBot != null && editingBot.avatar is BotAvatar.Preset ->
-                    (editingBot.avatar as BotAvatar.Preset).palette
-                initialTemplate != null -> initialTemplate.avatar.palette
-                else -> BotAvatarPalette.FOX
-            },
-        )
-    }
+    var preset by remember(editorKey) { mutableStateOf(initialAvatar.preset) }
+    var palette by remember(editorKey) { mutableStateOf(initialAvatar.palette) }
     var avatarEdited by remember(editorKey) { mutableStateOf(false) }
 
     var name by remember(editorKey) {
@@ -551,7 +536,7 @@ internal fun BotEditorSheet(
                                 )
                             }
                         }
-                        val rows = BotAvatarPreset.ALL_PRESETS.chunked(4)
+                        val rows = remember { BotAvatarPreset.ALL_PRESETS.chunked(4) }
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             rows.forEach { rowPresets ->
                                 Row(
@@ -1455,11 +1440,12 @@ private fun AvatarPresetTile(
                 ),
             contentAlignment = Alignment.Center,
         ) {
-            Image(
-                painter = painterResource(id = preset.drawableRes()),
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize(),
+            BotOrigamiFigureView(
+                preset = preset,
+                palette = palette,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(4.dp),
             )
         }
     }

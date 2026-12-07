@@ -18,8 +18,10 @@ import kotlinx.coroutines.withContext
 import sh.kettu.android.system.Traces
 import sh.kettu.android.ui.composer.formatAttachmentBatchError
 import sh.kettu.android.ui.composer.planAttachmentBatch
+import sh.kettu.android.ui.session.ComposeSessionDisclosures
 import sh.kettu.android.ui.session.createImageThumbnailDataUrl
 import sh.kettu.kit.client.addAttachment
+import sh.kettu.kit.client.applySessionMcp
 import sh.kettu.kit.client.context
 import sh.kettu.kit.client.heldAttachments
 import sh.kettu.kit.client.removeAttachment
@@ -27,6 +29,7 @@ import sh.kettu.kit.client.runCommand
 import sh.kettu.kit.client.sideAsk
 import sh.kettu.kit.client.sideClear
 import sh.kettu.kit.client.sideStop
+import sh.kettu.kit.client.undoMcpChange
 import sh.kettu.kit.client.workflowSuggestions
 import sh.kettu.kit.core.HostRpcException
 import sh.kettu.kit.model.Attachment
@@ -34,6 +37,7 @@ import sh.kettu.kit.model.ConfigOption
 import sh.kettu.kit.model.ConfigValue
 import sh.kettu.kit.model.ContentRef
 import sh.kettu.kit.model.ContextBreakdown
+import sh.kettu.kit.model.DraftPageRef
 import sh.kettu.kit.model.HostEventMessage
 import sh.kettu.kit.model.LastRequest
 import sh.kettu.kit.model.OptimisticSendTracker
@@ -41,10 +45,15 @@ import sh.kettu.kit.model.OutputSpeed
 import sh.kettu.kit.model.PatchBatch
 import sh.kettu.kit.model.PastedText
 import sh.kettu.kit.model.PlanEntry
+import sh.kettu.kit.model.PluginMentionRef
 import sh.kettu.kit.model.PromptCacheDrop
+import sh.kettu.kit.model.PromptSuggestion
+import sh.kettu.kit.model.PromptSuggestionState
 import sh.kettu.kit.model.QueuedPrompt
 import sh.kettu.kit.model.ReplyAnnotation
 import sh.kettu.kit.model.RewoundView
+import sh.kettu.kit.model.RunningSendMode
+import sh.kettu.kit.model.SessionBrowserTab
 import sh.kettu.kit.model.extractContentDraftPayload
 import sh.kettu.kit.model.extractDraftPayload
 import sh.kettu.kit.model.SessionDraft
@@ -56,6 +65,7 @@ import sh.kettu.kit.model.ThreadEntry
 import sh.kettu.kit.model.ThreadRequest
 import sh.kettu.kit.model.ThreadState
 import sh.kettu.kit.model.ToolTimes
+import sh.kettu.kit.model.TurnRunState
 import sh.kettu.kit.model.UnsentMessage
 import sh.kettu.kit.model.UserContent
 import sh.kettu.kit.model.WorkflowSuggestion
@@ -90,7 +100,14 @@ data class SessionUiState(
     /** Validation or upload errors from the latest attachment batch. */
     val attachmentErrors: List<String> = emptyList(),
     val pendingFiles: List<String> = emptyList(),
+    val pendingPluginMentions: List<PluginMentionRef> = emptyList(),
+    /** Open browser tabs referenced via `@page:` mentions or the surfaces panel. */
+    val pendingPages: List<ContentRef.Page> = emptyList(),
     val annotations: List<ReplyAnnotation> = emptyList(),
+    /** Active inline next-message suggestion from the host after dismissal/send-hold filtering. */
+    val activeSuggestion: String? = null,
+    /** True while an optimistic send is holding the current suggestion hidden. */
+    val suggestionHoldingSend: Boolean = false,
     val unsent: List<UnsentMessage> = emptyList(),
     val sentHistory: List<String> = emptyList(),
     val contextBreakdown: ContextBreakdown? = null,
@@ -103,6 +120,10 @@ data class SessionUiState(
     val openedElsewhere: List<String> = emptyList(),
     /** Optimistic config-option picks applied immediately while `sessions.setConfigOption` settles. */
     val pendingConfigPicks: Map<String, ConfigValue> = emptyMap(),
+    /** Cached per-model effort options for optimistic `showing(...)` while model switches settle. */
+    val pendingAgentLevels: Map<String, ConfigOption> = emptyMap(),
+    /** Cached model IDs that expose no reasoning effort level for optimistic `showing(...)`. */
+    val pendingAgentNoLevels: List<String> = emptyList(),
     val answers: SessionAnswers = SessionAnswers(),
     /** Queued prompt id currently in flight for `sessions.sendNow`, preventing duplicate taps. */
     val sendingQueuedPromptId: String? = null,
@@ -110,11 +131,14 @@ data class SessionUiState(
     val rewinding: Boolean = false,
     /** True while `sessions.putBack` is in flight, disabling the Put back button. */
     val puttingBack: Boolean = false,
+    /** Increments whenever an MCP check, tool-change, or connection event arrives from the host. */
+    val mcpEventRevision: Long = 0L,
 ) {
     /** The composer holds something to send. */
     val hasDraftPayload: Boolean
         get() = draft.isNotBlank() || pasted.isNotEmpty() || attachments.isNotEmpty() ||
-            pendingFiles.isNotEmpty() || annotations.isNotEmpty()
+            pendingFiles.isNotEmpty() || pendingPluginMentions.isNotEmpty() ||
+            pendingPages.isNotEmpty() || annotations.isNotEmpty()
 
     /** Active set-aside turns from Edit from here until the next send or Put back. */
     val rewound: RewoundView?
@@ -124,7 +148,15 @@ data class SessionUiState(
     val configOptions: List<ConfigOption>
         get() {
             val base = sessionView?.config ?: emptyList()
-            return if (pendingConfigPicks.isEmpty()) base else base.showing(pendingConfigPicks)
+            return if (pendingConfigPicks.isEmpty()) {
+                base
+            } else {
+                base.showing(
+                    picks = pendingConfigPicks,
+                    levels = pendingAgentLevels,
+                    noLevels = pendingAgentNoLevels,
+                )
+            }
         }
 
     /** 当前会话中待发送排队消息列表。 */
@@ -184,11 +216,26 @@ data class SessionUiState(
     val pendingRequests: List<ThreadRequest>
         get() = answers.showing(waitingRequests)
 
-    /** 当前是否正在运行一个回合。 */
+    /** True when parked waiting only on a background task rather than actively generating. */
+    val isWaitingBackground: Boolean
+        get() = sessionView?.isWaitingBackground == true
+
+    /** True when a turn is actively running or awaiting approval (excludes parked background waits). */
     val isRunning: Boolean
+        get() = if (sessionView != null) {
+            sessionView.isActivelyRunning
+        } else {
+            summary?.status?.isRunning == true || summary?.turnStartedAt != null
+        }
+
+    /** True when outgoing messages should route through `sessions.queue` (active turn or background wait). */
+    val shouldQueueDelivery: Boolean
         get() = sessionView?.status?.isRunning == true ||
-            summary?.status?.isRunning == true ||
-            summary?.turnStartedAt != null
+            (sessionView == null && (summary?.status?.isRunning == true || summary?.turnStartedAt != null))
+
+    /** Turn-level run state controlling closing item settlement (`ChangesCard`, `Worked for`). */
+    val turnRunState: TurnRunState
+        get() = sessionView?.turnRunState ?: if (isRunning) TurnRunState.RUNNING else TurnRunState.IDLE
 }
 
 /**
@@ -259,6 +306,31 @@ class SessionModel(
     private val optimistic = OptimisticSendTracker()
     /** 客户端观测的工具调用执行起止时间追踪器，用于运行中卡片实时耗时展示。 */
     private val toolTimes = ToolTimes()
+    /** Per-session inline next-message suggestion state (dismissal + optimistic send holds). */
+    private val promptSuggestion = PromptSuggestionState()
+    /** Per-ID instant disclosure state isolated per row for LazyColumn tool/thought/work/changes rows. */
+    val disclosures = ComposeSessionDisclosures()
+
+    private fun syncSuggestion(cur: SessionUiState): SessionUiState {
+        val view = cur.sessionView
+        promptSuggestion.observe(
+            suggestion = view?.suggestion,
+            isRunning = cur.isRunning,
+        )
+        val nextActive = promptSuggestion.activeRawSuggestion()
+        val holding = promptSuggestion.isHoldingForSend
+        return if (cur.activeSuggestion == nextActive && cur.suggestionHoldingSend == holding) {
+            cur
+        } else {
+            cur.copy(activeSuggestion = nextActive, suggestionHoldingSend = holding)
+        }
+    }
+
+    /** Dismisses the currently displayed inline next-message suggestion locally. */
+    fun dismissSuggestion() {
+        promptSuggestion.dismiss()
+        _state.update { syncSuggestion(it) }
+    }
 
     /** 查询指定工具调用的客户端观测启动时间戳（毫秒，未观测到或已结束时返回 null）。 */
     fun toolStartMillis(entryId: String): Long? = toolTimes.startMillis(entryId)
@@ -304,6 +376,7 @@ class SessionModel(
         openOnScreen = true
         lastClosedAtMs = 0L
         host.onSessionShown(ref.sessionId)
+        host.ensureBrowserTabs(ref.sessionId)
         startSnapshotLoad(
             watchAndOpen = true,
             loadCacheIfMissing = true,
@@ -427,13 +500,19 @@ class SessionModel(
             is HostEventMessage.SessionSummaryUpdated -> {
                 if (event.summary.id == ref.sessionId) {
                     flushPendingPatches()
-                    _state.update { it.copy(summary = event.summary) }
+                    _state.update { syncSuggestion(it.copy(summary = event.summary)) }
                 }
             }
             is HostEventMessage.SessionPatches -> {
                 if (event.batch.sessionId == ref.sessionId) {
                     enqueuePatchBatch(event.batch)
                 }
+            }
+            is HostEventMessage.McpCheckChanged,
+            is HostEventMessage.McpToolsChanged,
+            is HostEventMessage.MarketConnectionChanged,
+            -> {
+                _state.update { it.copy(mcpEventRevision = it.mcpEventRevision + 1L) }
             }
             is HostEventMessage.Other -> {
                 val suggestion = WorkflowSuggestion.fromEvent(event.json)
@@ -518,7 +597,7 @@ class SessionModel(
                 cur.apply(batches, partial = cur.older != null)
                 optimistic.onPatchesApplied(cur, batches, host.ownDeviceId)
                 toolTimes.observe(cur, nowMs())
-                _state.update { it.withThread(cur) }
+                _state.update { syncSuggestion(it.withThread(cur)) }
                 host.cacheThread(cur)
             }.onFailure {
                 // Sequence gap or patch mismatch: invalidate live state and fetch a fresh snapshot.
@@ -650,10 +729,12 @@ class SessionModel(
                 optimistic.onSnapshotLoaded(thread, host.ownDeviceId)
                 toolTimes.observe(thread, nowMs())
                 _state.update { cur ->
-                    cur.withThread(thread).copy(
-                        summary = host.sessionSummary(ref.sessionId) ?: cur.summary,
-                        loading = false,
-                        error = null,
+                    syncSuggestion(
+                        cur.withThread(thread).copy(
+                            summary = host.sessionSummary(ref.sessionId) ?: cur.summary,
+                            loading = false,
+                            error = null,
+                        ),
                     )
                 }
                 host.cacheThread(thread)
@@ -706,6 +787,7 @@ class SessionModel(
                 annotations = now.annotations,
                 attachments = now.attachments,
                 files = now.pendingFiles,
+                pages = now.pendingPages.map { DraftPageRef.fromContentRef(it) },
                 unsent = now.unsent,
                 switchAgentId = now.pendingSwitchAgentId,
                 summarize = now.summarizeBeforeSwitch,
@@ -748,6 +830,63 @@ class SessionModel(
 
     fun removeSharedFile(path: String) {
         editDraft { it.copy(pendingFiles = it.pendingFiles.filterNot { f -> f == path }) }
+    }
+
+    fun addPluginMention(ref: PluginMentionRef) {
+        editDraft { cur ->
+            val next = cur.pendingPluginMentions
+                .filterNot { it.pluginId == ref.pluginId && it.source == ref.source && it.item == ref.item } + ref
+            cur.copy(pendingPluginMentions = next)
+        }
+    }
+
+    fun removePluginMention(ref: PluginMentionRef) {
+        editDraft { cur ->
+            cur.copy(
+                pendingPluginMentions = cur.pendingPluginMentions.filterNot {
+                    it.pluginId == ref.pluginId && it.source == ref.source && it.item == ref.item
+                },
+            )
+        }
+    }
+
+    /** Stages a browser tab reference (`ContentRef.Page`) to send alongside the next message. */
+    fun addPageMention(tab: SessionBrowserTab) {
+        addPageRef(tab.ref)
+    }
+
+    /** Stages a structured [ContentRef.Page] reference, deduplicating by `tabId`. */
+    fun addPageRef(ref: ContentRef.Page) {
+        editDraft { cur ->
+            val next = cur.pendingPages.filterNot { it.tabId == ref.tabId } + ref
+            cur.copy(pendingPages = next)
+        }
+    }
+
+    /** Removes a staged browser tab reference by [tabId]. */
+    fun removePageRef(tabId: String) {
+        editDraft { cur ->
+            cur.copy(pendingPages = cur.pendingPages.filterNot { it.tabId == tabId })
+        }
+    }
+
+    /**
+     * Inserts `@page:<shortId>` into the composer draft and attaches [tab]'s structured page ref
+     * (used when tapping an open browser tab in the Surfaces / Terminal sheet).
+     */
+    fun referenceBrowserTab(tab: SessionBrowserTab) {
+        editDraft { cur ->
+            val token = tab.mentionToken
+            val nextDraft = when {
+                cur.draft.contains(token) -> cur.draft
+                cur.draft.isEmpty() -> "$token "
+                cur.draft.last().isWhitespace() -> "${cur.draft}$token "
+                else -> "${cur.draft} $token "
+            }
+            val nextPages = cur.pendingPages.filterNot { it.tabId == tab.id } + tab.ref
+            cur.copy(draft = nextDraft, pendingPages = nextPages)
+        }
+        maybeAttachEarly(tab.mentionToken)
     }
 
     fun addPaste(text: String) {
@@ -940,6 +1079,92 @@ class SessionModel(
         _state.update { it.copy(findQuery = query) }
     }
 
+    /** Whether the session's active agent supports steering messages into a running turn. */
+    val supportsSteering: Boolean
+        get() {
+            val agentId = _state.value.sessionView?.agentId ?: _state.value.summary?.agentId ?: return false
+            return host.state.value.agents.firstOrNull { it.id == agentId }?.capabilities?.steering == true
+        }
+
+    /** Sends the current draft, honoring [runningMode] when a turn is already running. */
+    fun send(runningMode: RunningSendMode) {
+        val effective = runningMode.effectiveMode(supportsSteering = supportsSteering)
+        send(steerNow = effective == RunningSendMode.STEER)
+    }
+
+    /**
+     * Sends a suggested next message immediately (e.g. from the long-press "Send now" menu)
+     * without overwriting any draft, holding the suggestion optimistically until the RPC settles
+     * and restoring it cleanly if the send fails.
+     */
+    fun sendSuggestion(rawSuggestion: String, runningMode: RunningSendMode = RunningSendMode.QUEUE) {
+        val text = PromptSuggestion.acceptedText(rawSuggestion) ?: return
+        val cur = _state.value
+        val content = listOf<UserContent>(UserContent.Text(text))
+        val sentAt = nowMs()
+        val message = UnsentMessage(
+            text = text,
+            content = content,
+            createdAt = sentAt,
+        )
+        if (!host.isOnline) {
+            editDraft { it.copy(unsent = it.unsent + message) }
+            return
+        }
+        val hold = promptSuggestion.beginSend()
+        val shouldQueue = cur.shouldQueueDelivery
+        val steerNow = cur.isRunning &&
+            runningMode.effectiveMode(supportsSteering = supportsSteering) == RunningSendMode.STEER
+        val optimisticEntry = if (!shouldQueue) {
+            val thread = _state.value.thread
+            val created = optimistic.beginSend(
+                content = content,
+                thread = thread,
+                sentAtMs = sentAt,
+            )
+            if (thread != null) {
+                _state.update { syncSuggestion(it.withThread(thread)) }
+            } else {
+                _state.update { syncSuggestion(it) }
+            }
+            created
+        } else {
+            _state.update { syncSuggestion(it) }
+            null
+        }
+        sending += 1
+        scope.launch {
+            var succeeded = false
+            try {
+                if (shouldQueue) {
+                    val queuedId = host.client.queue(ref.sessionId, content)
+                    if (steerNow && queuedId != null) {
+                        runCatching { host.client.steer(ref.sessionId, queuedId) }
+                            .onFailure { host.reportActionError(it.message) }
+                    }
+                } else {
+                    host.client.prompt(ref.sessionId, content)
+                }
+                succeeded = true
+            } catch (e: Throwable) {
+                if (optimisticEntry != null) {
+                    val currentThread = _state.value.thread
+                    val stillPending = optimistic.cancel(optimisticEntry.id, currentThread)
+                    if (stillPending && currentThread != null) {
+                        _state.update { it.withThread(currentThread) }
+                    }
+                }
+                val errText = e.message?.takeIf { it.isNotBlank() } ?: KettuStrings.t("Not sent yet")
+                host.reportActionError(errText)
+                if (e is CancellationException) throw e
+            } finally {
+                sending -= 1
+                promptSuggestion.endSend(hold, succeeded = succeeded)
+                _state.update { syncSuggestion(it) }
+            }
+        }
+    }
+
     /**
      * 发送输入框当前内容：支持切换 Agent、运行中排队/插话、立即发送以及离线暂存。
      * 在线立即发送时马上在对话流末尾插入乐观 `.User` 气泡（前缀 `optimistic:`），
@@ -953,12 +1178,20 @@ class SessionModel(
         val savedAttachments = cur.attachments
         val savedAnnotations = cur.annotations
         val savedPendingFiles = cur.pendingFiles
+        val savedPluginMentions = cur.pendingPluginMentions
+        val savedPages = cur.pendingPages
         val text = buildPromptText(composedBody(cur), cur.annotations)
         val content = buildList {
             if (text.isNotEmpty()) add(UserContent.Text(text))
             cur.attachments.forEach { add(UserContent.Ref(ContentRef.AttachmentRef(it))) }
             cur.pendingFiles.forEach { filePath ->
                 add(UserContent.Ref(ContentRef.Link(uri = filePath, name = filePath.substringAfterLast('/'))))
+            }
+            cur.pendingPluginMentions.forEach { mention ->
+                add(UserContent.Ref(ContentRef.Plugin(mention)))
+            }
+            cur.pendingPages.forEach { page ->
+                add(UserContent.Ref(page))
             }
         }
         val sentAt = nowMs()
@@ -970,19 +1203,25 @@ class SessionModel(
             summarize = cur.summarizeBeforeSwitch,
         )
         val online = host.isOnline
-        val immediatePrompt = online && message.switchAgentId == null && !cur.isRunning
+        val shouldQueue = cur.shouldQueueDelivery
+        val immediatePrompt = online && message.switchAgentId == null && !shouldQueue
+        val suggestionHold = if (online) promptSuggestion.beginSend() else null
         editDraft {
-            it.copy(
-                draft = "",
-                pasted = emptyList(),
-                attachments = emptyList(),
-                attachmentErrors = emptyList(),
-                annotations = emptyList(),
-                pendingFiles = emptyList(),
-                replyInsteadMode = false,
-                pendingSwitchAgentId = null,
-                sentHistory = if (text.isEmpty()) it.sentHistory else (listOf(text) + it.sentHistory).distinct().take(40),
-                unsent = if (online) it.unsent else it.unsent + message,
+            syncSuggestion(
+                it.copy(
+                    draft = "",
+                    pasted = emptyList(),
+                    attachments = emptyList(),
+                    attachmentErrors = emptyList(),
+                    annotations = emptyList(),
+                    pendingFiles = emptyList(),
+                    pendingPluginMentions = emptyList(),
+                    pendingPages = emptyList(),
+                    replyInsteadMode = false,
+                    pendingSwitchAgentId = null,
+                    sentHistory = if (text.isEmpty()) it.sentHistory else (listOf(text) + it.sentHistory).distinct().take(40),
+                    unsent = if (online) it.unsent else it.unsent + message,
+                ),
             )
         }
         if (!online) return
@@ -1005,6 +1244,7 @@ class SessionModel(
 
         sending += 1
         scope.launch {
+            var succeeded = false
             try {
                 val switchTo = message.switchAgentId
                 if (switchTo != null) {
@@ -1014,9 +1254,9 @@ class SessionModel(
                         content = content,
                         summarize = message.summarize,
                     )
-                } else if (cur.isRunning) {
+                } else if (shouldQueue) {
                     val queuedId = host.client.queue(ref.sessionId, content)
-                    if (steerNow && queuedId != null) {
+                    if (steerNow && cur.isRunning && queuedId != null) {
                         // 消息已排入队列，仅插话失败时留在队列中并提示错误
                         runCatching { host.client.steer(ref.sessionId, queuedId) }
                             .onFailure { host.reportActionError(it.message) }
@@ -1024,6 +1264,7 @@ class SessionModel(
                 } else {
                     host.client.prompt(ref.sessionId, content)
                 }
+                succeeded = true
             } catch (e: Throwable) {
                 if (optimisticEntry != null) {
                     val currentThread = _state.value.thread
@@ -1043,6 +1284,8 @@ class SessionModel(
                                     attachments = savedAttachments,
                                     annotations = savedAnnotations,
                                     pendingFiles = savedPendingFiles,
+                                    pendingPluginMentions = savedPluginMentions,
+                                    pendingPages = savedPages,
                                 )
                             }
                         } else {
@@ -1056,6 +1299,10 @@ class SessionModel(
                 if (e is CancellationException) throw e
             } finally {
                 sending -= 1
+                if (suggestionHold != null) {
+                    promptSuggestion.endSend(suggestionHold, succeeded = succeeded)
+                    _state.update { syncSuggestion(it) }
+                }
             }
         }
     }
@@ -1108,6 +1355,8 @@ class SessionModel(
         val refs = message.content.mapNotNull { (it as? UserContent.Ref)?.ref }
         val records = refs.mapNotNull { (it as? ContentRef.AttachmentRef)?.attachment }
         val files = refs.mapNotNull { (it as? ContentRef.Link)?.uri }
+        val plugins = refs.mapNotNull { (it as? ContentRef.Plugin)?.mention }
+        val pages = refs.mapNotNull { it as? ContentRef.Page }
         editDraft { cur ->
             val restoresSwitch = cur.pendingSwitchAgentId == null && message.switchAgentId != null
             cur.copy(
@@ -1119,6 +1368,10 @@ class SessionModel(
                 },
                 attachments = (records + cur.attachments).distinctBy { it.id },
                 pendingFiles = (files + cur.pendingFiles).distinct(),
+                pendingPluginMentions = (plugins + cur.pendingPluginMentions).distinctBy {
+                    Triple(it.pluginId, it.source, it.item)
+                },
+                pendingPages = (pages + cur.pendingPages).distinctBy { it.tabId },
                 pendingSwitchAgentId = if (restoresSwitch) message.switchAgentId else cur.pendingSwitchAgentId,
                 summarizeBeforeSwitch = if (restoresSwitch) message.summarize else cur.summarizeBeforeSwitch,
             )
@@ -1213,6 +1466,10 @@ class SessionModel(
                         draft = mergedDraft,
                         attachments = (payload.attachments + latest.attachments).distinctBy { it.id },
                         pendingFiles = (payload.links + latest.pendingFiles).distinct(),
+                        pendingPluginMentions = (payload.pluginMentions + latest.pendingPluginMentions).distinctBy {
+                            Triple(it.pluginId, it.source, it.item)
+                        },
+                        pendingPages = (payload.pages + latest.pendingPages).distinctBy { it.tabId },
                         replyInsteadMode = false,
                     )
                 }
@@ -1247,6 +1504,8 @@ class SessionModel(
                         annotations = emptyList(),
                         attachments = payload.attachments,
                         pendingFiles = payload.links,
+                        pendingPluginMentions = payload.pluginMentions,
+                        pendingPages = payload.pages,
                     )
                 }
             } catch (e: CancellationException) {
@@ -1262,18 +1521,25 @@ class SessionModel(
 
     fun setConfigOption(optionId: String, value: ConfigValue) {
         val agentId = _state.value.sessionView?.agentId ?: _state.value.summary?.agentId
-        val agentLevels = agentId?.let { id ->
-            host.state.value.agentOptions.firstOrNull { it.agentId == id }?.levels
-        }.orEmpty()
+        val agentEntry = agentId?.let { id ->
+            host.state.value.agentOptions.firstOrNull { it.agentId == id }
+        }
+        val agentLevels = agentEntry?.levels.orEmpty()
+        val agentNoLevels = agentEntry?.noLevels.orEmpty()
         _state.update { cur ->
             val nextPending = applyConfigOptionPick(
                 picks = cur.pendingConfigPicks,
                 options = cur.configOptions,
                 levels = agentLevels,
+                noLevels = agentNoLevels,
                 optionId = optionId,
                 value = value,
             )
-            cur.copy(pendingConfigPicks = nextPending)
+            cur.copy(
+                pendingConfigPicks = nextPending,
+                pendingAgentLevels = agentLevels,
+                pendingAgentNoLevels = agentNoLevels,
+            )
         }
         scope.launch {
             configOptionMutex.withLock {
@@ -1320,9 +1586,11 @@ class SessionModel(
                         optimistic.onSnapshotLoaded(next, host.ownDeviceId)
                         toolTimes.observe(next, nowMs())
                         _state.update { cur ->
-                            cur.withThread(next).copy(
-                                summary = host.sessionSummary(ref.sessionId) ?: cur.summary,
-                                pendingConfigPicks = prunePending(cur.pendingConfigPicks),
+                            syncSuggestion(
+                                cur.withThread(next).copy(
+                                    summary = host.sessionSummary(ref.sessionId) ?: cur.summary,
+                                    pendingConfigPicks = prunePending(cur.pendingConfigPicks),
+                                ),
                             )
                         }
                         host.cacheThread(next)
@@ -1396,6 +1664,10 @@ class SessionModel(
                             },
                             attachments = (payload.attachments + cur.attachments).distinctBy { it.id },
                             pendingFiles = (payload.links + cur.pendingFiles).distinct(),
+                            pendingPluginMentions = (payload.pluginMentions + cur.pendingPluginMentions).distinctBy {
+                                Triple(it.pluginId, it.source, it.item)
+                            },
+                            pendingPages = (payload.pages + cur.pendingPages).distinctBy { it.tabId },
                         )
                     }
                 }
@@ -1488,6 +1760,21 @@ class SessionModel(
         }
     }
 
+    /** Applies updated library MCP servers immediately so the next turn attaches with them. */
+    suspend fun applySessionMcp(): Result<Unit> = runCatching {
+        host.client.applySessionMcp(ref.sessionId)
+    }.onFailure { err ->
+        if (err is CancellationException) throw err
+    }
+
+    /** Undoes a completed `mcp_change` switch entry unless a switched target changed since. */
+    suspend fun undoMcpChange(entryId: String): Result<Unit> = runCatching {
+        host.client.undoMcpChange(ref.sessionId, entryId)
+    }.onFailure { err ->
+        if (err is CancellationException) throw err
+        host.reportActionError(failureWords(err, host.state.value.name))
+    }
+
     private fun buildDraftContent(state: SessionUiState): List<UserContent> {
         val text = buildPromptText(composedBody(state), state.annotations)
         return buildList {
@@ -1495,6 +1782,12 @@ class SessionModel(
             state.attachments.forEach { add(UserContent.Ref(ContentRef.AttachmentRef(it))) }
             state.pendingFiles.forEach { filePath ->
                 add(UserContent.Ref(ContentRef.Link(uri = filePath, name = filePath.substringAfterLast('/'))))
+            }
+            state.pendingPluginMentions.forEach { mention ->
+                add(UserContent.Ref(ContentRef.Plugin(mention)))
+            }
+            state.pendingPages.forEach { page ->
+                add(UserContent.Ref(page))
             }
         }
     }
@@ -1523,6 +1816,7 @@ private fun SessionUiState.restoring(saved: SessionDraft?): SessionUiState {
         annotations = saved.annotations,
         attachments = saved.attachments,
         pendingFiles = saved.files,
+        pendingPages = saved.pages.map { it.toContentRef() },
         pendingSwitchAgentId = saved.switchAgentId,
         summarizeBeforeSwitch = saved.summarize,
         unsent = saved.unsent.map { if (it.failure == null) it.copy(failure = KettuStrings.t("Not sent yet")) else it },

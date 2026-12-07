@@ -1,0 +1,805 @@
+package sh.kettu.android.ui.main
+
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.LocalIndication
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.indication
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
+import sh.kettu.android.app.AppModel
+import sh.kettu.android.app.AppRoute
+import sh.kettu.android.app.HostModel
+import sh.kettu.android.app.HostUiState
+import sh.kettu.android.app.KettuStrings
+import sh.kettu.android.app.RelayDisplay
+import sh.kettu.android.theme.HostSystemIcon
+import sh.kettu.android.theme.KettuIcon
+import sh.kettu.android.theme.KettuIconView
+import sh.kettu.android.theme.KettuType
+import sh.kettu.android.theme.Palette
+import sh.kettu.android.ui.common.ConnectionStatusDot
+import sh.kettu.android.ui.common.DropdownMenu
+import sh.kettu.android.ui.common.HostLinkVisual
+import sh.kettu.android.ui.common.KettuCard
+import sh.kettu.android.ui.common.KettuGlassStyle
+import sh.kettu.android.ui.common.ModalBottomSheet
+import sh.kettu.android.ui.common.kettuGlass
+import sh.kettu.android.ui.common.kettuPressScale
+import sh.kettu.android.ui.home.buildHostHomeTree
+import sh.kettu.kit.remote.ClosingReason
+import sh.kettu.kit.remote.HostReach
+import sh.kettu.kit.remote.Relay
+import sh.kettu.kit.remote.RelayRegionService
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+
+/**
+ * Formats how this device reaches the computer for [ComputerPickerSheet] and quick menu:
+ * `"Same network"`, `"Kettu relay · Tokyo"`, `"Your relay"`, `"Reconnecting · 2 min"`,
+ * `"Offline since yesterday, 22:14"`, or `"Needs a Kettu update"`.
+ */
+fun HostUiState.pickerConnection(
+    regionSnapshot: RelayRegionService.Snapshot = RelayRegionService.Snapshot(),
+    main: String = Relay.MAIN,
+    nowMs: Long = System.currentTimeMillis(),
+): String {
+    if (needsKettuUpdate) return KettuStrings.t("Needs a Kettu update")
+    if (linkVisual != HostLinkVisual.Online && isActivelyRestartingForUpdate(nowMs)) {
+        return KettuStrings.t("Restarting to install update…")
+    }
+    return when (effectiveLinkVisual(nowMs)) {
+        HostLinkVisual.Online -> when (val r = reach) {
+            is HostReach.Direct -> KettuStrings.t("Same network")
+            is HostReach.Relay -> {
+                if (RelayDisplay.isOwnRelayRoute(r, this, regionSnapshot, main)) {
+                    KettuStrings.t("Your relay")
+                } else {
+                    val region = RelayDisplay.resolveOfficialRelayRegionName(
+                        origin = r.origin,
+                        snapshot = regionSnapshot,
+                        main = main,
+                        regionHint = r.region,
+                    )
+                    KettuStrings.tf("Kettu relay · %@", region)
+                }
+            }
+            else -> KettuStrings.t("Online")
+        }
+        HostLinkVisual.Connecting -> KettuStrings.t("Connecting…")
+        HostLinkVisual.Reconnecting -> {
+            val since = disconnectedAtMs
+            val elapsedSec = if (since != null) (nowMs - since) / 1000L else 0L
+            if (elapsedSec >= 60L) {
+                val mins = (elapsedSec / 60L).toInt()
+                "${KettuStrings.t("Reconnecting")} · ${KettuStrings.tf("%d min", mins)}"
+            } else {
+                KettuStrings.t("Reconnecting…")
+            }
+        }
+        HostLinkVisual.Failed -> closingReasonNotice(closingReason) ?: KettuStrings.t("Can’t connect")
+        HostLinkVisual.Offline -> {
+            val since = lastOnlineMs ?: disconnectedAtMs
+            if (since != null && since > 0L) {
+                KettuStrings.tf("Offline since %@", formatOfflineSeen(since, nowMs))
+            } else {
+                KettuStrings.t("Offline")
+            }
+        }
+    }
+}
+
+private fun closingReasonNotice(reason: ClosingReason?): String? = when (reason) {
+    ClosingReason.REMOVED -> KettuStrings.t("Removed from this computer")
+    ClosingReason.REJECTED -> KettuStrings.t("Access refused")
+    ClosingReason.UPDATE_CLIENT -> KettuStrings.t("Update Kettu on this device")
+    ClosingReason.UPDATE_HOST -> KettuStrings.t("Needs a Kettu update")
+    ClosingReason.OTHER_ACCOUNT -> KettuStrings.t("Signed in to another account")
+    ClosingReason.REMOTE_OFF -> KettuStrings.t("Remote access is off")
+    ClosingReason.STOPPING -> KettuStrings.t("Kettu is restarting")
+    ClosingReason.UNAVAILABLE -> KettuStrings.t("Computer is unavailable")
+    ClosingReason.INVALID -> KettuStrings.t("Can’t connect")
+    null -> null
+}
+
+internal fun formatOfflineSeen(
+    epochMs: Long,
+    nowMs: Long = System.currentTimeMillis(),
+    zoneId: ZoneId = ZoneId.systemDefault(),
+    locale: Locale = Locale.getDefault(),
+): String {
+    val dt = Instant.ofEpochMilli(epochMs).atZone(zoneId)
+    val nowDate = Instant.ofEpochMilli(nowMs).atZone(zoneId).toLocalDate()
+    val date: LocalDate = dt.toLocalDate()
+    val timeText = DateTimeFormatter.ofPattern("HH:mm", locale).format(dt)
+    return when {
+        date == nowDate -> timeText
+        date == nowDate.minusDays(1) -> "${KettuStrings.t("yesterday")}, $timeText"
+        else -> {
+            val pattern = if (date.year == nowDate.year) "MMM d, HH:mm" else "yyyy/MM/dd HH:mm"
+            DateTimeFormatter.ofPattern(pattern, locale).format(dt)
+        }
+    }
+}
+
+/** Subtitle builders for the computer picker sheet and quick menu. */
+object ComputerLines {
+    /** `"2 of 3 online · 1 needs you"`. */
+    fun all(hostStates: List<HostUiState>, needs: Int): String {
+        val online = hostStates.count { it.effectiveLinkVisual() == HostLinkVisual.Online }
+        val parts = mutableListOf(KettuStrings.tf("%d of %d online", online, hostStates.size))
+        if (needs > 0) parts.add(KettuStrings.tf("%d needs you", needs))
+        return parts.joinToString(" · ")
+    }
+
+    /** `"Kettu relay · Tokyo · 2 running · 1 needs you"`. */
+    fun host(
+        hostState: HostUiState,
+        running: Int,
+        needs: Int,
+        regionSnapshot: RelayRegionService.Snapshot = RelayRegionService.Snapshot(),
+        main: String = Relay.MAIN,
+        nowMs: Long = System.currentTimeMillis(),
+    ): String {
+        val parts = mutableListOf(hostState.pickerConnection(regionSnapshot, main, nowMs))
+        if (running > 0) parts.add(KettuStrings.tf("%d running", running))
+        if (needs > 0) parts.add(KettuStrings.tf("%d needs you", needs))
+        return parts.joinToString(" · ")
+    }
+}
+
+/** Computer state indicator: still amber dot while awaiting a Kettu update, else connection mark. */
+@Composable
+fun ComputerDot(
+    hostState: HostUiState,
+    size: Dp = 7.dp,
+    modifier: Modifier = Modifier,
+) {
+    val colors = Palette.colors
+    if (hostState.needsKettuUpdate) {
+        Box(
+            modifier = modifier
+                .size(size)
+                .clip(CircleShape)
+                .background(colors.limitWarn),
+        )
+    } else {
+        ConnectionStatusDot(state = hostState.effectiveLinkVisual(), size = size, modifier = modifier)
+    }
+}
+
+/**
+ * Compact capsule beside the Account avatar showing either `"All"` or the picked computer's OS
+ * mark, name, and state dot:
+ * - **Tap** opens [ComputerPickerSheet] (native M3 [ModalBottomSheet])
+ * - **Long-press** opens a native [DropdownMenu] (`ComputerMenuItems`) for quick inline switching.
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun ComputerScopeCapsule(
+    app: AppModel,
+    onNavigate: (AppRoute) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = Palette.colors
+    val haptic = LocalHapticFeedback.current
+    val appState by app.state.collectAsState()
+    val regionSnapshot by app.regionSnapshot.collectAsState()
+    val hosts = appState.hosts
+    val hostStates = hosts.associate { it.id to it.state.collectAsState().value }
+    val pickedId = appState.hostFilter?.takeIf { id -> hosts.any { it.id == id } }
+    val pickedState = pickedId?.let { hostStates[it] }
+
+    var sheetOpen by remember { mutableStateOf(false) }
+    var quickMenuOpen by remember { mutableStateOf(false) }
+
+    val countsByHost = remember(hosts, hostStates) {
+        hosts.associate { h ->
+            val st = hostStates[h.id]
+            val counts = if (st != null) computeHostHomeCounts(h, st) else HostHomeCounts(0, 0)
+            h.id to counts
+        }
+    }
+
+    Box(modifier = modifier) {
+        Box(
+            modifier = Modifier
+                .kettuPressScale(pressedScale = 0.95f)
+                .kettuGlass(
+                    shape = CircleShape,
+                    style = KettuGlassStyle.Surface,
+                    shadowElevation = 4.dp,
+                )
+                .combinedClickable(
+                    onClick = { sheetOpen = true },
+                    onLongClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        quickMenuOpen = true
+                    },
+                ),
+        ) {
+            Row(
+                modifier = Modifier
+                    .height(38.dp)
+                    .padding(start = 11.dp, end = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (pickedState == null) {
+                    KettuIconView(icon = KettuIcon.Layers, size = 16.dp, tint = colors.ink)
+                    Text(
+                        text = KettuStrings.t("All"),
+                        style = KettuType.buttonSmall.copy(fontSize = 14.5.sp),
+                        color = colors.ink,
+                        maxLines = 1,
+                    )
+                } else {
+                    HostSystemIcon(system = pickedState.platform, size = 15.dp, tint = colors.ink)
+                    Text(
+                        text = pickedState.name,
+                        style = KettuType.buttonSmall.copy(fontSize = 14.5.sp),
+                        color = colors.ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.widthIn(max = 132.dp),
+                    )
+                    ComputerDot(hostState = pickedState, size = 7.dp)
+                }
+                KettuIconView(icon = KettuIcon.ChevronDown, size = 13.dp, tint = colors.ink3)
+            }
+        }
+
+        // Long-press quick switch DropdownMenu (ComputerMenuItems)
+        DropdownMenu(
+            expanded = quickMenuOpen,
+            onDismissRequest = { quickMenuOpen = false },
+        ) {
+            if (hosts.isNotEmpty()) {
+                val allStates = hosts.mapNotNull { hostStates[it.id] }
+                val totalNeeds = countsByHost.values.sumOf { it.needs }
+                DropdownMenuItem(
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                            Text(
+                                text = KettuStrings.t("All"),
+                                style = KettuType.rowTitle.copy(fontSize = 14.5.sp),
+                                color = colors.ink,
+                            )
+                            Text(
+                                text = ComputerLines.all(allStates, needs = totalNeeds),
+                                style = KettuType.facts,
+                                color = colors.ink3,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    },
+                    leadingIcon = { KettuIconView(icon = KettuIcon.Layers, size = 16.dp, tint = colors.ink) },
+                    trailingIcon = if (pickedId == null) {
+                        { KettuIconView(icon = KettuIcon.Check, size = 16.dp, tint = colors.control) }
+                    } else null,
+                    onClick = {
+                        quickMenuOpen = false
+                        app.pickComputer(null)
+                    },
+                )
+                hosts.forEach { host ->
+                    val st = hostStates[host.id] ?: return@forEach
+                    val c = countsByHost[host.id] ?: HostHomeCounts(0, 0)
+                    DropdownMenuItem(
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                                Text(
+                                    text = st.name,
+                                    style = KettuType.rowTitle.copy(fontSize = 14.5.sp),
+                                    color = colors.ink,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = ComputerLines.host(
+                                        hostState = st,
+                                        running = c.running,
+                                        needs = c.needs,
+                                        regionSnapshot = regionSnapshot,
+                                        main = app.regions.main,
+                                    ),
+                                    style = KettuType.facts,
+                                    color = if (st.needsKettuUpdate) colors.warning else colors.ink3,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        },
+                        leadingIcon = { HostSystemIcon(system = st.platform, size = 16.dp, tint = colors.ink) },
+                        trailingIcon = if (pickedId == host.id) {
+                            { KettuIconView(icon = KettuIcon.Check, size = 16.dp, tint = colors.control) }
+                        } else null,
+                        onClick = {
+                            quickMenuOpen = false
+                            app.pickComputer(host.id)
+                        },
+                    )
+                }
+                HorizontalDivider(thickness = 0.5.dp, color = colors.line)
+            }
+            DropdownMenuItem(
+                text = { Text(KettuStrings.t("Add a computer…"), style = KettuType.rowTitle.copy(fontSize = 14.5.sp), color = colors.ink) },
+                leadingIcon = { KettuIconView(icon = KettuIcon.Plus, size = 16.dp, tint = colors.ink) },
+                onClick = {
+                    quickMenuOpen = false
+                    onNavigate(AppRoute.AddComputer)
+                },
+            )
+            DropdownMenuItem(
+                text = { Text(KettuStrings.t("Manage computers…"), style = KettuType.rowTitle.copy(fontSize = 14.5.sp), color = colors.ink) },
+                leadingIcon = { KettuIconView(icon = KettuIcon.Computer, size = 16.dp, tint = colors.ink) },
+                onClick = {
+                    quickMenuOpen = false
+                    onNavigate(AppRoute.Hosts)
+                },
+            )
+        }
+    }
+
+    if (sheetOpen) {
+        ComputerPickerSheet(
+            app = app,
+            hosts = hosts,
+            hostStates = hostStates,
+            countsByHost = countsByHost,
+            pickedId = pickedId,
+            regionSnapshot = regionSnapshot,
+            onDismiss = { sheetOpen = false },
+            onNavigate = { route ->
+                sheetOpen = false
+                onNavigate(route)
+            },
+        )
+    }
+}
+
+internal data class HostHomeCounts(
+    val running: Int,
+    val needs: Int,
+)
+
+internal fun computeHostHomeCounts(host: HostModel, st: HostUiState): HostHomeCounts {
+    val nodes = buildHostHomeTree(host, st)
+    val needs = nodes.sumOf { it.requestsCount } + st.waitingBotWorkSessions.size
+    val running = nodes.count { it.running && !it.needsYou }
+    return HostHomeCounts(running = running, needs = needs)
+}
+
+/**
+ * 判断电脑选择弹窗底部操作卡是否展示内联“添加电脑”入口：
+ * 已有电脑时由顶栏右侧 `+` 按钮统一承载添加动作，避免同屏出现两个重复入口；
+ * 仅在尚未添加任何电脑时在底部卡补出主操作引导行。
+ */
+internal fun shouldShowInlineAddComputerAction(hostCount: Int): Boolean = hostCount == 0
+
+/** 电脑选择弹窗统一分组卡片圆角、图标槽宽与缩进分割线起点（14 + 22 + 11 = 47dp）。 */
+private val PickerCardRadius = 16.dp
+private val PickerRowHorizontalPadding = 14.dp
+private val PickerLeadingSlotWidth = 22.dp
+private val PickerLeadingGap = 11.dp
+private val PickerDividerStartIndent = PickerRowHorizontalPadding + PickerLeadingSlotWidth + PickerLeadingGap
+
+/**
+ * 原生紧凑双组电脑选择弹窗（方案 A）：
+ * 使用 `colors.desk` 底色托起零外边距纯白/深炭分组卡，保留标准顶部拖拽条与左右对称顶栏（关闭 · 电脑 · 添加），
+ * 将「全部」与各台电脑合并在同一张范围卡内以缩进发丝线分隔，底部单行承载「管理电脑」，并支持重连分钟实时刷新。
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun ComputerPickerSheet(
+    app: AppModel,
+    hosts: List<HostModel>,
+    hostStates: Map<String, HostUiState>,
+    countsByHost: Map<String, HostHomeCounts>,
+    pickedId: String?,
+    regionSnapshot: RelayRegionService.Snapshot,
+    onDismiss: () -> Unit,
+    onNavigate: (AppRoute) -> Unit,
+) {
+    val colors = Palette.colors
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    // 任一电脑处于重连态时每 30 秒刷新一次，使“重连中 · X 分钟”实时跳动。
+    val anyReconnecting = hosts.any { hostStates[it.id]?.effectiveLinkVisual() == HostLinkVisual.Reconnecting }
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(anyReconnecting) {
+        while (anyReconnecting) {
+            delay(30_000L)
+            nowMs = System.currentTimeMillis()
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = colors.desk,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
+                .padding(bottom = 12.dp),
+        ) {
+            // 左右对称居中顶栏：视觉 30dp 圆钮与下方 16dp 卡片边线竖直对齐，同时保留 40dp 触控热区。
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(40.dp)
+                    .padding(horizontal = 11.dp),
+            ) {
+                PickerHeaderCircleButton(
+                    icon = KettuIcon.Close,
+                    iconSize = 14.dp,
+                    tint = colors.ink2,
+                    contentDescription = KettuStrings.t("Close"),
+                    onClick = onDismiss,
+                    modifier = Modifier.align(Alignment.CenterStart),
+                )
+                Text(
+                    text = KettuStrings.t("Computers"),
+                    style = KettuType.navTitle.copy(fontSize = 16.sp, lineHeight = 22.sp),
+                    color = colors.ink,
+                    textAlign = TextAlign.Center,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(horizontal = 48.dp),
+                )
+                PickerHeaderCircleButton(
+                    icon = KettuIcon.Plus,
+                    iconSize = 15.dp,
+                    tint = colors.ink,
+                    contentDescription = KettuStrings.t("Add a computer"),
+                    onClick = { onNavigate(AppRoute.AddComputer) },
+                    modifier = Modifier.align(Alignment.CenterEnd),
+                )
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 16.dp, end = 16.dp, top = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (hosts.isNotEmpty()) {
+                    val allStates = hosts.mapNotNull { hostStates[it.id] }
+                    val totalNeeds = countsByHost.values.sumOf { it.needs }
+                    val onlineCount = allStates.count { it.effectiveLinkVisual(nowMs) == HostLinkVisual.Online }
+
+                    // 范围选择合并卡：「全部」与所有电脑项收在同一分组卡内，1 台电脑也不再切碎。
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        KettuCard(
+                            modifier = Modifier.fillMaxWidth(),
+                            cornerRadius = PickerCardRadius,
+                            borderColor = colors.lineSubtle,
+                            padding = PaddingValues(0.dp),
+                        ) {
+                            PickerChoiceRow(
+                                selected = pickedId == null,
+                                needs = totalNeeds,
+                                onClick = {
+                                    onDismiss()
+                                    app.pickComputer(null)
+                                },
+                                leadingIcon = {
+                                    KettuIconView(icon = KettuIcon.Layers, size = 18.dp, tint = colors.ink)
+                                },
+                            ) {
+                                Text(
+                                    text = KettuStrings.t("All"),
+                                    style = KettuType.rowTitle.copy(fontSize = 15.sp, lineHeight = 20.sp),
+                                    color = colors.ink,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = KettuStrings.tf("%d of %d online", onlineCount, allStates.size),
+                                    style = KettuType.facts.copy(fontSize = 12.5.sp, lineHeight = 17.sp),
+                                    color = colors.ink3,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+
+                            hosts.forEach { host ->
+                                val st = hostStates[host.id] ?: return@forEach
+                                val c = countsByHost[host.id] ?: HostHomeCounts(0, 0)
+                                val visual = st.effectiveLinkVisual(nowMs)
+                                val subtitle = ComputerLines.host(
+                                    hostState = st,
+                                    running = c.running,
+                                    needs = 0,
+                                    regionSnapshot = regionSnapshot,
+                                    main = app.regions.main,
+                                    nowMs = nowMs,
+                                )
+                                HorizontalDivider(
+                                    thickness = 0.5.dp,
+                                    color = colors.lineSubtle,
+                                    modifier = Modifier.padding(start = PickerDividerStartIndent),
+                                )
+                                PickerChoiceRow(
+                                    selected = pickedId == host.id,
+                                    needs = c.needs,
+                                    modifier = Modifier.alpha(if (visual == HostLinkVisual.Offline) 0.52f else 1f),
+                                    onClick = {
+                                        onDismiss()
+                                        app.pickComputer(host.id)
+                                    },
+                                    leadingIcon = {
+                                        HostSystemIcon(system = st.platform, size = 18.dp, tint = colors.ink)
+                                    },
+                                ) {
+                                    Text(
+                                        text = st.name,
+                                        style = KettuType.rowTitle.copy(fontSize = 15.sp, lineHeight = 20.sp),
+                                        color = colors.ink,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.5.dp),
+                                    ) {
+                                        ComputerDot(hostState = st, size = 6.5.dp)
+                                        Text(
+                                            text = subtitle,
+                                            style = KettuType.facts.copy(fontSize = 12.5.sp, lineHeight = 17.sp),
+                                            color = if (st.needsKettuUpdate) colors.warning else colors.ink3,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        Text(
+                            text = if (hosts.size > 1) {
+                                KettuStrings.t("Sessions, Artifacts, Routines and Usage show the computer you pick.")
+                            } else {
+                                KettuStrings.t("Add another computer to see its sessions here too.")
+                            },
+                            style = KettuType.facts.copy(fontSize = 12.sp, lineHeight = 17.sp),
+                            color = colors.ink3,
+                            modifier = Modifier.padding(horizontal = 6.dp),
+                        )
+                    }
+                }
+
+                // 底部紧凑操作卡：有电脑时只留单行“管理电脑”（添加由顶栏 + 承担）；零电脑空态补充蓝色“添加电脑”。
+                KettuCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    cornerRadius = PickerCardRadius,
+                    borderColor = colors.lineSubtle,
+                    padding = PaddingValues(0.dp),
+                ) {
+                    if (shouldShowInlineAddComputerAction(hosts.size)) {
+                        PickerActionRow(
+                            icon = KettuIcon.Plus,
+                            iconTint = colors.primaryInk,
+                            title = KettuStrings.t("Add a computer"),
+                            titleColor = colors.primaryInk,
+                            showChevron = false,
+                            onClick = { onNavigate(AppRoute.AddComputer) },
+                        )
+                        HorizontalDivider(
+                            thickness = 0.5.dp,
+                            color = colors.lineSubtle,
+                            modifier = Modifier.padding(start = PickerDividerStartIndent),
+                        )
+                    }
+                    PickerActionRow(
+                        icon = KettuIcon.Computer,
+                        iconTint = colors.iconInk,
+                        title = KettuStrings.t("Manage computers"),
+                        titleColor = colors.ink,
+                        showChevron = true,
+                        onClick = { onNavigate(AppRoute.Hosts) },
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** 电脑选择弹窗顶栏轻圆按钮：视觉 30dp、热区 40dp，并带微幅按压回弹与无障碍语义。 */
+@Composable
+private fun PickerHeaderCircleButton(
+    icon: KettuIcon,
+    iconSize: Dp,
+    tint: Color,
+    contentDescription: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = Palette.colors
+    val interactionSource = remember { MutableInteractionSource() }
+    val indication = LocalIndication.current
+    val fillColor = if (colors.isDark) colors.subtle else Color.Black.copy(alpha = 0.055f)
+
+    Box(
+        modifier = modifier
+            .size(40.dp)
+            .semantics {
+                this.contentDescription = contentDescription
+                this.role = Role.Button
+            }
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(30.dp)
+                .kettuPressScale(pressedScale = 0.92f, interactionSource = interactionSource)
+                .clip(CircleShape)
+                .background(fillColor, CircleShape)
+                .then(
+                    if (colors.isDark) Modifier.border(0.5.dp, colors.lineSubtle, CircleShape) else Modifier,
+                )
+                .indication(interactionSource = interactionSource, indication = indication),
+            contentAlignment = Alignment.Center,
+        ) {
+            KettuIconView(icon = icon, size = iconSize, tint = tint)
+        }
+    }
+}
+
+/** 电脑选择弹窗内的紧凑选项行（52dp 最小高、22dp 等宽图标槽、完整贴边按压态）。 */
+@Composable
+private fun PickerChoiceRow(
+    selected: Boolean,
+    needs: Int,
+    onClick: () -> Unit,
+    leadingIcon: @Composable () -> Unit,
+    modifier: Modifier = Modifier,
+    textContent: @Composable () -> Unit,
+) {
+    val colors = Palette.colors
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 52.dp)
+            .semantics { this.selected = selected }
+            .clickable(onClick = onClick)
+            .padding(horizontal = PickerRowHorizontalPadding, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(PickerLeadingGap),
+    ) {
+        Box(
+            modifier = Modifier.width(PickerLeadingSlotWidth),
+            contentAlignment = Alignment.Center,
+        ) {
+            leadingIcon()
+        }
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(1.5.dp),
+        ) {
+            textContent()
+        }
+        if (needs > 0) {
+            Text(
+                text = KettuStrings.tf("%d needs you", needs),
+                style = KettuType.facts.copy(fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.Medium),
+                color = colors.att,
+                maxLines = 1,
+            )
+        }
+        Box(
+            modifier = Modifier.size(18.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            KettuIconView(
+                icon = KettuIcon.Check,
+                size = 16.dp,
+                tint = colors.control,
+                modifier = Modifier.alpha(if (selected) 1f else 0f),
+            )
+        }
+    }
+}
+
+/** 电脑选择弹窗底部紧凑操作行（44dp 最小高、与上方选项行严格共用 22dp 图标槽与左右边距）。 */
+@Composable
+private fun PickerActionRow(
+    icon: KettuIcon,
+    iconTint: Color,
+    title: String,
+    titleColor: Color,
+    showChevron: Boolean,
+    onClick: () -> Unit,
+) {
+    val colors = Palette.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 44.dp)
+            .clickable(onClick = onClick)
+            .padding(horizontal = PickerRowHorizontalPadding, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(PickerLeadingGap),
+    ) {
+        Box(
+            modifier = Modifier.width(PickerLeadingSlotWidth),
+            contentAlignment = Alignment.Center,
+        ) {
+            KettuIconView(icon = icon, size = 17.dp, tint = iconTint)
+        }
+        Text(
+            text = title,
+            style = KettuType.rowTitle.copy(fontSize = 14.5.sp, lineHeight = 20.sp),
+            color = titleColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        if (showChevron) {
+            KettuIconView(icon = KettuIcon.ChevronRight, size = 14.dp, tint = colors.faint)
+        }
+    }
+}

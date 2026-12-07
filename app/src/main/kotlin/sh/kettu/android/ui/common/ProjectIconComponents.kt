@@ -1,5 +1,9 @@
 package sh.kettu.android.ui.common
 
+import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.Path
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -14,6 +18,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -38,7 +43,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asComposePath
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -61,11 +73,13 @@ import sh.kettu.android.theme.KettuIcon
 import sh.kettu.android.theme.KettuIconView
 import sh.kettu.android.theme.KettuType
 import sh.kettu.android.theme.Palette
+import sh.kettu.android.theme.parseSvgPathSafe
 import sh.kettu.kit.model.Project
 import sh.kettu.kit.model.ProjectIcon
 import sh.kettu.kit.model.ProjectIconColor
 import sh.kettu.kit.model.ProjectIconName
 import java.util.Locale
+import kotlin.math.min
 
 /** Metadata for one curated built-in project icon in the picker catalog. */
 data class ProjectIconOption(
@@ -413,12 +427,125 @@ internal object ProjectIconPickerLogic {
         !ProjectIcon.equalsNormalized(initial, draft)
 }
 
+private val ProjectFolderTabColor = Color(0xFF1A8CF0)
+private val ProjectFolderBodyColor = Color(0xFF45B6FF)
+
+private object ProjectFolderVectorPaths {
+    val tab: Path by lazy {
+        parseSvgPathSafe(
+            "M2.5 6.6A2.6 2.6 0 0 1 5.1 4h3.6c.7 0 1.4.3 1.9.8l.9.9c.2.2.5.3.8.3h6.1A2.6 2.6 0 0 1 21 8.6V12H2.5V6.6Z",
+        )
+    }
+
+    val body: Path by lazy {
+        parseSvgPathSafe(
+            "M2 11.6A2.6 2.6 0 0 1 4.6 9h14.8a2.6 2.6 0 0 1 2.6 2.6v4.8a3.6 3.6 0 0 1-3.6 3.6H5.6A3.6 3.6 0 0 1 2 16.4v-4.8Z",
+        )
+    }
+
+    val dashedOutline: Path by lazy {
+        parseSvgPathSafe(
+            "M8 7H16.75C18.8567 7 19.91 7 20.6667 7.50559C20.9943 7.72447 21.2755 8.00572 21.4944 8.33329C22 9.08996 22 10.1433 22 12.25C22 15.7612 22 17.5167 21.1573 18.7779C20.7926 19.3238 20.3238 19.7926 19.7779 20.1573C18.5167 21 16.7612 21 13.25 21H12C7.28595 21 4.92893 21 3.46447 19.5355C2 18.0711 2 15.714 2 11V7.94427C2 6.1278 2 5.21956 2.38032 4.53806C2.65142 4.05227 3.05227 3.65142 3.53806 3.38032C4.21956 3 5.1278 3 6.94427 3C8.10802 3 8.6899 3 9.19926 3.19101C10.3622 3.62712 10.8418 4.68358 11.3666 5.73313L12 7",
+        )
+    }
+}
+
+/**
+ * Two-tone blue project folder mark (`24x24` viewBox) with an optional white Git branch emblem
+ * centered on the front flap for Git repositories.
+ */
+@Composable
+fun ProjectFolderMark(
+    size: Dp = 16.dp,
+    repo: Boolean = false,
+    modifier: Modifier = Modifier,
+) {
+    val tabArgb = remember { ProjectFolderTabColor.toArgb() }
+    val bodyArgb = remember { ProjectFolderBodyColor.toArgb() }
+    val tabPaint = remember(tabArgb) {
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = tabArgb
+        }
+    }
+    val bodyPaint = remember(bodyArgb) {
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = bodyArgb
+        }
+    }
+    val matrix = remember { Matrix() }
+
+    Box(
+        modifier = modifier.size(size),
+        contentAlignment = Alignment.Center,
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val scale = min(this.size.width, this.size.height) / 24f
+            val dx = (this.size.width - 24f * scale) / 2f
+            val dy = (this.size.height - 24f * scale) / 2f
+            matrix.reset()
+            matrix.postScale(scale, scale)
+            matrix.postTranslate(dx, dy)
+            drawIntoCanvas { canvas ->
+                val native = canvas.nativeCanvas
+                native.save()
+                native.concat(matrix)
+                native.drawPath(ProjectFolderVectorPaths.tab, tabPaint)
+                native.drawPath(ProjectFolderVectorPaths.body, bodyPaint)
+                native.restore()
+            }
+        }
+        if (repo) {
+            KettuIconView(
+                icon = KettuIcon.Branch,
+                size = size * 0.5f,
+                tint = Color.White,
+                modifier = Modifier.offset(y = size * 0.12f),
+            )
+        }
+    }
+}
+
+/** Dashed folder outline mark (`24x24` viewBox) used for `No project` / scratch sessions. */
+@Composable
+fun DashedFolderMark(
+    size: Dp = 18.dp,
+    color: Color = Palette.colors.iconInk,
+    modifier: Modifier = Modifier,
+) {
+    val scaledPath = remember { Path() }
+    val matrix = remember { Matrix() }
+    Canvas(modifier = modifier.size(size)) {
+        val scale = min(this.size.width, this.size.height) / 24f
+        val dx = (this.size.width - 24f * scale) / 2f
+        val dy = (this.size.height - 24f * scale) / 2f
+        matrix.reset()
+        matrix.postScale(scale, scale)
+        matrix.postTranslate(dx, dy)
+        scaledPath.set(ProjectFolderVectorPaths.dashedOutline)
+        scaledPath.transform(matrix)
+        val dashPx = 2.dp.toPx()
+        drawPath(
+            path = scaledPath.asComposePath(),
+            color = color,
+            style = Stroke(
+                width = 1.15.dp.toPx(),
+                cap = StrokeCap.Round,
+                pathEffect = PathEffect.dashPathEffect(floatArrayOf(dashPx, dashPx)),
+            ),
+        )
+    }
+}
+
 /**
  * Renders a project's visual icon consistently across Home, Projects list, Project detail,
- * New session picker, Search, Artifacts, Routines, Board, Bots, and Composer footer.
+ * New session picker, Search, Artifacts, Routines, Board, Bots, Session top bar, and Composer tray.
  *
- * - When [icon] is null, falls back to [fallbackIcon] with [defaultTint] (zero visual change).
- * - When [icon] is a built-in icon, uses its mapped Hugeicons vector and preset theme color
+ * - When [icon] is null and [useTwoToneFolder] is true for folder/branch fallbacks, renders
+ *   [ProjectFolderMark] (with a white Git branch emblem when [isRepository] is true).
+ * - When [icon] is null otherwise, falls back to [fallbackIcon] with [defaultTint].
+ * - When [icon] is a built-in icon, uses its mapped vector glyph and preset theme color
  *   (or [iconDefaultTint] when no preset color is selected).
  * - When [icon] is an emoji, renders it centered inside an exact [size] square without clipping.
  */
@@ -430,16 +557,26 @@ fun ProjectIconMark(
     defaultTint: Color = Palette.colors.folder,
     iconDefaultTint: Color = Palette.colors.iconInk,
     fallbackIcon: KettuIcon = KettuIcon.Folder,
+    isRepository: Boolean = false,
+    useTwoToneFolder: Boolean = true,
 ) {
     val colors = Palette.colors
     when (icon) {
         null -> {
-            KettuIconView(
-                icon = fallbackIcon,
-                modifier = modifier,
-                size = size,
-                tint = defaultTint,
-            )
+            if (useTwoToneFolder && (fallbackIcon == KettuIcon.Folder || fallbackIcon == KettuIcon.Branch)) {
+                ProjectFolderMark(
+                    size = size,
+                    repo = isRepository || fallbackIcon == KettuIcon.Branch,
+                    modifier = modifier,
+                )
+            } else {
+                KettuIconView(
+                    icon = fallbackIcon,
+                    modifier = modifier,
+                    size = size,
+                    tint = defaultTint,
+                )
+            }
         }
         is ProjectIcon.Icon -> {
             val glyph = remember(icon.value) { ProjectIconCatalog.glyphFor(icon.value) }
@@ -560,6 +697,7 @@ fun ProjectIconPickerSheet(
                         size = 22.dp,
                         defaultTint = colors.folder,
                         iconDefaultTint = colors.iconInk,
+                        isRepository = project.isRepository,
                     )
                 }
                 Column(modifier = Modifier.weight(1f)) {

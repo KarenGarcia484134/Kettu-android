@@ -40,9 +40,11 @@ import java.lang.ref.WeakReference
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.ceil
+import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 /** Kind of offline-rendered content produced by `assets/render/render.html`. */
 internal enum class RichRenderKind {
@@ -89,36 +91,102 @@ internal data class RenderBitmapGeometry(
     val canvasScale: Float,
 )
 
-internal const val MAX_RENDER_CSS_SIDE = 2048f
-internal const val MAX_RENDER_BITMAP_SIDE_PX = 2400
+internal const val MAX_RENDER_CSS_SIDE = 4096f
+internal const val MAX_RENDER_BITMAP_SIDE_PX = 4096
+internal const val MAX_RENDER_BITMAP_PIXELS = 4_000_000L
+internal const val DEFAULT_VIEWPORT_CSS_SIDE = 800f
+internal const val SHRINK_VIEWPORT_THRESHOLD_CSS_SIDE = 1280f
+
+/** Target pixel bounds for resizing the shared off-screen WebView without clipping wide diagrams. */
+internal data class OffscreenViewportPlan(
+    val widthPx: Int,
+    val heightPx: Int,
+    val needsResize: Boolean,
+)
 
 /**
- * Computes bounded layout and bitmap dimensions for a rendered `#stage` bounding box so very wide
- * formulas or diagrams stay crisp without risking OOM allocations.
+ * Computes target dimensions for the shared off-screen WebView so wide or tall diagrams never
+ * clip against a stale smaller viewport while oversized canvases reclaim backing memory.
+ */
+internal fun computeOffscreenViewportPx(
+    currentWidthPx: Int,
+    currentHeightPx: Int,
+    requiredWidthPx: Int,
+    requiredHeightPx: Int,
+    pixelRatio: Float,
+    minSidePx: Int = 960,
+    maxCssSide: Float = MAX_RENDER_CSS_SIDE,
+): OffscreenViewportPlan {
+    val safeRatio = pixelRatio.takeIf { it.isFinite() && it > 0f } ?: 2f
+    val defaultSidePx = max(minSidePx, ceil(DEFAULT_VIEWPORT_CSS_SIDE * safeRatio).toInt())
+    val shrinkThresholdPx = max(defaultSidePx, ceil(SHRINK_VIEWPORT_THRESHOLD_CSS_SIDE * safeRatio).toInt())
+    val maxSidePx = max(defaultSidePx, ceil(maxCssSide * safeRatio).toInt())
+    val targetW = requiredWidthPx.coerceIn(defaultSidePx, maxSidePx)
+    val targetH = requiredHeightPx.coerceIn(defaultSidePx, maxSidePx)
+
+    if (currentWidthPx < targetW || currentHeightPx < targetH) {
+        return OffscreenViewportPlan(widthPx = targetW, heightPx = targetH, needsResize = true)
+    }
+    val shrinkLimitW = max((targetW * 1.5f).roundToInt(), shrinkThresholdPx)
+    val shrinkLimitH = max((targetH * 1.5f).roundToInt(), shrinkThresholdPx)
+    if (currentWidthPx > shrinkLimitW || currentHeightPx > shrinkLimitH) {
+        return OffscreenViewportPlan(widthPx = targetW, heightPx = targetH, needsResize = true)
+    }
+    return OffscreenViewportPlan(widthPx = currentWidthPx, heightPx = currentHeightPx, needsResize = false)
+}
+
+/**
+ * Computes bounded layout and bitmap dimensions for a rendered `#stage` bounding box so wide
+ * multi-subgraph flowcharts stay crisp up to 4096px while capping each bitmap at 4M pixels (~16 MB).
  */
 internal fun computeRenderBitmapGeometry(
     cssWidth: Float,
     cssHeight: Float,
     pixelRatio: Float,
+    isMath: Boolean = false,
     maxCssSide: Float = MAX_RENDER_CSS_SIDE,
     maxBitmapSidePx: Int = MAX_RENDER_BITMAP_SIDE_PX,
+    maxBitmapPixels: Long = MAX_RENDER_BITMAP_PIXELS,
 ): RenderBitmapGeometry? {
     if (!cssWidth.isFinite() || !cssHeight.isFinite() || cssWidth <= 0f || cssHeight <= 0f) {
         return null
     }
     val safeRatio = pixelRatio.takeIf { it.isFinite() && it > 0f } ?: 2f
-    val clampedCssW = min(cssWidth, maxCssSide)
-    val clampedCssH = min(cssHeight, maxCssSide)
+    val clampedCssW: Float
+    val clampedCssH: Float
+    if (isMath) {
+        clampedCssW = min(cssWidth, maxCssSide)
+        clampedCssH = min(cssHeight, maxCssSide)
+    } else {
+        val clampScale = min(1f, maxCssSide / max(cssWidth, cssHeight))
+        clampedCssW = max(1f, cssWidth * clampScale)
+        clampedCssH = max(1f, cssHeight * clampScale)
+    }
     val layoutW = ceil(clampedCssW * safeRatio).toInt().coerceAtLeast(1)
     val layoutH = ceil(clampedCssH * safeRatio).toInt().coerceAtLeast(1)
     val maxSide = max(layoutW, layoutH)
-    val canvasScale = if (maxSide > maxBitmapSidePx) {
+    val sideScale = if (maxSide > maxBitmapSidePx) {
         maxBitmapSidePx.toFloat() / maxSide.toFloat()
     } else {
         1f
     }
-    val bmpW = (layoutW * canvasScale).roundToInt().coerceIn(1, maxBitmapSidePx)
-    val bmpH = (layoutH * canvasScale).roundToInt().coerceIn(1, maxBitmapSidePx)
+    val totalPixels = layoutW.toLong() * layoutH.toLong()
+    val areaScale = if (maxBitmapPixels > 0L && totalPixels > maxBitmapPixels) {
+        sqrt(maxBitmapPixels.toDouble() / totalPixels.toDouble()).toFloat()
+    } else {
+        1f
+    }
+    val canvasScale = min(1f, min(sideScale, areaScale)).coerceAtLeast(0.05f)
+    val bmpW = if (canvasScale < 1f) {
+        floor(layoutW * canvasScale).toInt().coerceIn(1, maxBitmapSidePx)
+    } else {
+        layoutW.coerceIn(1, maxBitmapSidePx)
+    }
+    val bmpH = if (canvasScale < 1f) {
+        floor(layoutH * canvasScale).toInt().coerceIn(1, maxBitmapSidePx)
+    } else {
+        layoutH.coerceIn(1, maxBitmapSidePx)
+    }
     return RenderBitmapGeometry(
         widthDp = clampedCssW,
         heightDp = clampedCssH,
@@ -243,6 +311,7 @@ internal object RichBlockRenderer {
     private const val RENDER_ASSET_URL = "file:///android_asset/render/render.html"
     private const val BRIDGE_NAME = "KettuRenderHost"
     private const val JS_TIMEOUT_MS = 10_000L
+    private const val VIEWPORT_SYNC_TIMEOUT_MS = 3_000L
     private const val VISUAL_STATE_TIMEOUT_MS = 300L
     private const val MIN_STAGE_LAYOUT_PX = 960
 
@@ -291,6 +360,7 @@ internal object RichBlockRenderer {
                 }
             } finally {
                 working = false
+                shrinkWebViewToDefaultIfNeeded()
             }
         }
     }
@@ -322,17 +392,31 @@ internal object RichBlockRenderer {
         val title = parsed["title"]?.jsonPrimitive?.contentOrNull
         val dpr = parsed["dpr"]?.jsonPrimitive?.doubleOrNull?.toFloat()?.takeIf { it > 0f } ?: density
 
+        val isMath = key.kind == RichRenderKind.INLINE_MATH || key.kind == RichRenderKind.DISPLAY_MATH
         val geometry = computeRenderBitmapGeometry(
             cssWidth = cssWidth,
             cssHeight = cssHeight,
             pixelRatio = dpr,
+            isMath = isMath,
         ) ?: return RichRenderResult.Failed(message = "")
 
-        val targetLayoutW = max(geometry.layoutWidthPx, MIN_STAGE_LAYOUT_PX)
-        val targetLayoutH = max(geometry.layoutHeightPx, 320)
-        if (view.width < targetLayoutW || view.height < targetLayoutH) {
-            layoutWebView(view, targetLayoutW, targetLayoutH)
+        val viewportPlan = computeOffscreenViewportPx(
+            currentWidthPx = view.width,
+            currentHeightPx = view.height,
+            requiredWidthPx = geometry.layoutWidthPx,
+            requiredHeightPx = geometry.layoutHeightPx,
+            pixelRatio = dpr,
+            minSidePx = MIN_STAGE_LAYOUT_PX,
+        )
+        if (viewportPlan.needsResize) {
+            layoutWebView(view, viewportPlan.widthPx, viewportPlan.heightPx)
         }
+        view.scrollTo(0, 0)
+        waitForViewportPaint(
+            view = view,
+            minCssWidth = ceil(geometry.widthDp).toInt().coerceAtLeast(1),
+            minCssHeight = ceil(geometry.heightDp).toInt().coerceAtLeast(1),
+        )
         view.scrollTo(0, 0)
         awaitVisualState(view)
 
@@ -376,7 +460,27 @@ internal object RichBlockRenderer {
             "window.kettuSvg(${toJsStringLiteral(key.source)})"
     }
 
-    private suspend fun evaluateRenderAsync(view: WebView, callExpression: String): String? {
+    private suspend fun waitForViewportPaint(view: WebView, minCssWidth: Int, minCssHeight: Int) {
+        val call = "window.kettuWaitForPaint ? window.kettuWaitForPaint($minCssWidth, $minCssHeight) : Promise.resolve({matched:true})"
+        evaluateRenderAsync(view, call, timeoutMs = VIEWPORT_SYNC_TIMEOUT_MS)
+    }
+
+    private fun shrinkWebViewToDefaultIfNeeded() {
+        val view = webView ?: return
+        if (working || !pageReady) return
+        val density = view.resources?.displayMetrics?.density?.takeIf { it > 0f } ?: 2f
+        val defaultSidePx = max(MIN_STAGE_LAYOUT_PX, ceil(DEFAULT_VIEWPORT_CSS_SIDE * density).toInt())
+        if (view.width > defaultSidePx || view.height > defaultSidePx) {
+            layoutWebView(view, defaultSidePx, defaultSidePx)
+            view.scrollTo(0, 0)
+        }
+    }
+
+    private suspend fun evaluateRenderAsync(
+        view: WebView,
+        callExpression: String,
+        timeoutMs: Long = JS_TIMEOUT_MS,
+    ): String? {
         val reqId = nextRequestId.getAndIncrement()
         val deferred = CompletableDeferred<String?>()
         activeJsRequestId = reqId
@@ -407,7 +511,7 @@ internal object RichBlockRenderer {
         """.trimIndent()
 
         view.evaluateJavascript(script, null)
-        val result = withTimeoutOrNull(JS_TIMEOUT_MS) { deferred.await() }
+        val result = withTimeoutOrNull(timeoutMs) { deferred.await() }
         if (activeJsRequestId == reqId) {
             activeJsDeferred = null
             activeJsRequestId = -1
@@ -513,7 +617,7 @@ internal object RichBlockRenderer {
                 isFocusable = false
                 isFocusableInTouchMode = false
                 importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-                translationX = -10_000f
+                translationX = -20_000f
                 settings.apply {
                     javaScriptEnabled = true
                     allowFileAccess = true

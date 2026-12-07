@@ -44,6 +44,19 @@ data class UnsentMessage(
     val failure: String? = null,
 )
 
+/** A browser tab reference persisted inside a saved session draft. */
+@Serializable
+data class DraftPageRef(
+    val tabId: String,
+    val name: String,
+) {
+    fun toContentRef(): ContentRef.Page = ContentRef.Page(tabId = tabId, name = name)
+
+    companion object {
+        fun fromContentRef(ref: ContentRef.Page): DraftPageRef = DraftPageRef(tabId = ref.tabId, name = ref.name)
+    }
+}
+
 /** What a session's composer holds and has not sent, kept on the device across restarts. */
 @Serializable
 data class SessionDraft(
@@ -54,6 +67,8 @@ data class SessionDraft(
     val attachments: List<Attachment> = emptyList(),
     /** Files an `@` mention or a share named, by path. */
     val files: List<String> = emptyList(),
+    /** Open browser tab references staged via `@page:` mentions or the surfaces panel. */
+    val pages: List<DraftPageRef> = emptyList(),
     val unsent: List<UnsentMessage> = emptyList(),
     /** The agent the next message hands the session to, as staged in the composer. */
     val switchAgentId: String? = null,
@@ -61,7 +76,8 @@ data class SessionDraft(
 ) {
     val isEmpty: Boolean
         get() = text.isEmpty() && pasted.isEmpty() && annotations.isEmpty() &&
-            attachments.isEmpty() && files.isEmpty() && unsent.isEmpty() && switchAgentId == null
+            attachments.isEmpty() && files.isEmpty() && pages.isEmpty() &&
+            unsent.isEmpty() && switchAgentId == null
 }
 
 /**

@@ -45,6 +45,16 @@ class AccountTest {
         val reports = mutableListOf<Map<String, ByteArray>>()
         val reportTimeouts = mutableListOf<Long?>()
         var rejectReportsWithUnauthorized: Boolean = false
+        var ownClientName: String = "Pixel 9"
+        var ownClientOs: String = "Android 15"
+        var ownClientVersion: String? = null
+        var ownClientArch: String? = null
+        /** 为 null 时正常处理 PATCH /api/v1/me/clients/current；设为 404/405/500 可模拟旧版或故障服务。 */
+        var patchClientErrorStatus: Int? = null
+        var patchClientDelayMs: Long = 0L
+        var failNextPatchWithNetwork: Boolean = false
+        val patchRequests = mutableListOf<AccountHttpRequest>()
+        val patchPayloads = mutableListOf<Map<String, String>>()
 
         val baseUrl = "https://www.kettu.test"
 
@@ -53,6 +63,17 @@ class AccountTest {
                 baseUrl = baseUrl,
                 fetcher = { req ->
                     delay(15)
+                    val path = URI(req.url).path
+                    if (path == "/api/v1/me/clients/current" && req.method == "PATCH") {
+                        val extraDelay = synchronized(lock) { patchClientDelayMs }
+                        if (extraDelay > 0L) delay(extraDelay)
+                        val dropNet = synchronized(lock) {
+                            val v = failNextPatchWithNetwork
+                            failNextPatchWithNetwork = false
+                            v
+                        }
+                        if (dropNet) throw java.io.IOException("simulated offline")
+                    }
                     handle(req)
                 },
                 nowMs = nowMs,
@@ -87,11 +108,34 @@ class AccountTest {
                     }
                     path == "/api/v1/me/clients" && req.method == "GET" -> {
                         val fam = bearer(req) ?: return@synchronized invalidToken
-                        val own = """{"id":"family-$fam","kind":"android","name":"Pixel 9","os":"Android 15","current":true}"""
+                        val verJson = ownClientVersion?.let { "\"$it\"" } ?: "null"
+                        val archJson = ownClientArch?.let { "\"$it\"" } ?: "null"
+                        val own = """{"id":"family-$fam","kind":"android","name":"$ownClientName","os":"$ownClientOs","version":$verJson,"arch":$archJson,"current":true}"""
                         val rest = others.map { (id, kind, name) ->
                             """{"id":"$id","kind":"$kind","name":"$name","os":"macOS 26","version":"0.3.0","lastUsedAt":"2026-11-08T09:41:00.000Z","current":false}"""
                         }
                         200 to """{"clients":[${(listOf(own) + rest).joinToString(",")}]}"""
+                    }
+                    path == "/api/v1/me/clients/current" && req.method == "PATCH" -> {
+                        patchRequests.add(req)
+                        val fam = bearer(req) ?: return@synchronized invalidToken
+                        val forcedStatus = patchClientErrorStatus
+                        if (forcedStatus != null) {
+                            return@synchronized forcedStatus to """{"error":"unsupported","message":"status $forcedStatus"}"""
+                        }
+                        val parsed = Json.parseToJsonElement(req.body?.toString(Charsets.UTF_8) ?: "{}").jsonObject
+                        val flat = LinkedHashMap<String, String>()
+                        for ((k, v) in parsed) {
+                            flat[k] = v.toString().trim('"')
+                        }
+                        patchPayloads.add(flat)
+                        flat["name"]?.let { ownClientName = it }
+                        flat["os"]?.let { ownClientOs = it }
+                        flat["version"]?.let { ownClientVersion = it }
+                        flat["arch"]?.let { ownClientArch = it }
+                        val verJson = ownClientVersion?.let { "\"$it\"" } ?: "null"
+                        val archJson = ownClientArch?.let { "\"$it\"" } ?: "null"
+                        200 to """{"client":{"id":"family-$fam","kind":"android","name":"$ownClientName","os":"$ownClientOs","version":$verJson,"arch":$archJson,"current":true}}"""
                     }
                     path.startsWith("/api/v1/me/clients/") && req.method == "DELETE" -> {
                         if (bearer(req) == null) return@synchronized invalidToken
@@ -463,5 +507,245 @@ class AccountTest {
         assertEquals(401, err.status)
         assertEquals(1, server.refreshes)
         assertTrue(account.status.value is AccountStatus.SignedIn)
+    }
+
+    @Test
+    fun `updateCurrentClient 发送规范化 PATCH 请求并跳过空补丁`() = runBlocking {
+        val server = FakeAccountServer()
+        val secrets = MemorySecretStore()
+        val account = account(server, secrets)
+        assertTrue(account.signIn { url -> server.approve(url) } is AccountStatus.SignedIn)
+        val token = account.accessToken()!!
+
+        // 全空或非法字段时不发起任何网络请求
+        val skipped = server.service().updateCurrentClient(
+            accessToken = token,
+            patch = CurrentClientPatch(name = "  \u0007\u202E  ", deviceId = "short"),
+        )
+        assertNull(skipped)
+        assertEquals(0, server.patchRequests.size)
+
+        // 正常字段按服务端限制规范化：剥离控制字符和 BiDi 字符，name 上限 64 且不拆断代理对
+        val emojiLongName = "我的手机" + "😀".repeat(40)
+        val updated = server.service().updateCurrentClient(
+            accessToken = token,
+            patch = CurrentClientPatch(
+                name = "  \u202E$emojiLongName\u0000  ",
+                version = " 0.0.22\n",
+                os = "Android 17",
+                arch = "arm64-v8a",
+                deviceId = "android-device-0001",
+            ),
+        )
+        assertNotNull(updated)
+        assertEquals(1, server.patchRequests.size)
+        val req = server.patchRequests.single()
+        assertEquals("PATCH", req.method)
+        assertEquals("https://www.kettu.test/api/v1/me/clients/current", req.url)
+        assertEquals("Bearer $token", req.headers["Authorization"])
+        assertEquals("application/json", req.headers["Content-Type"])
+        assertEquals("application/json", req.headers["Accept"])
+
+        val payload = server.patchPayloads.single()
+        val sentName = payload["name"]!!
+        assertTrue(sentName.length <= AccountClientMetadata.MAX_PATCH_NAME)
+        assertTrue(sentName.startsWith("我的手机"))
+        // 确认未产生孤立的高位代理字符
+        assertTrue(!Character.isHighSurrogate(sentName.last()))
+        assertEquals("0.0.22", payload["version"])
+        assertEquals("Android 17", payload["os"])
+        assertEquals("arm64-v8a", payload["arch"])
+        assertEquals("android-device-0001", payload["deviceId"])
+        assertEquals("arm64-v8a", updated!!.arch)
+        assertEquals("0.0.22", updated.version)
+    }
+
+    @Test
+    fun `syncClientMetadata 按快照去重，并在设备名、版本、系统或架构变化时同步`() = runBlocking {
+        val server = FakeAccountServer().apply {
+            ownClientName = "PJZ110"
+            ownClientOs = "Android 16"
+            ownClientVersion = "0.0.7"
+            ownClientArch = "arm64-v8a"
+        }
+        val secrets = MemorySecretStore()
+        var currentClient = AccountClientInfo(
+            name = "一加 13",
+            os = "Android 17",
+            arch = "arm64-v8a",
+            version = "0.0.22",
+        )
+        val account = KettuAccount(
+            service = server.service(),
+            store = AccountStore(secrets),
+            clientProvider = { currentClient },
+        )
+        assertTrue(account.signIn { url -> server.approve(url) } is AccountStatus.SignedIn)
+
+        // 首次启动/恢复登录态同步一次
+        account.syncClientMetadata()
+        assertEquals(1, server.patchPayloads.size)
+        assertEquals("一加 13", server.patchPayloads[0]["name"])
+        assertEquals("0.0.22", server.patchPayloads[0]["version"])
+        assertEquals("Android 17", server.patchPayloads[0]["os"])
+        assertEquals("arm64-v8a", server.patchPayloads[0]["arch"])
+
+        // 重复同步与 check() 对完全相同的快照直接去重，不重复发 PATCH
+        account.syncClientMetadata()
+        account.check()
+        assertEquals(1, server.patchPayloads.size)
+
+        // 仅修改设备名时再次触发同步
+        currentClient = currentClient.copy(name = "工作手机")
+        account.syncClientMetadata()
+        assertEquals(2, server.patchPayloads.size)
+        assertEquals("工作手机", server.patchPayloads[1]["name"])
+
+        // 仅修改 arch 时再次触发同步
+        currentClient = currentClient.copy(arch = "x86_64")
+        account.syncClientMetadata()
+        assertEquals(3, server.patchPayloads.size)
+        assertEquals("x86_64", server.patchPayloads[2]["arch"])
+
+        // 未再变化时再次去重
+        account.syncClientMetadata()
+        assertEquals(3, server.patchPayloads.size)
+    }
+
+    @Test
+    fun `刷新设备列表检测到差异时自动同步并即时返回最新条目，一致时不发 PATCH`() = runBlocking {
+        val server = FakeAccountServer().apply {
+            ownClientName = "PJZ110"
+            ownClientOs = "Android 16"
+            ownClientVersion = "0.0.7"
+            ownClientArch = "arm64-v8a"
+        }
+        val secrets = MemorySecretStore()
+        var currentClient = AccountClientInfo(
+            name = "我的主力机",
+            os = "Android 17",
+            arch = "arm64-v8a",
+            version = "0.0.22",
+        )
+        val account = KettuAccount(
+            service = server.service(),
+            store = AccountStore(secrets),
+            clientProvider = { currentClient },
+        )
+        assertTrue(account.signIn { url -> server.approve(url) } is AccountStatus.SignedIn)
+
+        // 首次拉取设备列表：检测到 name/os/version 与服务端不一致，自动 PATCH 并返回更新后的本机条目
+        val firstList = account.clients()
+        val own = firstList.first { it.current }
+        assertEquals(1, server.patchPayloads.size)
+        assertEquals("我的主力机", own.name)
+        assertEquals("Android 17", own.os)
+        assertEquals("0.0.22", own.version)
+        assertEquals("arm64-v8a", own.arch)
+
+        // 再次刷新设备列表：服务端快照与本机完全一致，不再发 PATCH
+        val secondList = account.clients()
+        assertEquals("我的主力机", secondList.first { it.current }.name)
+        assertEquals(1, server.patchPayloads.size)
+
+        // 新进程恢复登录态且服务端数据已经一致时，clients() 也不会触发多余 PATCH
+        val restored = KettuAccount(
+            service = server.service(),
+            store = AccountStore(secrets),
+            clientProvider = { currentClient },
+        )
+        val restoredList = restored.clients()
+        assertEquals("我的主力机", restoredList.first { it.current }.name)
+        assertEquals(1, server.patchPayloads.size)
+    }
+
+    @Test
+    fun `旧服务端返回 404 或 405 时静默降级并在当前登录代内不再重试，网络异常后允许重试`() = runBlocking {
+        // 1. 404 静默降级且当前登录代内记忆不支持状态
+        val server404 = FakeAccountServer().apply {
+            patchClientErrorStatus = 404
+        }
+        val secrets404 = MemorySecretStore()
+        val account404 = KettuAccount(
+            service = server404.service(),
+            store = AccountStore(secrets404),
+            clientProvider = { AccountClientInfo("OnePlus 13", "Android 17", "arm64-v8a", "0.0.22") },
+        )
+        assertTrue(account404.signIn { url -> server404.approve(url) } is AccountStatus.SignedIn)
+        account404.syncClientMetadata()
+        assertEquals(1, server404.patchRequests.size)
+        assertTrue(account404.status.value is AccountStatus.SignedIn)
+
+        // 同一次登录代内再次调用 syncClientMetadata 与 clients() 均不再请求 PATCH
+        account404.syncClientMetadata("换个名字")
+        val list404 = account404.clients()
+        assertEquals(1, server404.patchRequests.size)
+        assertTrue(list404.any { it.current })
+
+        // 2. 405 同样静默降级，且登出重新登录后允许新登录代重新尝试
+        val server405 = FakeAccountServer().apply {
+            patchClientErrorStatus = 405
+        }
+        val account405 = KettuAccount(
+            service = server405.service(),
+            store = AccountStore(MemorySecretStore()),
+            clientProvider = { AccountClientInfo("OnePlus 13", "Android 17", "arm64-v8a", "0.0.22") },
+        )
+        assertTrue(account405.signIn { url -> server405.approve(url) } is AccountStatus.SignedIn)
+        account405.syncClientMetadata()
+        account405.syncClientMetadata("再次改名")
+        assertEquals(1, server405.patchRequests.size)
+
+        account405.signOut()
+        server405.patchClientErrorStatus = null
+        assertTrue(account405.signIn { url -> server405.approve(url) } is AccountStatus.SignedIn)
+        account405.syncClientMetadata()
+        assertEquals(2, server405.patchRequests.size)
+        assertEquals(1, server405.patchPayloads.size)
+
+        // 3. 瞬态网络故障静默降级但不写入已同步快照，后续重试应成功
+        val serverNet = FakeAccountServer().apply {
+            failNextPatchWithNetwork = true
+        }
+        val accountNet = KettuAccount(
+            service = serverNet.service(),
+            store = AccountStore(MemorySecretStore()),
+            clientProvider = { AccountClientInfo("OnePlus 13", "Android 17", "arm64-v8a", "0.0.22") },
+        )
+        assertTrue(accountNet.signIn { url -> serverNet.approve(url) } is AccountStatus.SignedIn)
+        accountNet.syncClientMetadata()
+        assertEquals(0, serverNet.patchPayloads.size)
+        assertTrue(accountNet.status.value is AccountStatus.SignedIn)
+
+        accountNet.syncClientMetadata()
+        assertEquals(1, serverNet.patchPayloads.size)
+        assertEquals("OnePlus 13", serverNet.patchPayloads.single()["name"])
+    }
+
+    @Test
+    fun `并发连续修改设备名按串行队列收敛至最新目标快照，且 token 过期时自动刷新重试`() = runBlocking {
+        val server = FakeAccountServer().apply {
+            patchClientDelayMs = 40L
+        }
+        var client = AccountClientInfo("Name-1", "Android 17", "arm64-v8a", "0.0.22")
+        val account = KettuAccount(
+            service = server.service(),
+            store = AccountStore(MemorySecretStore()),
+            clientProvider = { client },
+        )
+        assertTrue(account.signIn { url -> server.approve(url) } is AccountStatus.SignedIn)
+
+        // 模拟访问令牌已失效，PATCH 应自动刷新令牌并成功
+        server.accessTokens.clear()
+        val firstJob = async { account.syncClientMetadata() }
+        delay(20L)
+        client = client.copy(name = "Name-2")
+        val secondJob = async { account.syncClientMetadata() }
+        firstJob.await()
+        secondJob.await()
+
+        assertEquals(1, server.refreshes)
+        assertEquals("Name-2", server.ownClientName)
+        assertEquals("Name-2", server.patchPayloads.last()["name"])
     }
 }

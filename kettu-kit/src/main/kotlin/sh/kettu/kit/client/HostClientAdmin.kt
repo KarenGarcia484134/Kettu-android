@@ -19,13 +19,17 @@ import sh.kettu.kit.model.AutoCompactSettings
 import sh.kettu.kit.model.ClaudeSettingChange
 import sh.kettu.kit.model.ClaudeSettings
 import sh.kettu.kit.model.ClockRequest
+import sh.kettu.kit.model.ComputerUseStatus
 import sh.kettu.kit.model.ContextBreakdown
 import sh.kettu.kit.model.DeviceActivity
 import sh.kettu.kit.model.DeviceReport
+import sh.kettu.kit.model.DiagnosticsStopRecordingResult
 import sh.kettu.kit.model.DiscoveryRequestEvent
 import sh.kettu.kit.model.EnvironmentInfo
 import sh.kettu.kit.model.HarnessUninstall
 import sh.kettu.kit.model.HostDetails
+import sh.kettu.kit.model.HostDiagnosticsStatus
+import sh.kettu.kit.model.HostDrive
 import sh.kettu.kit.model.HostLoadWatch
 import sh.kettu.kit.model.HostSettings
 import sh.kettu.kit.model.HostSettingsPatch
@@ -51,6 +55,7 @@ import sh.kettu.kit.model.ReportNotSubmittedException
 import sh.kettu.kit.model.ReportOrigin
 import sh.kettu.kit.model.ReportRange
 import sh.kettu.kit.model.ResetSpendCode
+import sh.kettu.kit.model.SshVaultSnapshot
 import sh.kettu.kit.model.SubmittedReport
 import sh.kettu.kit.model.UpdateConfirmationAction
 import sh.kettu.kit.model.UsagePriceStatus
@@ -264,6 +269,9 @@ suspend fun HostClient.useOwnRelay(url: String, key: String?, pin: String?): Own
 
 suspend fun HostClient.hostDetails(): HostDetails = call("host.info")
 
+/** Read-only computer use runtime status of the host (driver availability and system permissions). */
+suspend fun HostClient.computerStatus(): ComputerUseStatus = call("computer.status")
+
 suspend fun HostClient.updateStatus(): HostUpdateStatus = call("updates.status")
 
 suspend fun HostClient.checkForUpdate(): HostUpdateStatus = call("updates.check")
@@ -308,8 +316,40 @@ suspend fun HostClient.dismissUpdate() {
 suspend fun HostClient.completePath(typed: String): PathCompletion =
     call("paths.complete", buildJsonObject { put("path", typed) })
 
+/**
+ * The ready drive roots of a Windows host (`C:\`, `D:\`, ...) in letter order; other systems
+ * return an empty list. Older hosts without `paths.drives` throw `unknown_method`.
+ */
+suspend fun HostClient.listDrives(): List<String> = call("paths.drives")
+
+/** Convenience wrapper returning ready drive roots as [HostDrive] entries. */
+suspend fun HostClient.drives(): List<HostDrive> = listDrives().map(::HostDrive)
+
 suspend fun HostClient.removeAllSessions() {
     send("sessions.removeAll")
+}
+
+// ----------------------------------------------------------------------------
+// Diagnostics & Debug Mode
+// ----------------------------------------------------------------------------
+
+/** Current diagnostics state: active recording, debug mode status, and supported host actions. */
+suspend fun HostClient.diagnosticsStatus(): HostDiagnosticsStatus = call("diagnostics.status")
+
+/** Starts recording steps to reproduce on the host; desktop hosts only. */
+suspend fun HostClient.startDiagnosticsRecording(): HostDiagnosticsStatus = call("diagnostics.startRecording")
+
+/** Stops recording steps to reproduce on the host and returns the recorded span; desktop hosts only. */
+suspend fun HostClient.stopDiagnosticsRecording(): DiagnosticsStopRecordingResult = call("diagnostics.stopRecording")
+
+/** Deletes detailed record log files on the host; refused while detailed records are on. */
+suspend fun HostClient.clearVerboseRecords() {
+    send("diagnostics.clearVerbose")
+}
+
+/** Restarts the desktop app normally (leaving debug mode); never enables debug mode. */
+suspend fun HostClient.restartNormally() {
+    send("diagnostics.restartNormally")
 }
 
 suspend fun HostClient.buildReport(
@@ -320,7 +360,7 @@ suspend fun HostClient.buildReport(
 ): DeviceReport {
     val request = buildJsonObject {
         put("description", description)
-        put("range", buildJsonObject { put("kind", range.rawValue) })
+        put("range", range.toJson())
         put("extras", JsonArray(extras.map { JsonPrimitive(it.rawValue) }))
         put("context", context?.toJson() ?: JsonNull)
     }
@@ -622,4 +662,18 @@ suspend fun HostClient.watchLoad(): HostLoadWatch = call("host.load.watch")
 
 suspend fun HostClient.unwatchLoad() {
     send("host.load.unwatch")
+}
+
+// ----------------------------------------------------------------------------
+// Managed SSH Vault
+// ----------------------------------------------------------------------------
+
+/**
+ * Fetches the safe read-only snapshot of Kettu-managed SSH servers (`sshVault.get`).
+ * Degrades cleanly to [SshVaultSnapshot.EMPTY] on older hosts.
+ */
+suspend fun HostClient.sshVault(): SshVaultSnapshot = try {
+    call("sshVault.get")
+} catch (e: HostRpcException) {
+    if (e.isMethodUnavailable) SshVaultSnapshot.EMPTY else throw e
 }

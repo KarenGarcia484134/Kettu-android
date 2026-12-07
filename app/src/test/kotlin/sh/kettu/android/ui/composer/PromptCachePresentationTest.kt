@@ -100,7 +100,7 @@ class PromptCachePresentationTest {
     }
 
     @Test
-    fun `builds footer indicator for timed cache across warm, ending, expired, and running states`() {
+    fun `builds alert-only footer indicator for timed cache, hidden while warm or running`() {
         val base = 10_000_000L
         val expiry = KnownPromptCacheExpiry(
             lastRequestAtMs = base,
@@ -125,50 +125,51 @@ class PromptCachePresentationTest {
         )
 
         withLocale("en") {
-            val warm = buildPromptCacheFooterIndicator(snapshot, running = false, nowMs = base + 48_000L)
-            assertNotNull(warm)
-            assertEquals("Cache 92% \u00B7 4:12", warm!!.label)
-            assertEquals("92% \u00B7 4:12", warm.compactLabel)
-            assertEquals(PromptCacheIconKind.TIMER, warm.iconKind)
-            assertEquals(PromptCacheTone.NEUTRAL, warm.tone)
-            assertTrue(warm.hasCountdown)
+            // Healthy warm cache stays completely hidden in the composer tray row.
+            assertFalse(shouldShowPromptCacheTrayAlert(snapshot, running = false, nowMs = base + 48_000L))
+            assertNull(buildPromptCacheFooterIndicator(snapshot, running = false, nowMs = base + 48_000L))
 
-            // Last minute warns when idle, stays neutral while a turn runs.
+            // Last minute surfaces borderless warning countdown when idle; hidden while a turn runs.
             val endingIdle = buildPromptCacheFooterIndicator(snapshot, running = false, nowMs = expiry.expiresAtMs - 45_000L)
-            assertEquals("Cache 92% \u00B7 0:45", endingIdle!!.label)
+            assertNotNull(endingIdle)
+            assertEquals("0:45", endingIdle!!.label)
+            assertEquals("0:45", endingIdle.compactLabel)
+            assertEquals(PromptCacheIconKind.TIMER, endingIdle.iconKind)
             assertEquals(PromptCacheTone.WARNING, endingIdle.tone)
+            assertTrue(endingIdle.hasCountdown)
 
-            val endingRunning = buildPromptCacheFooterIndicator(snapshot, running = true, nowMs = expiry.expiresAtMs - 45_000L)
-            assertEquals(PromptCacheTone.NEUTRAL, endingRunning!!.tone)
+            assertFalse(shouldShowPromptCacheTrayAlert(snapshot, running = true, nowMs = expiry.expiresAtMs - 45_000L))
+            assertNull(buildPromptCacheFooterIndicator(snapshot, running = true, nowMs = expiry.expiresAtMs - 45_000L))
 
-            // Expired warns when idle and switches to neutral once a new turn runs.
+            // Expired warns when idle and stays hidden once a new turn runs.
             val expiredIdle = buildPromptCacheFooterIndicator(snapshot, running = false, nowMs = expiry.expiresAtMs + 1_000L)
-            assertEquals("Cache expired", expiredIdle!!.label)
+            assertNotNull(expiredIdle)
+            assertEquals("Expired", expiredIdle!!.label)
             assertEquals("Expired", expiredIdle.compactLabel)
+            assertEquals(PromptCacheIconKind.TIMER, expiredIdle.iconKind)
             assertEquals(PromptCacheTone.WARNING, expiredIdle.tone)
 
-            val expiredRunning = buildPromptCacheFooterIndicator(snapshot, running = true, nowMs = expiry.expiresAtMs + 1_000L)
-            assertEquals(PromptCacheTone.NEUTRAL, expiredRunning!!.tone)
+            assertNull(buildPromptCacheFooterIndicator(snapshot, running = true, nowMs = expiry.expiresAtMs + 1_000L))
         }
 
         withLocale("zh-CN") {
-            val warmZh = buildPromptCacheFooterIndicator(snapshot, running = false, nowMs = base + 48_000L)
-            assertEquals("\u7F13\u5B58 92% \u00B7 4:12", warmZh!!.label)
+            assertNull(buildPromptCacheFooterIndicator(snapshot, running = false, nowMs = base + 48_000L))
 
             val expiredZh = buildPromptCacheFooterIndicator(snapshot, running = false, nowMs = expiry.expiresAtMs)
-            assertEquals("\u7F13\u5B58\u5DF2\u8FC7\u671F", expiredZh!!.label)
+            assertNotNull(expiredZh)
+            assertEquals("\u5DF2\u8FC7\u671F", expiredZh!!.label)
             assertEquals("\u5DF2\u8FC7\u671F", expiredZh.compactLabel)
         }
     }
 
     @Test
-    fun `builds footer indicator for hit-rate-only models, ttl-only sessions, cache drops, and missing data`() {
+    fun `hides healthy dynamic and warm ttl sessions in tray while surfacing cache drops and ending estimates`() {
         val base = 10_000_000L
         val empty = PromptCacheSnapshot(expiry = null, hit = null, drop = null, cachedContextTokens = 0)
         assertNull(buildPromptCacheFooterIndicator(empty, running = false, nowMs = base))
         assertNull(buildPromptCacheInfoPresentation(empty, running = false, nowMs = base))
 
-        // Hit-rate-only model (e.g. Antigravity Gemini with dynamic server-managed cache).
+        // Hit-rate-only model (healthy, no drop) stays hidden in the composer tray row.
         val hitOnly = PromptCacheSnapshot(
             expiry = null,
             hit = PromptCacheHit(
@@ -184,16 +185,10 @@ class PromptCachePresentationTest {
             cachedContextTokens = 100_000,
         )
         withLocale("en") {
-            val indicator = buildPromptCacheFooterIndicator(hitOnly, running = false, nowMs = base)
-            assertNotNull(indicator)
-            assertEquals("Cache 88%", indicator!!.label)
-            assertEquals("88%", indicator.compactLabel)
-            assertEquals(PromptCacheIconKind.DATABASE, indicator.iconKind)
-            assertEquals(PromptCacheTone.NEUTRAL, indicator.tone)
-            assertFalse(indicator.hasCountdown)
+            assertNull(buildPromptCacheFooterIndicator(hitOnly, running = false, nowMs = base))
         }
 
-        // Sharp cache hit drop elevates hit-rate-only pill to gentle warning tone when idle.
+        // Sharp cache hit drop surfaces a compact warning readout when idle, hidden while running.
         val withDrop = hitOnly.copy(
             drop = PromptCacheDrop(
                 at = base.toDouble(),
@@ -208,10 +203,17 @@ class PromptCachePresentationTest {
         )
         withLocale("en") {
             val dropped = buildPromptCacheFooterIndicator(withDrop, running = false, nowMs = base)
-            assertEquals(PromptCacheTone.WARNING, dropped!!.tone)
+            assertNotNull(dropped)
+            assertEquals("88%", dropped!!.label)
+            assertEquals("88%", dropped.compactLabel)
+            assertEquals(PromptCacheIconKind.DATABASE, dropped.iconKind)
+            assertEquals(PromptCacheTone.WARNING, dropped.tone)
+            assertFalse(dropped.hasCountdown)
+
+            assertNull(buildPromptCacheFooterIndicator(withDrop, running = true, nowMs = base))
         }
 
-        // TTL-only session with estimated retention (no hit metrics yet) prefixes time with ~.
+        // TTL-only session with estimated retention stays hidden while warm, prefixes ~ once ending.
         val ttlOnly = PromptCacheSnapshot(
             expiry = KnownPromptCacheExpiry(
                 lastRequestAtMs = base,
@@ -224,12 +226,18 @@ class PromptCachePresentationTest {
             cachedContextTokens = 40_000,
         )
         withLocale("en") {
-            val est = buildPromptCacheFooterIndicator(ttlOnly, running = false, nowMs = base + 2L * 60_000L)
-            assertNotNull(est)
-            assertEquals("Cache ~28m", est!!.label)
-            assertEquals("~28m", est.compactLabel)
-            assertEquals(PromptCacheIconKind.TIMER, est.iconKind)
-            assertEquals(PromptCacheTone.NEUTRAL, est.tone)
+            assertNull(buildPromptCacheFooterIndicator(ttlOnly, running = false, nowMs = base + 2L * 60_000L))
+
+            val estEnding = buildPromptCacheFooterIndicator(
+                ttlOnly,
+                running = false,
+                nowMs = ttlOnly.expiry!!.expiresAtMs - 45_000L,
+            )
+            assertNotNull(estEnding)
+            assertEquals("~0:45", estEnding!!.label)
+            assertEquals("~0:45", estEnding.compactLabel)
+            assertEquals(PromptCacheIconKind.TIMER, estEnding.iconKind)
+            assertEquals(PromptCacheTone.WARNING, estEnding.tone)
         }
     }
 

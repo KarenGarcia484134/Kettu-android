@@ -216,19 +216,73 @@ private object ConnectStartSerializer : KSerializer<ConnectStart> {
     }
 }
 
-/** Kettu 托管保存的单个 MCP 服务器（编码时保留显式 `version: null`）。 */
+/** Kettu 托管保存的单个 MCP 服务器（编码时保留显式 `version: null` 及未知扩展字段 `rest`）。 */
 @Serializable(with = MarketServerSerializer::class)
 data class MarketServer(
     val id: String,
     val name: String,
     val title: String,
-    /** `registry` 或 `manual`。 */
+    /** `registry`、`manual`、`plugin` 或 `imported`。 */
     val source: String,
     val version: String? = null,
     val spec: McpSpec,
     val agents: MarketAgents = MarketAgents.All,
     val on: Boolean = true,
+    /** 透传主机额外字段（如 `run`、`toolsOff`、`projects`、`importedFrom`、`plugin`），避免写回时丢失。 */
+    val rest: Map<String, JsonElement> = emptyMap(),
 ) {
+    private inline fun <reified T> restField(key: String): T? =
+        rest[key]?.takeIf { it !is JsonNull }?.let { runCatching { ModelJson.decodeFromJsonElement<T>(it) }.getOrNull() }
+
+    private inline fun <reified T> withRestField(key: String, value: T?): MarketServer {
+        val next = rest.toMutableMap()
+        if (value == null) next.remove(key) else next[key] = ModelJson.encodeToJsonElement(value)
+        return copy(rest = next)
+    }
+
+    /** 运行模式与超时配置（省略字段即默认）。 */
+    val run: McpRun? get() = restField("run")
+
+    /** 被用户单独关闭的工具名称列表。 */
+    val toolsOff: List<String> get() = restField<List<String>>("toolsOff") ?: emptyList()
+
+    /** 项目适用范围（null 代表全部项目）。 */
+    val projects: McpProjects? get() = restField("projects")
+
+    /** 外部导入来源配置文件列表。 */
+    val importedFrom: List<McpConfigSource> get() = restField<List<McpConfigSource>>("importedFrom") ?: emptyList()
+
+    /** 若由某个插件附带安装，返回所属插件 ID（兼容字符串或 `{id}` 对象形式）。 */
+    val pluginId: String?
+        get() {
+            val raw = rest["plugin"] ?: return if (source == "plugin") id.substringBefore(':').takeIf { it.isNotBlank() } else null
+            return when (raw) {
+                is JsonPrimitive -> raw.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() }
+                is JsonObject -> raw.str("id") ?: raw.str("pluginId") ?: raw.str("name")
+                else -> null
+            }
+        }
+
+    /** 若由某个插件附带安装，返回展示名称（优先取 `plugin.title` / `plugin.name`）。 */
+    val pluginTitle: String?
+        get() = when (val raw = rest["plugin"]) {
+            is JsonObject -> raw.str("title") ?: raw.str("name") ?: raw.str("id")
+            is JsonPrimitive -> raw.takeIf { it.isString }?.content
+            else -> null
+        }
+
+    /** 是否归属插件（禁止在 MCP 详情页单独删除，须在插件主页整包卸载）。 */
+    val isFromPlugin: Boolean get() = source == "plugin" || pluginId != null
+
+    val runMode: String get() = run?.mode ?: McpRun.DEFAULT_MODE
+    val idleMinutes: Int get() = run?.idleMinutes ?: McpRun.DEFAULT_IDLE_MINUTES
+    /** 启动等待超时（远程服务器默认 60 秒，本地命令默认 30 秒）。 */
+    val startSeconds: Int get() = run?.startSeconds ?: if (spec.isRemote) 60 else McpRun.DEFAULT_START_SECONDS
+
+    fun withRun(next: McpRun?): MarketServer = withRestField("run", next?.trimmed)
+    fun withToolsOff(next: List<String>): MarketServer = withRestField("toolsOff", next.takeIf { it.isNotEmpty() })
+    fun withProjects(next: McpProjects?): MarketServer = withRestField("projects", next)
+
     companion object {
         private val NON_SLUG = Regex("""[^a-z0-9_-]+""")
         private val MULTI_DASH = Regex("""-{2,}""")
@@ -259,26 +313,26 @@ data class MarketServer(
 }
 
 private object MarketServerSerializer : KSerializer<MarketServer> {
+    private val MODELED_KEYS = setOf("id", "name", "title", "source", "version", "spec", "agents", "on")
     override val descriptor = buildClassSerialDescriptor("MarketServer")
     override fun serialize(encoder: Encoder, value: MarketServer) {
         val jsonEncoder = encoder as? JsonEncoder ?: throw SerializationException("MarketServer 仅支持 JSON 编码")
-        jsonEncoder.encodeJsonElement(
-            buildJsonObject {
-                put("id", value.id)
-                put("name", value.name)
-                put("title", value.title)
-                put("source", value.source)
-                put("version", value.version?.let { JsonPrimitive(it) } ?: JsonNull)
-                put("spec", value.spec.json)
-                put("agents", ModelJson.encodeToJsonElement(value.agents))
-                put("on", value.on)
-            },
-        )
+        val map = LinkedHashMap<String, JsonElement>(value.rest)
+        map["id"] = JsonPrimitive(value.id)
+        map["name"] = JsonPrimitive(value.name)
+        map["title"] = JsonPrimitive(value.title)
+        map["source"] = JsonPrimitive(value.source)
+        map["version"] = value.version?.let { JsonPrimitive(it) } ?: JsonNull
+        map["spec"] = value.spec.json
+        map["agents"] = ModelJson.encodeToJsonElement(value.agents)
+        map["on"] = JsonPrimitive(value.on)
+        jsonEncoder.encodeJsonElement(JsonObject(map))
     }
 
     override fun deserialize(decoder: Decoder): MarketServer {
         val jsonDecoder = decoder as? JsonDecoder ?: throw SerializationException("MarketServer 仅支持 JSON 解码")
         val obj = jsonDecoder.decodeJsonElement() as? JsonObject ?: throw SerializationException("MarketServer 必须是 JSON 对象")
+        val rest = obj.filterKeys { it !in MODELED_KEYS }
         return MarketServer(
             id = obj.str("id") ?: throw SerializationException("缺少 id"),
             name = obj.str("name") ?: throw SerializationException("缺少 name"),
@@ -288,7 +342,150 @@ private object MarketServerSerializer : KSerializer<MarketServer> {
             spec = McpSpec(obj["spec"] ?: JsonObject(emptyMap())),
             agents = obj["agents"]?.let { ModelJson.decodeFromJsonElement<MarketAgents>(it) } ?: MarketAgents.All,
             on = obj.bool("on") ?: true,
+            rest = rest,
         )
+    }
+}
+
+/** 发现目录排序方式：热门、最新或官方优先。 */
+enum class MarketDirectorySort(val rawValue: String) {
+    POPULAR("popular"),
+    RECENT("recent"),
+    OFFICIAL("official"),
+}
+
+/** 云端版本附带的图标元数据（支持 PNG / WebP / JPEG）。 */
+@Serializable
+data class MarketIcon(
+    val url: String,
+    val sha256: String? = null,
+    val type: String? = null,
+)
+
+/** 单语言条目文案覆盖（标题与简介）。 */
+@Serializable
+data class MarketLocalizedText(
+    val name: String? = null,
+    val title: String? = null,
+    val description: String? = null,
+)
+
+/** 条目多语言元数据：同时兼容语言代码列表（`["en", "zh-CN"]`）和双语映射对象。 */
+@Serializable(with = MarketLocalesSerializer::class)
+sealed class MarketLocales {
+    data class Codes(val list: List<String>) : MarketLocales()
+    data class Texts(val map: Map<String, MarketLocalizedText>) : MarketLocales()
+
+    /** 支持的语言标签列表。 */
+    val codes: List<String>
+        get() = when (this) {
+            is Codes -> list
+            is Texts -> map.keys.sorted()
+        }
+
+    /** 按当前界面语言优先挑选本地化名称。 */
+    fun localizedName(locale: String): String? {
+        val map = (this as? Texts)?.map ?: return null
+        val short = locale.substringBefore('-')
+        val picked = map[locale] ?: map[short] ?: map["en"]
+        return (picked?.name ?: picked?.title)?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    /** 按当前界面语言优先挑选本地化简介。 */
+    fun localizedDescription(locale: String): String? {
+        val map = (this as? Texts)?.map ?: return null
+        val short = locale.substringBefore('-')
+        val picked = map[locale] ?: map[short] ?: map["en"]
+        return picked?.description?.trim()?.takeIf { it.isNotEmpty() }
+    }
+}
+
+private object MarketLocalesSerializer : KSerializer<MarketLocales> {
+    override val descriptor = buildClassSerialDescriptor("MarketLocales")
+    override fun serialize(encoder: Encoder, value: MarketLocales) {
+        val jsonEncoder = encoder as? JsonEncoder ?: throw SerializationException("MarketLocales 仅支持 JSON 编码")
+        val el: JsonElement = when (value) {
+            is MarketLocales.Codes -> JsonArray(value.list.map { JsonPrimitive(it) })
+            is MarketLocales.Texts -> ModelJson.encodeToJsonElement(value.map)
+        }
+        jsonEncoder.encodeJsonElement(el)
+    }
+
+    override fun deserialize(decoder: Decoder): MarketLocales {
+        val jsonDecoder = decoder as? JsonDecoder ?: throw SerializationException("MarketLocales 仅支持 JSON 解码")
+        val el = jsonDecoder.decodeJsonElement()
+        return when (el) {
+            is JsonArray -> MarketLocales.Codes(
+                el.mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content },
+            )
+            is JsonObject -> {
+                val map = linkedMapOf<String, MarketLocalizedText>()
+                for ((k, v) in el) {
+                    when (v) {
+                        is JsonObject -> {
+                            runCatching { ModelJson.decodeFromJsonElement<MarketLocalizedText>(v) }
+                                .getOrNull()?.let { map[k] = it }
+                        }
+                        is JsonPrimitive -> if (v.isString) map[k] = MarketLocalizedText(name = v.content)
+                        else -> Unit
+                    }
+                }
+                MarketLocales.Texts(map)
+            }
+            else -> MarketLocales.Codes(emptyList())
+        }
+    }
+}
+
+/** 兼容字符串（data URL / https URL）与 `MarketIcon` 对象的宽松图标字符串解码器。 */
+private object FlexibleIconStringSerializer : KSerializer<String?> {
+    override val descriptor = PrimitiveSerialDescriptor("FlexibleIconString", PrimitiveKind.STRING)
+    override fun serialize(encoder: Encoder, value: String?) {
+        val jsonEncoder = encoder as? JsonEncoder ?: throw SerializationException("仅支持 JSON 编码")
+        jsonEncoder.encodeJsonElement(value?.let { JsonPrimitive(it) } ?: JsonNull)
+    }
+
+    override fun deserialize(decoder: Decoder): String? {
+        val jsonDecoder = decoder as? JsonDecoder ?: return null
+        return when (val el = jsonDecoder.decodeJsonElement()) {
+            is JsonPrimitive -> el.takeIf { it.isString }?.content?.takeIf { it.isNotEmpty() }
+            is JsonObject -> el.str("url")?.takeIf { it.isNotEmpty() }
+            else -> null
+        }
+    }
+}
+
+/** 兼容 `MarketIcon` 对象与纯 URL 字符串的图标元数据解码器。 */
+private object FlexibleMarketIconSerializer : KSerializer<MarketIcon?> {
+    override val descriptor = buildClassSerialDescriptor("FlexibleMarketIcon")
+    override fun serialize(encoder: Encoder, value: MarketIcon?) {
+        val jsonEncoder = encoder as? JsonEncoder ?: throw SerializationException("仅支持 JSON 编码")
+        jsonEncoder.encodeJsonElement(value?.let { ModelJson.encodeToJsonElement(it) } ?: JsonNull)
+    }
+
+    override fun deserialize(decoder: Decoder): MarketIcon? {
+        val jsonDecoder = decoder as? JsonDecoder ?: return null
+        return when (val el = jsonDecoder.decodeJsonElement()) {
+            is JsonObject -> runCatching { ModelJson.decodeFromJsonElement<MarketIcon>(el) }.getOrNull()
+            is JsonPrimitive -> el.takeIf { it.isString }?.content?.takeIf { it.isNotEmpty() }?.let { MarketIcon(url = it) }
+            else -> null
+        }
+    }
+}
+
+/** 兼容字符串（`content`/`sandbox`/`native`/`tier2`）与数字（`1`/`2`/`3`）的运行档位解码器。 */
+private object FlexibleRuntimeTierSerializer : KSerializer<String?> {
+    override val descriptor = PrimitiveSerialDescriptor("FlexibleRuntimeTier", PrimitiveKind.STRING)
+    override fun serialize(encoder: Encoder, value: String?) {
+        val jsonEncoder = encoder as? JsonEncoder ?: throw SerializationException("仅支持 JSON 编码")
+        jsonEncoder.encodeJsonElement(value?.let { JsonPrimitive(it) } ?: JsonNull)
+    }
+
+    override fun deserialize(decoder: Decoder): String? {
+        val jsonDecoder = decoder as? JsonDecoder ?: return null
+        val prim = jsonDecoder.decodeJsonElement() as? JsonPrimitive ?: return null
+        if (prim.isString) return prim.content.takeIf { it.isNotEmpty() }
+        return prim.content.toIntOrNull()?.let { "tier$it" }
     }
 }
 
@@ -306,7 +503,15 @@ data class CatalogServer(
     val website: String? = null,
     val brand: String? = null,
     val spec: McpSpec,
-)
+    val category: String? = null,
+    val tags: List<String>? = null,
+    val locales: MarketLocales? = null,
+    @Serializable(with = FlexibleRuntimeTierSerializer::class)
+    val runtimeTier: String? = null,
+) {
+    fun shownTitle(locale: String): String = locales?.localizedName(locale) ?: title
+    fun shownDescription(locale: String): String = locales?.localizedDescription(locale) ?: description
+}
 
 /** MCP 目录分组（`featured`、`development`、`data`、`productivity` 或 `design`）。 */
 @Serializable
@@ -390,7 +595,20 @@ data class CatalogSkill(
     val repository: String = "",
     val path: String = "",
     val version: String? = null,
-)
+    val trust: String? = null,
+    val license: String? = null,
+    val allowedTools: List<String>? = null,
+    val category: String? = null,
+    val tags: List<String>? = null,
+    val locales: MarketLocales? = null,
+    @Serializable(with = FlexibleRuntimeTierSerializer::class)
+    val runtimeTier: String? = null,
+) {
+    val isOfficial: Boolean get() = official || trust == "official"
+    val isVerified: Boolean get() = trust == "verified"
+    fun shownName(locale: String): String = locales?.localizedName(locale) ?: name
+    fun shownDescription(locale: String): String = locales?.localizedDescription(locale) ?: description
+}
 
 /** Agent 自身管理的只读 Skill。 */
 @Serializable
@@ -428,7 +646,11 @@ data class MarketSkillRepository(
 data class BuiltInSkill(
     val name: String,
     val description: String = "",
-)
+    val enabled: Boolean? = null,
+    val on: Boolean? = null,
+) {
+    val isEnabled: Boolean get() = enabled ?: on ?: true
+}
 
 /** 全部目录与 Agent 自带 Skills 汇总。 */
 @Serializable
@@ -437,6 +659,8 @@ data class MarketSkills(
     val own: List<AgentOwnSkill> = emptyList(),
     val error: String? = null,
     val builtIn: List<BuiltInSkill>? = null,
+    val stale: Boolean? = null,
+    val repositories: List<SkillRepository>? = null,
 )
 
 /** 安装 Skill 时的来源描述。 */
@@ -503,6 +727,8 @@ data class McpStatus(
 data class MarketSettings(
     val mcp: List<MarketServer> = emptyList(),
     val skills: List<MarketSkill> = emptyList(),
+    /** 被用户关闭的 Kettu 内置 Skill 名称列表（兼容旧宿主缺失返回）。 */
+    val builtInSkillsOff: List<String>? = null,
 )
 
 /** `market.connectionChanged` 事件载荷。 */
@@ -561,7 +787,18 @@ data class CommunityItem(
     val steps: List<String>? = null,
     val waits: List<String>? = null,
     val adds: List<MarketPublishEntry.Adds>? = null,
-)
+    /** 插件图标（宿主校验缓存后的 data URL 或云端图标地址）。 */
+    @Serializable(with = FlexibleIconStringSerializer::class)
+    val icon: String? = null,
+    val category: String? = null,
+    val tags: List<String>? = null,
+    val locales: MarketLocales? = null,
+    @Serializable(with = FlexibleRuntimeTierSerializer::class)
+    val runtimeTier: String? = null,
+) {
+    fun shownName(locale: String): String = locales?.localizedName(locale) ?: name
+    fun shownDescription(locale: String): String = locales?.localizedDescription(locale) ?: description
+}
 
 /** 社区目录分页响应（首页附带账号自己的 `yours` 列表）。 */
 @Serializable
@@ -592,7 +829,21 @@ data class MarketListing(
     val updatedAt: String = "",
     val mine: Boolean = false,
     val official: Boolean? = null,
-)
+    @Serializable(with = FlexibleMarketIconSerializer::class)
+    val icon: MarketIcon? = null,
+    /** 宿主预校验并缓存的 data URL 图标（来自 `CommunityListing` 顶层 `icon` 字段）。 */
+    val iconDataUrl: String? = null,
+    val category: String? = null,
+    val tags: List<String>? = null,
+    val locales: MarketLocales? = null,
+    @Serializable(with = FlexibleRuntimeTierSerializer::class)
+    val runtimeTier: String? = null,
+) {
+    /** 优先返回宿主预检缓存的 data URL，其次返回云端图标 URL。 */
+    val resolvedIcon: String? get() = iconDataUrl ?: icon?.url
+    fun shownName(locale: String): String = locales?.localizedName(locale) ?: name
+    fun shownDescription(locale: String): String = locales?.localizedDescription(locale) ?: description
+}
 
 /** MCP Bundle（`.mcpb`）文件来源。 */
 @Serializable(with = BundleRefSerializer::class)
@@ -652,11 +903,21 @@ private object CommunityListingSerializer : KSerializer<CommunityListing> {
         val jsonDecoder = decoder as? JsonDecoder ?: throw SerializationException("CommunityListing 仅支持 JSON 解码")
         val obj = jsonDecoder.decodeJsonElement() as? JsonObject ?: throw SerializationException("CommunityListing 必须是 JSON 对象")
         return when (obj.str("state")) {
-            "listed" -> CommunityListing.Listed(
-                listing = ModelJson.decodeFromJsonElement(obj["listing"] ?: throw SerializationException("缺少 listing")),
-                server = obj["server"]?.takeIf { it !is JsonNull }?.let { ModelJson.decodeFromJsonElement(it) },
-                bundle = obj["bundle"]?.takeIf { it !is JsonNull }?.let { ModelJson.decodeFromJsonElement(it) },
-            )
+            "listed" -> {
+                val decoded = ModelJson.decodeFromJsonElement<MarketListing>(
+                    obj["listing"] ?: throw SerializationException("缺少 listing"),
+                )
+                val topIcon = when (val raw = obj["icon"]) {
+                    is JsonPrimitive -> raw.takeIf { it.isString }?.content?.takeIf { it.isNotEmpty() }
+                    is JsonObject -> raw.str("url")?.takeIf { it.isNotEmpty() }
+                    else -> null
+                }
+                CommunityListing.Listed(
+                    listing = if (topIcon != null) decoded.copy(iconDataUrl = topIcon) else decoded,
+                    server = obj["server"]?.takeIf { it !is JsonNull }?.let { ModelJson.decodeFromJsonElement(it) },
+                    bundle = obj["bundle"]?.takeIf { it !is JsonNull }?.let { ModelJson.decodeFromJsonElement(it) },
+                )
+            }
             "taken-down" -> CommunityListing.TakenDown
             else -> CommunityListing.Gone
         }
@@ -920,6 +1181,14 @@ data class MineListing(
     val createdAt: String = "",
     val updatedAt: String = "",
     val official: Boolean? = null,
+    @Serializable(with = FlexibleMarketIconSerializer::class)
+    val icon: MarketIcon? = null,
+    val installable: Boolean? = null,
+    val category: String? = null,
+    val tags: List<String>? = null,
+    val locales: MarketLocales? = null,
+    @Serializable(with = FlexibleRuntimeTierSerializer::class)
+    val runtimeTier: String? = null,
 ) {
     @Serializable
     data class Installs(
@@ -1030,6 +1299,8 @@ data class MarketPublished(
     val error: String? = null,
     val drafts: List<PublishDraft> = emptyList(),
     val origins: Map<String, PublishOrigin> = emptyMap(),
+    /** 当前账号各插件条目已缓存的图标 data URL，按 listingId 索引；旧宿主省略时为 null。 */
+    val icons: Map<String, String>? = null,
 ) {
     fun refused(listingId: String): PublishDraft? =
         drafts.firstOrNull { it.listingId == listingId && it.refused }
@@ -1190,26 +1461,44 @@ sealed class PluginSettingValue {
     }
 }
 
-/** 插件声明的单个配置项。 */
+/** Single configuration setting declared by a plugin manifest. */
 @Serializable
 data class PluginSetting(
     val key: String,
-    /** `boolean`、`string`、`select` 或 `secret`。 */
+    /** `boolean`、`string`、`select`、`secret` 或 `url`。 */
     val type: String,
     val title: String,
+    val titles: Map<String, String>? = null,
     val description: String? = null,
+    val descriptions: Map<String, String>? = null,
     val default: JsonElement? = null,
     val options: List<Option>? = null,
+    val required: Boolean? = null,
 ) {
     @Serializable
     data class Option(
         val value: String,
         val title: String,
-    )
+        val titles: Map<String, String>? = null,
+    ) {
+        fun shownTitle(locale: String): String =
+            titles?.takeIf { it.isNotEmpty() }?.let { PluginText.pick(it, title, locale) } ?: title
+    }
 
     val id: String get() = key
     val isSecret: Boolean get() = type == "secret"
     val defaultValue: PluginSettingValue? get() = PluginSettingValue.fromJson(default)
+
+    fun shownTitle(locale: String): String =
+        titles?.takeIf { it.isNotEmpty() }?.let { PluginText.pick(it, title, locale) } ?: title
+
+    fun shownDescription(locale: String): String? {
+        val fallback = description.orEmpty()
+        val picked = descriptions?.takeIf { it.isNotEmpty() }
+            ?.let { PluginText.pick(it, fallback, locale) }
+            ?: fallback
+        return picked.takeIf { it.isNotEmpty() }
+    }
 }
 
 @Serializable
@@ -1224,7 +1513,82 @@ data class PluginViewDecl(
     /** `list`、`detail`、`form` 或 `actions`。 */
     val kind: String,
     val title: Map<String, String> = emptyMap(),
+    val description: Map<String, String>? = null,
     val pane: Boolean? = null,
+    val page: Boolean? = null,
+) {
+    fun shownTitle(locale: String): String = PluginText.pick(title, id, locale)
+    fun shownDescription(locale: String): String? =
+        description?.let { PluginText.pick(it, "", locale).takeIf { s -> s.isNotEmpty() } }
+}
+
+/** 插件向搜索命令面板注册的动作声明。 */
+@Serializable
+data class PluginActionDecl(
+    val id: String,
+    val title: Map<String, String> = emptyMap(),
+    val description: Map<String, String>? = null,
+    val icon: String? = null,
+) {
+    fun shownTitle(locale: String): String = PluginText.pick(title, id, locale)
+    fun shownDescription(locale: String): String? =
+        description?.let { PluginText.pick(it, "", locale).takeIf { s -> s.isNotEmpty() } }
+}
+
+/** 插件声明的通知渠道（如飞书提醒、ntfy）。 */
+@Serializable
+data class PluginChannelDecl(
+    val id: String,
+    val title: Map<String, String> = emptyMap(),
+    val description: Map<String, String>? = null,
+) {
+    fun shownTitle(locale: String): String = PluginText.pick(title, id, locale)
+    fun shownDescription(locale: String): String? =
+        description?.let { PluginText.pick(it, "", locale).takeIf { s -> s.isNotEmpty() } }
+}
+
+/** 插件通知渠道支持的 5 类系统提醒。 */
+enum class PluginNoticeKind(val rawValue: String) {
+    PERMISSION("permission"),
+    TURN_ENDED("turnEnded"),
+    ERROR("error"),
+    ROUTINES("routines"),
+    PLAN_LIMITS("planLimits"),
+}
+
+/** 插件双向 Bot 渠道的能力标记。 */
+@Serializable
+data class PluginBotChannelCapabilities(
+    val direct: Boolean? = null,
+    val group: Boolean? = null,
+    val pairing: Boolean? = null,
+    val replyModes: List<String>? = null,
+    val scopes: Boolean? = null,
+    val sharedApp: Boolean? = null,
+)
+
+/** 插件声明的双向 Bot 渠道（如 Telegram / 飞书 / GitHub 渠道）。 */
+@Serializable
+data class PluginBotChannelDecl(
+    val id: String,
+    val title: Map<String, String> = emptyMap(),
+    val description: Map<String, String>? = null,
+    /** 头部胶囊与卡片短标（例如 TG / FS / GH）。 */
+    val shortLabel: String? = null,
+    val capabilities: PluginBotChannelCapabilities? = null,
+    /** 在该平台上向 Bot 提问的示例模板（如 `@{{handle}} ...`）。 */
+    val howToAsk: String? = null,
+) {
+    fun shownTitle(locale: String): String = PluginText.pick(title, id, locale)
+    fun shownDescription(locale: String): String? =
+        description?.let { PluginText.pick(it, "", locale).takeIf { s -> s.isNotEmpty() } }
+}
+
+/** 插件安装时因与已有 Skill 同名而被跳过的技能信息。 */
+@Serializable
+data class PluginSkippedSkill(
+    val name: String,
+    val from: String,
 )
 
 @Serializable
@@ -1244,11 +1608,17 @@ data class PluginLinkDecl(
     fun matches(url: String): Boolean = patterns.any { PluginLinkPattern.parse(it)?.match(url) != null }
 }
 
-/** 多语言文案选择器（精确语言 -> 主语言 -> 英文 -> 默认原文）。 */
+/** Multi-language text picker (exact locale -> base language -> zh fallback -> English -> default). */
 object PluginText {
     fun pick(texts: Map<String, String>, own: String, locale: String): String {
-        val short = locale.substringBefore('-')
-        return texts[locale] ?: texts[short] ?: texts["en"] ?: own
+        if (texts.isEmpty()) return own
+        val normalized = locale.replace('_', '-')
+        val short = normalized.substringBefore('-')
+        return texts[normalized]
+            ?: texts[short]
+            ?: (if (short.equals("zh", ignoreCase = true)) texts["zh-CN"] ?: texts["zh-Hans"] else null)
+            ?: texts["en"]
+            ?: own
     }
 }
 
@@ -1322,11 +1692,21 @@ data class PluginContents(
     val templates: List<PluginItem> = emptyList(),
     val script: Script? = null,
     val permissions: List<String> = emptyList(),
+    val events: List<String> = emptyList(),
     val settings: List<PluginSetting> = emptyList(),
     val tools: List<PluginTool> = emptyList(),
     val views: List<PluginViewDecl> = emptyList(),
+    val actions: List<PluginActionDecl> = emptyList(),
     val mentions: List<PluginMentionDecl> = emptyList(),
     val links: List<PluginLinkDecl> = emptyList(),
+    val channels: List<PluginChannelDecl> = emptyList(),
+    val botChannels: List<PluginBotChannelDecl> = emptyList(),
+    val category: String? = null,
+    @SerialName("tags")
+    val keywordTags: List<String>? = null,
+    val locales: MarketLocales? = null,
+    @Serializable(with = FlexibleRuntimeTierSerializer::class)
+    val runtimeTier: String? = null,
     val hooks: Boolean = false,
     val warnings: List<String> = emptyList(),
 ) {
@@ -1389,11 +1769,26 @@ data class InstalledKettuPlugin(
     val previous: Previous? = null,
     val held: PluginHeldUpdate? = null,
     val updateError: String? = null,
+    /** 因与已有 Skill 同名而被跳过的技能列表；旧宿主省略时为 null。 */
+    val skipped: List<PluginSkippedSkill>? = null,
     val values: Map<String, JsonElement>? = null,
     val secretsSet: List<String>? = null,
+    /** 每个通知渠道订阅的通知类型列表，按 channelId 索引。 */
+    val channelKinds: Map<String, List<String>>? = null,
     /** `active`、`idle` 或 `disabled`。 */
     val scriptState: String? = null,
+    /** 脚本通过插件 API 上报的一行纯文字状态（不超过 120 字符）。 */
+    val status: String? = null,
+    /** 插件工具分配给哪些 Agent；省略时默认交给全部 Agent。 */
+    val toolAgents: MarketAgents? = null,
+    val category: String? = null,
+    @Serializable(with = FlexibleRuntimeTierSerializer::class)
+    val runtimeTier: String? = null,
+    val botChannels: List<PluginBotChannelDecl>? = null,
 ) {
+    /** 由 Kettu 规范判定的运行状态，与桌面端及 iOS `InstalledKettuPlugin.State` 完全一致。 */
+    enum class State { READY, NEEDS_SETUP, OFF, ERROR }
+
     @Serializable
     data class Kept(
         val skills: List<String> = emptyList(),
@@ -1409,6 +1804,41 @@ data class InstalledKettuPlugin(
 
     fun setting(key: String): PluginSettingValue? = PluginSettingValue.fromJson(values?.get(key))
     fun secretIsSet(key: String): Boolean = secretsSet?.contains(key) == true
+
+    /** 插件声明的双向 Bot 渠道（优先读 `contents.botChannels`，兼容顶层 `botChannels`）。 */
+    val declaredBotChannels: List<PluginBotChannelDecl>
+        get() = contents.botChannels.ifEmpty { botChannels.orEmpty() }
+
+    /** 插件所属能力分类（优先顶层，回退 `contents.category`）。 */
+    val resolvedCategory: String? get() = category ?: contents.category
+
+    /** 插件运行安全档位（优先顶层，回退 `contents.runtimeTier`）。 */
+    val resolvedRuntimeTier: String? get() = runtimeTier ?: contents.runtimeTier
+
+    /** 尚未填写的必填设置项（密钥未设置，或文本/URL 去除空白后为空）。 */
+    val missingRequiredSettings: List<PluginSetting>
+        get() = contents.settings.filter { setting ->
+            if (setting.required != true) return@filter false
+            if (setting.type == "secret") return@filter !secretIsSet(setting.key)
+            if (setting.type != "string" && setting.type != "url") return@filter false
+            val current = setting(setting.key)
+            val fallback = setting.defaultValue
+            val value = when {
+                current is PluginSettingValue.TextVal -> current.value
+                fallback is PluginSettingValue.TextVal -> fallback.value
+                else -> ""
+            }
+            value.trim().isEmpty()
+        }
+
+    /** 规范运行状态：已关 / 脚本崩溃停用 / 需要设置 / 可用。 */
+    val state: State
+        get() = when {
+            !enabled -> State.OFF
+            scriptState == "disabled" -> State.ERROR
+            missingRequiredSettings.isNotEmpty() -> State.NEEDS_SETUP
+            else -> State.READY
+        }
 }
 
 /** 插件预检方案（待用户确认后才安装）。 */
@@ -1419,6 +1849,8 @@ data class PluginPlan(
     val contents: PluginContents,
     val replaces: String? = null,
     val blocked: String? = null,
+    /** 因同名被跳过的技能列表；旧宿主省略时为 null。 */
+    val skipped: List<PluginSkippedSkill>? = null,
 )
 
 /** 插件脚本权限的风险等级。 */
@@ -1443,6 +1875,9 @@ data class PluginPermission(
         SESSIONS_CONTENT("sessions.content"),
         REQUESTS_ANSWER("requests.answer"),
         SESSIONS_START("sessions.start"),
+        BOTS_BRIDGE("bots.bridge"),
+        NETWORK_CUSTOM("network.custom"),
+        KETTU_CONNECTOR("kettu.connector"),
         NETWORK("network"),
         OTHER("other");
 
@@ -1456,7 +1891,13 @@ data class PluginPermission(
     val risk: PluginRisk
         get() = when (kind) {
             Kind.PROMPT_ATTACH, Kind.REQUESTS_CHECK -> PluginRisk.CAUTION
-            Kind.SESSIONS_CONTENT, Kind.REQUESTS_ANSWER, Kind.SESSIONS_START -> PluginRisk.HIGH
+            Kind.SESSIONS_CONTENT,
+            Kind.REQUESTS_ANSWER,
+            Kind.SESSIONS_START,
+            Kind.BOTS_BRIDGE,
+            Kind.NETWORK_CUSTOM,
+            Kind.KETTU_CONNECTOR,
+            -> PluginRisk.HIGH
             else -> PluginRisk.NORMAL
         }
 
@@ -1791,6 +2232,205 @@ private object PluginLinkResultSerializer : KSerializer<PluginLinkResult> {
             PluginLinkResult.Card(ModelJson.decodeFromJsonElement(obj["card"] ?: throw SerializationException("缺少 card")))
         } else {
             PluginLinkResult.Failed(ModelJson.decodeFromJsonElement(obj["error"] ?: throw SerializationException("缺少 error")))
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 插件声明式视图与动作载荷（plugins.viewData / plugins.viewAction / plugins.actionRun）
+// ----------------------------------------------------------------------------
+
+@Serializable
+data class PluginViewOpenTarget(
+    val view: String,
+    val params: Map<String, String> = emptyMap(),
+)
+
+@Serializable
+data class PluginViewAction(
+    val id: String,
+    val label: String,
+    val icon: String? = null,
+    val description: String? = null,
+    val primary: Boolean = false,
+    val destructive: Boolean = false,
+    val confirm: String? = null,
+    val disabled: Boolean = false,
+    val open: PluginViewOpenTarget? = null,
+)
+
+@Serializable
+data class PluginViewRow(
+    val id: String,
+    val title: String,
+    val subtitle: String? = null,
+    val mono: Boolean = false,
+    val icon: String? = null,
+    val badges: List<PluginViewBadge> = emptyList(),
+    val end: String? = null,
+    val actions: List<PluginViewAction> = emptyList(),
+)
+
+@Serializable
+data class PluginViewEmptyState(
+    val title: String,
+    val description: String? = null,
+)
+
+@Serializable
+data class PluginFormOption(
+    val value: String,
+    val label: String,
+)
+
+@Serializable
+data class PluginFormField(
+    val key: String,
+    val label: String,
+    val description: String? = null,
+    /** `switch`、`choice` 或 `text`。 */
+    val type: String,
+    val value: JsonElement? = null,
+    val options: List<PluginFormOption> = emptyList(),
+    val placeholder: String? = null,
+    val maxLength: Int? = null,
+    val required: Boolean = false,
+)
+
+/** 插件声明式视图内容（4 种固定结构：list / detail / form / actions）。 */
+@Serializable(with = PluginViewContentSerializer::class)
+sealed class PluginViewContent {
+    abstract val scope: List<String>
+    abstract val actions: List<PluginViewAction>
+
+    data class ListContent(
+        override val scope: List<String> = emptyList(),
+        override val actions: List<PluginViewAction> = emptyList(),
+        val rows: List<PluginViewRow> = emptyList(),
+        val truncated: Boolean = false,
+        val empty: PluginViewEmptyState? = null,
+    ) : PluginViewContent()
+
+    data class DetailContent(
+        override val scope: List<String> = emptyList(),
+        override val actions: List<PluginViewAction> = emptyList(),
+        val title: String? = null,
+        val subtitle: String? = null,
+        val icon: String? = null,
+        val badges: List<PluginViewBadge> = emptyList(),
+        val fields: List<PluginViewField> = emptyList(),
+        val body: String? = null,
+    ) : PluginViewContent()
+
+    data class FormContent(
+        override val scope: List<String> = emptyList(),
+        override val actions: List<PluginViewAction> = emptyList(),
+        val fields: List<PluginFormField> = emptyList(),
+        val submit: PluginViewAction? = null,
+    ) : PluginViewContent()
+
+    data class ActionsContent(
+        override val scope: List<String> = emptyList(),
+        override val actions: List<PluginViewAction> = emptyList(),
+        val text: String? = null,
+    ) : PluginViewContent()
+}
+
+private object PluginViewContentSerializer : KSerializer<PluginViewContent> {
+    override val descriptor = buildClassSerialDescriptor("PluginViewContent")
+    override fun serialize(encoder: Encoder, value: PluginViewContent) {
+        throw SerializationException("PluginViewContent 仅用于解码")
+    }
+
+    override fun deserialize(decoder: Decoder): PluginViewContent {
+        val jsonDecoder = decoder as? JsonDecoder ?: throw SerializationException("PluginViewContent 仅支持 JSON 解码")
+        val obj = jsonDecoder.decodeJsonElement() as? JsonObject ?: throw SerializationException("PluginViewContent 必须是 JSON 对象")
+        val scope = obj["scope"]?.let { runCatching { ModelJson.decodeFromJsonElement<List<String>>(it) }.getOrNull() } ?: emptyList()
+        val actions = obj["actions"]?.let { runCatching { ModelJson.decodeFromJsonElement<List<PluginViewAction>>(it) }.getOrNull() } ?: emptyList()
+        return when (obj.str("kind")) {
+            "list" -> PluginViewContent.ListContent(
+                scope = scope,
+                actions = actions,
+                rows = obj["rows"]?.let { runCatching { ModelJson.decodeFromJsonElement<List<PluginViewRow>>(it) }.getOrNull() } ?: emptyList(),
+                truncated = obj.bool("truncated") ?: false,
+                empty = obj["empty"]?.takeIf { it !is JsonNull }?.let { runCatching { ModelJson.decodeFromJsonElement<PluginViewEmptyState>(it) }.getOrNull() },
+            )
+            "detail" -> PluginViewContent.DetailContent(
+                scope = scope,
+                actions = actions,
+                title = obj.str("title"),
+                subtitle = obj.str("subtitle"),
+                icon = obj.str("icon"),
+                badges = obj["badges"]?.let { runCatching { ModelJson.decodeFromJsonElement<List<PluginViewBadge>>(it) }.getOrNull() } ?: emptyList(),
+                fields = obj["fields"]?.let { runCatching { ModelJson.decodeFromJsonElement<List<PluginViewField>>(it) }.getOrNull() } ?: emptyList(),
+                body = obj.str("body"),
+            )
+            "form" -> PluginViewContent.FormContent(
+                scope = scope,
+                actions = actions,
+                fields = obj["fields"]?.let { runCatching { ModelJson.decodeFromJsonElement<List<PluginFormField>>(it) }.getOrNull() } ?: emptyList(),
+                submit = obj["submit"]?.takeIf { it !is JsonNull }?.let { runCatching { ModelJson.decodeFromJsonElement<PluginViewAction>(it) }.getOrNull() },
+            )
+            else -> PluginViewContent.ActionsContent(
+                scope = scope,
+                actions = actions,
+                text = obj.str("text"),
+            )
+        }
+    }
+}
+
+/** `plugins.viewData` 返回结果。 */
+@Serializable(with = PluginViewResultSerializer::class)
+sealed class PluginViewResult {
+    data class Ready(val view: PluginViewContent) : PluginViewResult()
+    data class Failed(val error: PluginViewError) : PluginViewResult()
+}
+
+private object PluginViewResultSerializer : KSerializer<PluginViewResult> {
+    override val descriptor = buildClassSerialDescriptor("PluginViewResult")
+    override fun serialize(encoder: Encoder, value: PluginViewResult) {
+        throw SerializationException("PluginViewResult 仅用于解码")
+    }
+
+    override fun deserialize(decoder: Decoder): PluginViewResult {
+        val jsonDecoder = decoder as? JsonDecoder ?: throw SerializationException("PluginViewResult 仅支持 JSON 解码")
+        val obj = jsonDecoder.decodeJsonElement() as? JsonObject ?: throw SerializationException("PluginViewResult 必须是 JSON 对象")
+        return if (obj.bool("ok") == true) {
+            PluginViewResult.Ready(ModelJson.decodeFromJsonElement(obj["view"] ?: throw SerializationException("缺少 view")))
+        } else {
+            PluginViewResult.Failed(ModelJson.decodeFromJsonElement(obj["error"] ?: throw SerializationException("缺少 error")))
+        }
+    }
+}
+
+/** `plugins.viewAction` 与 `plugins.actionRun` 返回结果。 */
+@Serializable(with = PluginViewActionResultSerializer::class)
+sealed class PluginViewActionResult {
+    data class Ok(
+        val notice: String? = null,
+        val open: PluginViewOpenTarget? = null,
+    ) : PluginViewActionResult()
+
+    data class Failed(val error: PluginViewError) : PluginViewActionResult()
+}
+
+private object PluginViewActionResultSerializer : KSerializer<PluginViewActionResult> {
+    override val descriptor = buildClassSerialDescriptor("PluginViewActionResult")
+    override fun serialize(encoder: Encoder, value: PluginViewActionResult) {
+        throw SerializationException("PluginViewActionResult 仅用于解码")
+    }
+
+    override fun deserialize(decoder: Decoder): PluginViewActionResult {
+        val jsonDecoder = decoder as? JsonDecoder ?: throw SerializationException("PluginViewActionResult 仅支持 JSON 解码")
+        val obj = jsonDecoder.decodeJsonElement() as? JsonObject ?: throw SerializationException("PluginViewActionResult 必须是 JSON 对象")
+        return if (obj.bool("ok") == true) {
+            PluginViewActionResult.Ok(
+                notice = obj.str("notice"),
+                open = obj["open"]?.takeIf { it !is JsonNull }?.let { runCatching { ModelJson.decodeFromJsonElement<PluginViewOpenTarget>(it) }.getOrNull() },
+            )
+        } else {
+            PluginViewActionResult.Failed(ModelJson.decodeFromJsonElement(obj["error"] ?: throw SerializationException("缺少 error")))
         }
     }
 }

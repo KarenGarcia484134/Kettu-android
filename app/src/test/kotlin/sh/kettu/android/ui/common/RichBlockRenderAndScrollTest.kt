@@ -73,11 +73,66 @@ class RichBlockRenderAndScrollTest {
         assertEquals(72, small.bitmapHeightPx)
         assertEquals(1f, small.canvasScale)
 
-        val huge = computeRenderBitmapGeometry(cssWidth = 1800f, cssHeight = 600f, pixelRatio = 3f)
-        assertNotNull(huge)
-        assertEquals(MAX_RENDER_BITMAP_SIDE_PX, huge!!.bitmapWidthPx)
-        assertTrue(huge.bitmapHeightPx <= MAX_RENDER_BITMAP_SIDE_PX)
-        assertTrue(huge.canvasScale < 1f)
+        val wideStrip = computeRenderBitmapGeometry(cssWidth = 3600f, cssHeight = 200f, pixelRatio = 3f)
+        assertNotNull(wideStrip)
+        assertEquals(3600f, wideStrip!!.widthDp)
+        assertEquals(MAX_RENDER_BITMAP_SIDE_PX, wideStrip.bitmapWidthPx)
+        assertTrue(wideStrip.bitmapHeightPx <= MAX_RENDER_BITMAP_SIDE_PX)
+        assertTrue(wideStrip.bitmapWidthPx.toLong() * wideStrip.bitmapHeightPx.toLong() <= MAX_RENDER_BITMAP_PIXELS)
+        assertTrue(wideStrip.canvasScale < 1f)
+
+        val hugeArea = computeRenderBitmapGeometry(cssWidth = 1800f, cssHeight = 1200f, pixelRatio = 3f)
+        assertNotNull(hugeArea)
+        assertTrue(hugeArea!!.bitmapWidthPx <= MAX_RENDER_BITMAP_SIDE_PX)
+        assertTrue(hugeArea.bitmapHeightPx <= MAX_RENDER_BITMAP_SIDE_PX)
+        assertTrue(hugeArea.bitmapWidthPx.toLong() * hugeArea.bitmapHeightPx.toLong() <= MAX_RENDER_BITMAP_PIXELS)
+        assertTrue(hugeArea.canvasScale < 1f)
+
+        // Diagrams exceeding 4096dp preserve aspect ratio when clamped; math clamps per-axis.
+        val oversizedDiagram = computeRenderBitmapGeometry(cssWidth = 8192f, cssHeight = 2048f, pixelRatio = 2f, isMath = false)
+        assertNotNull(oversizedDiagram)
+        assertEquals(4096f, oversizedDiagram!!.widthDp)
+        assertEquals(1024f, oversizedDiagram.heightDp)
+
+        val oversizedMath = computeRenderBitmapGeometry(cssWidth = 6000f, cssHeight = 200f, pixelRatio = 2f, isMath = true)
+        assertNotNull(oversizedMath)
+        assertEquals(4096f, oversizedMath!!.widthDp)
+        assertEquals(200f, oversizedMath.heightDp)
+    }
+
+    @Test
+    fun `computeOffscreenViewportPx grows for wide diagrams and shrinks oversized canvases`() {
+        val grow = computeOffscreenViewportPx(
+            currentWidthPx = 1600,
+            currentHeightPx = 1600,
+            requiredWidthPx = 3200,
+            requiredHeightPx = 900,
+            pixelRatio = 2f,
+        )
+        assertTrue(grow.needsResize)
+        assertEquals(3200, grow.widthPx)
+        assertEquals(1600, grow.heightPx)
+
+        val steady = computeOffscreenViewportPx(
+            currentWidthPx = 2000,
+            currentHeightPx = 1600,
+            requiredWidthPx = 1800,
+            requiredHeightPx = 1000,
+            pixelRatio = 2f,
+        )
+        assertFalse(steady.needsResize)
+        assertEquals(2000, steady.widthPx)
+
+        val shrink = computeOffscreenViewportPx(
+            currentWidthPx = 6400,
+            currentHeightPx = 1600,
+            requiredWidthPx = 1200,
+            requiredHeightPx = 1200,
+            pixelRatio = 2f,
+        )
+        assertTrue(shrink.needsResize)
+        assertEquals(1600, shrink.widthPx)
+        assertEquals(1600, shrink.heightPx)
     }
 
     @Test

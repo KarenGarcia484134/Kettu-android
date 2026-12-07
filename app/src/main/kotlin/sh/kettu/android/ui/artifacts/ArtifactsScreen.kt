@@ -1,12 +1,6 @@
 package sh.kettu.android.ui.artifacts
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -31,18 +25,20 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -93,8 +89,13 @@ import sh.kettu.android.ui.common.KettuButtonStyle
 import sh.kettu.android.ui.common.KettuCard
 import sh.kettu.android.ui.common.KettuSectionHeader
 import sh.kettu.android.ui.common.KettuTag
+import sh.kettu.android.ui.common.LocalTopBarOverlayPadding
+import sh.kettu.android.ui.common.LocalTopBarScrollReporter
 import sh.kettu.android.ui.common.ModalBottomSheet
 import sh.kettu.android.ui.common.ProjectIconMark
+import sh.kettu.android.ui.common.quantizedCyclePhase
+import sh.kettu.android.ui.common.remember30FpsTimeMsState
+import sh.kettu.android.ui.common.rememberLazyListScrolledState
 import sh.kettu.kit.client.artifactComments
 import sh.kettu.kit.client.artifacts
 import sh.kettu.kit.client.deleteArtifact
@@ -494,19 +495,39 @@ fun ArtifactsTabScreen(
     val hasActiveSubFilters = selectedAgents.isNotEmpty() || selectedProjects.isNotEmpty() || searchQuery.isNotBlank()
     val nothingAnywhere = !isLoadingInitial && allLiveItems.isEmpty() && allTrashItems.isEmpty() && onlineHosts.isNotEmpty()
 
+    val listState = rememberLazyListState()
+    val topBarOverlayPad = LocalTopBarOverlayPadding.current
+    val reportTopBarScrolled = LocalTopBarScrollReporter.current
+    val topBarScrolled by rememberLazyListScrolledState(listState)
+    LaunchedEffect(topBarScrolled, reportTopBarScrolled) {
+        reportTopBarScrolled?.invoke(topBarScrolled)
+    }
+    val pullState = rememberPullToRefreshState()
+
     PullToRefreshBox(
         isRefreshing = refreshing,
+        state = pullState,
         onRefresh = {
             refreshing = true
             refreshTick++
+        },
+        indicator = {
+            PullToRefreshDefaults.Indicator(
+                state = pullState,
+                isRefreshing = refreshing,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = topBarOverlayPad),
+            )
         },
         modifier = Modifier
             .fillMaxSize()
             .background(colors.app),
     ) {
         LazyColumn(
+            state = listState,
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(top = 8.dp, bottom = 108.dp),
+            contentPadding = PaddingValues(top = topBarOverlayPad + 8.dp, bottom = 108.dp),
             verticalArrangement = Arrangement.spacedBy(0.dp),
         ) {
             // 空库状态：引导用户通过新建会话向 Agent 请求产物
@@ -544,11 +565,7 @@ fun ArtifactsTabScreen(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                                     ) {
-                                        CircularProgressIndicator(
-                                            modifier = Modifier.size(12.dp),
-                                            strokeWidth = 1.6.dp,
-                                            color = colors.ink3,
-                                        )
+                                        DotMatrix(size = 12.dp, color = colors.fox, animated = true)
                                         Text(
                                             text = KettuStrings.t("Reading the artifacts…"),
                                             style = KettuType.facts,
@@ -1802,17 +1819,7 @@ internal fun ArtifactCardPreviewPanel(
     val lineColor = if (colors.isDark) Color.White.copy(alpha = 0.14f) else Color.Black.copy(alpha = 0.09f)
     val strongColor = if (colors.isDark) Color.White.copy(alpha = 0.22f) else Color.Black.copy(alpha = 0.17f)
 
-    val shimmerPhase = if (shimmering) {
-        val transition = rememberInfiniteTransition(label = "artifactShimmer")
-        transition.animateFloat(
-            initialValue = -0.5f,
-            targetValue = 1.5f,
-            animationSpec = infiniteRepeatable(tween(1500, easing = LinearEasing), RepeatMode.Restart),
-            label = "artifactShimmerX",
-        ).value
-    } else {
-        -1f
-    }
+    val shimmerTimeMs = remember30FpsTimeMsState(active = shimmering)
 
     Box(
         modifier = modifier
@@ -1985,9 +1992,11 @@ internal fun ArtifactCardPreviewPanel(
             }
         }
 
-        // 加载态同步斜向扫光带
+        // Loading diagonal shimmer sweep locked to the shared 30 fps draw-phase clock
         if (shimmering) {
             Canvas(modifier = Modifier.fillMaxSize()) {
+                val t = quantizedCyclePhase(elapsedMs = shimmerTimeMs.value, periodMs = 1500L, range = 1f)
+                val shimmerPhase = -0.5f + 2f * t
                 val cx = size.width * shimmerPhase
                 val band = size.width * 0.45f
                 val light = Color.White.copy(alpha = if (colors.isDark) 0.12f else 0.72f)

@@ -478,6 +478,16 @@ val PlanLimit.model: String?
     }
 
 private val TRAILING_MODEL_VERSION_REGEX = Regex("""\s+\d+(?:\.\d+)*$""")
+private val WHOLE_PLAN_LENGTH_REGEX = Regex("""^\d+_(?:minute|hour|day)$""")
+private val LEADING_PERIOD_PREFIX_REGEX = Regex("""^(?:five_hour|seven_day)_""")
+private val LEADING_PERIOD_LABEL_REGEX = Regex("""^(?:Weekly|5-hour) (.+)$""")
+private val TRAILING_PERIOD_SUFFIX_REGEX = Regex("""_(five_hour|seven_day|monthly|annual|\d+_(?:minute|hour|day))$""")
+private val WHOLE_PLAN_LENGTHS: Set<String> = setOf(
+    "five_hour", "rolling", "seven_day", "weekly", "daily", "1_day", "monthly", "annual",
+)
+
+private fun isWholePlanLength(id: String): Boolean =
+    id in WHOLE_PLAN_LENGTHS || WHOLE_PLAN_LENGTH_REGEX.matches(id)
 
 /** 限额窗口对应的展示模型名（如 `"Opus"`、`"Gemini"`）；全套餐窗口返回 null。 */
 val PlanLimit.scope: String?
@@ -492,13 +502,111 @@ val PlanLimit.scope: String?
         return if (name.isEmpty()) name else name.substring(0, 1).uppercase(Locale.ROOT) + name.substring(1)
     }
 
+/**
+ * The model, model group, or pool scope parsed from `window` and `label` in parity with desktop's
+ * `windowParts(limit).scope`; null for whole-plan or non-model windows.
+ */
+internal val PlanLimit.matchingScope: String?
+    get() {
+        val separator = " · "
+        var id = window
+        var currentLabel = label
+        val colonIndex = id.indexOf(':')
+        if (colonIndex >= 0) {
+            id = id.substring(colonIndex + 1)
+            val splitIndex = currentLabel.indexOf(separator)
+            if (splitIndex >= 0) {
+                currentLabel = currentLabel.substring(splitIndex + separator.length)
+            }
+        }
+
+        val dotIndex = currentLabel.indexOf(separator)
+        val named = if (dotIndex >= 0) currentLabel.substring(dotIndex + separator.length) else null
+
+        if (isWholePlanLength(id)) return null
+
+        val leading = LEADING_PERIOD_PREFIX_REGEX.find(id)
+        if (leading != null) {
+            if (named != null) return named
+            val labelMatch = LEADING_PERIOD_LABEL_REGEX.matchEntire(currentLabel)
+            if (labelMatch != null) return labelMatch.groupValues[1]
+            val suffix = id.substring(leading.range.last + 1)
+            return suffix.split('_')
+                .filter { it.isNotEmpty() }
+                .joinToString(" ") { word ->
+                    word.substring(0, 1).uppercase(Locale.ROOT) + word.substring(1)
+                }
+        }
+
+        if (named != null) {
+            val ending = TRAILING_PERIOD_SUFFIX_REGEX.find(id)
+            if (ending != null && isWholePlanLength(ending.groupValues[1])) {
+                return named
+            }
+        }
+
+        return null
+    }
+
+/**
+ * Whether plan limits display the share used or the share left, matching desktop's `usage.limits`.
+ */
+@Serializable
+enum class PlanLimitDisplayMode(val rawValue: String) {
+    /** Shows the percentage used in each plan window (0% empty to 100% full). */
+    @SerialName("used")
+    USED("used"),
+
+    /** Shows the percentage left in each plan window (100% full to 0% empty). */
+    @SerialName("left")
+    LEFT("left");
+
+    /** Whether rings and bars fill with the remaining share rather than the used share. */
+    val showsRemaining: Boolean get() = this == LEFT
+
+    /** Whole percentage (0..100) shown for a window's used percentage; used and left sum to 100. */
+    fun shownPercent(usedPercent: Int, reached: Boolean = false): Int {
+        val used = if (reached) 100 else usedPercent.coerceIn(0, 100)
+        return if (this == LEFT) max(0, 100 - used) else used
+    }
+
+    /** Normalized fill fraction (0.0..1.0) drawn by rings and progress bars under this mode. */
+    fun shownShare(usedPercent: Int, reached: Boolean = false): Double =
+        shownPercent(usedPercent = usedPercent, reached = reached) / 100.0
+
+    /** Formatted whole percentage text (for example, `"72%"` or `"28%"`). */
+    fun formattedPercent(usedPercent: Int, reached: Boolean = false): String =
+        "${shownPercent(usedPercent = usedPercent, reached = reached)}%"
+
+    companion object {
+        /** SharedPreferences / DataStore key for this device's plan-limit display mode. */
+        const val STORAGE_KEY: String = "planLimitDisplayMode"
+
+        /** Resolves a stored raw value, falling back to [USED] when absent or unrecognized. */
+        fun resolve(rawValue: String?): PlanLimitDisplayMode =
+            entries.firstOrNull { it.rawValue == rawValue } ?: USED
+    }
+}
+
 /** 卡片上渲染的单个限额窗口（已处理过期归零与取整）。 */
 data class CardWindow(
     val limit: PlanLimit,
     val percent: Int,
     val level: PlanLimitLevel,
     val reached: Boolean,
-)
+) {
+    /** Whole percentage (0..100) displayed for this window under [mode]. */
+    fun shownPercent(mode: PlanLimitDisplayMode): Int =
+        mode.shownPercent(usedPercent = percent, reached = reached)
+
+    /** Normalized fill fraction (0.0..1.0) drawn by rings and progress bars under [mode]. */
+    fun shownShare(mode: PlanLimitDisplayMode): Double =
+        mode.shownShare(usedPercent = percent, reached = reached)
+
+    /** Formatted whole percentage text (for example, `"72%"` or `"28%"`) under [mode]. */
+    fun formattedPercent(mode: PlanLimitDisplayMode): String =
+        mode.formattedPercent(usedPercent = percent, reached = reached)
+}
 
 /** 按作用范围分组的限额窗口集合（全套餐窗口组 `scope == null` 排在最前）。 */
 data class CardGroup(
@@ -711,27 +819,132 @@ fun List<PlanLimit>.tightest(now: Double, lengthMs: Double): CardWindow? =
             }
         }
 
-/** 筛出当前所选模型会受到约束的限额窗口（避免无关单模型窗口误报限额）。 */
+private enum class PlanModelFamily {
+    GEMINI,
+    CLAUDE,
+    GPT,
+}
+
+private data class AnalyzedPlanLimit(
+    val limit: PlanLimit,
+    val isGrouped: Boolean,
+    val isScoped: Boolean,
+    val exactModel: Boolean,
+    val exactScope: Boolean,
+    val familyPool: Boolean,
+    val sameFamily: Boolean,
+    val disjointFamily: Boolean,
+)
+
+private val EFFORT_WORDS: Set<String> = setOf(
+    "low", "medium", "high", "xhigh", "minimal", "max", "thinking",
+)
+private val ORCHESTRATOR_CODENAMES: List<String> = listOf("neon", "carbon", "argon", "hydrogen")
+private val PURE_FAMILY_BRANCH: Map<String, PlanModelFamily> = mapOf(
+    "gemini" to PlanModelFamily.GEMINI,
+    "claude" to PlanModelFamily.CLAUDE,
+    "gpt" to PlanModelFamily.GPT,
+    "chatgpt" to PlanModelFamily.GPT,
+    "openai" to PlanModelFamily.GPT,
+)
+private val VERSION_ZERO_REGEX = Regex("""(\d+)\.0(?=$|[^0-9])""")
+private val EFFORT_VALUE_SUFFIX_REGEX = Regex(
+    """(?i)(?:\s*\(\s*(?:low|medium|high|xhigh|minimal|max|thinking)\s*\)|[-_\s]+(?:low|medium|high|xhigh|minimal|max|thinking))+$""",
+)
+private val SCOPE_TRAILING_MODELS_REGEX = Regex("""(?i)\s+models?$""")
+private val SCOPE_BRANCH_SPLIT_REGEX = Regex("""(?i)\s*(?:,|/|&|\band\b|\bor\b)\s*""")
+
+/**
+ * Filters plan-limit windows that constrain a session on the model selected in [option].
+ *
+ * A per-model window counts only on a model that names it; a window naming none of the menu's
+ * models or families counts for all of them, and so does every window when the model is unknown.
+ * Model-pool windows (such as Gemini Models vs Claude and GPT models) match by explicit model list,
+ * scope branch, or model family, and never fall back across disjoint model families.
+ */
 fun List<PlanLimit>.holding(option: ConfigOption?): List<PlanLimit> {
-    if (option == null) return this
-    val choices = option.choices ?: return this
-    val value = (option.value as? ConfigValue.Text)?.value ?: return this
-    val current = choices.firstOrNull { it.value == value } ?: return this
-    val known = extractAsciiWords(choices.flatMap { listOf(it.value, it.name) })
-    val own = extractAsciiWords(listOf(current.value, current.name, current.description.orEmpty()))
-    return filter { limit ->
-        val names = limit.model?.split('_')?.filter { it.isNotEmpty() }
-        if (names.isNullOrEmpty() || !names.all { it in known }) {
-            true
-        } else {
-            names.all { it in own }
+    val selected = (option?.value as? ConfigValue.Text)?.value?.trim() ?: return this
+    if (selected.isEmpty()) return this
+
+    val choices = option.choices.orEmpty()
+    val baseValue = stripEffortValue(selected).lowercase(Locale.ROOT)
+    val current = choices.firstOrNull { it.value == selected }
+        ?: choices.firstOrNull { it.modelId == selected }
+        ?: choices.firstOrNull {
+            it.value.lowercase(Locale.ROOT) == baseValue ||
+                it.modelId?.lowercase(Locale.ROOT) == baseValue
         }
+
+    val known = extractWords(
+        listOf<String?>(selected) + choices.flatMap { listOf(it.value, it.name, it.modelId) },
+    )
+    val ownIdentity = if (current != null) {
+        extractWords(listOf(selected, current.value, current.name, current.modelId))
+    } else {
+        extractWords(listOf(selected))
+    }
+    // Only inspect choice description when the model's own id and name do not establish its family
+    // (e.g. a "Default" alias whose description names the resolved model).
+    val own = if (modelFamilies(ownIdentity).isEmpty() && !current?.description.isNullOrEmpty()) {
+        extractWords(listOf(selected, current?.value, current?.name, current?.modelId, current?.description))
+    } else {
+        ownIdentity
+    }
+    val ownFamilies = modelFamilies(own)
+
+    val analyzed = map { limit ->
+        val listed = limit.models.orEmpty().map { it.trim() }.filter { it.isNotEmpty() }
+        val scope = limit.matchingScope
+        val branches = scope?.let(::scopeBranches).orEmpty()
+        val families = modelFamilies(extractWords(listed + listOf(scope)))
+        val poolFamilies = familyPoolFamilies(branches)
+        val scopeKnown = branches.isNotEmpty() && branches.any { branch -> branch.all { it in known } }
+        val isGrouped = listed.isNotEmpty()
+        val isScoped = isGrouped || (scope != null && (families.isNotEmpty() || scopeKnown))
+        val exactModel = isGrouped && listed.any { matchesModelName(own, it) }
+        val exactScope = branches.isNotEmpty() && matchesScopeBranches(own, branches)
+        val familyPool = hasFamilyOverlap(ownFamilies, poolFamilies)
+        val sameFamily = hasFamilyOverlap(ownFamilies, families)
+        val disjointFamily = ownFamilies.isNotEmpty() && families.isNotEmpty() && !sameFamily
+        AnalyzedPlanLimit(
+            limit = limit,
+            isGrouped = isGrouped,
+            isScoped = isScoped,
+            exactModel = exactModel,
+            exactScope = exactScope,
+            familyPool = familyPool,
+            sameFamily = sameFamily,
+            disjointFamily = disjointFamily,
+        )
+    }
+
+    val hasExactGroupedModel = analyzed.any { it.isGrouped && it.exactModel }
+    val hasExactGroupedScope = !hasExactGroupedModel && analyzed.any { it.isGrouped && it.exactScope }
+    val hasFamilyGrouped = !hasExactGroupedModel &&
+        !hasExactGroupedScope &&
+        analyzed.any { it.isGrouped && (it.familyPool || it.sameFamily) }
+
+    return analyzed.mapNotNull { entry ->
+        if (!entry.isScoped) return@mapNotNull entry.limit
+        if (entry.isGrouped) {
+            if (hasExactGroupedModel) return@mapNotNull if (entry.exactModel) entry.limit else null
+            if (hasExactGroupedScope) return@mapNotNull if (entry.exactScope) entry.limit else null
+            if (hasFamilyGrouped) return@mapNotNull if (entry.familyPool || entry.sameFamily) entry.limit else null
+            if (entry.disjointFamily) return@mapNotNull null
+            return@mapNotNull if (ownFamilies.isEmpty()) entry.limit else null
+        }
+        if (entry.exactScope || entry.familyPool) entry.limit else null
     }
 }
 
-private fun extractAsciiWords(texts: List<String>): Set<String> {
-    val result = hashSetOf<String>()
-    val joined = texts.joinToString(" ").lowercase(Locale.ROOT)
+private fun normalizeVersion(text: String): String =
+    VERSION_ZERO_REGEX.replace(text) { it.groupValues[1] }
+
+private fun extractWordList(texts: List<String?>): List<String> {
+    val joined = texts.mapNotNull { it?.let(::normalizeVersion) }
+        .joinToString(" ")
+        .lowercase(Locale.ROOT)
+    val result = ArrayList<String>()
     val sb = StringBuilder()
     for (ch in joined) {
         if ((ch in 'a'..'z') || (ch in '0'..'9')) {
@@ -744,6 +957,76 @@ private fun extractAsciiWords(texts: List<String>): Set<String> {
     if (sb.isNotEmpty()) result.add(sb.toString())
     return result
 }
+
+private fun extractWords(texts: List<String?>): Set<String> = extractWordList(texts).toHashSet()
+
+private fun stripEffortTokens(tokens: List<String>): List<String> {
+    var end = tokens.size
+    while (end > 0 && tokens[end - 1] in EFFORT_WORDS) {
+        end--
+    }
+    if (end == 0 || end == tokens.size) return tokens
+    val core = tokens.subList(0, end)
+    return if (core.any { word -> !word.all { it in '0'..'9' } }) core else tokens
+}
+
+private fun stripEffortValue(value: String): String =
+    EFFORT_VALUE_SUFFIX_REGEX.replace(value, "").trim()
+
+private fun matchesModelName(own: Set<String>, name: String): Boolean {
+    val tokens = extractWordList(listOf(name))
+    if (tokens.isEmpty()) return false
+    if (tokens.all { it in own }) return true
+    val core = stripEffortTokens(tokens)
+    return core.size < tokens.size && core.all { it in own }
+}
+
+private fun modelFamilies(tokens: Set<String>): Set<PlanModelFamily> {
+    val families = HashSet<PlanModelFamily>()
+    if ("gemini" in tokens ||
+        ("orchestrator" in tokens && ORCHESTRATOR_CODENAMES.any { it in tokens })
+    ) {
+        families.add(PlanModelFamily.GEMINI)
+    }
+    if ("claude" in tokens || "opus" in tokens || "sonnet" in tokens ||
+        "haiku" in tokens || "fable" in tokens
+    ) {
+        families.add(PlanModelFamily.CLAUDE)
+    }
+    if ("gpt" in tokens || "chatgpt" in tokens || "openai" in tokens ||
+        "codex" in tokens || "o1" in tokens || "o3" in tokens || "o4" in tokens ||
+        tokens.any { word -> word.startsWith("gpt") && word.length > 3 && word[3] in '0'..'9' }
+    ) {
+        families.add(PlanModelFamily.GPT)
+    }
+    return families
+}
+
+private fun hasFamilyOverlap(a: Set<PlanModelFamily>, b: Set<PlanModelFamily>): Boolean =
+    a.isNotEmpty() && b.isNotEmpty() && a.any { it in b }
+
+private fun scopeBranches(scope: String): List<List<String>> {
+    val stripped = SCOPE_TRAILING_MODELS_REGEX.replace(scope, "")
+    return SCOPE_BRANCH_SPLIT_REGEX.split(stripped)
+        .map { part ->
+            val cleaned = SCOPE_TRAILING_MODELS_REGEX.replace(part, "")
+            extractWordList(listOf(cleaned))
+        }
+        .filter { it.isNotEmpty() }
+}
+
+private fun familyPoolFamilies(branches: List<List<String>>): Set<PlanModelFamily> {
+    val families = HashSet<PlanModelFamily>()
+    for (branch in branches) {
+        if (branch.size == 1) {
+            PURE_FAMILY_BRANCH[branch[0]]?.let(families::add)
+        }
+    }
+    return families
+}
+
+private fun matchesScopeBranches(own: Set<String>, branches: List<List<String>>): Boolean =
+    branches.any { branch -> branch.isNotEmpty() && branch.all { it in own } }
 
 /** 供应商多钱包汇总（以首个钱包的币种汇总相同币种金额）。 */
 data class BalanceTotal(
@@ -867,6 +1150,158 @@ class PlanReadings(hosts: List<Pair<String, List<AgentStatus>>>) {
     /** 返回该 Agent 所属账号在全网最新采集的限额列表，无法识别账号时回退至自身限额。 */
     fun limitsOf(agent: AgentStatus): List<PlanLimit> =
         agent.accountKey?.let { byAccount[it]?.limits } ?: agent.limits
+}
+
+/** 参与套餐限额汇总的单台主机智能体快照。 */
+data class HostPlanSnapshot(
+    val hostId: String,
+    val agents: List<AgentStatus>,
+)
+
+/**
+ * 跨主机归并后的单个套餐限额来源（同订阅账号合并为一条，同时包含多供应商 Agent 下的 Provider）。
+ * 用量页套餐卡片与设置页「用量」行尾预览共享同一归并结果，确保展示口径严格一致。
+ */
+data class PlanLimitSource(
+    val cardKey: String,
+    val agentId: String,
+    val title: String,
+    /** 设置页行尾预览展示的简短名称（常规 Agent 优先套餐档位，否则取名称；供应商取供应商名称）。 */
+    val previewLabel: String,
+    val subtitle: String?,
+    val planTier: String?,
+    val limits: List<PlanLimit>,
+    val balances: List<ProviderBalance>,
+    val resets: AccountResets?,
+    val readAt: Double?,
+    val primaryHostId: String,
+    val hostAgentRefs: List<Pair<String, String>>,
+)
+
+/** 从全部可用套餐限额来源中挑出的最紧张（最满）限额窗口。 */
+data class FullestPlanLimit(
+    val label: String,
+    val window: CardWindow,
+)
+
+/**
+ * 按与用量页一致的口径汇总筛选主机内的全部套餐限额来源：
+ * 1. 若指定 [hostFilter]，仅统计该主机；
+ * 2. 仅纳入 [listedAgents]（过滤未启用/隐藏 Agent）；
+ * 3. 多主机同订阅账号通过 [PlanReadings] 合并为一条，取最新 `limitsReadAt` 的整组读数；
+ * 4. 纳入多供应商 Agent 下 `usage.state == "ready"` 的单个供应商限额与余额。
+ */
+fun summarizePlanLimitSources(
+    hosts: List<HostPlanSnapshot>,
+    hostFilter: String? = null,
+): List<PlanLimitSource> {
+    val scopedHosts = if (hostFilter == null) {
+        hosts
+    } else {
+        hosts.filter { it.hostId == hostFilter }
+    }
+    val listedHosts = scopedHosts.map { it.hostId to it.agents.listedAgents() }
+    val readings = PlanReadings(listedHosts)
+    val byKey = LinkedHashMap<String, PlanLimitSource>()
+
+    for ((hostId, listed) in listedHosts) {
+        for (agent in listed) {
+            val accKey = agent.accountKey
+            val resolvedLimits = readings.limitsOf(agent)
+            val resolvedResets = AccountResets.from(agent, hostId)
+            val resolvedBalances = agent.balances.orEmpty().ifEmpty { agent.balance?.balances.orEmpty() }
+
+            // 1. 常规 Agent（带限额、余额或 Reset Credits）
+            if (resolvedLimits.isNotEmpty() || resolvedBalances.isNotEmpty() || resolvedResets != null) {
+                val cardKey = if (accKey != null) "account:$accKey" else "agent:$hostId:${agent.id}"
+                val hostAgentRef = hostId to agent.id
+                val existing = byKey[cardKey]
+                if (existing != null) {
+                    val mergedRefs = if (hostAgentRef in existing.hostAgentRefs) {
+                        existing.hostAgentRefs
+                    } else {
+                        existing.hostAgentRefs + hostAgentRef
+                    }
+                    val newerRead = maxOf(existing.readAt ?: 0.0, agent.limitsReadAt ?: 0.0)
+                    val primary = readings.reading(accKey.orEmpty())?.hostId ?: existing.primaryHostId
+                    byKey[cardKey] = existing.copy(
+                        limits = if (resolvedLimits.isNotEmpty()) resolvedLimits else existing.limits,
+                        balances = existing.balances.ifEmpty { resolvedBalances },
+                        resets = AccountResets.newer(existing.resets, resolvedResets),
+                        readAt = newerRead.takeIf { it > 0.0 },
+                        primaryHostId = primary,
+                        hostAgentRefs = mergedRefs,
+                    )
+                } else {
+                    val reading = accKey?.let { readings.reading(it) }
+                    val previewLabel = agent.account?.tier?.takeIf { it.isNotBlank() } ?: agent.name
+                    byKey[cardKey] = PlanLimitSource(
+                        cardKey = cardKey,
+                        agentId = reading?.agentId ?: agent.id,
+                        title = agent.name,
+                        previewLabel = previewLabel,
+                        subtitle = agent.account?.email ?: agent.account?.label?.takeIf { it != agent.name },
+                        planTier = agent.account?.planTier ?: agent.account?.tier,
+                        limits = resolvedLimits,
+                        balances = resolvedBalances,
+                        resets = resolvedResets,
+                        readAt = reading?.readAt ?: agent.limitsReadAt,
+                        primaryHostId = reading?.hostId ?: hostId,
+                        hostAgentRefs = listOf(hostAgentRef),
+                    )
+                }
+            }
+
+            // 2. OpenCode 等多供应商 Agent 下的单个供应商限额与余额
+            for (provider in agent.providers.orEmpty()) {
+                val usage = provider.usage ?: continue
+                if (usage.state != "ready") continue
+                if (usage.limits.isEmpty() && usage.balances.isEmpty()) continue
+                val pKey = "provider:$hostId:${agent.id}:${provider.id}"
+                byKey[pKey] = PlanLimitSource(
+                    cardKey = pKey,
+                    agentId = agent.id,
+                    title = provider.name,
+                    previewLabel = provider.name,
+                    subtitle = provider.activeAccount?.label ?: agent.name,
+                    planTier = null,
+                    limits = usage.limits,
+                    balances = usage.balances,
+                    resets = null,
+                    readAt = usage.observedAt.takeIf { it > 0.0 },
+                    primaryHostId = hostId,
+                    hostAgentRefs = listOf(hostId to agent.id),
+                )
+            }
+        }
+    }
+
+    return byKey.values.toList()
+}
+
+/**
+ * 复用 [summarizePlanLimitSources] 与 [List.tightest]（基于 [List.cardWindows] 过滤 `usedPercent != null`
+ * 并将 `isStale(nowMs)` 的过期窗口归零为 0% / `reached = false`），选出最紧张的单个限额窗口。
+ */
+fun pickFullestPlanLimit(
+    hosts: List<HostPlanSnapshot>,
+    nowMs: Double,
+    hostFilter: String? = null,
+): FullestPlanLimit? {
+    val sources = summarizePlanLimitSources(hosts = hosts, hostFilter = hostFilter)
+    var best: FullestPlanLimit? = null
+    for (source in sources) {
+        val candidate = source.limits.tightest(nowMs) ?: continue
+        val current = best?.window
+        val isTighter = current == null || when {
+            candidate.reached != current.reached -> candidate.reached
+            else -> candidate.percent > current.percent
+        }
+        if (isTighter) {
+            best = FullestPlanLimit(label = source.previewLabel, window = candidate)
+        }
+    }
+    return best
 }
 
 // ============================================================================

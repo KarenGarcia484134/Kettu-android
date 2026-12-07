@@ -16,8 +16,8 @@ android {
         applicationId = "sh.kettu.android"
         minSdk = 26
         targetSdk = 36
-        versionCode = 21
-        versionName = "0.0.21"
+        versionCode = 24
+        versionName = "0.0.24"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables.useSupportLibrary = true
@@ -121,6 +121,7 @@ dependencies {
     implementation(libs.androidx.camera.view)
     implementation(libs.zxing.core)
     implementation(libs.coil.compose)
+    implementation(libs.haze)
     implementation(libs.androidx.glance.appwidget)
     implementation(libs.androidx.glance.material3)
 

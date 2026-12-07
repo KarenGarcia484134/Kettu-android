@@ -531,8 +531,10 @@ internal fun formatRelativeMs(epochMs: Double?): String {
         sec < 86_400L -> KettuStrings.tf("%lldh ago", sec / 3600L)
         sec < 7 * 86_400L -> KettuStrings.tf("%lldd ago", sec / 86_400L)
         else -> {
-            val pattern = if (KettuStrings.isChinese()) "M月d日" else "MMM d"
-            SimpleDateFormat(pattern, Locale.getDefault()).format(Date(epochMs.toLong()))
+            val isZh = KettuStrings.isChinese()
+            val pattern = if (isZh) "M月d日" else "MMM d"
+            val locale = if (isZh) Locale.SIMPLIFIED_CHINESE else Locale.US
+            SimpleDateFormat(pattern, locale).format(Date(epochMs.toLong()))
         }
     }
 }

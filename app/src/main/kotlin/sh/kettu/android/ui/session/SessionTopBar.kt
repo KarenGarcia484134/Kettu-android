@@ -1,0 +1,443 @@
+package sh.kettu.android.ui.session
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import sh.kettu.android.app.HostUiState
+import sh.kettu.android.app.KettuStrings
+import sh.kettu.android.theme.KettuColors
+import sh.kettu.android.theme.KettuIcon
+import sh.kettu.android.theme.KettuIconView
+import sh.kettu.android.theme.KettuType
+import sh.kettu.android.theme.Palette
+import sh.kettu.android.ui.common.ConnectionStatusDot
+import sh.kettu.android.ui.common.DashedFolderMark
+import sh.kettu.android.ui.common.HostLinkVisual
+import sh.kettu.android.ui.common.KettuGlassIconButton
+import sh.kettu.android.ui.common.ProjectIconMark
+import sh.kettu.kit.model.ProjectIcon
+import sh.kettu.kit.model.PullRequest
+import sh.kettu.kit.model.PullRequestRef
+import sh.kettu.kit.model.SessionNavigationHelpers
+
+/**
+ * Pure multi-host waiting permission counter excluding the currently open session
+ * (matches iOS `ExternalNavigationPlan.waitingPermissionCountElsewhere` across all paired computers).
+ */
+internal fun computeWaitingElsewhereCount(
+    allHostStates: List<HostUiState>,
+    currentHostId: String,
+    currentSessionId: String,
+): Int {
+    var total = 0
+    var excluded = 0
+    for (hostState in allHostStates) {
+        for (session in hostState.sessions) {
+            if (session.prepared != null || hostState.isSessionArchived(session.id)) continue
+            val count = session.permissionCount.coerceAtLeast(0)
+            total += count
+            if (hostState.id == currentHostId && session.id == currentSessionId) {
+                excluded += count
+            }
+        }
+    }
+    return SessionNavigationHelpers.waitingPermissionCountElsewhere(
+        totalCount = total,
+        excludedCount = excluded,
+    )
+}
+
+/**
+ * Resolved 4-tier fallback subtitle for the session top bar (1:1 parity with iOS `SessionTitleLabel`):
+ * 1. Connection status (`Connecting…` / `Reconnecting…` / brief `Back online`)
+ * 2. Sub-agent / Sub-session parent attribution
+ * 3. Git branch + colored GitHub PR `#N` badge + viewer count
+ * 4. Project icon + project name + host name + viewer count
+ */
+internal sealed interface SessionTitleSubtitle {
+    data class LinkNotice(
+        val visual: HostLinkVisual,
+        val label: String,
+    ) : SessionTitleSubtitle
+
+    data class SubSession(
+        val label: String,
+    ) : SessionTitleSubtitle
+
+    data class GitContext(
+        val branch: String?,
+        val pr: PullRequestRef?,
+        val openOn: Int,
+    ) : SessionTitleSubtitle
+
+    data class ProjectAndHost(
+        val projectIcon: ProjectIcon?,
+        val projectName: String?,
+        val hostName: String?,
+        val openOn: Int,
+        val isRepository: Boolean = false,
+        val isScratch: Boolean = false,
+    ) : SessionTitleSubtitle
+}
+
+internal fun resolveSessionTitleSubtitle(
+    linkVisual: HostLinkVisual,
+    justReconnected: Boolean,
+    isSubagent: Boolean,
+    parentId: String?,
+    parentTitle: String?,
+    branch: String?,
+    pr: PullRequestRef?,
+    projectIcon: ProjectIcon?,
+    projectName: String?,
+    hostName: String?,
+    openOn: Int,
+    isRepository: Boolean = false,
+    isScratch: Boolean = false,
+): SessionTitleSubtitle {
+    // Tier 1: live connection state transitions
+    when {
+        linkVisual == HostLinkVisual.Connecting -> {
+            return SessionTitleSubtitle.LinkNotice(
+                visual = HostLinkVisual.Connecting,
+                label = KettuStrings.t("Connecting…"),
+            )
+        }
+        linkVisual == HostLinkVisual.Reconnecting -> {
+            return SessionTitleSubtitle.LinkNotice(
+                visual = HostLinkVisual.Reconnecting,
+                label = KettuStrings.t("Reconnecting…"),
+            )
+        }
+        justReconnected && linkVisual == HostLinkVisual.Online -> {
+            return SessionTitleSubtitle.LinkNotice(
+                visual = HostLinkVisual.Online,
+                label = KettuStrings.t("Back online"),
+            )
+        }
+    }
+
+    // Tier 2: sub-agent / sub-session attribution
+    if (!parentId.isNullOrBlank()) {
+        val cleanParent = parentTitle?.takeIf { it.isNotBlank() }
+        val label = when {
+            isSubagent && cleanParent != null -> KettuStrings.tf("Sub-agent of %@", cleanParent)
+            isSubagent -> KettuStrings.t("Sub-agent")
+            cleanParent != null -> KettuStrings.tf("Sub-session of %@", cleanParent)
+            else -> KettuStrings.t("Sub-session")
+        }
+        return SessionTitleSubtitle.SubSession(label = label)
+    }
+
+    // Tier 3: Git branch + PR badge
+    val cleanBranch = branch?.takeIf { it.isNotBlank() }
+    if (cleanBranch != null || pr != null) {
+        return SessionTitleSubtitle.GitContext(
+            branch = cleanBranch,
+            pr = pr,
+            openOn = openOn,
+        )
+    }
+
+    // Tier 4: Project icon + project name + host name + viewer count
+    return SessionTitleSubtitle.ProjectAndHost(
+        projectIcon = projectIcon,
+        projectName = projectName?.takeIf { it.isNotBlank() },
+        hostName = hostName?.takeIf { it.isNotBlank() },
+        openOn = openOn,
+        isRepository = isRepository,
+        isScratch = isScratch,
+    )
+}
+
+/** GitHub pull request visual mapping matching iOS `PullRequestLook`. */
+internal fun pullRequestLook(state: PullRequest.State?, colors: KettuColors): Pair<KettuIcon, Color> =
+    when (state) {
+        PullRequest.State.OPEN -> KettuIcon.Pr to colors.ghOpen
+        PullRequest.State.MERGED -> KettuIcon.Merge to colors.ghMerged
+        PullRequest.State.CLOSED -> KettuIcon.PrClosed to colors.ghClosed
+        PullRequest.State.DRAFT -> KettuIcon.PrDraft to colors.ghDraft
+        PullRequest.State.OTHER, null -> KettuIcon.Pr to colors.ink3
+    }
+
+/**
+ * Symmetric session navigation bar (1:1 parity with iOS `SessionBar.swift`):
+ * - Fixed `48dp` leading and trailing slots keep the centered title completely stationary
+ *   regardless of whether the back button shows a waiting-elsewhere badge.
+ * - Fox-orange waiting count badge (`99+` cap with `2dp` `colors.app` cutout ring) sits on the
+ *   top-trailing corner of the circular Back button.
+ * - Centered dual-line [SessionTitleLabel] with circular chevron-down pill (hidden for subagents)
+ *   and stable 4-tier subtitle fallback.
+ */
+@Composable
+internal fun SessionTopBar(
+    title: String,
+    subtitle: SessionTitleSubtitle,
+    isSubSession: Boolean,
+    otherWaitingCount: Int,
+    onBack: () -> Unit,
+    onTitleClick: () -> Unit,
+    onPanelsClick: () -> Unit,
+) {
+    val colors = Palette.colors
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(colors.app)
+            .statusBarsPadding(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(54.dp)
+                .padding(horizontal = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            // Leading 48dp slot: circular Back button with corner-anchored waiting-elsewhere badge
+            SessionBackButton(
+                otherWaitingCount = otherWaitingCount,
+                onClick = onBack,
+            )
+
+            // Centered stable dual-line title label
+            SessionTitleLabel(
+                title = title,
+                subtitle = subtitle,
+                showChevron = !isSubSession,
+                onClick = onTitleClick,
+                modifier = Modifier.weight(1f),
+            )
+
+            // Symmetric trailing 48dp slot: 42dp circular glass More (...) button
+            KettuGlassIconButton(
+                icon = KettuIcon.More,
+                contentDescription = KettuStrings.t("Panels"),
+                onClick = onPanelsClick,
+                visualSize = 42.dp,
+                tint = colors.ink,
+                hazeState = null,
+            )
+        }
+        HorizontalDivider(color = colors.lineSubtle, thickness = 0.5.dp)
+    }
+}
+
+@Composable
+internal fun SessionBackButton(
+    otherWaitingCount: Int,
+    onClick: () -> Unit,
+    badgeCutoutColor: Color = Palette.colors.app,
+) {
+    val a11yLabel = if (otherWaitingCount > 0) {
+        KettuStrings.tf("Back, %lld waiting elsewhere", otherWaitingCount)
+    } else {
+        KettuStrings.t("Back")
+    }
+    KettuGlassIconButton(
+        icon = KettuIcon.Back,
+        contentDescription = a11yLabel,
+        onClick = onClick,
+        visualSize = 42.dp,
+        badgeCount = otherWaitingCount,
+        badgeCutoutColor = badgeCutoutColor,
+        hazeState = null,
+    )
+}
+
+@Composable
+private fun SessionTitleLabel(
+    title: String,
+    subtitle: SessionTitleSubtitle,
+    showChevron: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = Palette.colors
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 6.dp, vertical = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(1.dp),
+    ) {
+        // Line 1: title + circular chevron-down pill
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
+        ) {
+            Text(
+                text = title,
+                style = KettuType.navTitle.copy(fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold),
+                color = colors.ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            if (showChevron) {
+                Box(
+                    modifier = Modifier
+                        .size(16.dp)
+                        .clip(CircleShape)
+                        .background(colors.subtle),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    KettuIconView(icon = KettuIcon.ChevronDown, size = 10.dp, tint = colors.ink3)
+                }
+            }
+        }
+
+        // Line 2: stable 4-tier fallback subtitle
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
+        ) {
+            when (subtitle) {
+                is SessionTitleSubtitle.LinkNotice -> {
+                    ConnectionStatusDot(state = subtitle.visual, size = 6.dp)
+                    Text(
+                        text = subtitle.label,
+                        style = KettuType.tag.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Medium),
+                        color = when (subtitle.visual) {
+                            HostLinkVisual.Online -> colors.ok
+                            HostLinkVisual.Reconnecting -> colors.warning
+                            HostLinkVisual.Connecting -> colors.control
+                            else -> colors.ink3
+                        },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                is SessionTitleSubtitle.SubSession -> {
+                    KettuIconView(icon = KettuIcon.Subsession, size = 11.dp, tint = colors.ink3)
+                    Text(
+                        text = subtitle.label,
+                        style = KettuType.tag.copy(fontSize = 11.5.sp),
+                        color = colors.ink3,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                is SessionTitleSubtitle.GitContext -> {
+                    if (subtitle.branch != null) {
+                        KettuIconView(icon = KettuIcon.Branch, size = 11.dp, tint = colors.ink3)
+                        Text(
+                            text = subtitle.branch,
+                            style = KettuType.tag.copy(fontSize = 11.5.sp),
+                            color = colors.ink3,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                    }
+                    subtitle.pr?.let { pr ->
+                        val (prIcon, prColor) = pullRequestLook(PullRequest.State.fromRaw(pr.state), colors)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            KettuIconView(icon = prIcon, size = 11.dp, tint = prColor)
+                            Text(
+                                text = "#${pr.number}",
+                                style = KettuType.tag.copy(
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontFeatureSettings = "tnum",
+                                ),
+                                color = prColor,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
+                    if (subtitle.openOn > 1) {
+                        if (subtitle.branch != null || subtitle.pr != null) {
+                            Text(
+                                text = "\u00B7",
+                                style = KettuType.tag.copy(fontSize = 11.5.sp),
+                                color = colors.ink3.copy(alpha = 0.55f),
+                            )
+                        }
+                        OpenOnCountTag(count = subtitle.openOn)
+                    }
+                }
+
+                is SessionTitleSubtitle.ProjectAndHost -> {
+                    if (subtitle.isScratch) {
+                        DashedFolderMark(size = 13.dp, color = colors.ink3)
+                    } else if (subtitle.projectName != null) {
+                        ProjectIconMark(
+                            icon = subtitle.projectIcon,
+                            size = 13.dp,
+                            iconDefaultTint = colors.ink3,
+                            isRepository = subtitle.isRepository,
+                        )
+                    }
+                    val joined = listOfNotNull(subtitle.projectName, subtitle.hostName).joinToString(" · ")
+                    if (joined.isNotEmpty()) {
+                        Text(
+                            text = joined,
+                            style = KettuType.tag.copy(fontSize = 11.5.sp),
+                            color = colors.ink3,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                    }
+                    if (subtitle.openOn > 1) {
+                        if (joined.isNotEmpty()) {
+                            Text(
+                                text = "\u00B7",
+                                style = KettuType.tag.copy(fontSize = 11.5.sp),
+                                color = colors.ink3.copy(alpha = 0.55f),
+                            )
+                        }
+                        OpenOnCountTag(count = subtitle.openOn)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OpenOnCountTag(count: Int) {
+    val colors = Palette.colors
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        KettuIconView(icon = KettuIcon.Eye, size = 13.dp, tint = colors.ink3)
+        Text(
+            text = count.toString(),
+            style = KettuType.tag.copy(fontSize = 11.5.sp, fontFeatureSettings = "tnum"),
+            color = colors.ink3,
+            maxLines = 1,
+            softWrap = false,
+        )
+    }
+}

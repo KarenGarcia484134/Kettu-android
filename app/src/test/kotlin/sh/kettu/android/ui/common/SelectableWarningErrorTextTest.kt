@@ -46,7 +46,7 @@ class SelectableWarningErrorTextTest {
             BannerTarget("requests/RequestDockAndCards.kt", "RequestCodePreviewBox"),
             BannerTarget("common/AppUpdateDialog.kt", "AppUpdateDialogHost"),
             BannerTarget("common/KettuControls.kt", "KettuToastBar"),
-            BannerTarget("marketplace/MarketplaceScreen.kt", "MarketBanner"),
+            BannerTarget("marketplace/MarketComponents.kt", "MarketBanner"),
             BannerTarget("tasks/TaskScreen.kt", "TaskCenteredState"),
         )
 
@@ -89,7 +89,13 @@ class SelectableWarningErrorTextTest {
             "hosts/HostManageAndSettingsScreens.kt",
             "hosts/HostsAndPairingScreens.kt",
             "main/KettuAppRoot.kt",
-            "marketplace/MarketplaceScreen.kt",
+            "marketplace/MarketComponents.kt",
+            "marketplace/MarketDiscoverSection.kt",
+            "marketplace/MarketInstalledSection.kt",
+            "marketplace/MarketPublishedSection.kt",
+            "marketplace/McpServerDetailScreen.kt",
+            "marketplace/PluginHomeScreen.kt",
+            "marketplace/WorkflowDetailScreen.kt",
             "newsession/NewSessionScreen.kt",
             "requests/RequestDockAndCards.kt",
             "routines/RoutinesScreen.kt",

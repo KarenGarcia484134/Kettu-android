@@ -57,9 +57,13 @@ class BotTypesTest {
             BotAvatarPreset.Sentinel to "penguin",
             BotAvatarPreset.Scribe to "bear",
             BotAvatarPreset.Courier to "rabbit",
-            BotAvatarPreset.Compass to "shiba",
-            BotAvatarPreset.Anvil to "cat",
-            BotAvatarPreset.Spark to "koala",
+            BotAvatarPreset.Compass to "lion",
+            BotAvatarPreset.Anvil to "elephant",
+            BotAvatarPreset.Spark to "whale",
+            BotAvatarPreset.Turtle to "turtle",
+            BotAvatarPreset.Snail to "snail",
+            BotAvatarPreset.Bat to "bat",
+            BotAvatarPreset.Lamb to "lamb",
             BotAvatarPreset.Other("future_preset") to "fox",
         )
         for ((preset, animal) in expectedAnimals) {
@@ -94,6 +98,125 @@ class BotTypesTest {
         assertEquals(
             BotAvatar.Preset(BotAvatarPreset.Other("phoenix"), BotAvatarPalette.FOX),
             unknown,
+        )
+    }
+
+    @Test
+    fun `ALL_PRESETS has twelve non-null entries even after subclass initialization`() {
+        // Touch subclass singletons and BotAvatar.DEFAULT first to exercise class-init ordering.
+        assertEquals(BotAvatar.Preset(BotAvatarPreset.Fox, BotAvatarPalette.FOX), BotAvatar.DEFAULT)
+        assertNotNull(BotAvatarPreset.Architect)
+
+        val rawList: List<Any?> = BotAvatarPreset.ALL_PRESETS
+        assertEquals(12, rawList.size)
+        assertTrue(rawList.all { it != null }, "ALL_PRESETS must never contain a null element: $rawList")
+        assertEquals(
+            listOf(
+                BotAvatarPreset.Whale,
+                BotAvatarPreset.Fox,
+                BotAvatarPreset.Elephant,
+                BotAvatarPreset.Penguin,
+                BotAvatarPreset.Rabbit,
+                BotAvatarPreset.Bear,
+                BotAvatarPreset.Owl,
+                BotAvatarPreset.Lion,
+                BotAvatarPreset.Turtle,
+                BotAvatarPreset.Snail,
+                BotAvatarPreset.Bat,
+                BotAvatarPreset.Lamb,
+            ),
+            BotAvatarPreset.ALL_PRESETS,
+        )
+    }
+
+    @Test
+    fun `decodes all twelve origami presets, all legacy presets, and null or malformed avatars`() {
+        val canonicalMapped = mapOf(
+            "whale" to (BotAvatarPreset.Whale to "whale"),
+            "fox" to (BotAvatarPreset.Fox to "fox"),
+            "elephant" to (BotAvatarPreset.Elephant to "elephant"),
+            "penguin" to (BotAvatarPreset.Penguin to "penguin"),
+            "rabbit" to (BotAvatarPreset.Rabbit to "rabbit"),
+            "bear" to (BotAvatarPreset.Bear to "bear"),
+            "owl" to (BotAvatarPreset.Owl to "owl"),
+            "lion" to (BotAvatarPreset.Lion to "lion"),
+            "turtle" to (BotAvatarPreset.Turtle to "turtle"),
+            "snail" to (BotAvatarPreset.Snail to "snail"),
+            "bat" to (BotAvatarPreset.Bat to "bat"),
+            "lamb" to (BotAvatarPreset.Lamb to "lamb"),
+        )
+        for ((id, expected) in canonicalMapped) {
+            val decoded = ModelJson.decodeFromString<BotAvatar>(
+                """{"kind":"preset","preset":"$id","palette":"sage"}""",
+            ) as BotAvatar.Preset
+            assertEquals(expected.first, decoded.preset, "preset '$id'")
+            assertEquals(expected.second, decoded.preset.animalName, "animalName for '$id'")
+            assertEquals(BotAvatarPalette.SAGE, decoded.palette)
+            val roundTripped = ModelJson.decodeFromString<BotAvatar>(ModelJson.encodeToString<BotAvatar>(decoded))
+            assertEquals(decoded, roundTripped)
+        }
+
+        // All 8 legacy preset IDs continue to decode identically.
+        val legacyMapped = mapOf(
+            "architect" to BotAvatarPreset.Architect,
+            "owl" to BotAvatarPreset.Owl,
+            "sentinel" to BotAvatarPreset.Sentinel,
+            "scribe" to BotAvatarPreset.Scribe,
+            "courier" to BotAvatarPreset.Courier,
+            "compass" to BotAvatarPreset.Compass,
+            "anvil" to BotAvatarPreset.Anvil,
+            "spark" to BotAvatarPreset.Spark,
+        )
+        for ((id, expected) in legacyMapped) {
+            assertEquals(expected, BotAvatarPreset.fromRaw(id))
+            val decoded = ModelJson.decodeFromString<BotAvatar>(
+                """{"kind":"preset","preset":"$id","palette":"fox"}""",
+            ) as BotAvatar.Preset
+            assertEquals(expected, decoded.preset)
+        }
+
+        // Trimmed / case-insensitive values normalize cleanly.
+        assertEquals(BotAvatarPreset.Fox, BotAvatarPreset.fromRaw(" Fox "))
+        assertEquals(BotAvatarPreset.Whale, BotAvatarPreset.fromRaw("WHALE"))
+        assertEquals(BotAvatarPreset.Turtle, BotAvatarPreset.fromRaw("  turtle  "))
+        assertEquals(BotAvatarPreset.Other("narwhal"), BotAvatarPreset.fromRaw("  narwhal  "))
+
+        // Missing, empty, whitespace, null, and non-string values always fall back to non-null Architect / FOX.
+        val fallbackPayloads = listOf(
+            """{"kind":"preset"}""",
+            """{"kind":"preset","preset":null,"palette":null}""",
+            """{"kind":"preset","preset":"","palette":""}""",
+            """{"kind":"preset","preset":"   ","palette":"   "}""",
+            """{"kind":"preset","preset":123,"palette":false}""",
+            """{}""",
+            """null""",
+            """"unexpected-string"""",
+        )
+        for (payload in fallbackPayloads) {
+            val decoded = ModelJson.decodeFromString<BotAvatar>(payload)
+            assertEquals(BotAvatar.Preset(BotAvatarPreset.Architect, BotAvatarPalette.FOX), decoded, "payload=$payload")
+        }
+
+        // Direct serializer calls tolerate JSON null and non-string primitives.
+        assertEquals(BotAvatarPreset.Architect, ModelJson.decodeFromString<BotAvatarPreset>("null"))
+        assertEquals(BotAvatarPreset.Architect, ModelJson.decodeFromString<BotAvatarPreset>("42"))
+        assertEquals(BotAvatarPalette.FOX, ModelJson.decodeFromString<BotAvatarPalette>("null"))
+        assertEquals(BotAvatarPalette.FOX, ModelJson.decodeFromString<BotAvatarPalette>("42"))
+
+        // BotView with explicit null or missing avatar falls back to BotAvatar.DEFAULT.
+        val nullAvatarBot = ModelJson.decodeFromString<BotView>(
+            """{"id":"bot-null-avatar","name":"Null Avatar","handle":"nullav","avatar":null}""",
+        )
+        assertEquals(BotAvatar.DEFAULT, nullAvatarBot.avatar)
+
+        // Monogram and image avatars tolerate missing/malformed optional fields.
+        assertEquals(
+            BotAvatar.Monogram("B", BotAvatarPalette.FOX),
+            ModelJson.decodeFromString<BotAvatar>("""{"kind":"monogram","text":"   ","palette":null}"""),
+        )
+        assertEquals(
+            BotAvatar.Image("", null),
+            ModelJson.decodeFromString<BotAvatar>("""{"kind":"image","file":null,"crop":"bad"}"""),
         )
     }
 
@@ -770,6 +893,17 @@ class BotTypesTest {
         assertEquals(1, (draftJson["targets"] as JsonArray).size)
         assertEquals(JsonNull, ((draftJson["targets"] as JsonArray)[0] as JsonObject)["hostId"])
         assertEquals(1, (draftJson["authorizedHosts"] as JsonArray).size)
+        // 验证默认 BotLimits.STANDARD 在显式编码后保留 4 个 JsonNull 字段
+        val draftLimitsJson = draftJson.obj("limits")
+        assertNotNull(draftLimitsJson)
+        assertEquals(
+            setOf("maxConcurrent", "maxDaily", "timeLimitMinutes", "maxUnattendedRounds"),
+            draftLimitsJson!!.keys,
+        )
+        assertEquals(JsonNull, draftLimitsJson["maxConcurrent"])
+        assertEquals(JsonNull, draftLimitsJson["maxDaily"])
+        assertEquals(JsonNull, draftLimitsJson["timeLimitMinutes"])
+        assertEquals(JsonNull, draftLimitsJson["maxUnattendedRounds"])
 
         val clearChanges = BotChanges(
             name = "Release Lead",
@@ -887,5 +1021,58 @@ class BotTypesTest {
             }
         }
         assertEquals("unknown_method", deleteErr.code)
+    }
+
+    @Test
+    fun `BotLimits defaults to unlimited and explicitly encodes JsonNull on wire`() {
+        // 默认标准配置四项限额全部为 null（无限制）
+        assertNull(BotLimits.STANDARD.maxConcurrent)
+        assertNull(BotLimits.STANDARD.maxDaily)
+        assertNull(BotLimits.STANDARD.timeLimitMinutes)
+        assertNull(BotLimits.STANDARD.maxUnattendedRounds)
+
+        // 用户将某几项从有限值改回无限制时，BotChanges 必须显式输出 JsonNull（不被 explicitNulls=false 丢弃）
+        val clearedChanges = BotChanges(
+            limits = BotLimits(
+                maxConcurrent = null,
+                maxDaily = 50,
+                timeLimitMinutes = null,
+                maxUnattendedRounds = 10,
+            ),
+        )
+        val wireObj = clearedChanges.toJsonObject()
+        val limitsObj = wireObj.obj("limits")
+        assertNotNull(limitsObj)
+        assertEquals(JsonNull, limitsObj!!["maxConcurrent"])
+        assertEquals("50", limitsObj["maxDaily"].toString())
+        assertEquals(JsonNull, limitsObj["timeLimitMinutes"])
+        assertEquals("10", limitsObj["maxUnattendedRounds"].toString())
+
+        val wireText = KettuJson.encodeToString(JsonObject.serializer(), wireObj)
+        assertTrue(wireText.contains(""""maxConcurrent":null"""), "wire payload must preserve explicit null: $wireText")
+        assertTrue(wireText.contains(""""timeLimitMinutes":null"""), "wire payload must preserve explicit null: $wireText")
+
+        // 反序列化兼容：全 null、空对象、部分设置、以及老宿主全整数
+        val decodedNulls = ModelJson.decodeFromString<BotLimits>(
+            """{"maxConcurrent":null,"maxDaily":null,"timeLimitMinutes":null,"maxUnattendedRounds":null}""",
+        )
+        assertEquals(BotLimits.STANDARD, decodedNulls)
+
+        val decodedEmpty = ModelJson.decodeFromString<BotLimits>("{}")
+        assertEquals(BotLimits.STANDARD, decodedEmpty)
+
+        val decodedMixed = ModelJson.decodeFromString<BotLimits>(
+            """{"maxConcurrent":4,"maxDaily":null,"timeLimitMinutes":60}""",
+        )
+        assertEquals(BotLimits(maxConcurrent = 4, maxDaily = null, timeLimitMinutes = 60, maxUnattendedRounds = null), decodedMixed)
+
+        // BotView 缺省 limits 字段时回退为全无限制
+        val decodedBot = ModelJson.decodeFromString<BotView>("""{"id":"b-unlim","name":"Helper","handle":"helper"}""")
+        assertEquals(BotLimits.STANDARD, decodedBot.limits)
+
+        // 示例模板全部默认为无限制
+        for (spec in BotExampleSpec.ALL) {
+            assertEquals(BotLimits.STANDARD, spec.limits, "Example ${spec.id} should default to unlimited limits")
+        }
     }
 }

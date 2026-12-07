@@ -222,6 +222,7 @@ data class AccountClient(
     val version: String?,
     val lastUsedAtMs: Long?,
     val current: Boolean,
+    val arch: String? = null,
 ) {
     enum class Kind(val rawValue: String) {
         DESKTOP("desktop"),
@@ -250,9 +251,10 @@ data class AccountClient(
                 kind = Kind.fromRawValue(json.str("kind")),
                 name = name,
                 os = json.str("os") ?: "",
-                version = json.str("version"),
+                version = json.str("version")?.takeIf { it.isNotEmpty() },
                 lastUsedAtMs = json.str("lastUsedAt")?.let { parseIso8601Ms(it) },
                 current = json.bool("current") == true,
+                arch = json.str("arch")?.takeIf { it.isNotEmpty() },
             )
         }
 
@@ -358,6 +360,63 @@ class AccountNotSignedInException : Exception("当前未登录 Kettu 账号")
 
 /** 用户主动取消了网页登录流程。 */
 class SignInCancelledException : Exception("用户取消了登录")
+
+/**
+ * 发送给 `PATCH /api/v1/me/clients/current` 的客户端元数据更新补丁（所有字段均为可选，仅发送规范化后非空的字段）。
+ */
+data class CurrentClientPatch(
+    val name: String? = null,
+    val version: String? = null,
+    val os: String? = null,
+    val arch: String? = null,
+    val deviceId: String? = null,
+)
+
+/**
+ * 客户端元数据字段规范化工具，严格对齐账号服务端 `PATCH /api/v1/me/clients/current` 校验约束：
+ * - 去除首尾空白、控制字符与双向覆盖字符（BiDi override / isolate）；
+ * - 按 UTF-16 代码单元截断且不拆分代理对（`name` 上限 64，`version`/`os`/`arch` 上限 40）；
+ * - `deviceId` 需满足 16..64 位 ASCII 字母/数字/连字符/下划线。
+ */
+object AccountClientMetadata {
+    const val MAX_PATCH_NAME: Int = 64
+    const val MAX_FIELD: Int = 40
+
+    private val DEVICE_ID_REGEX = Regex("^[A-Za-z0-9_-]{16,64}$")
+
+    /** 规范化客户端展示名；剔除非法字符后若为空则返回 null。 */
+    fun normalizeClientName(name: String?): String? = normalizeText(name, MAX_PATCH_NAME)
+
+    /** 规范化短元数据字段（`version` / `os` / `arch`）；剔除非法字符后若为空则返回 null。 */
+    fun normalizeClientField(value: String?): String? = normalizeText(value, MAX_FIELD)
+
+    /** 校验并规范化安装级 `deviceId`；缺失或格式不合法时返回 null。 */
+    fun normalizeDeviceId(value: String?): String? {
+        val trimmed = value?.trim() ?: return null
+        return trimmed.takeIf { DEVICE_ID_REGEX.matches(it) }
+    }
+
+    private fun isDisallowedCodePoint(cp: Int): Boolean =
+        Character.getType(cp) == Character.CONTROL.toInt() ||
+            cp in 0x202A..0x202E ||
+            cp in 0x2066..0x2069
+
+    private fun normalizeText(raw: String?, maxUtf16Length: Int): String? {
+        val trimmed = raw?.trim() ?: return null
+        if (trimmed.isEmpty()) return null
+        val sb = StringBuilder(minOf(trimmed.length, maxUtf16Length))
+        var i = 0
+        while (i < trimmed.length) {
+            val cp = trimmed.codePointAt(i)
+            val charCount = Character.charCount(cp)
+            i += charCount
+            if (isDisallowedCodePoint(cp)) continue
+            if (sb.length + charCount > maxUtf16Length) break
+            sb.appendCodePoint(cp)
+        }
+        return sb.toString().trim().takeIf { it.isNotEmpty() }
+    }
+}
 
 /**
  * 账号设备管理页面展示的本机客户端信息，按服务端字段长度限制自动裁剪。

@@ -1457,7 +1457,7 @@ private fun PullRequestCard(
 ) {
     val colors = Palette.colors
     val (stateLabel, stateColor, stateIcon) = when (pr.state) {
-        PullRequest.State.OPEN -> Triple(KettuStrings.t("Open"), colors.ghOpen, KettuIcon.Pr)
+        PullRequest.State.OPEN -> Triple(KettuStrings.t("Open (state)"), colors.ghOpen, KettuIcon.Pr)
         PullRequest.State.DRAFT -> Triple(KettuStrings.t("Draft"), colors.ghDraft, KettuIcon.PrDraft)
         PullRequest.State.MERGED -> Triple(KettuStrings.t("Merged"), colors.ghMerged, KettuIcon.Merge)
         PullRequest.State.CLOSED -> Triple(KettuStrings.t("Closed"), colors.ghClosed, KettuIcon.PrClosed)
@@ -1883,7 +1883,7 @@ private fun journeyStepNote(note: GitJourneyStep.Note?): String = when (note) {
     GitJourneyStep.Note.Passed -> KettuStrings.t("Passed")
     GitJourneyStep.Note.Draft -> KettuStrings.t("Draft")
     GitJourneyStep.Note.Closed -> KettuStrings.t("Closed")
-    GitJourneyStep.Note.Open -> KettuStrings.t("Open")
+    GitJourneyStep.Note.Open -> KettuStrings.t("Open (state)")
     GitJourneyStep.Note.Ready -> KettuStrings.t("Ready")
     is GitJourneyStep.Note.CheckFailed -> note.name.ifBlank { KettuStrings.t("Failed") }
     is GitJourneyStep.Note.ChecksPassed -> "${note.passed}/${note.total}"
@@ -1892,6 +1892,7 @@ private fun journeyStepNote(note: GitJourneyStep.Note?): String = when (note) {
 
 private fun formatCommitDate(epochMs: Double): String {
     if (epochMs <= 0.0) return ""
-    val fmt = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
+    val locale = if (KettuStrings.isChinese()) Locale.SIMPLIFIED_CHINESE else Locale.US
+    val fmt = SimpleDateFormat("MM-dd HH:mm", locale)
     return fmt.format(Date(epochMs.toLong()))
 }

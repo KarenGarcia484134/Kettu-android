@@ -3,7 +3,6 @@ package sh.kettu.android.ui.settings
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
-import android.provider.Settings
 import androidx.appcompat.app.AppCompatActivity
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
@@ -83,6 +82,7 @@ import sh.kettu.android.theme.LocalLanguageVersion
 import sh.kettu.android.theme.Palette
 import sh.kettu.android.ui.common.AlertDialog
 import sh.kettu.android.ui.common.ConnectionStatusDot
+import sh.kettu.android.ui.common.DotMatrix
 import sh.kettu.android.ui.common.HostLinkVisual
 import sh.kettu.android.ui.common.ImageViewerDialog
 import sh.kettu.android.ui.common.KettuButton
@@ -526,6 +526,7 @@ internal fun AboutSettingsSubScreen(
     app: AppModel,
     activity: AppCompatActivity,
     onBack: () -> Unit,
+    onNavigate: (AppRoute) -> Unit,
 ) {
     val _lang = LocalLanguageVersion.current
     val ui by app.state.collectAsState()
@@ -537,7 +538,6 @@ internal fun AboutSettingsSubScreen(
     val zh = KettuStrings.isChinese()
 
     var pendingExternalUrl by remember { mutableStateOf<String?>(null) }
-    var showLicensesDialog by remember { mutableStateOf(false) }
 
     val hostVersions = remember(ui.hosts) {
         ui.hosts.mapNotNull { it.state.value.version?.takeIf { v -> v.isNotBlank() } }.distinct()
@@ -647,9 +647,8 @@ internal fun AboutSettingsSubScreen(
                         trailing = when {
                             updateState is AppUpdateState.Checking || updateState is AppUpdateState.Verifying -> {
                                 {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(16.dp),
-                                        strokeWidth = 2.dp,
+                                    DotMatrix(
+                                        size = 14.dp,
                                         color = colors.control,
                                     )
                                 }
@@ -724,10 +723,10 @@ internal fun AboutSettingsSubScreen(
                     )
                     SettingsRowDivider()
                     SettingsItemRow(
-                        title = if (KettuStrings.isChinese()) "开源协议与致谢" else "Open source licenses",
+                        title = KettuStrings.t("Acknowledgements"),
                         icon = KettuIcon.Doc,
                         showChevron = true,
-                        onClick = { showLicensesDialog = true },
+                        onClick = { onNavigate(AppRoute.YouPage(YouSubPage.Acknowledgements)) },
                     )
                 }
             }
@@ -770,66 +769,102 @@ internal fun AboutSettingsSubScreen(
         }
     }
 
-    if (showLicensesDialog) {
-        val licenses = listOf(
-            "Jetpack Compose & AndroidX" to "Apache-2.0",
-            "Kotlin Coroutines & Serialization" to "Apache-2.0",
-            "OkHttp" to "Apache-2.0",
-            "Coil" to "Apache-2.0",
-            "ZXing" to "Apache-2.0",
-            "Mermaid & KaTeX" to "MIT",
-            "JetBrains Mono & Source Serif 4" to "OFL-1.1",
-            "Hugeicons" to "MIT",
-        )
-        AlertDialog(
-            onDismissRequest = { showLicensesDialog = false },
-            containerColor = colors.card,
-            title = {
-                Text(
-                    text = if (KettuStrings.isChinese()) "开源协议与致谢" else "Open source licenses",
-                    style = KettuType.navTitle,
-                    color = colors.ink,
-                )
+    pendingExternalUrl?.let { url ->
+        LinkConfirmationDialog(
+            url = url,
+            onConfirm = {
+                pendingExternalUrl = null
+                openExternalUrl(activity, url)
             },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    licenses.forEach { (lib, license) ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = lib,
-                                style = KettuType.facts.copy(fontWeight = FontWeight.Medium),
-                                color = colors.ink,
-                                modifier = Modifier.weight(1f),
-                            )
-                            Text(
-                                text = license,
-                                style = KettuType.code.copy(fontSize = 12.sp),
-                                color = colors.ink3,
-                            )
-                        }
+            onDismiss = { pendingExternalUrl = null },
+        )
+    }
+}
+
+// ============================================================================
+// Sub-screen 11: Acknowledgements (open-source licenses, host versions, trademarks)
+// ============================================================================
+
+@Composable
+internal fun AcknowledgementsSettingsSubScreen(
+    app: AppModel,
+    activity: AppCompatActivity,
+    onBack: () -> Unit,
+) {
+    val _lang = LocalLanguageVersion.current
+    val ui by app.state.collectAsState()
+    val colors = Palette.colors
+    var pendingExternalUrl by remember { mutableStateOf<String?>(null) }
+
+    val hostVersions = remember(ui.hosts) {
+        ui.hosts.mapNotNull { it.state.value.version?.takeIf { v -> v.isNotBlank() } }
+            .distinct()
+            .sortedDescending()
+    }
+    val licenses = remember {
+        listOf(
+            Triple("Jetpack Compose & AndroidX", "Apache-2.0", "https://developer.android.com/jetpack/compose"),
+            Triple("Kotlin Coroutines & Serialization", "Apache-2.0", "https://github.com/Kotlin/kotlinx.coroutines"),
+            Triple("OkHttp", "Apache-2.0", "https://square.github.io/okhttp/"),
+            Triple("Coil", "Apache-2.0", "https://github.com/coil-kt/coil"),
+            Triple("ZXing", "Apache-2.0", "https://github.com/zxing/zxing"),
+            Triple("KaTeX", "MIT", "https://github.com/KaTeX/KaTeX"),
+            Triple("Mermaid", "MIT", "https://github.com/mermaid-js/mermaid"),
+            Triple("JetBrains Mono", "OFL-1.1", "https://github.com/JetBrains/JetBrainsMono"),
+            Triple("Source Serif 4", "OFL-1.1", "https://github.com/adobe-fonts/source-serif"),
+            Triple("Simple Icons", "CC0-1.0", "https://simpleicons.org"),
+            Triple("Hugeicons", "MIT", "https://hugeicons.com"),
+        )
+    }
+
+    val footerText = buildString {
+        if (hostVersions.isNotEmpty()) {
+            val joined = if (KettuStrings.isChinese()) {
+                hostVersions.joinToString("、")
+            } else {
+                hostVersions.joinToString(", ")
+            }
+            appendLine(KettuStrings.tf("Your computers run Kettu %@.", joined))
+        }
+        appendLine(KettuStrings.t("The agents' names and marks are trademarks of their owners."))
+        append("© 2026 Kettu")
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(colors.desk)
+            .navigationBarsPadding(),
+    ) {
+        SettingsTopBar(title = KettuStrings.t("Acknowledgements"), onBack = onBack)
+
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 36.dp),
+            verticalArrangement = Arrangement.spacedBy(20.dp),
+        ) {
+            item(key = "ack_licenses") {
+                SettingsGroupSection(
+                    header = KettuStrings.t("Licenses"),
+                    footer = footerText,
+                ) {
+                    licenses.forEachIndexed { idx, (name, license, url) ->
+                        if (idx > 0) SettingsRowDivider()
+                        SettingsItemRow(
+                            title = name,
+                            value = license,
+                            showExternal = true,
+                            onClick = { pendingExternalUrl = url },
+                        )
                     }
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = if (KettuStrings.isChinese()) {
-                            "各智能体品牌名称与商标归其各自所有者所有。"
-                        } else {
-                            "Agent names and marks are trademarks of their respective owners."
-                        },
-                        style = KettuType.tag,
-                        color = colors.faint,
+                    SettingsRowDivider()
+                    SettingsItemRow(
+                        title = KettuStrings.t("Agent marks"),
+                        value = KettuStrings.t("Their owners'"),
                     )
                 }
-            },
-            confirmButton = {
-                TextButton(onClick = { showLicensesDialog = false }) {
-                    Text(KettuStrings.t("Done"), color = colors.control)
-                }
-            },
-        )
+            }
+        }
     }
 
     pendingExternalUrl?.let { url ->
@@ -857,7 +892,6 @@ fun LanguageScreen(
     val _recompose = langVersion
     val ui by app.state.collectAsState()
     val colors = Palette.colors
-    val context = LocalContext.current
 
     val systemMatched = remember(langVersion) {
         if (Locale.getDefault().language.startsWith("zh")) "简体中文" else "English"
@@ -966,33 +1000,6 @@ fun LanguageScreen(
                     modifier = Modifier.padding(horizontal = 6.dp),
                 )
             }
-
-            // Android 13+ 系统应用语言设置快捷入口
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                item(key = "lang_system_settings") {
-                    Spacer(Modifier.height(4.dp))
-                    SettingsGroupSection(
-                        footer = if (KettuStrings.isChinese()) {
-                            "也可以在 Android 系统设置中为 Kettu 单独指定应用语言。"
-                        } else {
-                            "You can also choose a per-app language in Android system settings."
-                        },
-                    ) {
-                        SettingsItemRow(
-                            title = if (KettuStrings.isChinese()) "系统应用语言设置" else "Language in Android Settings",
-                            icon = KettuIcon.Settings,
-                            showExternal = true,
-                            onClick = {
-                                val intent = Intent(Settings.ACTION_APP_LOCALE_SETTINGS).apply {
-                                    data = Uri.fromParts("package", context.packageName, null)
-                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                }
-                                runCatching { context.startActivity(intent) }
-                            },
-                        )
-                    }
-                }
-            }
         }
     }
 }
@@ -1050,7 +1057,7 @@ fun PhoneReportScreen(
                 ?: onlineHosts.firstOrNull()?.first?.id,
         )
     }
-    var selectedRange by remember { mutableStateOf(ReportRange.TODAY) }
+    var selectedRange by remember { mutableStateOf<ReportRange>(ReportRange.TODAY) }
 
     var sending by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
@@ -1659,6 +1666,7 @@ fun PhoneReportScreen(
         val viewerImages = remember(screenshots, langVersion) {
             screenshots.mapIndexed { index, shot ->
                 ViewerImage(
+                    id = "screenshot:${shot.id}",
                     mimeType = shot.mimeType,
                     bytes = shot.bytes,
                     title = KettuStrings.tf("Screenshot %lld", index + 1),

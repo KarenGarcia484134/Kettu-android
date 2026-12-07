@@ -25,8 +25,10 @@ import sh.kettu.kit.model.KettuRole
 import sh.kettu.kit.model.ListingChange
 import sh.kettu.kit.model.ListingVisibility
 import sh.kettu.kit.model.MarketAccount
+import sh.kettu.kit.model.MarketAgents
 import sh.kettu.kit.model.MarketCatalog
 import sh.kettu.kit.model.MarketConnection
+import sh.kettu.kit.model.MarketDirectorySort
 import sh.kettu.kit.model.MarketPublished
 import sh.kettu.kit.model.MarketPublisher
 import sh.kettu.kit.model.MarketSearch
@@ -45,6 +47,8 @@ import sh.kettu.kit.model.PluginPlan
 import sh.kettu.kit.model.PluginRefSource
 import sh.kettu.kit.model.PluginSettingValue
 import sh.kettu.kit.model.PluginSource
+import sh.kettu.kit.model.PluginViewActionResult
+import sh.kettu.kit.model.PluginViewResult
 import sh.kettu.kit.model.PublishPlan
 import sh.kettu.kit.model.PublishResult
 import sh.kettu.kit.model.SkillSource
@@ -110,6 +114,10 @@ suspend fun HostClient.setMarketServers(servers: List<MarketServer>): MarketSett
 suspend fun HostClient.setMarketSkills(skills: List<MarketSkill>): MarketSettings =
     updateMarketplace(buildJsonObject { put("skills", ModelJson.encodeToJsonElement(skills)) })
 
+/** 更新被关闭的 Kettu 内置 `kettu-*` Skills 名称列表。 */
+suspend fun HostClient.setBuiltInSkillsOff(names: List<String>): MarketSettings =
+    updateMarketplace(buildJsonObject { put("builtInSkillsOff", JsonArray(names.map { JsonPrimitive(it) })) })
+
 suspend fun HostClient.setMarketKeys(serverId: String, values: Map<String, String?>): Map<String, List<String>> =
     call("marketplace.setKeys", buildJsonObject {
         put("patch", buildJsonObject {
@@ -158,12 +166,20 @@ suspend fun HostClient.detectSignIn(url: String, headers: List<Pair<String, Stri
 suspend fun HostClient.marketCommunity(
     query: String? = null,
     kind: String? = null,
+    category: String? = null,
+    publisher: String? = null,
+    sort: MarketDirectorySort? = null,
+    runtimeTier: String? = null,
     cursor: String? = null,
     refresh: Boolean = false,
 ): CommunityDirectory = call("market.community", buildJsonObject {
     if (!query.isNullOrEmpty()) put("q", query)
-    if (kind != null) put("kind", kind)
-    if (cursor != null) put("cursor", cursor)
+    if (!kind.isNullOrEmpty()) put("kind", kind)
+    if (!category.isNullOrEmpty()) put("category", category)
+    if (!publisher.isNullOrEmpty()) put("publisher", publisher)
+    if (sort != null) put("sort", sort.rawValue)
+    if (!runtimeTier.isNullOrEmpty()) put("runtimeTier", runtimeTier)
+    if (!cursor.isNullOrEmpty()) put("cursor", cursor)
     if (refresh) put("refresh", true)
 })
 
@@ -176,8 +192,12 @@ suspend fun HostClient.communityWorkflow(id: String): CommunityWorkflow =
 suspend fun HostClient.communityInstalled(refresh: Boolean = false): CommunityInstalled =
     call("market.communityInstalled", if (refresh) buildJsonObject { put("refresh", true) } else JsonObject(emptyMap()))
 
-suspend fun HostClient.addCommunityWorkflow(id: String): WorkflowEntry =
-    call("market.addCommunityWorkflow", buildJsonObject { put("id", id) })
+/** 将社区 Workflow 写入本机库；传 `approve = true` 时在浏览流程图后一步完成安装并批准。 */
+suspend fun HostClient.addCommunityWorkflow(id: String, approve: Boolean? = null): WorkflowEntry =
+    call("market.addCommunityWorkflow", buildJsonObject {
+        put("id", id)
+        if (approve != null) put("approve", approve)
+    })
 
 suspend fun HostClient.reportCommunity(id: String, message: String) {
     send("market.reportCommunity", buildJsonObject {
@@ -340,6 +360,67 @@ suspend fun HostClient.setPluginSecret(
     put("pluginId", id)
     put("key", key)
     put("value", value?.let { JsonPrimitive(it) } ?: JsonNull)
+})
+
+/** 更新插件单个通知渠道订阅的通知类型列表；传空列表即关闭该渠道。 */
+suspend fun HostClient.setPluginChannelKinds(
+    id: String,
+    channel: String,
+    kinds: List<String>,
+): InstalledKettuPlugin = pluginCall("plugins.setChannelKinds", buildJsonObject {
+    put("pluginId", id)
+    put("channel", channel)
+    put("kinds", JsonArray(kinds.map { JsonPrimitive(it) }))
+})
+
+/** 更新插件工具分配给哪些 Agent。 */
+suspend fun HostClient.setPluginToolAgents(
+    id: String,
+    agents: MarketAgents,
+): InstalledKettuPlugin = pluginCall("plugins.setToolAgents", buildJsonObject {
+    put("pluginId", id)
+    put("agents", ModelJson.encodeToJsonElement(agents))
+})
+
+/** 重新加载本地开发中的插件目录。 */
+suspend fun HostClient.reloadPlugin(id: String): InstalledKettuPlugin =
+    pluginCall("plugins.reload", buildJsonObject { put("pluginId", id) })
+
+/** 拉取插件声明式视图的实时渲染数据（失败时返回 `PluginViewResult.Failed`，不抛异常）。 */
+suspend fun HostClient.pluginViewData(
+    pluginId: String,
+    viewId: String,
+    params: Map<String, String> = emptyMap(),
+): PluginViewResult = pluginCall("plugins.viewData", buildJsonObject {
+    put("pluginId", pluginId)
+    put("viewId", viewId)
+    if (params.isNotEmpty()) put("params", JsonObject(params.mapValues { JsonPrimitive(it.value) }))
+})
+
+/** 触发插件视图内的按钮或表单提交动作。 */
+suspend fun HostClient.pluginViewAction(
+    pluginId: String,
+    viewId: String,
+    action: String,
+    row: String? = null,
+    values: Map<String, PluginSettingValue>? = null,
+    params: Map<String, String> = emptyMap(),
+): PluginViewActionResult = pluginCall("plugins.viewAction", buildJsonObject {
+    put("pluginId", pluginId)
+    put("viewId", viewId)
+    put("action", action)
+    if (row != null) put("row", row)
+    if (!values.isNullOrEmpty()) put("values", JsonObject(values.mapValues { it.value.toJson() }))
+    if (params.isNotEmpty()) put("params", JsonObject(params.mapValues { JsonPrimitive(it.value) }))
+})
+
+/** 运行插件向命令/搜索面板注册的独立动作。 */
+suspend fun HostClient.pluginActionRun(
+    pluginId: String,
+    actionId: String,
+): PluginViewActionResult = pluginCall("plugins.actionRun", buildJsonObject {
+    put("pluginId", pluginId)
+    put("actionId", actionId)
 })
 
 suspend fun HostClient.checkPluginUpdates(id: String? = null): List<InstalledKettuPlugin> =

@@ -5,6 +5,7 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import sh.kettu.android.app.KettuStrings
 import sh.kettu.android.ui.common.DOT_ANIMATION_FPS
 import sh.kettu.android.ui.common.DOT_FRAME_INTERVAL_MS
 import sh.kettu.android.ui.common.quantizedCyclePhase
@@ -77,9 +78,20 @@ class RunningToolAndDotAnimationTest {
         assertTrue(formatted.startsWith("…\n"))
         assertTrue(formatted.endsWith("TAIL_LINE"))
 
-        assertEquals("0s", formatLiveElapsedDuration(400L))
-        assertEquals("12s", formatLiveElapsedDuration(12_800L))
-        assertEquals("1m 5s", formatLiveElapsedDuration(65_000L))
+        val prevLocale = KettuStrings.currentLocale
+        try {
+            KettuStrings.currentLocale = "en"
+            assertEquals("0s", formatLiveElapsedDuration(400L))
+            assertEquals("12s", formatLiveElapsedDuration(12_800L))
+            assertEquals("1m 5s", formatLiveElapsedDuration(65_000L))
+
+            KettuStrings.currentLocale = "zh-CN"
+            assertEquals("0 秒", formatLiveElapsedDuration(400L))
+            assertEquals("12 秒", formatLiveElapsedDuration(12_800L))
+            assertEquals("1 分 5 秒", formatLiveElapsedDuration(65_000L))
+        } finally {
+            KettuStrings.currentLocale = prevLocale
+        }
     }
 
     @Test

@@ -11,26 +11,41 @@ import kotlinx.serialization.SerializationException
 import sh.kettu.kit.client.HostClient
 import sh.kettu.kit.client.answerBrowserOrigin
 import sh.kettu.kit.client.answerBotChange
+import sh.kettu.kit.client.answerBotChannelReply
+import sh.kettu.kit.client.answerBotSshAccess
+import sh.kettu.kit.client.answerBotTargetAccess
 import sh.kettu.kit.client.answerComputerApp
 import sh.kettu.kit.client.answerControlAsk
+import sh.kettu.kit.client.answerMcpChange
 import sh.kettu.kit.client.answerMemory
 import sh.kettu.kit.client.answerProjectHooks
 import sh.kettu.kit.client.answerPublish
 import sh.kettu.kit.client.answerReport
 import sh.kettu.kit.client.answerRoutineChange
 import sh.kettu.kit.client.answerSettingsChange
+import sh.kettu.kit.client.answerSshAccess
+import sh.kettu.kit.client.answerSshExec
+import sh.kettu.kit.client.answerSshRollout
 import sh.kettu.kit.client.answerSurfaceAccess
 import sh.kettu.kit.client.answerWorkflowSuggestion
+import sh.kettu.kit.client.botDeliveryAction
 import sh.kettu.kit.client.declineComputerSetup
 import sh.kettu.kit.client.genUiDismiss
 import sh.kettu.kit.client.respondWithValues
 import sh.kettu.kit.core.HostRpcException
 import sh.kettu.kit.model.BotChangeEntry
+import sh.kettu.kit.model.BotDeliveryAction
+import sh.kettu.kit.model.BotGrantLevel
+import sh.kettu.kit.model.BotHostProjectMode
+import sh.kettu.kit.model.BotSshAccessDecision
+import sh.kettu.kit.model.BotSshGrantLevel
+import sh.kettu.kit.model.BotTargetAccessDecision
 import sh.kettu.kit.model.ControlAskEntry
 import sh.kettu.kit.model.DeviceAccessEntry
 import sh.kettu.kit.model.FormValue
 import sh.kettu.kit.model.HostRequestEntry
 import sh.kettu.kit.model.MarketPublishEntry
+import sh.kettu.kit.model.McpChangeEntry
 import sh.kettu.kit.model.PendingPermission
 import sh.kettu.kit.model.PermissionKind
 import sh.kettu.kit.model.ProblemReportEntry
@@ -39,6 +54,9 @@ import sh.kettu.kit.model.ProjectMcpEntry
 import sh.kettu.kit.model.QuestionAnswer
 import sh.kettu.kit.model.RoutineChangeEntry
 import sh.kettu.kit.model.SettingsChangeEntry
+import sh.kettu.kit.model.SshAccessDecision
+import sh.kettu.kit.model.SshExecDecision
+import sh.kettu.kit.model.SshRolloutDecision
 import sh.kettu.kit.model.SurfaceAccessEntry
 import sh.kettu.kit.model.ThreadEntry
 import sh.kettu.kit.model.ThreadRequest
@@ -158,6 +176,10 @@ val ThreadRequest.answerKey: String
         is ThreadRequest.Questions -> permission.requestId
         is ThreadRequest.PlanApproval -> permission.requestId
         is ThreadRequest.Elicitation -> permission.requestId
+        is ThreadRequest.BotWorkRequest -> entry.permission?.requestId ?: id
+        // 同一 ssh_exec 条目会先后经历 exec 审批与 rollout 试跑确认，必须使用不同键防止第二阶段被误隐藏
+        is ThreadRequest.SshExec -> "${entry.id}:exec"
+        is ThreadRequest.SshRollout -> "${entry.id}:rollout"
         else -> id
     }
 
@@ -198,6 +220,10 @@ internal fun answerCall(
     is ThreadRequest.ProjectMcp -> {
         val choice = projectMcpChoice(decision)
         ({ client -> client.answerProjectMcp(sessionId, request.entry.id, choice) })
+    }
+    is ThreadRequest.McpChange -> {
+        val mcpDecision = mcpChangeDecision(decision)
+        ({ client -> client.answerMcpChange(sessionId, request.entry.id, mcpDecision) })
     }
     is ThreadRequest.HostAccess -> when (request.entry.subject) {
         is HostRequestEntry.Subject.Site -> {
@@ -274,7 +300,56 @@ internal fun answerCall(
             BotChangeEntry.Decision.DECLINE
         }
         val keepSessions = payload["keepSessions"] as? Boolean
-        ({ client -> client.answerBotChange(sessionId, request.entry.id, botDecision, keepSessions) })
+        val createdBotId = payload["createdBotId"] as? String
+        ({ client -> client.answerBotChange(sessionId, request.entry.id, botDecision, keepSessions, createdBotId) })
+    }
+    is ThreadRequest.BotTargetAccess -> {
+        val targetDecision = BotTargetAccessDecision.fromRaw(decision) ?: BotTargetAccessDecision.DECLINE
+        val projectMode = payload["projectMode"] as? BotHostProjectMode
+        val projectPaths = (payload["projectPaths"] as? List<*>)?.filterIsInstance<String>()
+        val level = payload["level"] as? BotGrantLevel
+        ({ client ->
+            client.answerBotTargetAccess(
+                sessionId = sessionId,
+                entryId = request.entry.id,
+                decision = targetDecision,
+                projectMode = projectMode,
+                projectPaths = projectPaths,
+                level = level,
+            )
+        })
+    }
+    is ThreadRequest.BotSshAccess -> {
+        val sshDecision = BotSshAccessDecision.fromRaw(decision) ?: BotSshAccessDecision.DECLINE
+        val level = payload["level"] as? BotSshGrantLevel
+        ({ client ->
+            client.answerBotSshAccess(
+                sessionId = sessionId,
+                entryId = request.entry.id,
+                decision = sshDecision,
+                level = level,
+            )
+        })
+    }
+    is ThreadRequest.BotChannelReply -> {
+        val send = decision == "send" || decision == "allow"
+        val text = payload["text"] as? String
+        ({ client -> client.answerBotChannelReply(request.entry.botId, request.entry.replyId, send, text) })
+    }
+    is ThreadRequest.BotWorkRequest -> {
+        val permission = request.entry.permission
+        val workSid = request.entry.workSessionId
+        if (permission != null && workSid.isNotEmpty() && request.entry.workHostId == null) {
+            permissionCall(workSid, permission, decision, payload)
+        } else {
+            null
+        }
+    }
+    is ThreadRequest.BotDelivery -> {
+        val action = BotDeliveryAction.fromRaw(decision)
+        action?.let { chosen ->
+            { client -> client.botDeliveryAction(request.entry.requestId, chosen) }
+        }
     }
     is ThreadRequest.RoutineChange -> {
         val routineDecision = routineChangeDecision(decision)
@@ -286,6 +361,42 @@ internal fun answerCall(
         } else {
             null
         }
+    }
+    is ThreadRequest.SshAccess -> {
+        val sshDecision = SshAccessDecision.fromRaw(decision) ?: SshAccessDecision.DENY
+        val duration = (payload["durationMinutes"] as? Number)?.toInt()
+        ({ client ->
+            client.answerSshAccess(
+                sessionId = sessionId,
+                entryId = request.entry.id,
+                decision = sshDecision,
+                durationMinutes = if (sshDecision != SshAccessDecision.DENY) duration else null,
+            )
+        })
+    }
+    is ThreadRequest.SshExec -> {
+        val execDecision = SshExecDecision.fromRaw(decision) ?: SshExecDecision.DENY
+        val canary = payload["canary"] as? Boolean
+        val canaryAlias = payload["canaryAlias"] as? String
+        ({ client ->
+            client.answerSshExec(
+                sessionId = sessionId,
+                entryId = request.entry.id,
+                decision = execDecision,
+                canary = if (execDecision == SshExecDecision.RUN) canary else null,
+                canaryAlias = if (execDecision == SshExecDecision.RUN) canaryAlias else null,
+            )
+        })
+    }
+    is ThreadRequest.SshRollout -> {
+        val rolloutDecision = SshRolloutDecision.fromRaw(decision) ?: SshRolloutDecision.STOP
+        ({ client ->
+            client.answerSshRollout(
+                sessionId = sessionId,
+                entryId = request.entry.id,
+                decision = rolloutDecision,
+            )
+        })
     }
 }
 
@@ -337,6 +448,7 @@ internal fun answerAllows(request: ThreadRequest, decision: String, payload: Map
                 optionAllows(request.permission.options, permissionOptionId(request.permission.options, decision, payload))
         is ThreadRequest.DeviceAccess -> deviceAccessChoice(decision) != DeviceAccessEntry.Choice.DENY
         is ThreadRequest.ProjectMcp -> projectMcpChoice(decision) != ProjectMcpEntry.Choice.SKIP
+        is ThreadRequest.McpChange -> mcpChangeDecision(decision) == McpChangeEntry.Decision.CONFIRM
         is ThreadRequest.ProjectHooks -> projectHooksChoice(decision) != ProjectHooksEntry.Choice.SKIP
         is ThreadRequest.HostAccess -> when (request.entry.subject) {
             is HostRequestEntry.Subject.Site -> siteChoice(decision) != HostRequestEntry.SiteChoice.DENY
@@ -346,7 +458,17 @@ internal fun answerAllows(request: ThreadRequest, decision: String, payload: Map
         is ThreadRequest.SettingsChange -> settingsDecision(decision) == SettingsChangeEntry.Decision.CHANGE
         is ThreadRequest.SurfaceAccess -> surfaceChoice(decision) == SurfaceAccessEntry.Choice.ALLOW
         is ThreadRequest.BotChange -> decision == "confirm" || decision == "allow"
+        is ThreadRequest.BotTargetAccess -> decision == "allow_once" || decision == "allow_permanent"
+        is ThreadRequest.BotSshAccess -> decision == "allow_once" || decision == "allow_permanent"
+        is ThreadRequest.BotChannelReply -> decision == "send" || decision == "allow"
+        is ThreadRequest.BotWorkRequest -> request.entry.permission?.let { perm ->
+            optionAllows(perm.options, permissionOptionId(perm.options, decision, payload))
+        } == true
         is ThreadRequest.RoutineChange -> routineChangeDecision(decision) == RoutineChangeEntry.Decision.CONFIRM
+        is ThreadRequest.SshAccess -> decision == "allow" || decision == "allow_readonly"
+        is ThreadRequest.SshExec -> decision == "run"
+        is ThreadRequest.SshRollout -> decision == "continue"
+        is ThreadRequest.BotDelivery,
         is ThreadRequest.Questions,
         is ThreadRequest.MemoryProposal,
         is ThreadRequest.ControlStep,
@@ -418,4 +540,11 @@ internal fun routineChangeDecision(decision: String): RoutineChangeEntry.Decisio
         RoutineChangeEntry.Decision.CONFIRM
     } else {
         RoutineChangeEntry.Decision.DECLINE
+    }
+
+internal fun mcpChangeDecision(decision: String): McpChangeEntry.Decision =
+    if (decision == "confirm" || decision == "allow") {
+        McpChangeEntry.Decision.CONFIRM
+    } else {
+        McpChangeEntry.Decision.DECLINE
     }

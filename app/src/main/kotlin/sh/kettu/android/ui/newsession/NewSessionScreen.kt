@@ -6,7 +6,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -31,6 +31,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -38,10 +40,12 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -54,13 +58,25 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -90,22 +106,30 @@ import sh.kettu.android.ui.common.HostLinkVisual
 import sh.kettu.android.ui.common.KettuButton
 import sh.kettu.android.ui.common.KettuButtonStyle
 import sh.kettu.android.ui.common.KettuCard
+import sh.kettu.android.ui.common.KettuGlassIconButton
 import sh.kettu.android.ui.common.KettuSectionHeader
 import sh.kettu.android.ui.common.KettuSegmentedControl
 import sh.kettu.android.ui.common.KettuSwitch
+import sh.kettu.android.ui.common.LocalKettuHazeState
 import sh.kettu.android.ui.common.ProjectIconMark
 import sh.kettu.android.ui.common.KettuTag
 import sh.kettu.android.ui.common.ModalBottomSheet
-import sh.kettu.android.ui.common.bottomSafeWithImePadding
+import sh.kettu.android.ui.common.kettuHazeSource
+import sh.kettu.android.ui.common.kettuPressScale
+import sh.kettu.android.ui.common.rememberKettuHazeState
 import sh.kettu.android.ui.composer.AttachmentPickMode
 import sh.kettu.android.ui.composer.ComposerAttachmentCardsStrip
-import sh.kettu.android.ui.composer.ComposerPillButton
+import sh.kettu.android.ui.composer.ComposerBottomBackdrop
+import sh.kettu.android.ui.composer.ComposerModeIconButton
+import sh.kettu.android.ui.composer.ComposerPlusButton
+import sh.kettu.android.ui.composer.ComposerSendFace
 import sh.kettu.android.ui.composer.HorizontalFitOrCompact
+import sh.kettu.android.ui.composer.KettuGlassComposerTray
 import sh.kettu.android.ui.composer.MAX_ATTACHMENTS_PER_MESSAGE
 import sh.kettu.android.ui.composer.ModelComposerPill
 import sh.kettu.android.ui.composer.PermissionModeSheet
 import sh.kettu.android.ui.composer.PlusSheetActionRow
-import sh.kettu.android.ui.composer.permissionModeIcon
+import sh.kettu.android.ui.composer.SendFace
 import sh.kettu.android.ui.composer.pickMode
 import sh.kettu.android.ui.composer.readUriAttachment
 import sh.kettu.android.ui.composer.rememberCameraAttachmentPicker
@@ -140,6 +164,9 @@ import sh.kettu.kit.model.NewWorktree
 import sh.kettu.kit.model.Pace
 import sh.kettu.kit.model.Project
 import sh.kettu.kit.model.ProjectWorktreeSettings
+import sh.kettu.kit.model.ReturnKeyAction
+import sh.kettu.kit.model.ReturnKeyModifiers
+import sh.kettu.kit.model.ReturnKeyPolicy
 import sh.kettu.kit.model.StepBy
 import sh.kettu.kit.model.StepPick
 import sh.kettu.kit.model.TaskStart
@@ -197,9 +224,10 @@ fun NewSessionScreen(
     val isOnline = selectedHostState?.linkVisual == HostLinkVisual.Online
 
     // 选中的项目（null 表示 Scratch 无项目）
-    var selectedProjectPath by remember(target.projectPath, selectedHostId) {
+    var selectedProjectPath by remember(target.projectPath, target.noProject, selectedHostId) {
         val projects = selectedHostState?.projects?.filterNot { it.missing }.orEmpty()
         val initial = when {
+            target.noProject -> null
             target.projectPath != null -> target.projectPath
             projects.isNotEmpty() -> projects.maxByOrNull { it.lastOpenedAt }?.path
             else -> null
@@ -568,33 +596,34 @@ fun NewSessionScreen(
         }
     }
 
+    val hazeState = rememberKettuHazeState()
+    val density = LocalDensity.current
+    var bottomTrayHeightPx by remember { mutableIntStateOf(0) }
+    val listBottomPadding = with(density) { bottomTrayHeightPx.toDp() } + 10.dp
+
+    CompositionLocalProvider(LocalKettuHazeState provides hazeState) {
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(colors.app)
-            .statusBarsPadding()
-            .bottomSafeWithImePadding(minBottomWhenNoNavBar = 14.dp),
+            .statusBarsPadding(),
     ) {
-        // 顶栏：关闭圆钮 + 标题 + Session/Workflow 切换胶囊
+        // Top bar: unified circular glass Close button + title + Session/Workflow switcher
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(54.dp)
-                .padding(horizontal = 14.dp),
+                .padding(start = 8.dp, end = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Box(
-                modifier = Modifier
-                    .size(38.dp)
-                    .clip(CircleShape)
-                    .background(colors.card)
-                    .border(0.5.dp, colors.line, CircleShape)
-                    .clickable(onClick = onBack),
-                contentAlignment = Alignment.Center,
-            ) {
-                KettuIconView(icon = KettuIcon.Close, size = 17.dp, tint = colors.ink)
-            }
+            KettuGlassIconButton(
+                icon = KettuIcon.Close,
+                contentDescription = KettuStrings.t("Close"),
+                onClick = onBack,
+                iconSize = 17.dp,
+                hazeState = null,
+            )
             Text(
                 text = if (composeKind == ComposeKind.Workflow) {
                     KettuStrings.t("New task")
@@ -605,7 +634,7 @@ fun NewSessionScreen(
                 color = colors.ink,
                 modifier = Modifier.weight(1f),
             )
-            // Session / Workflow 快速切换胶囊
+            // Session / Workflow quick switcher capsule
             Row(
                 modifier = Modifier
                     .clip(RoundedCornerShape(999.dp))
@@ -635,12 +664,23 @@ fun NewSessionScreen(
             }
         }
 
-        // 中部可滚动配置区
-        LazyColumn(
+        // Scrollable configuration body (Haze source) + floating Liquid Glass composer overlay
+        Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth(),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+        ) {
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .imePadding()
+                .kettuHazeSource(hazeState),
+            contentPadding = PaddingValues(
+                start = 16.dp,
+                end = 16.dp,
+                top = 10.dp,
+                bottom = listBottomPadding,
+            ),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             // Brand greeting header when starting a fresh session with an empty draft
@@ -813,6 +853,9 @@ fun NewSessionScreen(
                                     size = 18.dp,
                                     defaultTint = colors.folder,
                                     iconDefaultTint = colors.iconInk,
+                                    isRepository = selectedProjectPath?.let { path ->
+                                        selectedHostState?.project(path)?.isRepository == true
+                                    } == true,
                                 )
                             }
                             Column(modifier = Modifier.weight(1f)) {
@@ -963,7 +1006,7 @@ fun NewSessionScreen(
                             stepPins = stepPins,
                             onNavigateMarketplace = {
                                 selectedHost?.let { h ->
-                                    onNavigate(AppRoute.Marketplace(h.id, MarketTabKind.Workflows))
+                                    onNavigate(AppRoute.Marketplace(h.id, MarketTabKind.Discover, initialFilter = "workflows"))
                                 }
                             },
                         )
@@ -1016,19 +1059,22 @@ fun NewSessionScreen(
             }
         }
 
-        // Bottom composer tray (attachments preview, prompt box, + attach, split mode/model pills, send)
-        HorizontalDivider(thickness = 0.5.dp, color = colors.lineSubtle)
-        Column(
+        // Bottom concentric 30dp / 25dp Liquid Glass composer tray floating over Haze source
+        ComposerBottomBackdrop(
             modifier = Modifier
+                .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .background(colors.tray)
-                .padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+                .imePadding()
+                .onSizeChanged { bottomTrayHeightPx = it.height },
+            fadeHeight = 16.dp,
+            surfaceColor = colors.app,
+            applyBottomInsets = true,
         ) {
             if (!errorText.isNullOrBlank()) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 4.dp)
                         .clip(RoundedCornerShape(10.dp))
                         .background(colors.dangerTint)
                         .border(0.5.dp, colors.dangerBorder, RoundedCornerShape(10.dp))
@@ -1052,18 +1098,17 @@ fun NewSessionScreen(
                     text = KettuStrings.t("A task takes text only: remove the attachments to send it."),
                     style = KettuType.facts,
                     color = colors.ink3,
-                    modifier = Modifier.padding(horizontal = 2.dp),
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
                 )
             }
 
-            // Rounded composer card aligned with the in-session ComposerTray
+            KettuGlassComposerTray(
+                modifier = Modifier.padding(top = 4.dp),
+            ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(colors.composerCard)
-                    .border(0.5.dp, colors.line, RoundedCornerShape(18.dp))
-                    .padding(top = 10.dp, bottom = 6.dp),
+                    .padding(start = 8.dp, end = 8.dp, top = 12.dp, bottom = 5.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 ComposerAttachmentCardsStrip(
@@ -1072,13 +1117,13 @@ fun NewSessionScreen(
                     errors = attachmentsState.errors,
                     onRemoveAttachment = { attachmentsController.remove(it) },
                     onDismissErrors = { attachmentsController.dismissErrors() },
-                    modifier = Modifier.padding(horizontal = 12.dp),
+                    modifier = Modifier.padding(horizontal = 4.dp),
                 )
 
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 12.dp)
+                        .padding(horizontal = 6.dp)
                         .heightIn(min = 38.dp, max = 140.dp),
                 ) {
                     if (draft.isEmpty()) {
@@ -1092,6 +1137,13 @@ fun NewSessionScreen(
                             color = colors.faint,
                         )
                     }
+                    val canReturnSubmit = (draft.isNotBlank() || attachmentsState.isNotEmpty) &&
+                        !attachmentsState.isBusy && !submitting && isOnline &&
+                        selectedAgentId != null && branchError == null &&
+                        (
+                            composeKind == ComposeKind.Session ||
+                                (selectedWorkflow != null && selectedProjectPath != null && attachmentsState.isEmpty)
+                            )
                     BasicTextField(
                         value = draft,
                         onValueChange = {
@@ -1101,112 +1153,110 @@ fun NewSessionScreen(
                         textStyle = KettuType.body.copy(color = colors.ink),
                         cursorBrush = SolidColor(colors.control),
                         maxLines = 6,
-                        modifier = Modifier.fillMaxWidth(),
+                        keyboardOptions = KeyboardOptions(
+                            imeAction = if (ui.returnToSend) ImeAction.Send else ImeAction.Default,
+                        ),
+                        keyboardActions = KeyboardActions(
+                            onSend = {
+                                if (ui.returnToSend && canReturnSubmit) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    submit()
+                                }
+                            },
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .onPreviewKeyEvent { keyEvent ->
+                                if (keyEvent.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                                if (keyEvent.key != Key.Enter && keyEvent.key != Key.NumPadEnter) {
+                                    return@onPreviewKeyEvent false
+                                }
+                                val action = ReturnKeyPolicy.resolveHardwareReturn(
+                                    returnToSend = ui.returnToSend,
+                                    hasSubmitHandler = canReturnSubmit,
+                                    isComposing = false,
+                                    modifiers = ReturnKeyModifiers(
+                                        shift = keyEvent.isShiftPressed,
+                                        alt = keyEvent.isAltPressed,
+                                        meta = keyEvent.isMetaPressed,
+                                        ctrl = keyEvent.isCtrlPressed,
+                                    ),
+                                )
+                                if (action == ReturnKeyAction.SUBMIT) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    submit()
+                                    true
+                                } else {
+                                    false
+                                }
+                            },
                     )
                 }
 
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 4.dp),
+                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    // Leading + attachments button in Session mode (48dp touch target)
                     if (composeKind == ComposeKind.Session) {
-                        val addLabel = KettuStrings.t("Add attachments")
-                        Box(
-                            modifier = Modifier
-                                .size(48.dp)
-                                .alpha(if (submitting) 0.45f else 1f)
-                                .semantics {
-                                    contentDescription = addLabel
-                                    role = Role.Button
-                                }
-                                .clip(CircleShape)
-                                .clickable(enabled = !submitting) {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    showAttachSheet = true
-                                },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(32.dp)
-                                    .clip(CircleShape)
-                                    .background(colors.subtle),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                KettuIconView(icon = KettuIcon.Plus, size = 16.dp, tint = colors.ink2)
-                            }
-                        }
+                        ComposerPlusButton(
+                            contentDescription = KettuStrings.t("Add attachments"),
+                            enabled = !submitting,
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                showAttachSheet = true
+                            },
+                        )
                     } else {
-                        Spacer(Modifier.width(8.dp))
+                        Spacer(Modifier.width(4.dp))
                     }
 
-                    // Split permission mode and model/speed/effort pills (horizontally scrollable)
-                    if (pillsState.mode != null || pillsState.model != null) {
-                        val pillsScroll = rememberScrollState()
-                        BoxWithConstraints(modifier = Modifier.weight(1f)) {
+                    pillsState.mode?.let { modePill ->
+                        ComposerModeIconButton(
+                            modeValue = modePill.value,
+                            modeName = modePill.rawLabel,
+                            open = showModeSheet,
+                            enabled = !submitting,
+                            onClick = { showModeSheet = true },
+                        )
+                    }
+
+                    // Right-aligned bare model chip (zero horizontalScroll clipping)
+                    val modelPill = pillsState.model
+                    if (modelPill != null) {
+                        BoxWithConstraints(
+                            modifier = Modifier.weight(1f),
+                            contentAlignment = Alignment.CenterEnd,
+                        ) {
                             val availableWidth = maxWidth
-                            val pillsContent: @Composable (Boolean) -> Unit = { compactSpeed ->
-                                Row(
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    pillsState.mode?.let { modePill ->
-                                        val modeA11y = KettuStrings.tf("Mode, %@", modePill.rawLabel)
-                                        ComposerPillButton(
-                                            icon = {
-                                                KettuIconView(
-                                                    icon = permissionModeIcon(modePill.value, modePill.rawLabel),
-                                                    size = 13.dp,
-                                                    tint = if (modePill.dangerous) colors.dangerStrong else colors.iconInk,
-                                                )
-                                            },
-                                            label = modePill.label,
-                                            tint = if (modePill.dangerous) colors.dangerStrong else colors.ink2,
-                                            bg = if (modePill.dangerous) colors.dangerTint else colors.subtle,
-                                            onClick = { showModeSheet = true },
-                                            modifier = Modifier.semantics(mergeDescendants = true) {
-                                                contentDescription = modeA11y
-                                                role = Role.Button
-                                            },
-                                        )
-                                    }
-
-                                    pillsState.model?.let { modelPill ->
-                                        ModelComposerPill(
-                                            agentId = selectedAgentId ?: "claude-code",
-                                            modelName = modelPill.modelName,
-                                            activeSpeed = modelPill.activeSpeed,
-                                            effortLabel = modelPill.effortLabel,
-                                            ultracodeOn = modelPill.ultracodeOn,
-                                            compactSpeed = compactSpeed,
-                                            onClick = { showOptionsSheet = true },
-                                        )
-                                    }
-                                }
+                            val modelChip: @Composable (Boolean) -> Unit = { compactSpeed ->
+                                ModelComposerPill(
+                                    agentId = selectedAgentId ?: "claude-code",
+                                    modelName = modelPill.modelName,
+                                    activeSpeed = modelPill.activeSpeed,
+                                    effortLabel = modelPill.effortLabel,
+                                    ultracodeOn = modelPill.ultracodeOn,
+                                    compactSpeed = compactSpeed,
+                                    online = isOnline,
+                                    open = showOptionsSheet,
+                                    onClick = { showOptionsSheet = true },
+                                )
                             }
-
-                            if (pillsState.model?.activeSpeed?.isSelect == true) {
+                            if (modelPill.activeSpeed?.isSelect == true) {
                                 HorizontalFitOrCompact(
                                     availableWidth = availableWidth,
-                                    modifier = Modifier.horizontalScroll(pillsScroll),
-                                    full = { pillsContent(false) },
-                                    compact = { pillsContent(true) },
+                                    full = { modelChip(false) },
+                                    compact = { modelChip(true) },
                                 )
                             } else {
-                                Box(modifier = Modifier.horizontalScroll(pillsScroll)) {
-                                    pillsContent(false)
-                                }
+                                modelChip(false)
                             }
                         }
                     } else {
                         Spacer(Modifier.weight(1f))
                     }
 
-                    // Trailing send button (48dp touch target)
+                    // Trailing send button anchored on the rightmost edge
                     val canSend = (draft.isNotBlank() || attachmentsState.isNotEmpty) &&
                         !attachmentsState.isBusy && !submitting && isOnline &&
                         selectedAgentId != null && branchError == null &&
@@ -1219,45 +1269,56 @@ fun NewSessionScreen(
                     } else {
                         KettuStrings.t("Start session")
                     }
+                    val sendInteraction = remember { MutableInteractionSource() }
                     Box(
                         modifier = Modifier
-                            .size(48.dp)
+                            .size(width = 40.dp, height = 40.dp)
                             .semantics {
                                 contentDescription = sendLabel
                                 role = Role.Button
                             }
                             .clip(CircleShape)
-                            .clickable(enabled = canSend) {
+                            .clickable(
+                                interactionSource = sendInteraction,
+                                indication = null,
+                                enabled = canSend,
+                            ) {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 submit()
                             },
                         contentAlignment = Alignment.Center,
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(34.dp)
-                                .clip(CircleShape)
-                                .background(if (canSend || submitting) colors.inkFill else colors.subtle),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            if (submitting) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(16.dp),
-                                    strokeWidth = 2.dp,
+                        if (submitting) {
+                            Box(
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .clip(CircleShape)
+                                    .background(colors.inkFill),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                sh.kettu.android.ui.common.DotMatrix(
+                                    size = 14.dp,
                                     color = colors.onFill,
-                                )
-                            } else {
-                                KettuIconView(
-                                    icon = KettuIcon.ArrowUp,
-                                    size = 18.dp,
-                                    tint = if (canSend) colors.onFill else colors.disabled,
+                                    animated = true,
                                 )
                             }
+                        } else {
+                            ComposerSendFace(
+                                face = if (canSend) SendFace.Send else SendFace.Idle,
+                                modifier = Modifier.kettuPressScale(
+                                    pressedScale = 0.90f,
+                                    enabled = canSend,
+                                    interactionSource = sendInteraction,
+                                ),
+                            )
                         }
                     }
                 }
             }
+            }
         }
+        }
+    }
     }
 
     // 项目选择 BottomSheet
@@ -1838,6 +1899,7 @@ private fun ProjectPickerSheetContent(
                         size = 18.dp,
                         defaultTint = colors.folder,
                         iconDefaultTint = colors.iconInk,
+                        isRepository = p.isRepository,
                     )
                     Column(modifier = Modifier.weight(1f)) {
                         Text(text = p.name, style = KettuType.rowTitle, color = colors.ink)
@@ -2093,7 +2155,7 @@ private fun WorktreeSheetContent(
                                 )
                                 if (b.current) {
                                     KettuTag(
-                                        text = KettuStrings.t("Current"),
+                                        text = KettuStrings.t("Current (branch)"),
                                         color = colors.control,
                                         background = colors.controlTint,
                                     )

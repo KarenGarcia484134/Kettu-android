@@ -64,6 +64,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -94,6 +95,7 @@ import sh.kettu.android.ui.common.KettuSwitch
 import sh.kettu.android.ui.common.KettuTag
 import sh.kettu.android.ui.common.LinkConfirmationDialog
 import sh.kettu.android.ui.common.ModalBottomSheet
+import sh.kettu.android.ui.common.rememberKettuHaptics
 import sh.kettu.android.ui.requests.formatProblemReportFailure
 import sh.kettu.kit.client.activateProvider
 import sh.kettu.kit.client.addAgent
@@ -109,6 +111,7 @@ import sh.kettu.kit.client.clearApiKey
 import sh.kettu.kit.client.clearUsageRecord
 import sh.kettu.kit.client.connectCloudflare
 import sh.kettu.kit.client.deviceActivity
+import sh.kettu.kit.client.diagnosticsStatus
 import sh.kettu.kit.client.draftReport
 import sh.kettu.kit.client.gitTools
 import sh.kettu.kit.client.hostDetails
@@ -180,6 +183,7 @@ import sh.kettu.kit.model.EnvironmentInfo
 import sh.kettu.kit.model.GitTools
 import sh.kettu.kit.model.HostAdminEvent
 import sh.kettu.kit.model.HostDetails
+import sh.kettu.kit.model.HostDiagnosticsStatus
 import sh.kettu.kit.model.HostSettings
 import sh.kettu.kit.model.HostSettingsPatch
 import sh.kettu.kit.model.HostUpdateStatus
@@ -194,6 +198,7 @@ import sh.kettu.kit.model.MemoryScope
 import sh.kettu.kit.model.OwnRelayReport
 import sh.kettu.kit.model.PairedDevice
 import sh.kettu.kit.model.PublishedArtifact
+import sh.kettu.kit.model.RecordedSpan
 import sh.kettu.kit.model.RelayDisableWarning
 import sh.kettu.kit.model.RelayLink
 import sh.kettu.kit.model.RelayRegionStatus
@@ -205,6 +210,7 @@ import sh.kettu.kit.model.ReportOrigin
 import sh.kettu.kit.model.ReportRange
 import sh.kettu.kit.model.ShareAccess
 import sh.kettu.kit.model.SharingStatus
+import sh.kettu.kit.model.SharingTarget
 import sh.kettu.kit.model.SubmittedReport
 import sh.kettu.kit.model.UpdateConfirmationAction
 import sh.kettu.kit.model.UsageStatus
@@ -217,6 +223,7 @@ import sh.kettu.kit.remote.OwnRelay
 import sh.kettu.kit.remote.Relay
 import sh.kettu.kit.remote.RelayRegionService
 import java.io.File
+import java.text.DateFormat
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -231,6 +238,8 @@ fun HostManageScreen(
     app: AppModel,
     host: HostModel,
     page: HostManagePage,
+    recordedFrom: Double? = null,
+    recordedTo: Double? = null,
     onBack: () -> Unit,
     onNavigate: (AppRoute) -> Unit,
 ) {
@@ -241,7 +250,15 @@ fun HostManageScreen(
         HostManagePage.Updates -> HostUpdatesPage(app, host, onBack, onNavigate)
         HostManagePage.Memory -> HostMemoryPage(app, host, onBack)
         HostManagePage.Sharing -> HostSharingPage(app, host, onBack)
-        HostManagePage.ReportProblem -> HostReportProblemPage(app, host, onBack)
+        HostManagePage.ComputerUse -> HostComputerUsePage(host, onBack)
+        HostManagePage.ReportProblem -> {
+            val recordedSpan = if (recordedFrom != null && recordedTo != null) {
+                RecordedSpan(from = recordedFrom, to = recordedTo)
+            } else {
+                null
+            }
+            HostReportProblemPage(app, host, recordedSpan = recordedSpan, onBack = onBack)
+        }
     }
 }
 
@@ -533,6 +550,7 @@ private fun AddCustomAgentSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 18.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -895,7 +913,7 @@ private fun HostHarnessesManagePage(
         ModalBottomSheet(
             onDismissRequest = { installMethodTarget = null },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            containerColor = colors.card,
+            containerColor = colors.desk,
         ) {
             Column(
                 modifier = Modifier
@@ -909,24 +927,32 @@ private fun HostHarnessesManagePage(
                     style = KettuType.navTitle,
                     color = colors.ink,
                 )
-                target.installMethods.orEmpty().forEach { method ->
-                    KettuCard(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .alpha(if (method.available) 1f else 0.45f)
-                            .clickable(enabled = method.available) {
-                                installMethodTarget = null
-                                runHarnessAction(target.id) {
-                                    host.client.installAgent(target.id, method.id)
-                                }
-                            },
-                    ) {
-                        Text(text = method.label, style = KettuType.rowTitle, color = colors.ink)
-                        Spacer(Modifier.height(4.dp))
-                        Text(text = method.command, style = KettuType.code, color = colors.ink3)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    target.installMethods.orEmpty().forEach { method ->
+                        KettuCard(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .alpha(if (method.available) 1f else 0.45f)
+                                .clickable(enabled = method.available) {
+                                    installMethodTarget = null
+                                    runHarnessAction(target.id) {
+                                        host.client.installAgent(target.id, method.id)
+                                    }
+                                },
+                        ) {
+                            Text(text = method.label, style = KettuType.rowTitle, color = colors.ink)
+                            Spacer(Modifier.height(4.dp))
+                            Text(text = method.command, style = KettuType.code, color = colors.ink3)
+                        }
                     }
+                    Spacer(Modifier.height(8.dp))
                 }
-                Spacer(Modifier.height(8.dp))
             }
         }
     }
@@ -2462,7 +2488,7 @@ private fun OwnRelayStatusRow(
                 )
                 if (report.pinned) {
                     KettuTag(
-                        text = KettuStrings.t("Pinned"),
+                        text = KettuStrings.t("Certificate pinned"),
                         color = colors.ink2,
                         background = colors.subtle,
                     )
@@ -3720,6 +3746,7 @@ private fun HostMemoryPage(
             entries = when (target) {
                 MemoryScope.Global -> ov.global
                 is MemoryScope.Project -> host.client.memoryEntries(target)
+                is MemoryScope.Bot -> host.client.memoryEntries(target)
             }
         }.onFailure { error = memoryErrorText(it) }
         loading = false
@@ -3964,10 +3991,11 @@ private fun MemoryScopeChip(label: String, selected: Boolean, onClick: () -> Uni
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun MemoryEditorSheet(
+internal fun MemoryEditorSheet(
     host: HostModel,
     scope: MemoryScope,
     existing: MemoryEntry?,
+    initialEditMode: Boolean = false,
     onDismiss: () -> Unit,
     onSaved: () -> Unit,
     onDeleted: () -> Unit,
@@ -3978,7 +4006,7 @@ private fun MemoryEditorSheet(
     var title by remember(existing?.id) { mutableStateOf(existing?.title.orEmpty()) }
     var description by remember(existing?.id) { mutableStateOf(existing?.description.orEmpty()) }
     var body by remember(existing?.id) { mutableStateOf(existing?.body.orEmpty()) }
-    var previewMode by remember(existing?.id) { mutableStateOf(existing != null) }
+    var previewMode by remember(existing?.id, initialEditMode) { mutableStateOf(existing != null && !initialEditMode) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var confirmDelete by remember { mutableStateOf(false) }
@@ -4008,7 +4036,7 @@ private fun MemoryEditorSheet(
                 )
                 if (existing != null) {
                     KettuSegmentedControl(
-                        options = listOf(true to KettuStrings.t("Read"), false to KettuStrings.t("Edit")),
+                        options = listOf(true to KettuStrings.t("Read (preview)"), false to KettuStrings.t("Edit")),
                         selected = previewMode,
                         onSelect = { previewMode = it },
                         modifier = Modifier.width(150.dp),
@@ -4299,6 +4327,7 @@ private fun HostSharingPage(
         loading = true
         error = null
         runCatching {
+            host.refreshCloudEnabled()
             status = host.client.sharingStatus()
             artifactMap = runCatching { host.client.artifacts().associateBy { it.id } }.getOrDefault(emptyMap())
         }.onFailure { error = it.message ?: KettuStrings.t("Could not load sharing status") }
@@ -4310,8 +4339,11 @@ private fun HostSharingPage(
     LaunchedEffect(host.id) {
         host.channel.events.collect { raw ->
             val obj = raw.payload as? JsonObject ?: return@collect
-            val ev = HostAdminEvent.fromJson(obj)
-            if (ev is HostAdminEvent.SharingChanged) status = ev.status
+            when (val ev = HostAdminEvent.fromJson(obj)) {
+                is HostAdminEvent.SharingChanged -> status = ev.status
+                is HostAdminEvent.SettingsChanged -> host.applyCloudEnabled(ev.settings.cloudEnabled)
+                else -> Unit
+            }
         }
     }
 
@@ -4347,63 +4379,66 @@ private fun HostSharingPage(
                 item { HostLoadingCard(KettuStrings.t("Loading sharing status…")) }
             } else {
                 val st = status
-                // Kettu 云分享状态与自动发布开关
-                item {
-                    KettuSectionHeader(title = KettuStrings.t("Kettu Cloud sharing"))
-                    Spacer(Modifier.height(4.dp))
-                    KettuCard(modifier = Modifier.fillMaxWidth()) {
-                        val acct = st?.kettu?.account
-                        if (acct == null) {
-                            Text(
-                                text = KettuStrings.t("Sign in to your Kettu account on this computer to publish shareable artifact links."),
-                                style = KettuType.facts,
-                                color = colors.ink3,
-                            )
-                        } else {
-                            Text(text = acct.email, style = KettuType.rowTitle, color = colors.ink)
-                            st.kettu.storage?.let { storage ->
-                                Spacer(Modifier.height(6.dp))
-                                val ratio = if (storage.limit > 0) (storage.used / storage.limit).toFloat().coerceIn(0f, 1f) else 0f
+                val cloudEnabled = hostUi.cloudEnabled
+                // Kettu Cloud sharing section (hidden when host cloud.enabled is false)
+                if (cloudEnabled) {
+                    item {
+                        KettuSectionHeader(title = KettuStrings.t("Kettu Cloud sharing"))
+                        Spacer(Modifier.height(4.dp))
+                        KettuCard(modifier = Modifier.fillMaxWidth()) {
+                            val acct = st?.kettu?.account
+                            if (acct == null) {
                                 Text(
-                                    text = "${formatByteSize(storage.used)} / ${formatByteSize(storage.limit)}",
+                                    text = KettuStrings.t("Sign in to your Kettu account on this computer to publish shareable artifact links."),
                                     style = KettuType.facts,
                                     color = colors.ink3,
                                 )
-                                Spacer(Modifier.height(4.dp))
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(6.dp)
-                                        .clip(RoundedCornerShape(999.dp))
-                                        .background(colors.line),
-                                ) {
+                            } else {
+                                Text(text = acct.email, style = KettuType.rowTitle, color = colors.ink)
+                                st.kettu.storage?.let { storage ->
+                                    Spacer(Modifier.height(6.dp))
+                                    val ratio = if (storage.limit > 0) (storage.used / storage.limit).toFloat().coerceIn(0f, 1f) else 0f
+                                    Text(
+                                        text = "${formatByteSize(storage.used)} / ${formatByteSize(storage.limit)}",
+                                        style = KettuType.facts,
+                                        color = colors.ink3,
+                                    )
+                                    Spacer(Modifier.height(4.dp))
                                     Box(
                                         modifier = Modifier
-                                            .fillMaxWidth(ratio)
+                                            .fillMaxWidth()
                                             .height(6.dp)
                                             .clip(RoundedCornerShape(999.dp))
-                                            .background(if (ratio > 0.9f) colors.dangerStrong else colors.control),
+                                            .background(colors.line),
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth(ratio)
+                                                .height(6.dp)
+                                                .clip(RoundedCornerShape(999.dp))
+                                                .background(if (ratio > 0.9f) colors.dangerStrong else colors.control),
+                                        )
+                                    }
+                                }
+                                st.auto?.let { auto ->
+                                    Spacer(Modifier.height(10.dp))
+                                    HostCardDivider(startIndent = 0.dp)
+                                    Spacer(Modifier.height(10.dp))
+                                    HostSwitchRow(
+                                        title = KettuStrings.t("Auto-publish new versions"),
+                                        subtitle = KettuStrings.t("Automatically update shared links when artifacts change"),
+                                        checked = auto.enabled,
+                                        enabled = !busy,
+                                        onCheckedChange = { on ->
+                                            busy = true
+                                            scope.launch {
+                                                runCatching { status = host.client.setAutoPublish(on) }
+                                                    .onFailure { error = it.message }
+                                                busy = false
+                                            }
+                                        },
                                     )
                                 }
-                            }
-                            st.auto?.let { auto ->
-                                Spacer(Modifier.height(10.dp))
-                                HostCardDivider(startIndent = 0.dp)
-                                Spacer(Modifier.height(10.dp))
-                                HostSwitchRow(
-                                    title = KettuStrings.t("Auto-publish new versions"),
-                                    subtitle = KettuStrings.t("Automatically update shared links when artifacts change"),
-                                    checked = auto.enabled,
-                                    enabled = !busy,
-                                    onCheckedChange = { on ->
-                                        busy = true
-                                        scope.launch {
-                                            runCatching { status = host.client.setAutoPublish(on) }
-                                                .onFailure { error = it.message }
-                                            busy = false
-                                        }
-                                    },
-                                )
                             }
                         }
                     }
@@ -4426,6 +4461,9 @@ private fun HostSharingPage(
                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             published.forEach { item ->
                                 val title = artifactMap[item.id]?.title ?: item.id
+                                val isKettuLockedByCloud = item.target == SharingTarget.KETTU && !cloudEnabled
+                                val itemChangeable = !item.otherAccount && !isKettuLockedByCloud &&
+                                    if (item.target == SharingTarget.KETTU) st?.kettu?.account != null else st?.cloudflare != null
                                 KettuCard(modifier = Modifier.fillMaxWidth()) {
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
@@ -4455,7 +4493,19 @@ private fun HostSharingPage(
                                         )
                                     }
 
-                                    if (!item.otherAccount) {
+                                    if (isKettuLockedByCloud) {
+                                        Spacer(Modifier.height(6.dp))
+                                        Text(
+                                            text = KettuStrings.tf(
+                                                "Kettu cloud is off on %@, so pages on Kettu cannot be changed here.",
+                                                hostUi.name,
+                                            ),
+                                            style = KettuType.tag,
+                                            color = colors.ink3,
+                                        )
+                                    }
+
+                                    if (itemChangeable && item.target == SharingTarget.KETTU) {
                                         Spacer(Modifier.height(10.dp))
                                         KettuSegmentedControl(
                                             options = listOf(
@@ -4490,17 +4540,19 @@ private fun HostSharingPage(
                                                 style = KettuType.code,
                                                 color = colors.ink,
                                             )
-                                            KettuButton(
-                                                text = KettuStrings.t("New code"),
-                                                style = KettuButtonStyle.Ghost,
-                                                compact = true,
-                                                onClick = {
-                                                    scope.launch {
-                                                        runCatching { status = host.client.newShareCode(item.id) }
-                                                            .onFailure { error = it.message }
-                                                    }
-                                                },
-                                            )
+                                            if (itemChangeable) {
+                                                KettuButton(
+                                                    text = KettuStrings.t("New code"),
+                                                    style = KettuButtonStyle.Ghost,
+                                                    compact = true,
+                                                    onClick = {
+                                                        scope.launch {
+                                                            runCatching { status = host.client.newShareCode(item.id) }
+                                                                .onFailure { error = it.message }
+                                                        }
+                                                    },
+                                                )
+                                            }
                                         }
                                     }
 
@@ -4523,7 +4575,11 @@ private fun HostSharingPage(
                                             compact = true,
                                             onClick = {
                                                 scope.launch {
-                                                    val url = runCatching { host.client.openSharedLink(item.id) }.getOrDefault(item.url)
+                                                    val url = if (item.target == SharingTarget.KETTU && itemChangeable) {
+                                                        runCatching { host.client.openSharedLink(item.id) }.getOrDefault(item.url)
+                                                    } else {
+                                                        item.url
+                                                    }
                                                     confirmUrl = url
                                                 }
                                             },
@@ -4533,6 +4589,7 @@ private fun HostSharingPage(
                                             text = KettuStrings.t("Unpublish"),
                                             style = KettuButtonStyle.Danger,
                                             compact = true,
+                                            enabled = itemChangeable && host.isOnline,
                                             onClick = { confirmUnpublish = item },
                                         )
                                     }
@@ -4610,7 +4667,7 @@ private fun HostSharingPage(
     if (cfChoices.isNotEmpty()) {
         ModalBottomSheet(
             onDismissRequest = { cfChoices = emptyList() },
-            containerColor = colors.card,
+            containerColor = colors.desk,
         ) {
             Column(
                 modifier = Modifier
@@ -4620,29 +4677,37 @@ private fun HostSharingPage(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Text(text = KettuStrings.t("Choose Cloudflare account"), style = KettuType.navTitle, color = colors.ink)
-                cfChoices.forEach { acc ->
-                    KettuCard(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable {
-                                cfChoices = emptyList()
-                                busy = true
-                                scope.launch {
-                                    runCatching { host.client.connectCloudflare(cfToken.trim(), acc.id) }
-                                        .onSuccess { res ->
-                                            if (res is CloudflareConnection.Connected) {
-                                                status = res.status
-                                                cfToken = ""
-                                                app.showToast(KettuStrings.t("Cloudflare connected"))
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    cfChoices.forEach { acc ->
+                        KettuCard(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    cfChoices = emptyList()
+                                    busy = true
+                                    scope.launch {
+                                        runCatching { host.client.connectCloudflare(cfToken.trim(), acc.id) }
+                                            .onSuccess { res ->
+                                                if (res is CloudflareConnection.Connected) {
+                                                    status = res.status
+                                                    cfToken = ""
+                                                    app.showToast(KettuStrings.t("Cloudflare connected"))
+                                                }
                                             }
-                                        }
-                                        .onFailure { error = it.message }
-                                    busy = false
-                                }
-                            },
-                    ) {
-                        Text(text = acc.name, style = KettuType.rowTitle, color = colors.ink)
-                        acc.subdomain?.let { Text(text = "$it.workers.dev", style = KettuType.facts, color = colors.ink3) }
+                                            .onFailure { error = it.message }
+                                        busy = false
+                                    }
+                                },
+                        ) {
+                            Text(text = acc.name, style = KettuType.rowTitle, color = colors.ink)
+                            acc.subdomain?.let { Text(text = "$it.workers.dev", style = KettuType.facts, color = colors.ink3) }
+                        }
                     }
                 }
             }
@@ -4715,20 +4780,32 @@ private fun HostSharingPage(
 private fun HostReportProblemPage(
     app: AppModel,
     host: HostModel,
+    recordedSpan: RecordedSpan? = null,
     onBack: () -> Unit,
 ) {
     val _lang = LocalLanguageVersion.current
+    val appState by app.state.collectAsState()
     val hostUi by host.state.collectAsState()
     val colors = Palette.colors
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
 
+    val saveOnly = appState.localMode || !hostUi.cloudEnabled
+
+    LaunchedEffect(host.id, host.isOnline) {
+        if (host.isOnline) host.refreshCloudEnabled()
+    }
+
     var description by remember { mutableStateOf("") }
-    var range by remember { mutableStateOf(ReportRange.HOUR) }
+    var range by remember(recordedSpan) {
+        mutableStateOf<ReportRange>(
+            recordedSpan?.let { ReportRange.Span(it.from, it.to) } ?: ReportRange.TODAY,
+        )
+    }
     var includeTitles by remember { mutableStateOf(false) }
     var includeMessages by remember { mutableStateOf(false) }
-    var includeVerbose by remember { mutableStateOf(false) }
+    var includeVerbose by remember(recordedSpan) { mutableStateOf(recordedSpan != null) }
     var includeDumps by remember { mutableStateOf(false) }
 
     var drafting by remember { mutableStateOf(false) }
@@ -4736,8 +4813,23 @@ private fun HostReportProblemPage(
     var submitting by remember { mutableStateOf(false) }
     var built by remember { mutableStateOf<DeviceReport?>(null) }
     var submitted by remember { mutableStateOf<SubmittedReport?>(null) }
+    var savedLocally by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var confirmUrl by remember { mutableStateOf<String?>(null) }
+
+    val saveZipLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/zip"),
+    ) { uri ->
+        val pkg = built ?: return@rememberLauncherForActivityResult
+        if (uri == null) return@rememberLauncherForActivityResult
+        runCatching {
+            context.contentResolver.openOutputStream(uri)?.use { out ->
+                out.write(pkg.zip)
+            } ?: error(KettuStrings.t("Could not open destination file"))
+            savedLocally = true
+            app.showToast(KettuStrings.t("Saved locally"))
+        }.onFailure { error = it.message }
+    }
 
     fun shareZipLocally(report: DeviceReport) {
         runCatching {
@@ -4860,12 +4952,16 @@ private fun HostReportProblemPage(
                 KettuSectionHeader(title = KettuStrings.t("Logs to include"))
                 Spacer(Modifier.height(4.dp))
                 KettuCard(modifier = Modifier.fillMaxWidth()) {
+                    val rangeOptions: List<Pair<ReportRange, String>> = buildList {
+                        if (recordedSpan != null) {
+                            add(ReportRange.Span(recordedSpan.from, recordedSpan.to) to KettuStrings.t("The recording"))
+                        }
+                        add(ReportRange.HOUR to KettuStrings.t("Last hour"))
+                        add(ReportRange.TODAY to KettuStrings.t("Today"))
+                        add(ReportRange.TWO_DAYS to KettuStrings.t("2 days"))
+                    }
                     KettuSegmentedControl(
-                        options = listOf(
-                            ReportRange.HOUR to KettuStrings.t("Last hour"),
-                            ReportRange.TODAY to KettuStrings.t("Today"),
-                            ReportRange.TWO_DAYS to KettuStrings.t("2 days"),
-                        ),
+                        options = rangeOptions,
                         selected = range,
                         onSelect = {
                             range = it
@@ -4873,6 +4969,21 @@ private fun HostReportProblemPage(
                         },
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    val activeSpan = range as? ReportRange.Span
+                    if (activeSpan != null) {
+                        val timeLocale = if (KettuStrings.isChinese()) Locale.SIMPLIFIED_CHINESE else Locale.US
+                        val timeFmt = remember(timeLocale) { DateFormat.getTimeInstance(DateFormat.SHORT, timeLocale) }
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = KettuStrings.tf(
+                                "Recorded %@ – %@",
+                                timeFmt.format(Date(activeSpan.from.toLong())),
+                                timeFmt.format(Date(activeSpan.to.toLong())),
+                            ),
+                            style = KettuType.tag,
+                            color = colors.ink3,
+                        )
+                    }
                     Spacer(Modifier.height(12.dp))
                     HostSwitchRow(
                         title = KettuStrings.t("Include session titles"),
@@ -4960,37 +5071,70 @@ private fun HostReportProblemPage(
                                 )
                             }
                         }
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            text = if (saveOnly) {
+                                KettuStrings.tf(
+                                    "%@ in all. Kettu cloud is off, so the report is only saved or shared locally.",
+                                    formatByteSize(pkg.size.toDouble()),
+                                )
+                            } else {
+                                KettuStrings.tf(
+                                    "%@ in all. Sending uses %@'s Kettu account; sharing hands you the file.",
+                                    formatByteSize(pkg.size.toDouble()),
+                                    hostUi.name,
+                                )
+                            },
+                            style = KettuType.tag,
+                            color = colors.ink3,
+                        )
+                        if (savedLocally) {
+                            Spacer(Modifier.height(8.dp))
+                            HostBanner(
+                                text = KettuStrings.t("Saved locally. Attach the saved file to an issue if you want to share it."),
+                                tone = "ok",
+                            )
+                        }
                         Spacer(Modifier.height(12.dp))
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             KettuButton(
-                                text = KettuStrings.t("Share ZIP"),
+                                text = KettuStrings.t("Share the file"),
                                 icon = KettuIcon.Share,
                                 style = KettuButtonStyle.Subtle,
                                 modifier = Modifier.weight(1f),
                                 onClick = { shareZipLocally(pkg) },
                             )
-                            KettuButton(
-                                text = if (submitting) KettuStrings.t("Submitting…") else KettuStrings.t("Submit report"),
-                                icon = KettuIcon.Send,
-                                enabled = !submitting,
-                                modifier = Modifier.weight(1f),
-                                onClick = {
-                                    submitting = true
-                                    error = null
-                                    scope.launch {
-                                        runCatching { host.client.submitReport(pkg.ref) }
-                                            .onSuccess {
-                                                submitted = it
-                                                app.showToast(KettuStrings.t("Report submitted"))
-                                            }
-                                            .onFailure { error = formatProblemReportFailure(it, hostUi.name) }
-                                        submitting = false
-                                    }
-                                },
-                            )
+                            if (saveOnly) {
+                                KettuButton(
+                                    text = KettuStrings.t("Save locally"),
+                                    icon = KettuIcon.Save,
+                                    modifier = Modifier.weight(1f),
+                                    onClick = { saveZipLauncher.launch("kettu-report.zip") },
+                                )
+                            } else {
+                                KettuButton(
+                                    text = if (submitting) KettuStrings.t("Submitting…") else KettuStrings.t("Send to Kettu"),
+                                    icon = KettuIcon.Send,
+                                    enabled = !submitting,
+                                    modifier = Modifier.weight(1f),
+                                    onClick = {
+                                        submitting = true
+                                        error = null
+                                        scope.launch {
+                                            runCatching { host.client.submitReport(pkg.ref) }
+                                                .onSuccess {
+                                                    submitted = it
+                                                    app.showToast(KettuStrings.t("Report submitted"))
+                                                }
+                                                .onFailure { error = formatProblemReportFailure(it, hostUi.name) }
+                                            submitting = false
+                                        }
+                                    },
+                                )
+                            }
                         }
                     }
                 }
@@ -5025,6 +5169,11 @@ fun AgentDetailScreen(
     val hostUi by host.state.collectAsState()
     val colors = Palette.colors
     val scope = rememberCoroutineScope()
+    val clipboard = LocalClipboardManager.current
+    val haptics = rememberKettuHaptics()
+    // 邮箱复制完成态与重置协程任务
+    var emailCopied by remember(agentId) { mutableStateOf(false) }
+    var emailCopyJob by remember(agentId) { mutableStateOf<Job?>(null) }
 
     var agent by remember { mutableStateOf<AgentStatus?>(hostUi.agents.firstOrNull { it.id == agentId }) }
     var settings by remember { mutableStateOf<HostSettings?>(null) }
@@ -5195,37 +5344,39 @@ fun AgentDetailScreen(
                             )
                         }
 
-                        // 颜色点选择（AgentStatus.COLORS）
-                        Spacer(Modifier.height(10.dp))
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Text(text = KettuStrings.t("Color accent"), style = KettuType.facts, color = colors.ink2)
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                AgentStatus.COLORS.forEach { colorName ->
-                                    val dot = agentColorValue(colorName) ?: colors.control
-                                    val picked = a.color == colorName
-                                    Box(
-                                        modifier = Modifier
-                                            .size(24.dp)
-                                            .clip(CircleShape)
-                                            .background(dot)
-                                            .border(
-                                                width = if (picked) 2.5.dp else 0.5.dp,
-                                                color = if (picked) colors.ink else Color.Transparent,
-                                                shape = CircleShape,
-                                            )
-                                            .clickable {
-                                                scope.launch {
-                                                    runCatching {
-                                                        host.client.setAgentColor(a.id, colorName)
-                                                        reload()
-                                                    }.onFailure { error = it.message }
-                                                }
-                                            },
-                                    )
+                        // 仅支持颜色标记的新增智能体（由宿主下发 color 字段）展示颜色点选择，避免默认智能体点击报错
+                        if (!a.color.isNullOrBlank()) {
+                            Spacer(Modifier.height(10.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(text = KettuStrings.t("Color accent"), style = KettuType.facts, color = colors.ink2)
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    AgentStatus.COLORS.forEach { colorName ->
+                                        val dot = agentColorValue(colorName) ?: colors.control
+                                        val picked = a.color == colorName
+                                        Box(
+                                            modifier = Modifier
+                                                .size(24.dp)
+                                                .clip(CircleShape)
+                                                .background(dot)
+                                                .border(
+                                                    width = if (picked) 2.5.dp else 0.5.dp,
+                                                    color = if (picked) colors.ink else Color.Transparent,
+                                                    shape = CircleShape,
+                                                )
+                                                .clickable {
+                                                    scope.launch {
+                                                        runCatching {
+                                                            host.client.setAgentColor(a.id, colorName)
+                                                            reload()
+                                                        }.onFailure { error = it.message }
+                                                    }
+                                                },
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -5309,11 +5460,10 @@ fun AgentDetailScreen(
                                     style = KettuType.rowTitle,
                                     color = colors.ink,
                                 )
-                                val sub = buildList {
-                                    a.account?.email?.let { add(it) }
-                                    a.account?.tier?.let { add(it) }
-                                }.joinToString(" · ")
-                                if (sub.isNotEmpty()) Text(text = sub, style = KettuType.facts, color = colors.ink3)
+                                val tier = a.account?.tier?.trim()?.takeIf { it.isNotEmpty() }
+                                if (tier != null) {
+                                    Text(text = tier, style = KettuType.facts, color = colors.ink3)
+                                }
                             }
                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 KettuButton(
@@ -5339,6 +5489,59 @@ fun AgentDetailScreen(
                                         compact = true,
                                         enabled = !busy,
                                         onClick = { confirmLogout = true },
+                                    )
+                                }
+                            }
+                        }
+
+                        // 账号邮箱行：点击整行复制到剪贴板并展示图标与 Toast 反馈
+                        val accountEmail = a.account?.email?.trim()?.takeIf { it.isNotEmpty() }
+                        if (accountEmail != null) {
+                            Spacer(Modifier.height(10.dp))
+                            HostCardDivider(startIndent = 0.dp)
+                            Spacer(Modifier.height(6.dp))
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable {
+                                        clipboard.setText(AnnotatedString(accountEmail))
+                                        haptics.confirm()
+                                        emailCopied = true
+                                        emailCopyJob?.cancel()
+                                        emailCopyJob = scope.launch {
+                                            delay(1_500L)
+                                            emailCopied = false
+                                        }
+                                        app.showToast(KettuStrings.t("Copied"))
+                                    }
+                                    .padding(vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Text(
+                                    text = KettuStrings.t("Email"),
+                                    style = KettuType.rowTitle,
+                                    color = colors.ink,
+                                )
+                                Row(
+                                    modifier = Modifier.weight(1f),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
+                                ) {
+                                    Text(
+                                        text = accountEmail,
+                                        style = KettuType.facts,
+                                        color = colors.ink2,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.MiddleEllipsis,
+                                        textAlign = TextAlign.End,
+                                        modifier = Modifier.weight(1f, fill = false),
+                                    )
+                                    KettuIconView(
+                                        icon = if (emailCopied) KettuIcon.Check else KettuIcon.Copy,
+                                        size = 14.dp,
+                                        tint = if (emailCopied) colors.success else colors.ink3,
                                     )
                                 }
                             }
@@ -5819,6 +6022,8 @@ fun HostSettingsScreen(
     val scope = rememberCoroutineScope()
 
     var settings by remember { mutableStateOf<HostSettings?>(null) }
+    var details by remember { mutableStateOf<HostDetails?>(hostUi.hostDetails) }
+    var diagnostics by remember { mutableStateOf<HostDiagnosticsStatus?>(hostUi.diagnosticsStatus) }
     var lightAgents by remember { mutableStateOf<List<LightAgent>>(emptyList()) }
     var workflowCfg by remember { mutableStateOf<WorkflowSettings?>(null) }
     var usageCfg by remember { mutableStateOf<UsageStatus?>(null) }
@@ -5846,6 +6051,7 @@ fun HostSettingsScreen(
         runCatching {
             val cfg = host.client.hostSettings()
             settings = cfg
+            host.applyCloudEnabled(cfg.cloudEnabled)
             shellDraft = cfg.terminal.shellPath.orEmpty()
             worktreeRootDraft = cfg.git.worktreeRoot.orEmpty()
             (cfg.proxy as? HostSettings.Proxy.Custom)?.let {
@@ -5855,6 +6061,14 @@ fun HostSettingsScreen(
             (cfg.general.lightModel as? HostSettings.LightModel.Pinned)?.let {
                 pinnedAgentId = it.agentId
                 pinnedModel = it.model
+            }
+            val fetchedDetails = runCatching { host.client.hostDetails() }.getOrNull()
+            if (fetchedDetails != null) details = fetchedDetails
+            if (fetchedDetails?.diagnostics != false) {
+                runCatching { host.client.diagnosticsStatus() }.getOrNull()?.let { st ->
+                    diagnostics = st
+                    host.applyDiagnosticsStatus(st)
+                }
             }
             lightAgents = runCatching { host.client.lightAgents() }.getOrDefault(emptyList())
             workflowCfg = runCatching { host.client.workflowSettings() }.getOrNull()
@@ -5866,6 +6080,23 @@ fun HostSettingsScreen(
     }
 
     LaunchedEffect(host.id) { reload() }
+
+    LaunchedEffect(host.id) {
+        host.channel.events.collect { raw ->
+            val obj = raw.payload as? JsonObject ?: return@collect
+            when (val ev = HostAdminEvent.fromJson(obj)) {
+                is HostAdminEvent.SettingsChanged -> {
+                    settings = ev.settings
+                    host.applyCloudEnabled(ev.settings.cloudEnabled)
+                }
+                is HostAdminEvent.DiagnosticsChanged -> {
+                    diagnostics = ev.status
+                    host.applyDiagnosticsStatus(ev.status)
+                }
+                else -> Unit
+            }
+        }
+    }
 
     fun savePatch(patch: HostSettingsPatch, toast: String? = null) {
         busy = true
@@ -5925,6 +6156,21 @@ fun HostSettingsScreen(
                             onCheckedChange = { savePatch(HostSettingsPatch().sessionTitles(it)) },
                         )
 
+                        cfg.general.promptSuggestions?.let { suggestOn ->
+                            Spacer(Modifier.height(12.dp))
+                            HostCardDivider(startIndent = 0.dp)
+                            Spacer(Modifier.height(12.dp))
+                            HostSwitchRow(
+                                title = KettuStrings.t("Suggest the next message"),
+                                subtitle = KettuStrings.t(
+                                    "After a turn, the empty box shows what you might say next. Tap the end button or swipe right to use it; press Tab on a hardware keyboard.",
+                                ),
+                                checked = suggestOn,
+                                enabled = !busy,
+                                onCheckedChange = { savePatch(HostSettingsPatch().promptSuggestions(it)) },
+                            )
+                        }
+
                         cfg.general.lightModel?.let { lm ->
                             Spacer(Modifier.height(12.dp))
                             HostCardDivider(startIndent = 0.dp)
@@ -5939,9 +6185,9 @@ fun HostSettingsScreen(
                             }
                             KettuSegmentedControl(
                                 options = listOf(
-                                    "small" to KettuStrings.t("Small"),
+                                    "small" to KettuStrings.t("Small model"),
                                     "session" to KettuStrings.t("Session"),
-                                    "pinned" to KettuStrings.t("Pinned"),
+                                    "pinned" to KettuStrings.t("Pinned model"),
                                 ),
                                 selected = lmMode,
                                 onSelect = { picked ->
@@ -6162,6 +6408,13 @@ fun HostSettingsScreen(
                             title = KettuStrings.t("Sharing"),
                             icon = KettuIcon.Share,
                             onClick = { onNavigate(AppRoute.HostManage(host.id, HostManagePage.Sharing)) },
+                        )
+                        HostCardDivider()
+                        HostNavRow(
+                            title = KettuStrings.t("Computer use"),
+                            icon = KettuIcon.Cursor,
+                            value = if (cfg.effectiveComputerUse.enabled) KettuStrings.t("On") else KettuStrings.t("Off"),
+                            onClick = { onNavigate(AppRoute.HostManage(host.id, HostManagePage.ComputerUse)) },
                         )
                     }
                 }
@@ -6398,6 +6651,24 @@ fun HostSettingsScreen(
                             )
                         }
                     }
+                }
+
+                // 7.5. Advanced Diagnostics & Debug Mode (1:1 parity with iOS HostDiagnosticsSections)
+                item {
+                    HostDiagnosticsSection(
+                        app = app,
+                        host = host,
+                        details = details ?: hostUi.hostDetails,
+                        settings = cfg,
+                        diagnostics = diagnostics ?: hostUi.diagnosticsStatus,
+                        onSettingsUpdated = { updated ->
+                            settings = updated
+                            host.applyCloudEnabled(updated.cloudEnabled)
+                        },
+                        onDiagnosticsUpdated = { updated -> diagnostics = updated },
+                        onError = { msg -> error = msg },
+                        onNavigate = onNavigate,
+                    )
                 }
 
                 // 8. 危险区：清空全部会话

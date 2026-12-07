@@ -160,67 +160,90 @@ internal fun nextPromptCacheTickDelayMs(
 }
 
 /**
- * Builds the compact prompt cache indicator for the composer footer, or null when the session has
- * neither a known TTL expiry nor valid cache hit metrics.
+ * Returns true when the composer tray should surface a prompt cache alert:
+ * completely hidden while a turn is running or while the cache is healthy/warm, appearing only
+ * when idle with an ending/expired TTL or an observed cache hit drop.
+ */
+internal fun shouldShowPromptCacheTrayAlert(
+    snapshot: PromptCacheSnapshot,
+    running: Boolean,
+    nowMs: Long,
+): Boolean {
+    if (running) return false
+    val phase = snapshot.expiry?.phaseAt(nowMs)
+    if (phase == PromptCachePhase.ENDING || phase == PromptCachePhase.EXPIRED) {
+        return true
+    }
+    return snapshot.drop != null
+}
+
+/**
+ * Builds the alert-only prompt cache indicator for the composer tray row, or null when a turn is
+ * running, when no cache alert is active, or when cache data is absent.
  */
 internal fun buildPromptCacheFooterIndicator(
     snapshot: PromptCacheSnapshot,
     running: Boolean,
     nowMs: Long,
 ): PromptCacheFooterIndicator? {
-    if (!snapshot.hasAnyData) return null
+    if (!shouldShowPromptCacheTrayAlert(snapshot, running, nowMs)) return null
     val expiry = snapshot.expiry
     val hit = snapshot.hit
     val drop = snapshot.drop
+    val phase = expiry?.phaseAt(nowMs)
+    val isExpiryAlert = phase == PromptCachePhase.ENDING || phase == PromptCachePhase.EXPIRED
 
-    if (expiry != null) {
-        val phase = expiry.phaseAt(nowMs)
+    if (expiry != null && isExpiryAlert) {
         if (phase == PromptCachePhase.EXPIRED) {
             val expiredA11y = KettuStrings.t(if (expiry.estimate) "Probably expired" else "Expired")
+            val expiredLabel = KettuStrings.t("Expired")
             return PromptCacheFooterIndicator(
-                label = KettuStrings.t("Cache expired"),
-                compactLabel = KettuStrings.t("Expired"),
+                label = expiredLabel,
+                compactLabel = expiredLabel,
                 contentDescription = KettuStrings.tf("Prompt cache: %@", expiredA11y),
                 iconKind = PromptCacheIconKind.TIMER,
-                tone = if (running) PromptCacheTone.NEUTRAL else PromptCacheTone.WARNING,
+                tone = PromptCacheTone.WARNING,
                 hasCountdown = true,
             )
         }
         val rawTime = formatPromptCacheCountdown(expiry.remainingMs(nowMs))
         val timeText = if (expiry.estimate) "~$rawTime" else rawTime
-        val warn = !running && (phase == PromptCachePhase.ENDING || drop != null)
-        val tone = if (warn) PromptCacheTone.WARNING else PromptCacheTone.NEUTRAL
-
-        if (hit != null) {
-            val hitAndTime = KettuStrings.tf("%lld%% hit $MID_DOT %@", hit.percent, timeText)
-            return PromptCacheFooterIndicator(
-                label = KettuStrings.tf("Cache %lld%% $MID_DOT %@", hit.percent, timeText),
-                compactLabel = "${hit.percent}% $MID_DOT $timeText",
-                contentDescription = KettuStrings.tf("Prompt cache: %@", hitAndTime),
-                iconKind = PromptCacheIconKind.TIMER,
-                tone = tone,
-                hasCountdown = true,
-            )
+        val a11yDetail = if (hit != null) {
+            KettuStrings.tf("%lld%% hit $MID_DOT %@", hit.percent, timeText)
+        } else {
+            timeText
         }
-
         return PromptCacheFooterIndicator(
-            label = KettuStrings.tf("Cache %@", timeText),
+            label = timeText,
             compactLabel = timeText,
-            contentDescription = KettuStrings.tf("Prompt cache: %@", timeText),
+            contentDescription = KettuStrings.tf("Prompt cache: %@", a11yDetail),
             iconKind = PromptCacheIconKind.TIMER,
-            tone = tone,
+            tone = PromptCacheTone.WARNING,
             hasCountdown = true,
         )
     }
 
     if (hit != null) {
-        val warn = !running && drop != null
+        val label = "${hit.percent}%"
         return PromptCacheFooterIndicator(
-            label = KettuStrings.tf("Cache %lld%%", hit.percent),
-            compactLabel = "${hit.percent}%",
+            label = label,
+            compactLabel = label,
             contentDescription = KettuStrings.tf("Prompt cache: %lld%% hit", hit.percent),
             iconKind = PromptCacheIconKind.DATABASE,
-            tone = if (warn) PromptCacheTone.WARNING else PromptCacheTone.NEUTRAL,
+            tone = PromptCacheTone.WARNING,
+            hasCountdown = false,
+        )
+    }
+
+    if (drop != null) {
+        val percent = (drop.currentShare * 100.0).roundToInt().coerceIn(0, 100)
+        val label = "$percent%"
+        return PromptCacheFooterIndicator(
+            label = label,
+            compactLabel = label,
+            contentDescription = KettuStrings.tf("Prompt cache: %lld%% hit", percent),
+            iconKind = PromptCacheIconKind.DATABASE,
+            tone = PromptCacheTone.WARNING,
             hasCountdown = false,
         )
     }

@@ -42,6 +42,8 @@ data class ContentDraftPayload(
     val text: String,
     val attachments: List<Attachment>,
     val links: List<String>,
+    val pluginMentions: List<PluginMentionRef> = emptyList(),
+    val pages: List<ContentRef.Page> = emptyList(),
 )
 
 /**
@@ -198,15 +200,19 @@ fun harnessOf(agentId: String): String {
     return if (tilde < 0) agentId else agentId.substring(0, tilde)
 }
 
-/** Extracts plain text, attachment records, and file links from a [UserContent] payload. */
+/** Extracts plain text, attachment records, file links, and plugin mentions from a [UserContent] payload. */
 fun extractContentDraftPayload(content: List<UserContent>): ContentDraftPayload {
     val text = content.plainText().trim()
     val refs = content.mapNotNull { (it as? UserContent.Ref)?.ref }
     val attachments = refs.mapNotNull { (it as? ContentRef.AttachmentRef)?.attachment }
     val links = refs.mapNotNull { (it as? ContentRef.Link)?.uri?.takeIf { uri -> uri.isNotBlank() } }
+    val pluginMentions = refs.mapNotNull { (it as? ContentRef.Plugin)?.mention }
+    val pages = refs.mapNotNull { it as? ContentRef.Page }
     return ContentDraftPayload(
         text = text,
         attachments = attachments,
         links = links,
+        pluginMentions = pluginMentions,
+        pages = pages,
     )
 }

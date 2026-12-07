@@ -6,13 +6,17 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import sh.kettu.android.app.KettuStrings
 import sh.kettu.kit.model.AgentEntry
+import sh.kettu.kit.model.ContentDigest
+import sh.kettu.kit.model.GitEntry
 import sh.kettu.kit.model.PlanEntry
 import sh.kettu.kit.model.PlanItem
 import sh.kettu.kit.model.StopReason
 import sh.kettu.kit.model.ThreadEntry
 import sh.kettu.kit.model.ThoughtEntry
+import sh.kettu.kit.model.ToolContent
 import sh.kettu.kit.model.ToolEntry
 import sh.kettu.kit.model.TurnEndEntry
+import sh.kettu.kit.model.TurnRunState
 import sh.kettu.kit.model.UserContent
 import sh.kettu.kit.model.UserEntry
 
@@ -193,5 +197,65 @@ class SessionTimelineGroupingTest {
         assertEquals(groupSessionTimeline(frame5, emptyList()), res5.items)
         assertEquals(listOf("u0", "u1", "u2", "u3"), res5.localOutline.map { it.entryId })
         assertEquals(listOf(0, 2, 7, 11), res5.localOutline.map { it.pos })
+    }
+
+    @Test
+    fun `defers ChangesCard and TurnFooter while running and settles once idle`() {
+        val grouper = IncrementalTimelineGrouper()
+        val turn1 = listOf<ThreadEntry>(
+            ThreadEntry.User(UserEntry(id = "u1", content = listOf(UserContent.Text("First")))),
+            ThreadEntry.Agent(AgentEntry(id = "a1", markdown = "Done")),
+            ThreadEntry.TurnEnd(TurnEndEntry(id = "te1", stopReason = StopReason.END_TURN, durationMs = 2000.0)),
+        )
+        val editToolSmall = ToolEntry(
+            id = "t_small",
+            title = "Edit",
+            toolKind = ToolEntry.Kind.EDIT,
+            status = ToolEntry.Status.COMPLETED,
+            content = listOf(ToolContent.Diff(path = "/repo/Small.kt", oldText = "a\n", newText = "a\nb\n")),
+        )
+        val editToolBig = ToolEntry(
+            id = "t_big",
+            title = "Edit",
+            toolKind = ToolEntry.Kind.EDIT,
+            status = ToolEntry.Status.COMPLETED,
+            content = listOf(
+                ToolContent.Digest(ContentDigest(of = ContentDigest.Of.DIFF, path = "/repo/Big.kt", size = 500, added = 20, removed = 5)),
+            ),
+        )
+        val turn2 = listOf<ThreadEntry>(
+            ThreadEntry.User(UserEntry(id = "u2", content = listOf(UserContent.Text("Refactor")))),
+            ThreadEntry.Tool(editToolSmall),
+            ThreadEntry.Tool(editToolBig),
+            ThreadEntry.Agent(AgentEntry(id = "a2", markdown = "Refactored both files.")),
+            ThreadEntry.Git(GitEntry(id = "g1", event = "commit", commits = listOf(GitEntry.Commit("abc1234", "refactor: clean up")))),
+            ThreadEntry.TurnEnd(TurnEndEntry(id = "te2", stopReason = StopReason.END_TURN, durationMs = 6400.0)),
+        )
+        val all = turn1 + turn2
+
+        // While actively running, turn 2 closing items (ChangesCard + TurnFooter) stay deferred,
+        // while completed turn 1 keeps its TurnFooter.
+        val runningRes = grouper.group(all, emptyList(), lastTurnRunState = TurnRunState.RUNNING)
+        val runningFooters = runningRes.items.filterIsInstance<SessionTimelineItem.TurnFooter>()
+        assertEquals(listOf("te1"), runningFooters.map { it.id })
+        assertTrue(runningRes.items.none { it is SessionTimelineItem.Changes })
+
+        // Once the turn transitions to IDLE, only turn 2 recomputes; ChangesCard ranks Big.kt before Small.kt
+        // and lands immediately before the trailing Git row.
+        val settledRes = grouper.group(all, emptyList(), lastTurnRunState = TurnRunState.IDLE)
+        assertEquals(turn2.size, grouper.lastRecomputedEntries)
+        val settledFooters = settledRes.items.filterIsInstance<SessionTimelineItem.TurnFooter>()
+        assertEquals(listOf("te1", "te2"), settledFooters.map { it.id })
+
+        val changes = settledRes.items.filterIsInstance<SessionTimelineItem.Changes>()
+        assertEquals(1, changes.size)
+        assertEquals(listOf("/repo/Big.kt", "/repo/Small.kt"), changes.first().files.map { it.path })
+        assertEquals(20, changes.first().files[0].added)
+        assertEquals(5, changes.first().files[0].removed)
+        assertEquals(listOf("t_big"), changes.first().files[0].digestedToolIds)
+
+        val changesIdx = settledRes.items.indexOfFirst { it is SessionTimelineItem.Changes }
+        val gitIdx = settledRes.items.indexOfFirst { (it as? SessionTimelineItem.Entry)?.entry?.id == "g1" }
+        assertTrue(changesIdx in 0 until gitIdx, "ChangesCard must appear before trailing Git event")
     }
 }

@@ -1,29 +1,43 @@
 package sh.kettu.android.theme
 
 import android.graphics.Color
+import android.os.Build
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.material.ripple.RippleAlpha
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.LocalRippleConfiguration
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.RippleConfiguration
+import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.ExperimentalTextApi
+import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontVariation
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.sp
 import sh.kettu.android.R
 import sh.kettu.android.system.KettuAppIcon
+import sh.kettu.android.ui.common.KettuPressIndication
 
-/** 应用内外观模式（跟随系统、浅色、深色）。 */
+/** In-app appearance mode (follow system, light, or dark). */
 enum class AppearanceMode(val key: String) {
     System("system"),
     Light("light"),
@@ -34,7 +48,7 @@ enum class AppearanceMode(val key: String) {
     }
 }
 
-/** 7 档文字大小，对应 iOS 端外观设置中的七档文字缩放（null 表示跟随系统）。 */
+/** Seven-step text scale presets matching Appearance settings (`null` follows the system). */
 enum class TextSizeStep(val index: Int, val scale: Float, val label: String) {
     XSmall(0, 0.85f, "Extra Small"),
     Small(1, 0.92f, "Small"),
@@ -49,42 +63,158 @@ enum class TextSizeStep(val index: Int, val scale: Float, val label: String) {
     }
 }
 
+@OptIn(ExperimentalTextApi::class)
 val KettuMonoFont = FontFamily(
-    Font(R.font.jetbrains_mono, FontWeight.Normal),
-    Font(R.font.jetbrains_mono, FontWeight.Medium),
-    Font(R.font.jetbrains_mono, FontWeight.SemiBold),
+    Font(
+        resId = R.font.jetbrains_mono,
+        weight = FontWeight.Normal,
+        variationSettings = FontVariation.Settings(FontVariation.weight(400)),
+    ),
+    Font(
+        resId = R.font.jetbrains_mono,
+        weight = FontWeight.Medium,
+        variationSettings = FontVariation.Settings(FontVariation.weight(500)),
+    ),
+    Font(
+        resId = R.font.jetbrains_mono,
+        weight = FontWeight.SemiBold,
+        variationSettings = FontVariation.Settings(FontVariation.weight(600)),
+    ),
+    Font(
+        resId = R.font.jetbrains_mono,
+        weight = FontWeight.Bold,
+        variationSettings = FontVariation.Settings(FontVariation.weight(700)),
+    ),
 )
 
+@OptIn(ExperimentalTextApi::class)
 val KettuSerifFont = FontFamily(
-    Font(R.font.source_serif_4, FontWeight.Normal),
-    Font(R.font.source_serif_4_italic, FontWeight.Normal, FontStyle.Italic),
+    Font(
+        resId = R.font.source_serif_4,
+        weight = FontWeight.Normal,
+        variationSettings = FontVariation.Settings(FontVariation.weight(400)),
+    ),
+    Font(
+        resId = R.font.source_serif_4,
+        weight = FontWeight.Medium,
+        variationSettings = FontVariation.Settings(FontVariation.weight(500)),
+    ),
+    Font(
+        resId = R.font.source_serif_4,
+        weight = FontWeight.SemiBold,
+        variationSettings = FontVariation.Settings(FontVariation.weight(600)),
+    ),
+    Font(
+        resId = R.font.source_serif_4,
+        weight = FontWeight.Bold,
+        variationSettings = FontVariation.Settings(FontVariation.weight(700)),
+    ),
+    Font(
+        resId = R.font.source_serif_4_italic,
+        weight = FontWeight.Normal,
+        style = FontStyle.Italic,
+        variationSettings = FontVariation.Settings(FontVariation.weight(400)),
+    ),
+    Font(
+        resId = R.font.source_serif_4_italic,
+        weight = FontWeight.SemiBold,
+        style = FontStyle.Italic,
+        variationSettings = FontVariation.Settings(FontVariation.weight(600)),
+    ),
 )
 
-/** 与 iOS Typography.swift 1:1 对应的字号体系。 */
+private val KettuPlatformTextStyle = PlatformTextStyle(includeFontPadding = false)
+private val KettuLineHeightStyle = LineHeightStyle(
+    alignment = LineHeightStyle.Alignment.Center,
+    trim = LineHeightStyle.Trim.None,
+)
+
+/** Enables OpenType tabular numerals (`tnum`) so counters, timers, and clocks stay aligned. */
+val TextStyle.tabular: TextStyle
+    get() = copy(fontFeatureSettings = "tnum")
+
+/** Type scale matching Kettu's cross-platform typography tokens with clean vertical metrics. */
 object KettuType {
-    val hello = TextStyle(fontSize = 26.sp, fontWeight = FontWeight.SemiBold, lineHeight = 32.sp, letterSpacing = (-0.4).sp)
-    val pageTitle = TextStyle(fontSize = 28.sp, fontWeight = FontWeight.SemiBold, lineHeight = 34.sp, letterSpacing = (-0.5).sp)
-    val navTitle = TextStyle(fontSize = 17.sp, fontWeight = FontWeight.SemiBold, lineHeight = 22.sp)
-    val rowTitle = TextStyle(fontSize = 16.sp, fontWeight = FontWeight.Medium, lineHeight = 21.sp)
-    val body = TextStyle(fontSize = 16.sp, fontWeight = FontWeight.Normal, lineHeight = 23.sp)
-    val facts = TextStyle(fontSize = 13.sp, fontWeight = FontWeight.Normal, lineHeight = 18.sp)
-    val section = TextStyle(fontSize = 13.5.sp, fontWeight = FontWeight.Medium, lineHeight = 18.sp)
-    val buttonSmall = TextStyle(fontSize = 13.5.sp, fontWeight = FontWeight.Medium, lineHeight = 18.sp)
-    val button = TextStyle(fontSize = 15.sp, fontWeight = FontWeight.Medium, lineHeight = 20.sp)
-    val buttonLarge = TextStyle(fontSize = 16.sp, fontWeight = FontWeight.SemiBold, lineHeight = 22.sp)
-    val pill = TextStyle(fontSize = 12.5.sp, fontWeight = FontWeight.Medium, lineHeight = 16.sp)
-    val tag = TextStyle(fontSize = 11.sp, fontWeight = FontWeight.Medium, lineHeight = 14.sp)
-    val proseGreeting = TextStyle(fontFamily = KettuSerifFont, fontSize = 24.sp, fontWeight = FontWeight.Normal, lineHeight = 30.sp)
-    val code = TextStyle(fontFamily = KettuMonoFont, fontSize = 13.sp, fontWeight = FontWeight.Normal, lineHeight = 19.sp)
-    val mono = TextStyle(fontFamily = KettuMonoFont, fontSize = 14.sp, fontWeight = FontWeight.Normal, lineHeight = 20.sp)
+    private val platformStyle = PlatformTextStyle(includeFontPadding = false)
+    private val lineHeightStyle = LineHeightStyle(
+        alignment = LineHeightStyle.Alignment.Center,
+        trim = LineHeightStyle.Trim.None,
+    )
+
+    private fun token(
+        fontSize: TextUnit,
+        fontWeight: FontWeight,
+        lineHeight: TextUnit,
+        letterSpacing: TextUnit = TextUnit.Unspecified,
+        fontFamily: FontFamily? = null,
+    ): TextStyle = TextStyle(
+        fontFamily = fontFamily,
+        fontSize = fontSize,
+        fontWeight = fontWeight,
+        lineHeight = lineHeight,
+        letterSpacing = letterSpacing,
+        platformStyle = platformStyle,
+        lineHeightStyle = lineHeightStyle,
+    )
+
+    val hello = token(fontSize = 26.sp, fontWeight = FontWeight.SemiBold, lineHeight = 32.sp, letterSpacing = (-0.4).sp)
+    val pageTitle = token(fontSize = 28.sp, fontWeight = FontWeight.SemiBold, lineHeight = 34.sp, letterSpacing = (-0.5).sp)
+    val navTitle = token(fontSize = 17.sp, fontWeight = FontWeight.SemiBold, lineHeight = 22.sp)
+    val rowTitle = token(fontSize = 16.sp, fontWeight = FontWeight.Medium, lineHeight = 21.sp)
+    val body = token(fontSize = 16.sp, fontWeight = FontWeight.Normal, lineHeight = 23.sp)
+    val facts = token(fontSize = 13.sp, fontWeight = FontWeight.Normal, lineHeight = 18.sp)
+    val section = token(fontSize = 13.5.sp, fontWeight = FontWeight.Medium, lineHeight = 18.sp)
+    val buttonSmall = token(fontSize = 13.5.sp, fontWeight = FontWeight.Medium, lineHeight = 18.sp)
+    val button = token(fontSize = 15.sp, fontWeight = FontWeight.Medium, lineHeight = 20.sp)
+    val buttonLarge = token(fontSize = 16.sp, fontWeight = FontWeight.SemiBold, lineHeight = 22.sp)
+    val pill = token(fontSize = 12.5.sp, fontWeight = FontWeight.Medium, lineHeight = 16.sp)
+    val tag = token(fontSize = 11.sp, fontWeight = FontWeight.Medium, lineHeight = 14.sp)
+    val proseGreeting = token(fontFamily = KettuSerifFont, fontSize = 24.sp, fontWeight = FontWeight.Normal, lineHeight = 30.sp)
+    val code = token(fontFamily = KettuMonoFont, fontSize = 13.sp, fontWeight = FontWeight.Normal, lineHeight = 19.sp)
+    val mono = token(fontFamily = KettuMonoFont, fontSize = 14.sp, fontWeight = FontWeight.Normal, lineHeight = 20.sp)
 }
 
-/** 触发语言切换重组时的版本号，无需重启 Activity 即可当场刷新所有页面文案。 */
+private fun TextStyle.withKettuMetrics(): TextStyle = copy(
+    platformStyle = KettuPlatformTextStyle,
+    lineHeightStyle = KettuLineHeightStyle,
+)
+
+private val KettuMaterialTypography: Typography by lazy {
+    Typography().let { base ->
+        Typography(
+            displayLarge = base.displayLarge.withKettuMetrics(),
+            displayMedium = base.displayMedium.withKettuMetrics(),
+            displaySmall = base.displaySmall.withKettuMetrics(),
+            headlineLarge = base.headlineLarge.withKettuMetrics(),
+            headlineMedium = base.headlineMedium.withKettuMetrics(),
+            headlineSmall = base.headlineSmall.withKettuMetrics(),
+            titleLarge = KettuType.navTitle,
+            titleMedium = KettuType.rowTitle,
+            titleSmall = KettuType.section,
+            bodyLarge = KettuType.body,
+            bodyMedium = KettuType.body.copy(fontSize = 15.sp, lineHeight = 21.sp),
+            bodySmall = KettuType.facts,
+            labelLarge = KettuType.button,
+            labelMedium = KettuType.pill,
+            labelSmall = KettuType.tag,
+        )
+    }
+}
+
+private val KettuSubtleRippleAlpha = RippleAlpha(
+    draggedAlpha = 0.08f,
+    focusedAlpha = 0.05f,
+    hoveredAlpha = 0.04f,
+    pressedAlpha = 0.05f,
+)
+
+/** Version counter incremented on in-app language switches to trigger live string recomposition. */
 val LocalLanguageVersion = staticCompositionLocalOf { 0 }
 
 /** Active user-selected app icon propagated to brand icon surfaces. */
 val LocalKettuAppIcon = staticCompositionLocalOf { KettuAppIcon.Default }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun KettuTheme(
     appearance: AppearanceMode = AppearanceMode.System,
@@ -138,6 +268,10 @@ fun KettuTheme(
     } else {
         currentDensity
     }
+    val pressIndication = remember(colors.hover) { KettuPressIndication(colors.hover) }
+    val rippleConfig = remember(colors.ink) {
+        RippleConfiguration(color = colors.ink, rippleAlpha = KettuSubtleRippleAlpha)
+    }
 
     CompositionLocalProvider(
         LocalKettuColors provides colors,
@@ -147,14 +281,21 @@ fun KettuTheme(
     ) {
         MaterialTheme(
             colorScheme = m3Scheme,
-            content = content,
-        )
+            typography = KettuMaterialTypography,
+        ) {
+            // Provided inside MaterialTheme so M3's default ripple does not override KettuPressIndication.
+            CompositionLocalProvider(
+                LocalIndication provides pressIndication,
+                LocalRippleConfiguration provides rippleConfig,
+                content = content,
+            )
+        }
     }
 }
 
 /**
  * Lays the system bars out for Kettu's own light or dark, which can differ from the phone's, so
- * their icons stay readable over the app.
+ * their icons stay readable over the app while keeping gesture navigation truly edge-to-edge.
  */
 @Composable
 fun SystemBarsFollowTheme(activity: ComponentActivity) {
@@ -164,10 +305,13 @@ fun SystemBarsFollowTheme(activity: ComponentActivity) {
             statusBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT) { dark },
             navigationBarStyle = SystemBarStyle.auto(LIGHT_SCRIM, DARK_SCRIM) { dark },
         )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            activity.window.isNavigationBarContrastEnforced = false
+        }
         onDispose { }
     }
 }
 
-// The scrims enableEdgeToEdge puts behind three-button navigation by default.
-private val LIGHT_SCRIM = Color.argb(0xe6, 0xFF, 0xFF, 0xFF)
-private val DARK_SCRIM = Color.argb(0x80, 0x1b, 0x1b, 0x1b)
+// The scrims enableEdgeToEdge puts behind three-button navigation by default on older Android.
+private const val LIGHT_SCRIM = 0xe6FFFFFF.toInt()
+private const val DARK_SCRIM = 0x801b1b1b.toInt()

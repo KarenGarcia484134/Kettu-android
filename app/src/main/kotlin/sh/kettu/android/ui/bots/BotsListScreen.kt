@@ -82,7 +82,9 @@ import sh.kettu.kit.model.BotAvatar
 import sh.kettu.kit.model.BotAvatarPalette
 import sh.kettu.kit.model.BotAvatarPreset
 import sh.kettu.kit.model.BotChannelView
+import sh.kettu.kit.model.BotGrantLevel
 import sh.kettu.kit.model.BotView
+import sh.kettu.kit.model.PermissionScope
 
 /** Aggregated Bot item paired with its owning Home Host state, channels, pin state, and activity time. */
 internal data class ScopedBotItem(
@@ -160,9 +162,7 @@ fun BotsListScreen(
         scopedHostPairs.firstOrNull { it.second.linkVisual == HostLinkVisual.Online }?.first
     }
     val canCreate = primaryOnlineHost != null
-    var channelsSheetTarget by remember { mutableStateOf<Pair<HostModel, BotView>?>(null) }
     var actionSheetTarget by remember { mutableStateOf<ScopedBotItem?>(null) }
-    var editorTarget by remember { mutableStateOf<BotEditorTarget?>(null) }
     var deleteTarget by remember { mutableStateOf<Pair<HostModel, BotView>?>(null) }
 
     fun openNewBot(template: BotStarterTemplate? = null) {
@@ -171,7 +171,22 @@ fun BotsListScreen(
             app.showToast(KettuStrings.t("Computer is offline"))
             return
         }
-        editorTarget = BotEditorTarget(host = host, editingBot = null, template = template)
+        val prefill = template?.let { tpl ->
+            val defaultLevel = when (tpl.scope.level) {
+                PermissionScope.Level.READ -> BotGrantLevel.READ
+                PermissionScope.Level.EDIT -> BotGrantLevel.WRITE
+                PermissionScope.Level.COMMANDS -> BotGrantLevel.COMMANDS
+            }
+            NewBotPrefill(
+                name = tpl.name,
+                handle = tpl.handle,
+                description = tpl.description,
+                avatar = tpl.avatar,
+                defaultChatLevel = defaultLevel,
+                roleMarkdown = tpl.roleMarkdown,
+            )
+        }
+        onNavigate(AppRoute.NewBot(hostId = host.id, prefill = prefill))
     }
 
     val botItems = remember(scopedHostPairs, appState.pinnedBots, appState.botSortMode) {
@@ -343,8 +358,10 @@ fun BotsListScreen(
                     BotDirectoryCard(
                         item = item,
                         showHostName = multiHost,
-                        onOpenChat = { onNavigate(AppRoute.BotChat(item.host.id, item.bot.id)) },
-                        onOpenChannels = { channelsSheetTarget = item.host to item.bot },
+                        onOpenChat = { onNavigate(AppRoute.BotPage(item.host.id, item.bot.id)) },
+                        onOpenChannels = {
+                            onNavigate(AppRoute.BotSettings(item.host.id, item.bot.id, BotSettingsTab.Entries))
+                        },
                         onTogglePin = {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             app.togglePinBot(item.host.id, item.bot.id)
@@ -368,50 +385,20 @@ fun BotsListScreen(
             item = liveItem,
             onDismiss = { actionSheetTarget = null },
             onTogglePin = { app.togglePinBot(liveItem.host.id, liveItem.bot.id) },
-            onOpenChat = { onNavigate(AppRoute.BotChat(liveItem.host.id, liveItem.bot.id)) },
-            onOpenChannels = { channelsSheetTarget = liveItem.host to liveItem.bot },
+            onOpenChat = { onNavigate(AppRoute.BotPage(liveItem.host.id, liveItem.bot.id)) },
+            onOpenChannels = {
+                onNavigate(AppRoute.BotSettings(liveItem.host.id, liveItem.bot.id, BotSettingsTab.Entries))
+            },
             onEdit = {
-                editorTarget = BotEditorTarget(
-                    host = liveItem.host,
-                    editingBot = liveItem.bot,
-                    template = null,
-                )
+                onNavigate(AppRoute.BotSettings(liveItem.host.id, liveItem.bot.id, BotSettingsTab.Role))
             },
             onTogglePaused = { liveItem.host.setBotPaused(liveItem.bot.id, !liveItem.bot.paused) },
             onDelete = { deleteTarget = liveItem.host to liveItem.bot },
         )
     }
 
-    channelsSheetTarget?.let { (targetHost, targetBot) ->
-        BotChannelsSheet(
-            app = app,
-            host = targetHost,
-            bot = targetBot,
-            onNavigate = onNavigate,
-            onDismiss = { channelsSheetTarget = null },
-        )
-    }
-
-    editorTarget?.let { target ->
-        BotEditorSheet(
-            app = app,
-            initialHost = target.host,
-            editingBot = target.editingBot,
-            initialTemplate = target.template,
-            onSaved = { savedHost, savedBot ->
-                if (target.editingBot == null) {
-                    app.showToast(KettuStrings.t("Bot created"))
-                    onNavigate(AppRoute.BotChat(savedHost.id, savedBot.id))
-                } else {
-                    app.showToast(KettuStrings.t("Bot updated"))
-                }
-            },
-            onDismiss = { editorTarget = null },
-        )
-    }
-
     deleteTarget?.let { (targetHost, targetBot) ->
-        BotDeleteConfirmDialog(
+        BotDeleteSheet(
             bot = targetBot,
             host = targetHost,
             onDeleted = {
@@ -419,16 +406,11 @@ fun BotsListScreen(
                 app.setBotPinned(targetHost.id, targetBot.id, pinned = false)
                 app.showToast(KettuStrings.t("Bot deleted"))
             },
+            onToast = { app.showToast(it) },
             onDismiss = { deleteTarget = null },
         )
     }
 }
-
-private data class BotEditorTarget(
-    val host: HostModel,
-    val editingBot: BotView? = null,
-    val template: BotStarterTemplate? = null,
-)
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
@@ -447,12 +429,16 @@ private fun BotDirectoryCard(
     val boundChannels = remember(bot, item.channels) {
         resolvedBotChannels(bot, item.channels)
     }
-    val dailyFraction = if (bot.limits.maxDaily > 0) {
-        (bot.todayCount.toFloat() / bot.limits.maxDaily.toFloat()).coerceIn(0f, 1f)
+    // 仅在用户设置了每日/并发上限时才展示配额占比与 `/ max`
+    val maxDaily = bot.limits.maxDaily?.takeIf { it > 0 }
+    val maxConcurrent = bot.limits.maxConcurrent?.takeIf { it > 0 }
+    val dailyFraction = if (maxDaily != null) {
+        (bot.todayCount.toFloat() / maxDaily.toFloat()).coerceIn(0f, 1f)
     } else {
-        0f
+        null
     }
     val dailyBarColor = when {
+        dailyFraction == null -> colors.limitOk
         dailyFraction >= 1f -> colors.limitBad
         dailyFraction >= 0.85f -> colors.limitWarn
         else -> colors.limitOk
@@ -486,6 +472,10 @@ private fun BotDirectoryCard(
                 botId = bot.id,
                 host = item.host,
                 status = bot.effectiveStatus,
+                unread = bot.unread,
+                isPrivate = bot.isPrivate,
+                offline = !isOnline,
+                ground = colors.card,
                 showStatusDot = true,
             )
             Column(
@@ -615,7 +605,7 @@ private fun BotDirectoryCard(
         HorizontalDivider(thickness = 0.5.dp, color = colors.lineSubtle)
         Spacer(Modifier.height(9.dp))
 
-        // Footer: daily limit progress + Channels button + Chat entry
+        // 底栏：计数（仅配置上限时展示 / max 与每日进度条）+ 渠道入口 + 对话入口
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -625,34 +615,40 @@ private fun BotDirectoryCard(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
+                val todayText = if (maxDaily != null) {
+                    KettuStrings.tf("Today %lld / %lld", bot.todayCount.toLong(), maxDaily.toLong())
+                } else {
+                    KettuStrings.tf("Today %lld", bot.todayCount.toLong())
+                }
+                val concurrentText = if (maxConcurrent != null) {
+                    KettuStrings.tf("Concurrent %lld / %lld", bot.activeCount.toLong(), maxConcurrent.toLong())
+                } else {
+                    KettuStrings.tf("Running %lld", bot.activeCount.toLong())
+                }
                 Text(
-                    text = KettuStrings.tf(
-                        "Today %lld / %lld · Concurrent %lld / %lld",
-                        bot.todayCount,
-                        bot.limits.maxDaily,
-                        bot.activeCount,
-                        bot.limits.maxConcurrent,
-                    ),
+                    text = "$todayText · $concurrentText",
                     style = KettuType.tag,
                     color = colors.ink3,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(4.dp)
-                        .clip(CircleShape)
-                        .background(colors.ringTrack),
-                ) {
-                    if (dailyFraction > 0f) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth(dailyFraction.coerceAtLeast(0.04f))
-                                .fillMaxHeight()
-                                .clip(CircleShape)
-                                .background(dailyBarColor),
-                        )
+                if (dailyFraction != null) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(4.dp)
+                            .clip(CircleShape)
+                            .background(colors.ringTrack),
+                    ) {
+                        if (dailyFraction > 0f) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth(dailyFraction.coerceAtLeast(0.04f))
+                                    .fillMaxHeight()
+                                    .clip(CircleShape)
+                                    .background(dailyBarColor),
+                            )
+                        }
                     }
                 }
             }

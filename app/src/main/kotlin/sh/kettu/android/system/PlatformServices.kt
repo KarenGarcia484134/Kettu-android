@@ -264,16 +264,33 @@ object BiometricHelper {
     }
 }
 
-/** 6 款品牌应用图标枚举及动态切换器（对应 iOS AppIcon 切换）。 */
-enum class KettuAppIcon(val key: String, val label: String, val aliasName: String) {
+/** Selectable launcher app icon variants across the Classic and Origami sets. */
+enum class KettuAppIcon(
+    val key: String,
+    val label: String,
+    val aliasName: String,
+    val isOrigami: Boolean = false,
+) {
     Default("kettu", "Kettu", "sh.kettu.android.launcher.DefaultIcon"),
     Ink("ink", "Ink", "sh.kettu.android.launcher.InkIcon"),
     Paper("paper", "Paper", "sh.kettu.android.launcher.PaperIcon"),
     OrangeFlat("orange-flat", "Orange Flat", "sh.kettu.android.launcher.OrangeFlatIcon"),
     InkSheets("ink-sheets", "Ink Sheets", "sh.kettu.android.launcher.InkSheetsIcon"),
-    PaperSheets("paper-sheets", "Paper Sheets", "sh.kettu.android.launcher.PaperSheetsIcon");
+    PaperSheets("paper-sheets", "Paper Sheets", "sh.kettu.android.launcher.PaperSheetsIcon"),
+    OrigamiKettu("origami-kettu", "Origami Kettu", "sh.kettu.android.launcher.OrigamiKettuIcon", true),
+    OrigamiWarm("origami-warm", "Origami Warm", "sh.kettu.android.launcher.OrigamiWarmIcon", true),
+    OrigamiOrange("origami-orange", "Origami Orange", "sh.kettu.android.launcher.OrigamiOrangeIcon", true),
+    OrigamiInk("origami-ink", "Origami Ink", "sh.kettu.android.launcher.OrigamiInkIcon", true),
+    OrigamiPaper("origami-paper", "Origami Paper", "sh.kettu.android.launcher.OrigamiPaperIcon", true),
+    OrigamiNight("origami-night", "Origami Night", "sh.kettu.android.launcher.OrigamiNightIcon", true),
+    OrigamiSage("origami-sage", "Origami Sage", "sh.kettu.android.launcher.OrigamiSageIcon", true),
+    OrigamiIndigo("origami-indigo", "Origami Indigo", "sh.kettu.android.launcher.OrigamiIndigoIcon", true),
+    OrigamiRose("origami-rose", "Origami Rose", "sh.kettu.android.launcher.OrigamiRoseIcon", true);
 
     companion object {
+        val classicEntries: List<KettuAppIcon> = entries.filterNot { it.isOrigami }
+        val origamiEntries: List<KettuAppIcon> = entries.filter { it.isOrigami }
+
         fun fromKey(key: String?): KettuAppIcon = entries.firstOrNull { it.key == key } ?: Default
     }
 }

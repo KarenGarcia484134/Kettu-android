@@ -109,7 +109,7 @@ class FleetUpdateController(
                             val result = host.checkForUpdate()
                             result.exceptionOrNull()?.let { err ->
                                 _state.update { cur ->
-                                    cur.copy(localErrors = cur.localErrors + (host.id to (err.message ?: "Update check failed")))
+                                    cur.copy(localErrors = cur.localErrors + (host.id to (err.message ?: KettuStrings.t("Update check failed"))))
                                 }
                             }
                         }
@@ -180,7 +180,7 @@ class FleetUpdateController(
 
         result.onFailure { err ->
             _state.update { cur ->
-                cur.copy(localErrors = cur.localErrors + (host.id to (err.message ?: "Update failed")))
+                cur.copy(localErrors = cur.localErrors + (host.id to (err.message ?: KettuStrings.t("Update failed"))))
             }
         }
 
@@ -195,7 +195,7 @@ class FleetUpdateController(
             _state.update { it.copy(localErrors = it.localErrors - host.id) }
             host.confirmUpdate(requestId, action).onFailure { err ->
                 _state.update { cur ->
-                    cur.copy(localErrors = cur.localErrors + (host.id to (err.message ?: "Confirmation failed")))
+                    cur.copy(localErrors = cur.localErrors + (host.id to (err.message ?: KettuStrings.t("Confirmation failed"))))
                 }
             }
         }
@@ -207,7 +207,7 @@ class FleetUpdateController(
             _state.update { it.copy(localErrors = it.localErrors - host.id) }
             host.restartToUpdate().onFailure { err ->
                 _state.update { cur ->
-                    cur.copy(localErrors = cur.localErrors + (host.id to (err.message ?: "Restart failed")))
+                    cur.copy(localErrors = cur.localErrors + (host.id to (err.message ?: KettuStrings.t("Restart failed"))))
                 }
             }
         }

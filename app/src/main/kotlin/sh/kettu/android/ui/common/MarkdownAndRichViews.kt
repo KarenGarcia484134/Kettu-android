@@ -48,7 +48,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.InlineTextContent
 import androidx.compose.foundation.text.appendInlineContent
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -93,6 +92,7 @@ import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
@@ -119,6 +119,8 @@ import sh.kettu.android.theme.KettuIconView
 import sh.kettu.android.theme.KettuMonoFont
 import sh.kettu.android.theme.KettuType
 import sh.kettu.android.theme.Palette
+import sh.kettu.android.ui.files.highlightCodeBlock
+import sh.kettu.kit.highlight.CodeLanguage
 import java.io.File
 import java.util.UUID
 import kotlin.math.abs
@@ -126,28 +128,43 @@ import kotlin.math.ceil
 import kotlin.math.roundToInt
 
 private val RULE_REGEX = Regex("^([-*_])(?:\\s*\\1){2,}$")
-private val HEADING_REGEX = Regex("^(#{1,4})\\s+(.+)$")
-private val TABLE_SEPARATOR_REGEX = Regex("^[|:\\s-]+$")
-private val ORDERED_LIST_REGEX = Regex("^\\d+\\.\\s+.+")
-private val ORDERED_LIST_PREFIX_REGEX = Regex("^\\d+\\.\\s+")
+private val HEADING_REGEX = Regex("^(#{1,6})\\s+(.+?)(?:\\s+#+)?\\s*$")
 
 /** Top-level parsed Markdown block model. */
 sealed interface MdBlock {
     data class Heading(val level: Int, val text: String) : MdBlock
     data class Paragraph(val text: String) : MdBlock
-    data class CodeBlock(val language: String, val code: String, val closed: Boolean = true) : MdBlock
+    data class CodeBlock(
+        val language: String,
+        val code: String,
+        val closed: Boolean = true,
+        val title: String? = null,
+    ) : MdBlock
     data class MathBlock(val latex: String) : MdBlock
-    data class Quote(val lines: List<String>) : MdBlock
-    data class BulletList(val items: List<String>, val ordered: Boolean) : MdBlock
-    data class Table(val headers: List<String>, val rows: List<List<String>>) : MdBlock
+    data class Quote(
+        val lines: List<String>,
+        val alertKind: MarkdownAlertKind? = null,
+    ) : MdBlock
+    data class BulletList(
+        val items: List<String>,
+        val ordered: Boolean,
+        val entries: List<MdListItem> = items.mapIndexed { index, text ->
+            MdListItem(text = text, depth = 0, ordered = ordered, ordinal = index + 1)
+        },
+    ) : MdBlock
+    data class Table(
+        val headers: List<String>,
+        val rows: List<List<String>>,
+        val alignments: List<TableAlign?> = emptyList(),
+    ) : MdBlock
     data object Rule : MdBlock
 }
 
 /** Splits Markdown text into structured blocks, keeping streaming output stable without flicker. */
-fun parseMarkdownBlocks(source: String): List<MdBlock> {
+fun parseMarkdownBlocks(source: String, streaming: Boolean = false): List<MdBlock> {
     if (source.isBlank()) return emptyList()
     val normalized = if ('\r' in source) source.replace("\r\n", "\n") else source
-    return parseMarkdownTail(normalized, startOffset = 0).blocks
+    return parseMarkdownTail(normalized, startOffset = 0, streaming = streaming).blocks
 }
 
 private data class LineSpan(
@@ -170,6 +187,7 @@ private data class TailParseResult(
  */
 internal class IncrementalMarkdownParser {
     private var lastNormalized: String = ""
+    private var lastStreaming: Boolean = false
     private var committedEnd: Int = 0
     private var committedBlocks: List<MdBlock> = emptyList()
     private var lastBlocks: List<MdBlock> = emptyList()
@@ -178,9 +196,10 @@ internal class IncrementalMarkdownParser {
     internal var lastParsedTailLength: Int = 0
         private set
 
-    fun parse(source: String): List<MdBlock> {
+    fun parse(source: String, streaming: Boolean = false): List<MdBlock> {
         if (source.isBlank()) {
             lastNormalized = ""
+            lastStreaming = streaming
             committedEnd = 0
             committedBlocks = emptyList()
             lastBlocks = emptyList()
@@ -188,7 +207,7 @@ internal class IncrementalMarkdownParser {
             return emptyList()
         }
         val normalized = if ('\r' in source) source.replace("\r\n", "\n") else source
-        if (normalized == lastNormalized) {
+        if (normalized == lastNormalized && streaming == lastStreaming) {
             lastParsedTailLength = 0
             return lastBlocks
         }
@@ -203,7 +222,7 @@ internal class IncrementalMarkdownParser {
         }
 
         lastParsedTailLength = normalized.length - committedEnd
-        val tail = parseMarkdownTail(normalized, startOffset = committedEnd)
+        val tail = parseMarkdownTail(normalized, startOffset = committedEnd, streaming = streaming)
 
         val result = if (committedBlocks.isEmpty()) {
             tail.blocks
@@ -229,6 +248,7 @@ internal class IncrementalMarkdownParser {
         }
 
         lastNormalized = normalized
+        lastStreaming = streaming
         lastBlocks = result
         return result
     }
@@ -261,7 +281,7 @@ private fun sliceMarkdownLines(text: String, startOffset: Int): Pair<List<LineSp
     return spans to lines
 }
 
-private fun parseMarkdownTail(text: String, startOffset: Int): TailParseResult {
+private fun parseMarkdownTail(text: String, startOffset: Int, streaming: Boolean = false): TailParseResult {
     if (startOffset >= text.length) {
         return TailParseResult(emptyList(), committedBlockCount = 0, committedEndOffset = startOffset)
     }
@@ -289,10 +309,10 @@ private fun parseMarkdownTail(text: String, startOffset: Int): TailParseResult {
             i++
             continue
         }
-        // Fenced code blocks (` ``` ` or `~~~`); contents are kept verbatim so maths inside code is skipped.
+        // Fenced code blocks (` ``` ` or `~~~`); contents are kept verbatim so maths/SVG inside code is skipped.
         val openFence = codeFencePrefix(trimmed)
         if (openFence != null) {
-            val lang = trimmed.substring(openFence.length).trim()
+            val fenceInfo = parseCodeFenceInfo(trimmed.substring(openFence.length))
             val buf = StringBuilder()
             i++
             while (i < lines.size && !isClosingCodeFence(lines[i].trim(), openFence)) {
@@ -303,13 +323,45 @@ private fun parseMarkdownTail(text: String, startOffset: Int): TailParseResult {
             val closed = i < lines.size
             val closingSpan = if (closed) spans[i] else null
             if (closed) i++
-            out.add(MdBlock.CodeBlock(lang, buf.toString(), closed = closed))
+            out.add(
+                MdBlock.CodeBlock(
+                    language = fenceInfo.language,
+                    code = buf.toString(),
+                    closed = closed,
+                    title = fenceInfo.title,
+                ),
+            )
             if (closed && closingSpan != null && closingSpan.hasNewline) {
                 commitUpTo(closingSpan.nextLineStart)
             } else {
                 canCommit = false
             }
             continue
+        }
+        // 裸 `<svg>...</svg>` 图形块（与桌面端 `inline-svg.ts` 对齐：闭合转 SVG 渲染卡，流式未闭合转流式占位卡）。
+        if (startsInlineSvgLine(line)) {
+            val svgMatch = matchInlineSvgBlock(lines, i)
+            if (svgMatch != null) {
+                out.add(MdBlock.CodeBlock(language = "svg", code = svgMatch.svg, closed = true))
+                if (svgMatch.trailingText.isNotEmpty()) {
+                    out.addAll(parseMarkdownTail(svgMatch.trailingText, startOffset = 0, streaming = streaming).blocks)
+                }
+                if (spans[svgMatch.endLineIndex].hasNewline) {
+                    commitUpTo(spans[svgMatch.endLineIndex].nextLineStart)
+                } else {
+                    canCommit = false
+                }
+                i = svgMatch.endLineIndex + 1
+                continue
+            }
+            // 未闭合 `<svg` 禁止提前提交，等待后续补齐 `</svg>` 或结束流式。
+            canCommit = false
+            if (streaming) {
+                val rawSvg = lines.subList(i, lines.size).joinToString("\n").trimStart()
+                out.add(MdBlock.CodeBlock(language = "svg", code = rawSvg, closed = false))
+                i = lines.size
+                continue
+            }
         }
         // Standalone single-line display maths `$$...$$` (excludes lines with multiple inline formulas
         // such as `$$x^2$$ and $$y^2$$`, or prose adjacent to a formula).
@@ -343,6 +395,24 @@ private fun parseMarkdownTail(text: String, startOffset: Int): TailParseResult {
             // 未闭合的多行 `$$` 不能提前提交，需等待闭合 `$$` 到达后重新解析
             canCommit = false
         }
+        // 块级 `\[ ... \]` 公式（单行或多行，对齐桌面端 `fenceBracketMath`）。
+        if (trimmed.startsWith("\\[")) {
+            val bracketMatch = matchDisplayBracketMathBlock(lines, i)
+            if (bracketMatch != null) {
+                out.add(MdBlock.MathBlock(bracketMatch.latex))
+                if (spans[bracketMatch.endLineIndex].hasNewline) {
+                    commitUpTo(spans[bracketMatch.endLineIndex].nextLineStart)
+                } else {
+                    // 闭合 `\]` 所在行尚未换行，后续流式文本可能追加同行正文使其退化为行内公式，暂不提交。
+                    canCommit = false
+                }
+                i = bracketMatch.endLineIndex + 1
+                continue
+            }
+            if (isPotentialUnclosedBracketMathStart(lines, i)) {
+                canCommit = false
+            }
+        }
         // Horizontal rule
         if (RULE_REGEX.matches(trimmed)) {
             out.add(MdBlock.Rule)
@@ -354,10 +424,10 @@ private fun parseMarkdownTail(text: String, startOffset: Int): TailParseResult {
             i++
             continue
         }
-        // Heading
+        // Heading (H1–H6, stripping optional trailing `#`)
         val hMatch = HEADING_REGEX.find(trimmed)
         if (hMatch != null) {
-            out.add(MdBlock.Heading(hMatch.groupValues[1].length, hMatch.groupValues[2]))
+            out.add(MdBlock.Heading(hMatch.groupValues[1].length, hMatch.groupValues[2].trim()))
             if (spans[i].hasNewline) {
                 commitUpTo(spans[i].nextLineStart)
             } else {
@@ -366,14 +436,20 @@ private fun parseMarkdownTail(text: String, startOffset: Int): TailParseResult {
             i++
             continue
         }
-        // Block quote
+        // Block quote & GitHub Alerts (`> [!NOTE]` / `TIP` / `IMPORTANT` / `WARNING` / `CAUTION`)
         if (trimmed.startsWith(">")) {
             val qLines = mutableListOf<String>()
             while (i < lines.size && lines[i].trim().startsWith(">")) {
                 qLines.add(lines[i].trim().removePrefix(">").trimStart())
                 i++
             }
-            out.add(MdBlock.Quote(qLines))
+            val alertKind = qLines.firstOrNull()?.let { parseGitHubAlertMarker(it) }
+            val bodyLines = if (alertKind != null) {
+                qLines.drop(1).dropWhile { it.isBlank() }
+            } else {
+                qLines
+            }
+            out.add(MdBlock.Quote(lines = bodyLines, alertKind = alertKind))
             if (i < lines.size && lines[i].isBlank() && spans[i].hasNewline) {
                 commitUpTo(spans[i].nextLineStart)
                 i++
@@ -382,18 +458,17 @@ private fun parseMarkdownTail(text: String, startOffset: Int): TailParseResult {
             }
             continue
         }
-        // Table
-        if (trimmed.contains("|") && i + 1 < lines.size && TABLE_SEPARATOR_REGEX.matches(lines[i + 1].trim())) {
-            fun splitRow(r: String): List<String> =
-                r.trim().removePrefix("|").removeSuffix("|").split("|").map { it.trim() }
-            val headers = splitRow(trimmed)
+        // Table (supports escaped `\|`, backtick code spans containing `|`, and column alignment)
+        if (trimmed.contains("|") && i + 1 < lines.size && isTableSeparatorLine(lines[i + 1])) {
+            val headers = splitTableRow(trimmed)
+            val alignments = parseTableAlignments(lines[i + 1])
             i += 2
             val rows = mutableListOf<List<String>>()
             while (i < lines.size && lines[i].trim().contains("|")) {
-                rows.add(splitRow(lines[i]))
+                rows.add(splitTableRow(lines[i]))
                 i++
             }
-            out.add(MdBlock.Table(headers, rows))
+            out.add(MdBlock.Table(headers = headers, rows = rows, alignments = alignments))
             if (i < lines.size && lines[i].isBlank() && spans[i].hasNewline) {
                 commitUpTo(spans[i].nextLineStart)
                 i++
@@ -402,24 +477,22 @@ private fun parseMarkdownTail(text: String, startOffset: Int): TailParseResult {
             }
             continue
         }
-        // Unordered / ordered list
-        val isBullet = trimmed.startsWith("- ") || trimmed.startsWith("* ") || trimmed.startsWith("• ")
-        val isOrdered = ORDERED_LIST_REGEX.matches(trimmed)
-        if (isBullet || isOrdered) {
-            val items = mutableListOf<String>()
+        // Unordered / ordered / nested / GFM task list
+        val firstListItem = parseMarkdownListItemLine(line)
+        if (firstListItem != null) {
+            val entries = mutableListOf<MdListItem>()
             while (i < lines.size) {
-                val t = lines[i].trim()
-                if (isBullet && (t.startsWith("- ") || t.startsWith("* ") || t.startsWith("• "))) {
-                    items.add(t.substring(2))
-                    i++
-                } else if (isOrdered && ORDERED_LIST_REGEX.matches(t)) {
-                    items.add(t.replaceFirst(ORDERED_LIST_PREFIX_REGEX, ""))
-                    i++
-                } else {
-                    break
-                }
+                val parsedItem = parseMarkdownListItemLine(lines[i]) ?: break
+                entries.add(parsedItem)
+                i++
             }
-            out.add(MdBlock.BulletList(items, isOrdered))
+            out.add(
+                MdBlock.BulletList(
+                    items = entries.map { it.text },
+                    ordered = firstListItem.ordered,
+                    entries = entries,
+                ),
+            )
             if (i < lines.size && lines[i].isBlank() && spans[i].hasNewline) {
                 commitUpTo(spans[i].nextLineStart)
                 i++
@@ -430,32 +503,32 @@ private fun parseMarkdownTail(text: String, startOffset: Int): TailParseResult {
         }
         // Regular paragraph (breaks only before an actual block starter, not inline `$$...$$`).
         val pLines = mutableListOf<String>()
-        var hasUnclosedDisplayMath = false
+        var hasUnclosedPendingBlock = false
         while (i < lines.size) {
-            val t = lines[i].trim()
+            val currentLine = lines[i]
+            val t = currentLine.trim()
             if (pLines.isNotEmpty() && (
                     t.isEmpty() ||
                         codeFencePrefix(t) != null ||
+                        RULE_REGEX.matches(t) ||
                         HEADING_REGEX.matches(t) ||
                         t.startsWith(">") ||
-                        t.startsWith("- ") ||
-                        t.startsWith("* ") ||
-                        t.startsWith("• ") ||
+                        parseMarkdownListItemLine(currentLine) != null ||
                         isDisplayMathBlockStart(lines, i) ||
-                        ORDERED_LIST_REGEX.matches(t) ||
-                        (t.contains("|") && i + 1 < lines.size && TABLE_SEPARATOR_REGEX.matches(lines[i + 1].trim()))
+                        (startsInlineSvgLine(currentLine) && (matchInlineSvgBlock(lines, i) != null || streaming)) ||
+                        (t.contains("|") && i + 1 < lines.size && isTableSeparatorLine(lines[i + 1]))
                     )
             ) {
                 break
             }
-            if (t == "$$") {
-                hasUnclosedDisplayMath = true
+            if (t == "$$" || isPotentialUnclosedBracketMathStart(lines, i) || startsInlineSvgLine(currentLine)) {
+                hasUnclosedPendingBlock = true
             }
-            pLines.add(lines[i])
+            pLines.add(currentLine)
             i++
         }
         out.add(MdBlock.Paragraph(pLines.joinToString("\n")))
-        if (hasUnclosedDisplayMath) {
+        if (hasUnclosedPendingBlock) {
             canCommit = false
         } else if (i < lines.size && lines[i].isBlank() && spans[i].hasNewline) {
             commitUpTo(spans[i].nextLineStart)
@@ -471,7 +544,7 @@ private fun parseMarkdownTail(text: String, startOffset: Int): TailParseResult {
     )
 }
 
-/** 渲染 Agent 回复的 Markdown 正文（16sp 系统字体、狐狸橙行内代码、代码块/命令条、Mermaid/KaTeX/SVG）。 */
+/** 渲染 Agent 回复的 Markdown 正文（16sp 系统字体、狐狸橙行内代码、代码块高亮/命令条、Alerts、任务列表、Mermaid/KaTeX/SVG）。 */
 @Composable
 fun KettuMarkdown(
     markdown: String,
@@ -479,12 +552,13 @@ fun KettuMarkdown(
     highlightQuery: String = "",
     onLinkClick: ((String) -> Unit)? = null,
     onRunShellCommand: ((command: String, mode: String) -> Unit)? = null,
+    streaming: Boolean = false,
 ) {
     val parser = remember { IncrementalMarkdownParser() }
-    val blocks = remember(markdown) { parser.parse(markdown) }
+    val blocks = remember(markdown, streaming) { parser.parse(markdown, streaming = streaming) }
     val colors = Palette.colors
-    // 1:1 对齐 iOS ReplyType：15.5sp 系统字体 + 25.5sp 舒适黄金行高
-    val proseStyle = KettuType.body.copy(fontSize = 15.5.sp, lineHeight = 25.5.sp)
+    // Match ReplyType: 16sp system body text with 1.65x line height (26.4sp).
+    val proseStyle = KettuType.body.copy(fontSize = 16.sp, lineHeight = 26.4.sp)
 
     SelectionContainer {
         Column(
@@ -498,7 +572,9 @@ fun KettuMarkdown(
                             1 -> 19.sp
                             2 -> 17.5.sp
                             3 -> 16.5.sp
-                            else -> 15.5.sp
+                            4 -> 16.sp
+                            5 -> 15.sp
+                            else -> 14.5.sp
                         }
                         if (blockIdx > 0) Spacer(Modifier.height(4.dp))
                         InlineMarkdownText(
@@ -508,7 +584,7 @@ fun KettuMarkdown(
                                 lineHeight = (size.value * 1.38f).sp,
                                 fontWeight = FontWeight.SemiBold,
                             ),
-                            color = colors.threadInk,
+                            color = if (block.level >= 6) colors.ink2 else colors.threadInk,
                             highlightQuery = highlightQuery,
                             onLinkClick = onLinkClick,
                         )
@@ -523,39 +599,140 @@ fun KettuMarkdown(
                         )
                     }
                     is MdBlock.Quote -> {
-                        Row(modifier = Modifier.fillMaxWidth()) {
-                            Box(
-                                modifier = Modifier
-                                    .width(2.dp)
-                                    .heightIn(min = 20.dp)
-                                    .background(colors.lineStrong, RoundedCornerShape(1.dp)),
-                            )
-                            Spacer(Modifier.width(10.dp))
-                            InlineMarkdownText(
-                                text = block.lines.joinToString("\n"),
-                                style = proseStyle,
-                                color = colors.ink2,
-                                highlightQuery = highlightQuery,
-                                onLinkClick = onLinkClick,
-                            )
+                        val alertKind = block.alertKind
+                        val accentColor = when (alertKind) {
+                            MarkdownAlertKind.NOTE -> colors.primaryInk
+                            MarkdownAlertKind.TIP -> colors.success
+                            MarkdownAlertKind.IMPORTANT -> colors.merged
+                            MarkdownAlertKind.WARNING -> colors.warning
+                            MarkdownAlertKind.CAUTION -> colors.danger
+                            null -> colors.lineStrong
+                        }
+                        val barModifier = Modifier
+                            .fillMaxWidth()
+                            .drawBehind {
+                                val barWidth = 2.dp.toPx()
+                                val radius = CornerRadius(1.dp.toPx(), 1.dp.toPx())
+                                drawRoundRect(
+                                    color = accentColor,
+                                    topLeft = Offset(0f, 2.dp.toPx()),
+                                    size = Size(barWidth, (size.height - 4.dp.toPx()).coerceAtLeast(12.dp.toPx())),
+                                    cornerRadius = radius,
+                                )
+                            }
+                            .padding(start = if (alertKind != null) 14.dp else 12.dp)
+
+                        if (alertKind != null) {
+                            val alertIcon = when (alertKind) {
+                                MarkdownAlertKind.NOTE -> KettuIcon.Info
+                                MarkdownAlertKind.TIP -> KettuIcon.Bulb
+                                MarkdownAlertKind.IMPORTANT -> KettuIcon.AlertCircle
+                                MarkdownAlertKind.WARNING -> KettuIcon.Alert
+                                MarkdownAlertKind.CAUTION -> KettuIcon.StopCircle
+                            }
+                            Column(
+                                modifier = barModifier,
+                                verticalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    KettuIconView(icon = alertIcon, size = 15.dp, tint = accentColor)
+                                    Text(
+                                        text = KettuStrings.t(alertKind.titleKey),
+                                        style = proseStyle.copy(
+                                            fontSize = 14.sp,
+                                            lineHeight = 20.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        ),
+                                        color = accentColor,
+                                    )
+                                }
+                                if (block.lines.isNotEmpty()) {
+                                    InlineMarkdownText(
+                                        text = block.lines.joinToString("\n"),
+                                        style = proseStyle,
+                                        color = colors.prose,
+                                        highlightQuery = highlightQuery,
+                                        onLinkClick = onLinkClick,
+                                    )
+                                }
+                            }
+                        } else {
+                            Box(modifier = barModifier) {
+                                InlineMarkdownText(
+                                    text = block.lines.joinToString("\n"),
+                                    style = proseStyle,
+                                    color = colors.ink2,
+                                    highlightQuery = highlightQuery,
+                                    onLinkClick = onLinkClick,
+                                )
+                            }
                         }
                     }
                     is MdBlock.BulletList -> {
                         Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                            block.items.forEachIndexed { idx, item ->
+                            block.entries.forEach { entry ->
+                                val checked = entry.taskChecked
                                 Row(
-                                    modifier = Modifier.fillMaxWidth(),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(start = (entry.depth * 16).dp),
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.Top,
                                 ) {
-                                    Text(
-                                        text = if (block.ordered) "${idx + 1}." else "•",
-                                        style = proseStyle,
-                                        color = colors.ink3,
-                                    )
+                                    if (checked != null) {
+                                        Box(
+                                            modifier = Modifier
+                                                .padding(top = 5.dp)
+                                                .size(16.dp)
+                                                .clip(RoundedCornerShape(4.dp))
+                                                .then(
+                                                    if (checked) {
+                                                        Modifier.background(colors.primaryInk)
+                                                    } else {
+                                                        Modifier.border(
+                                                            width = 1.5.dp,
+                                                            color = colors.lineStrong,
+                                                            shape = RoundedCornerShape(4.dp),
+                                                        )
+                                                    },
+                                                ),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            if (checked) {
+                                                KettuIconView(
+                                                    icon = KettuIcon.Check,
+                                                    size = 11.dp,
+                                                    tint = colors.onFill,
+                                                )
+                                            }
+                                        }
+                                    } else {
+                                        val marker = if (entry.ordered) {
+                                            "${entry.ordinal}."
+                                        } else {
+                                            when (entry.depth) {
+                                                0 -> "•"
+                                                1 -> "◦"
+                                                else -> "▪"
+                                            }
+                                        }
+                                        Text(
+                                            text = marker,
+                                            style = proseStyle,
+                                            color = colors.ink3,
+                                        )
+                                    }
                                     InlineMarkdownText(
-                                        text = item,
-                                        style = proseStyle,
-                                        color = colors.prose,
+                                        text = entry.text,
+                                        style = if (checked == true) {
+                                            proseStyle.copy(textDecoration = TextDecoration.LineThrough)
+                                        } else {
+                                            proseStyle
+                                        },
+                                        color = if (checked == true) colors.ink3 else colors.prose,
                                         highlightQuery = highlightQuery,
                                         onLinkClick = onLinkClick,
                                         modifier = Modifier.weight(1f),
@@ -586,6 +763,7 @@ fun KettuMarkdown(
                                 language = block.language,
                                 code = block.code,
                                 closed = block.closed,
+                                title = block.title,
                                 onRunShellCommand = onRunShellCommand,
                             )
                         }
@@ -635,6 +813,7 @@ private fun InlineMarkdownText(
                         ),
                     )
                     is InlineMdNode.Bold -> collect(node.children, inBold = true)
+                    is InlineMdNode.Italic -> collect(node.children, inBold = inBold)
                     is InlineMdNode.Strike -> collect(node.children, inBold = inBold)
                     else -> Unit
                 }
@@ -751,6 +930,11 @@ private fun InlineMarkdownText(
                     is InlineMdNode.Bold -> {
                         withStyle(SpanStyle(fontWeight = FontWeight.SemiBold, color = colors.threadInk)) {
                             appendNodes(node.children, inBold = true)
+                        }
+                    }
+                    is InlineMdNode.Italic -> {
+                        withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
+                            appendNodes(node.children, inBold = inBold)
                         }
                     }
                     is InlineMdNode.Strike -> {
@@ -915,26 +1099,34 @@ private fun BareIconAction(
     }
 }
 
-/** Sunken frameless code block with compact short mode, >20-line folding, and clean shell command bar. */
+/** Sunken frameless code block with compact short mode, syntax highlighting, >20-line folding, and clean shell command bar. */
 @Composable
 fun MarkdownCodeCard(
     language: String,
     code: String,
     modifier: Modifier = Modifier,
     closed: Boolean = true,
+    title: String? = null,
     onRunShellCommand: ((command: String, mode: String) -> Unit)? = null,
 ) {
     val colors = Palette.colors
     val clipboard = LocalClipboardManager.current
     var copied by remember(code) { mutableStateOf(false) }
     var expanded by remember(code) { mutableStateOf(false) }
+    val headerLabel = title?.takeIf { it.isNotBlank() } ?: language
     val isShell = language.lowercase() in setOf("sh", "bash", "zsh", "shell", "console")
     val trimmedCode = remember(code) { if (code.endsWith("\n")) code.dropLast(1) else code }
     val lineCount = remember(trimmedCode) { if (trimmedCode.isEmpty()) 0 else trimmedCode.count { it == '\n' } + 1 }
-    val isCommandBar = isShell && onRunShellCommand != null
-    val isCompact = !isCommandBar && language.isBlank() && lineCount <= 3
+    val isCommandBar = isShell && title.isNullOrBlank() && onRunShellCommand != null
+    val isCompact = !isCommandBar && headerLabel.isBlank() && lineCount <= 3
     val canCollapse = !isCommandBar && closed && lineCount > CODE_COLLAPSE_THRESHOLD
     val isCollapsed = canCollapse && !expanded
+    val resolvedLanguage = remember(language, title) {
+        CodeLanguage.fromName(language) ?: title?.let { CodeLanguage.fromPath(it) }
+    }
+    val highlightedCode = remember(trimmedCode, resolvedLanguage, colors.isDark) {
+        highlightCodeBlock(trimmedCode, resolvedLanguage, colors)
+    }
     val shape = RoundedCornerShape(12.dp)
     val ringModifier = if (colors.codeBlockRing != Color.Transparent) {
         Modifier.border(0.5.dp, colors.codeBlockRing, shape)
@@ -1026,7 +1218,7 @@ fun MarkdownCodeCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(
-                    text = language,
+                    text = headerLabel,
                     style = KettuType.tag.copy(fontFamily = KettuMonoFont),
                     color = colors.threadMuted,
                     maxLines = 1,
@@ -1058,7 +1250,7 @@ fun MarkdownCodeCard(
                     ),
             ) {
                 Text(
-                    text = code,
+                    text = highlightedCode,
                     style = KettuType.code.copy(lineHeight = 19.sp),
                     color = colors.ink,
                 )
@@ -1181,7 +1373,7 @@ private fun MarkdownTableView(
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
             ) {
                 table.headers.forEachIndexed { col, header ->
-                    val align = if (col in numericColumns) TextAlign.End else TextAlign.Start
+                    val align = resolveTableColumnAlign(table.alignments.getOrNull(col), col in numericColumns)
                     InlineMarkdownText(
                         text = header,
                         style = KettuType.facts.copy(
@@ -1206,7 +1398,7 @@ private fun MarkdownTableView(
                     horizontalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
                     row.forEachIndexed { col, cell ->
-                        val align = if (col in numericColumns) TextAlign.End else TextAlign.Start
+                        val align = resolveTableColumnAlign(table.alignments.getOrNull(col), col in numericColumns)
                         InlineMarkdownText(
                             text = cell,
                             style = KettuType.facts.copy(textAlign = align),
@@ -1239,6 +1431,13 @@ private fun MarkdownTableView(
             )
         }
     }
+}
+
+private fun resolveTableColumnAlign(explicit: TableAlign?, isNumeric: Boolean): TextAlign = when (explicit) {
+    TableAlign.LEFT -> TextAlign.Start
+    TableAlign.CENTER -> TextAlign.Center
+    TableAlign.RIGHT -> TextAlign.End
+    null -> if (isNumeric) TextAlign.End else TextAlign.Start
 }
 
 /** Compact sunken placeholder shown while a Mermaid or SVG fence is streaming or rendering. */
@@ -1817,7 +2016,7 @@ private fun RenderBundleWebView(
                 svg{max-width:100%;height:auto;}</style>
                 </head><body><div id="g"></div><script>
                 (async()=>{try{
-                  mermaid.initialize({startOnLoad:false,theme:'base',themeVariables:$mermaidVarsJson,themeCSS:'.node rect, .node polygon { rx: 8px; ry: 8px; } .cluster rect { rx: 10px; ry: 10px; stroke-dasharray: 4 3; }',flowchart:{htmlLabels:false,padding:14},securityLevel:'strict',suppressErrorRendering:true});
+                  mermaid.initialize({startOnLoad:false,htmlLabels:false,theme:'base',themeVariables:$mermaidVarsJson,themeCSS:'.node rect, .node polygon { rx: 8px; ry: 8px; } .cluster rect { rx: 10px; ry: 10px; stroke-dasharray: 4 3; }',flowchart:{htmlLabels:false,padding:14,useMaxWidth:false},securityLevel:'strict',suppressErrorRendering:true});
                   const r=await mermaid.render('kettu-m',`$escaped`);
                   document.getElementById('g').innerHTML=r.svg;
                 }catch(e){document.getElementById('g').textContent=`$escaped`;}})();
@@ -1989,12 +2188,49 @@ internal fun viewerPagesToKeep(currentPage: Int, pageCount: Int, radius: Int = V
     return (safePage - radius).coerceAtLeast(0)..(safePage + radius).coerceAtMost(pageCount - 1)
 }
 
+/** Returns the stable image IDs kept loaded in memory around [currentPage]. */
+internal fun viewerImageIdsToKeep(
+    images: List<ViewerImage>,
+    currentPage: Int,
+    radius: Int = VIEWER_NEIGHBOR_CACHE_RADIUS,
+): Set<String> {
+    val range = viewerPagesToKeep(currentPage, images.size, radius)
+    if (range.isEmpty()) return emptySet()
+    return range.mapNotNull { images.getOrNull(it)?.id }.toSet()
+}
+
+/**
+ * Resolves the index of [anchoredImageId] inside [images] when the gallery changes in the background
+ * (for example, as new messages arrive or unavailable entries are pruned) so active zoom stays locked
+ * to the same image instead of jumping pages.
+ */
+internal fun resolveStableViewerPage(
+    images: List<ViewerImage>,
+    anchoredImageId: String?,
+    fallbackIndex: Int,
+): Int {
+    if (images.isEmpty()) return 0
+    if (anchoredImageId != null) {
+        val found = images.indexOfFirst { it.id == anchoredImageId }
+        if (found >= 0) return found
+    }
+    return fallbackIndex.coerceIn(0, images.lastIndex)
+}
+
+/**
+ * Returns true only when the active viewer page switched to a genuinely different image ID,
+ * never when the backing list changes length while showing the same image.
+ */
+internal fun shouldResetViewerPageState(previousImageId: String?, nextImageId: String?): Boolean =
+    previousImageId != null && nextImageId != null && previousImageId != nextImageId
+
 /** A picture in the viewer; [load] reads full bytes when its page comes into view, unless [bytes] already hold it. */
 class ViewerImage(
     val mimeType: String?,
     val bytes: ByteArray? = null,
     val title: String? = null,
     val previewBytes: ByteArray? = null,
+    val id: String = title?.takeIf { it.isNotBlank() } ?: "img:${mimeType.orEmpty()}:${bytes?.size ?: previewBytes?.size ?: 0}",
     val load: suspend () -> ByteArray,
 )
 
@@ -2053,18 +2289,42 @@ fun ImageViewerDialog(
     onDismiss: () -> Unit,
 ) {
     if (images.isEmpty()) return
-    val pager = rememberPagerState(initialPage = startIndex.coerceIn(0, images.lastIndex)) { images.size }
-    val loaded = remember { mutableStateMapOf<Int, ByteArray>() }
+    val safeStart = startIndex.coerceIn(0, images.lastIndex)
+    val pager = rememberPagerState(initialPage = safeStart) { images.size }
+    val loaded = remember { mutableStateMapOf<String, ByteArray>() }
+    var anchoredImageId by remember { mutableStateOf<String?>(images.getOrNull(safeStart)?.id) }
+    var previousImageId by remember { mutableStateOf<String?>(images.getOrNull(safeStart)?.id) }
     val current = images.getOrNull(pager.currentPage)
+    val currentImageId = current?.id
     var currentPageZoomed by remember { mutableStateOf(false) }
     var dismissProgress by remember { mutableFloatStateOf(0f) }
 
-    // Keep only nearby pages in memory so swiping back is instant without risking OOM.
-    LaunchedEffect(pager.currentPage, images.size) {
-        currentPageZoomed = false
-        dismissProgress = 0f
-        val kept = viewerPagesToKeep(pager.currentPage, images.size)
-        loaded.keys.filter { it !in kept }.forEach { loaded.remove(it) }
+    // Keep the pager anchored to the same stable image ID when background thread updates alter the list.
+    val imageIds = remember(images) { images.map { it.id } }
+    LaunchedEffect(imageIds) {
+        val targetIndex = resolveStableViewerPage(images, anchoredImageId, pager.currentPage)
+        if (targetIndex != pager.currentPage && targetIndex in images.indices) {
+            pager.scrollToPage(targetIndex)
+        }
+    }
+
+    // Reset zoom/dismiss UI chrome only when switching to a genuinely different image, never when
+    // background thread updates change `images.size` while the user is zoomed in on the same image.
+    LaunchedEffect(currentImageId) {
+        if (shouldResetViewerPageState(previousImageId, currentImageId)) {
+            currentPageZoomed = false
+            dismissProgress = 0f
+        }
+        previousImageId = currentImageId
+        if (currentImageId != null) {
+            anchoredImageId = currentImageId
+        }
+    }
+
+    // Keep only nearby images in memory so swiping back is instant without risking OOM.
+    LaunchedEffect(currentImageId, images.size) {
+        val keptIds = viewerImageIdsToKeep(images, pager.currentPage)
+        loaded.keys.filter { it !in keptIds }.forEach { loaded.remove(it) }
     }
 
     Dialog(
@@ -2082,17 +2342,18 @@ fun ImageViewerDialog(
         ) {
             HorizontalPager(
                 state = pager,
+                key = { page -> images.getOrNull(page)?.id ?: page },
                 userScrollEnabled = !currentPageZoomed,
                 modifier = Modifier.fillMaxSize(),
             ) { page ->
                 val pageImage = images[page]
-                val isCurrentPage = page == pager.currentPage
+                val isCurrentPage = pageImage.id == currentImageId
                 ViewerPage(
                     image = pageImage,
-                    bytes = loaded[page],
+                    bytes = loaded[pageImage.id],
                     title = pageImage.title?.takeIf { it.isNotBlank() } ?: title,
                     isCurrentPage = isCurrentPage,
-                    onLoaded = { loaded[page] = it },
+                    onLoaded = { loaded[pageImage.id] = it },
                     onZoomedChange = { zoomed ->
                         if (isCurrentPage) currentPageZoomed = zoomed
                     },
@@ -2143,7 +2404,7 @@ fun ImageViewerDialog(
                         )
                     }
                 }
-                val shown = loaded[pager.currentPage]
+                val shown = current?.id?.let { loaded[it] }
                 if (onShare != null && current != null && shown != null) {
                     Box(
                         modifier = Modifier
@@ -2192,9 +2453,9 @@ private fun ViewerPage(
     onDismissDragProgress: (Float) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    var failed by remember(image) { mutableStateOf(false) }
-    var attempt by remember(image) { mutableIntStateOf(0) }
-    LaunchedEffect(image, attempt) {
+    var failed by remember(image.id) { mutableStateOf(false) }
+    var attempt by remember(image.id) { mutableIntStateOf(0) }
+    LaunchedEffect(image.id, attempt) {
         if (bytes != null) return@LaunchedEffect
         failed = false
         try {
@@ -2209,6 +2470,7 @@ private fun ViewerPage(
     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         if (displayedBytes != null) {
             ZoomableImage(
+                imageId = image.id,
                 bytes = displayedBytes,
                 contentDescription = title,
                 isCurrentPage = isCurrentPage,
@@ -2217,9 +2479,8 @@ private fun ViewerPage(
                 onDismiss = onDismiss,
             )
             if (bytes == null && !failed) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(24.dp),
-                    strokeWidth = 2.dp,
+                DotMatrix(
+                    size = 20.dp,
                     color = Color.White.copy(alpha = 0.85f),
                 )
             } else if (bytes == null && failed) {
@@ -2262,9 +2523,8 @@ private fun ViewerPage(
                 )
             }
         } else {
-            CircularProgressIndicator(
-                modifier = Modifier.size(24.dp),
-                strokeWidth = 2.dp,
+            DotMatrix(
+                size = 22.dp,
                 color = Color.White,
             )
         }
@@ -2274,9 +2534,13 @@ private fun ViewerPage(
 /**
  * Full-screen zoomable picture: double-tap or pinch to zoom with clamped pan, horizontal one-finger swipe
  * passes through to the pager at 1x, and downward one-finger pull at 1x dismisses the viewer.
+ *
+ * Zoom and pan state are keyed on stable [imageId] so background thread updates or preview-to-full
+ * byte upgrades never reset active pinch-zoom back to 1x.
  */
 @Composable
 private fun ZoomableImage(
+    imageId: String,
     bytes: ByteArray,
     contentDescription: String?,
     isCurrentPage: Boolean,
@@ -2289,11 +2553,11 @@ private fun ZoomableImage(
     val dismissThresholdPx = with(density) { 120.dp.toPx() }
     val touchSlopPx = with(density) { 12.dp.toPx() }
     var viewportSize by remember { mutableStateOf(IntSize.Zero) }
-    var scale by remember { mutableFloatStateOf(VIEWER_MIN_SCALE) }
-    var offset by remember { mutableStateOf(Offset.Zero) }
-    var dismissDragY by remember { mutableFloatStateOf(0f) }
+    var scale by remember(imageId) { mutableFloatStateOf(VIEWER_MIN_SCALE) }
+    var offset by remember(imageId) { mutableStateOf(Offset.Zero) }
+    var dismissDragY by remember(imageId) { mutableFloatStateOf(0f) }
 
-    LaunchedEffect(isCurrentPage) {
+    LaunchedEffect(imageId, isCurrentPage) {
         if (!isCurrentPage) {
             scale = VIEWER_MIN_SCALE
             offset = Offset.Zero
@@ -2301,7 +2565,7 @@ private fun ZoomableImage(
         }
     }
 
-    LaunchedEffect(scale, isCurrentPage) {
+    LaunchedEffect(imageId, scale, isCurrentPage) {
         if (isCurrentPage) {
             onZoomedChange(scale > VIEWER_MIN_SCALE + 0.01f)
         }

@@ -227,7 +227,7 @@ class RelayDisplayTest {
 
         KettuStrings.currentLocale = "zh-CN"
         assertEquals(
-            "自动 · 当前：上海 · 24 ms",
+            "自动择优（当前：上海 · 24 ms）",
             RelayDisplay.formatOfficialPreferenceSummary(
                 preference = RelayPreference.Automatic,
                 snapshot = snapshot,
@@ -235,7 +235,7 @@ class RelayDisplayTest {
             ),
         )
         assertEquals(
-            "固定：香港 · 55 ms",
+            "固定区域：香港（55 ms）",
             RelayDisplay.formatOfficialPreferenceSummary(
                 preference = RelayPreference.Official("hk-1"),
                 snapshot = snapshot,

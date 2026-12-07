@@ -146,7 +146,7 @@ internal fun buildRoutineChangeRows(
 internal fun routineChangeFieldLabel(field: RoutineChangeField): String = when (field) {
     RoutineChangeField.NAME -> KettuStrings.t("Name")
     RoutineChangeField.ENABLED -> KettuStrings.t("State")
-    RoutineChangeField.SCHEDULE -> KettuStrings.t("Schedule")
+    RoutineChangeField.SCHEDULE -> KettuStrings.t("Schedule (routine)")
     RoutineChangeField.PROJECT -> KettuStrings.t("Project")
     RoutineChangeField.AGENT -> KettuStrings.t("Agent")
     RoutineChangeField.SCOPE -> KettuStrings.t("Permissions")
@@ -194,7 +194,7 @@ internal fun formatRoutineScope(scope: PermissionScope): String {
 }
 
 internal fun formatRoutinePermissionMode(mode: RoutineChangeEntry.PermissionMode?): String = when (mode) {
-    RoutineChangeEntry.PermissionMode.Ask -> KettuStrings.t("Ask")
+    RoutineChangeEntry.PermissionMode.Ask -> KettuStrings.t("Ask (permission)")
     RoutineChangeEntry.PermissionMode.AcceptEdits -> KettuStrings.t("Accept edits")
     RoutineChangeEntry.PermissionMode.Auto -> KettuStrings.t("Auto")
     RoutineChangeEntry.PermissionMode.FullAccess -> KettuStrings.t("Full access")

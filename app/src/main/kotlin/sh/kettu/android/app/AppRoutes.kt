@@ -1,12 +1,16 @@
 package sh.kettu.android.app
 
 import kotlinx.serialization.Serializable
+import sh.kettu.android.ui.bots.BotPanelSection
+import sh.kettu.android.ui.bots.BotSettingsTab
+import sh.kettu.android.ui.bots.NewBotPrefill
+import sh.kettu.kit.model.PermissionScope
 
 /** Top-level navigation tabs matching iOS AppSection order. */
 enum class AppSection {
     Sessions,
-    Bots,
     Artifacts,
+    Routines,
     Usage,
     Accounts,
 }
@@ -16,6 +20,17 @@ enum class AppSection {
 data class SessionRef(
     val hostId: String,
     val sessionId: String,
+)
+
+/** Reference to a routine run's session carrying banner metadata (matches iOS `RoutineRunRef`). */
+@Serializable
+data class RoutineRunRef(
+    val hostId: String,
+    val routineId: String,
+    val sessionId: String,
+    val routineName: String,
+    val runTime: Double? = null,
+    val level: PermissionScope.Level = PermissionScope.Level.READ,
 )
 
 /** Workflow 需求任务引用。 */
@@ -33,6 +48,7 @@ data class NewSessionTarget(
     val agentId: String? = null,
     val draft: String = "",
     val sharedFiles: List<SharedFile> = emptyList(),
+    val noProject: Boolean = false,
 )
 
 /** A file shared from another app, copied into the app's cache while the grant to read it lasted. */
@@ -51,13 +67,16 @@ enum class HostManagePage {
     Updates,
     Memory,
     Sharing,
+    ComputerUse,
     ReportProblem,
 }
 
 /** You（头像设置页）下的各子页面枚举。 */
 enum class YouSubPage {
     Account,
+    Name,
     Connection,
+    Input,
     Notifications,
     Appearance,
     AppIcon,
@@ -66,6 +85,7 @@ enum class YouSubPage {
     Help,
     WhatsNew,
     About,
+    Acknowledgements,
 }
 
 /** 会话项目面板类型（对齐桌面与 iOS 统一面板菜单）。 */
@@ -80,12 +100,11 @@ enum class SessionPanelKind {
     Artifacts,
 }
 
-/** Marketplace 子标签。 */
+/** Marketplace 顶层三空间枚举（与桌面端及 iOS 100% 统一）。 */
 enum class MarketTabKind {
     Discover,
     Installed,
     Published,
-    Workflows,
 }
 
 /** 全应用导航路由密封类型，1:1 覆盖 iOS AppRoute 全部页面。 */
@@ -111,18 +130,37 @@ sealed interface AppRoute {
     @Serializable data class HostProjects(val hostId: String) : AppRoute
     @Serializable data class HostSessions(val hostId: String, val filter: String = "all") : AppRoute
     @Serializable data class HostSettings(val hostId: String) : AppRoute
-    @Serializable data class ArchivedSessions(val hostId: String, val projectPath: String? = null) : AppRoute
-    @Serializable data class HostManage(val hostId: String, val page: HostManagePage) : AppRoute
+    @Serializable data class ArchivedSessions(
+        val hostId: String,
+        val projectPath: String? = null,
+        val noProject: Boolean = false,
+    ) : AppRoute
+    @Serializable data class HostManage(
+        val hostId: String,
+        val page: HostManagePage,
+        val recordedFrom: Double? = null,
+        val recordedTo: Double? = null,
+    ) : AppRoute
     @Serializable data class AgentDetail(val hostId: String, val agentId: String) : AppRoute
     @Serializable data class HostNotifications(val hostId: String) : AppRoute
     @Serializable data class HostLoad(val hostId: String) : AppRoute
     @Serializable data class Project(val hostId: String, val path: String) : AppRoute
+    @Serializable data class NoProject(val hostId: String) : AppRoute
+    @Serializable data class ProjectWorktreeSettings(val hostId: String, val path: String) : AppRoute
+    @Serializable data class ProjectWorktrees(val hostId: String, val path: String) : AppRoute
     @Serializable data class Routines(val hostId: String? = null) : AppRoute
     @Serializable data class RoutineDetail(val hostId: String, val routineId: String) : AppRoute
+    @Serializable data class RoutineRun(val runRef: RoutineRunRef) : AppRoute
     @Serializable data class NewRoutine(val hostId: String? = null) : AppRoute
     @Serializable data class Usage(val hostId: String? = null) : AppRoute
     @Serializable data class PlanLimits(val hostId: String, val cardKey: String) : AppRoute
-    @Serializable data class Marketplace(val hostId: String, val tab: MarketTabKind = MarketTabKind.Discover) : AppRoute
+    @Serializable data class Marketplace(
+        val hostId: String,
+        val tab: MarketTabKind = MarketTabKind.Discover,
+        val initialFilter: String? = null,
+    ) : AppRoute
+    @Serializable data class PluginHome(val hostId: String, val pluginId: String) : AppRoute
+    @Serializable data class McpServerDetail(val hostId: String, val serverId: String) : AppRoute
     @Serializable data class WorkflowDetail(val hostId: String, val workflowId: String) : AppRoute
     @Serializable data class Artifact(
         val hostId: String,
@@ -134,5 +172,42 @@ sealed interface AppRoute {
     @Serializable data class YouPage(val page: YouSubPage) : AppRoute
     @Serializable data object Language : AppRoute
     @Serializable data object Bots : AppRoute
-    @Serializable data class BotChat(val hostId: String, val botId: String) : AppRoute
+    @Serializable data class BotPage(val hostId: String, val botId: String) : AppRoute
+    @Serializable data class BotChat(
+        val hostId: String,
+        val botId: String,
+        val chatId: String = "main",
+        val draftQuote: String? = null,
+    ) : AppRoute
+    @Serializable data class BotPanel(
+        val hostId: String,
+        val botId: String,
+        val section: BotPanelSection = BotPanelSection.Tasks,
+    ) : AppRoute
+    @Serializable data class BotWorkRecord(val hostId: String, val botId: String) : AppRoute
+    @Serializable data class BotDoneIssues(val hostId: String, val botId: String) : AppRoute
+    @Serializable data class BotTaskDetail(
+        val hostId: String,
+        val botId: String,
+        val requestId: String,
+    ) : AppRoute
+    @Serializable data class BotSettings(
+        val hostId: String,
+        val botId: String,
+        val tab: BotSettingsTab = BotSettingsTab.Role,
+    ) : AppRoute
+    @Serializable data class BotChannelEntry(
+        val hostId: String,
+        val botId: String,
+        val channelKey: String,
+    ) : AppRoute
+    @Serializable data class BotWebhookDetail(
+        val hostId: String,
+        val botId: String,
+        val webhookId: String,
+    ) : AppRoute
+    @Serializable data class NewBot(
+        val hostId: String? = null,
+        val prefill: NewBotPrefill? = null,
+    ) : AppRoute
 }

@@ -1,4 +1,4 @@
-// Generates KettuStrings.kt from iOS Localizable.xcstrings and Android's android-zh-Hans.json overlay.
+// Generates KettuStrings.kt from iOS Localizable.xcstrings and Android's L10n overlay JSON files.
 // Supports instant in-app switching between English and Simplified Chinese without restarting.
 // Usage: node tools/l10n/generate.mjs [ios-repo-path]
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
@@ -27,27 +27,114 @@ const sources = [
   join(iosRoot, 'Packages/KettuKit/Sources/KettuKit/Resources/Localizable.xcstrings'),
 ]
 const androidOverlayPath = join(here, 'android-zh-Hans.json')
+const androidOverridesPath = join(here, 'android-overrides.json')
+const androidEnPath = join(here, 'android-en.json')
 
+const iosZhMap = new Map()
 const zhMap = new Map()
+const enOverridesMap = new Map()
+
 for (const file of sources) {
   const data = JSON.parse(readFileSync(file, 'utf8'))
   for (const [key, entry] of Object.entries(data.strings ?? {})) {
-    const loc = entry.localizations?.['zh-Hans']
-    const val = loc?.stringUnit?.value
-    if (typeof val === 'string' && val.length > 0 && !zhMap.has(key)) {
-      zhMap.set(key, val)
+    const zhLoc = entry.localizations?.['zh-Hans']
+    const zhVal = zhLoc?.stringUnit?.value ?? zhLoc?.variations?.plural?.other?.stringUnit?.value
+    if (typeof zhVal === 'string' && zhVal.length > 0 && !iosZhMap.has(key)) {
+      iosZhMap.set(key, zhVal)
+      zhMap.set(key, zhVal)
+    }
+
+    const enVal = entry.localizations?.en?.stringUnit?.value
+    if (
+      typeof enVal === 'string' &&
+      enVal.length > 0 &&
+      enVal !== key &&
+      !enVal.includes('%#@') &&
+      !enOverridesMap.has(key)
+    ) {
+      enOverridesMap.set(key, enVal)
     }
   }
 }
 
-// Merge Android-specific additions and overrides.
+// Merge Android-only zh-Hans entries with a strict anti-collision guard against iOS keys.
 if (existsSync(androidOverlayPath)) {
   const overlay = JSON.parse(readFileSync(androidOverlayPath, 'utf8'))
+  const duplicateErrors = []
+  const collisionErrors = []
   for (const [key, val] of Object.entries(overlay)) {
     if (typeof val !== 'string' || val.trim().length === 0) {
       throw new Error(`android-zh-Hans.json contains empty translation for key=${JSON.stringify(key)}`)
     }
+    if (iosZhMap.has(key)) {
+      const iosVal = iosZhMap.get(key)
+      if (iosVal === val) {
+        duplicateErrors.push(`  - ${JSON.stringify(key)} (exact duplicate of iOS ${JSON.stringify(iosVal)})`)
+      } else {
+        collisionErrors.push(
+          `  - ${JSON.stringify(key)}: iOS=${JSON.stringify(iosVal)} vs android-zh-Hans.json=${JSON.stringify(val)}`
+        )
+      }
+      continue
+    }
     zhMap.set(key, val)
+  }
+  if (collisionErrors.length > 0 || duplicateErrors.length > 0) {
+    const parts = []
+    if (collisionErrors.length > 0) {
+      parts.push(
+        `android-zh-Hans.json collides with ${collisionErrors.length} existing iOS key(s). ` +
+          `Move intentional overrides to tools/l10n/android-overrides.json or use a disambiguated key with tools/l10n/android-en.json:\n` +
+          collisionErrors.join('\n')
+      )
+    }
+    if (duplicateErrors.length > 0) {
+      parts.push(
+        `android-zh-Hans.json contains ${duplicateErrors.length} redundant duplicate(s) already in iOS Localizable.xcstrings. Remove them:\n` +
+          duplicateErrors.join('\n')
+      )
+    }
+    throw new Error(parts.join('\n\n'))
+  }
+}
+
+// Apply explicit, reviewed Android overrides of existing iOS keys.
+if (existsSync(androidOverridesPath)) {
+  const overrides = JSON.parse(readFileSync(androidOverridesPath, 'utf8'))
+  for (const [key, val] of Object.entries(overrides)) {
+    if (typeof val !== 'string' || val.trim().length === 0) {
+      throw new Error(`android-overrides.json contains empty translation for key=${JSON.stringify(key)}`)
+    }
+    if (!iosZhMap.has(key)) {
+      throw new Error(
+        `android-overrides.json key=${JSON.stringify(key)} does not exist in iOS Localizable.xcstrings; move it to android-zh-Hans.json`
+      )
+    }
+    if (iosZhMap.get(key) === val) {
+      throw new Error(
+        `android-overrides.json key=${JSON.stringify(key)} matches iOS value=${JSON.stringify(val)}; remove the redundant override`
+      )
+    }
+    zhMap.set(key, val)
+  }
+}
+
+// Apply English display overrides for Android-only context-disambiguated keys.
+if (existsSync(androidEnPath)) {
+  const enOverlay = JSON.parse(readFileSync(androidEnPath, 'utf8'))
+  for (const [key, val] of Object.entries(enOverlay)) {
+    if (typeof val !== 'string' || val.trim().length === 0) {
+      throw new Error(`android-en.json contains empty English value for key=${JSON.stringify(key)}`)
+    }
+    if (val === key) {
+      throw new Error(`android-en.json key=${JSON.stringify(key)} equals its value; remove redundant entry`)
+    }
+    if (!zhMap.has(key)) {
+      throw new Error(
+        `android-en.json key=${JSON.stringify(key)} has no Simplified Chinese translation in iOS or android-zh-Hans.json`
+      )
+    }
+    enOverridesMap.set(key, val)
   }
 }
 
@@ -61,9 +148,10 @@ const esc = (s) =>
     .replace(/\$/g, '\\$')
 
 const pairs = [...zhMap.entries()].sort(([a], [b]) => a.localeCompare(b))
+const enOverridePairs = [...enOverridesMap.entries()].sort(([a], [b]) => a.localeCompare(b))
 // Split into multiple helper functions to stay below the 64KB JVM method bytecode limit.
 const CHUNK = 250
-let out = `// Auto-generated by tools/l10n/generate.mjs from iOS Localizable.xcstrings and tools/l10n/android-zh-Hans.json. Do not edit manually.
+let out = `// Auto-generated by tools/l10n/generate.mjs from iOS Localizable.xcstrings and tools/l10n/android-*.json. Do not edit manually.
 package sh.kettu.android.app
 
 import java.util.Locale
@@ -83,9 +171,9 @@ object KettuStrings {
         else -> Locale.getDefault().language.startsWith("zh")
     }
 
-    /** Translates a static string, normalizing iPhone phrasing to device-neutral Android wording. */
+    /** Translates a static string, resolving context-disambiguated keys and device-neutral wording. */
     fun t(en: String): String {
-        val raw = if (isChinese()) zh[en] ?: en else en
+        val raw = if (isChinese()) zh[en] ?: enOverrides[en] ?: en else enOverrides[en] ?: en
         return raw.replace("this iPhone", "this device").replace("这台 iPhone", "这台设备")
     }
 
@@ -152,6 +240,15 @@ object KettuStrings {
         return prefix + plural
     }
 
+    private val enOverrides: Map<String, String> by lazy {
+        HashMap<String, String>(${enOverridePairs.length * 2}).apply {
+`
+for (const [k, v] of enOverridePairs) {
+  out += `            this["${esc(k)}"] = "${esc(v)}"\n`
+}
+out += `        }
+    }
+
     private val zh: Map<String, String> by lazy {
         HashMap<String, String>(${pairs.length * 2}).apply {
 `
@@ -176,4 +273,6 @@ out += `}\n`
 
 const target = join(root, 'app/src/main/kotlin/sh/kettu/android/app/KettuStrings.kt')
 writeFileSync(target, out)
-console.log(`Generated ${pairs.length} localization entries in ${target}`)
+console.log(
+  `Generated ${pairs.length} zh-Hans entries and ${enOverridePairs.length} enOverrides in ${target}`
+)

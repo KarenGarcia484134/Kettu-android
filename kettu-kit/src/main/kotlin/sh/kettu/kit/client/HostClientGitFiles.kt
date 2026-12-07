@@ -23,11 +23,13 @@ import sh.kettu.kit.model.IssueLookup
 import sh.kettu.kit.model.MediaRead
 import sh.kettu.kit.model.MediaReferences
 import sh.kettu.kit.model.ModelJson
+import sh.kettu.kit.model.NoProject
 import sh.kettu.kit.model.Project
 import sh.kettu.kit.model.ProjectIcon
 import sh.kettu.kit.model.ProjectWorktreeSettings
 import sh.kettu.kit.model.PullRequest
 import sh.kettu.kit.model.PullRequestDraft
+import sh.kettu.kit.model.SessionSort
 import sh.kettu.kit.model.SessionSummary
 
 // ============================================================================
@@ -65,8 +67,45 @@ suspend fun HostClient.updateProject(
 suspend fun HostClient.updateProjectIcon(path: String, icon: ProjectIcon?): Project =
     updateProject(path = path, icon = FieldPatch.Set(icon))
 
+/** The list whose order `projects.setSessionSort` sets. */
+sealed class SessionSortGroup {
+    data class Project(val path: String) : SessionSortGroup()
+    data object NoProject : SessionSortGroup()
+    data object Pinned : SessionSortGroup()
+}
+
 suspend fun HostClient.removeProject(path: String) {
     send("projects.remove", buildJsonObject { put("path", path) })
+}
+
+/** Places a project immediately before [before] on the same host, or last when [before] is null. */
+suspend fun HostClient.moveProject(path: String, before: String?) {
+    send("projects.move", buildJsonObject {
+        put("path", path)
+        put("before", before?.let { JsonPrimitive(it) } ?: JsonNull)
+    })
+}
+
+/** Fetches the No project group's sort orders and the Pinned group's sort orders. */
+suspend fun HostClient.noProject(): NoProject = call("projects.noProject")
+
+/** Sets how a project, No project, or Pinned group orders its sessions and tasks. */
+suspend fun HostClient.setSessionSort(
+    sort: SessionSort,
+    group: SessionSortGroup,
+    order: List<String>? = null,
+) {
+    send("projects.setSessionSort", buildJsonObject {
+        put("sort", sort.rawValue)
+        when (group) {
+            is SessionSortGroup.Project -> put("path", group.path)
+            SessionSortGroup.NoProject -> put("path", JsonNull)
+            SessionSortGroup.Pinned -> put("pinned", true)
+        }
+        if (order != null) {
+            put("order", JsonArray(order.map { JsonPrimitive(it) }))
+        }
+    })
 }
 
 suspend fun HostClient.worktreeSettings(path: String): ProjectWorktreeSettings =

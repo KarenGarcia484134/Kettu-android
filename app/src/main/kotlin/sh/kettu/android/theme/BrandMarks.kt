@@ -108,6 +108,15 @@ fun KettuAppIcon.previewDrawableRes(): Int = when (this) {
     KettuAppIcon.OrangeFlat -> R.drawable.app_icon_preview_orange_flat
     KettuAppIcon.InkSheets -> R.drawable.app_icon_preview_ink_sheets
     KettuAppIcon.PaperSheets -> R.drawable.app_icon_preview_paper_sheets
+    KettuAppIcon.OrigamiKettu -> R.drawable.app_icon_preview_origami_kettu
+    KettuAppIcon.OrigamiWarm -> R.drawable.app_icon_preview_origami_warm
+    KettuAppIcon.OrigamiOrange -> R.drawable.app_icon_preview_origami_orange
+    KettuAppIcon.OrigamiInk -> R.drawable.app_icon_preview_origami_ink
+    KettuAppIcon.OrigamiPaper -> R.drawable.app_icon_preview_origami_paper
+    KettuAppIcon.OrigamiNight -> R.drawable.app_icon_preview_origami_night
+    KettuAppIcon.OrigamiSage -> R.drawable.app_icon_preview_origami_sage
+    KettuAppIcon.OrigamiIndigo -> R.drawable.app_icon_preview_origami_indigo
+    KettuAppIcon.OrigamiRose -> R.drawable.app_icon_preview_origami_rose
 }
 
 /**
@@ -234,7 +243,7 @@ private object HostVectorPaths {
  * 规范化 SVG 路径中 `a`/`A` 椭圆弧命令的紧凑标志位（如 `00`、`01`、`10`、`11` 后紧贴坐标），
  * 解决 AndroidX `PathParser` 不支持无分隔弧线标志导致越界或解析失败的问题。
  */
-private fun normalizeSvgArcFlags(d: String): String {
+internal fun normalizeSvgArcFlags(d: String): String {
     if (!d.contains('a') && !d.contains('A')) return d
     val out = StringBuilder(d.length + 24)
     val n = d.length
@@ -328,7 +337,7 @@ private fun normalizeSvgArcFlags(d: String): String {
     return out.toString()
 }
 
-private fun parseSvgPathSafe(d: String): Path = runCatching {
+internal fun parseSvgPathSafe(d: String): Path = runCatching {
     PathParser.createPathFromPathData(normalizeSvgArcFlags(d))
 }.getOrNull() ?: Path()
 

@@ -226,7 +226,7 @@ internal fun buildHostLoadOverviewCards(load: HostLoad): List<HostLoadMetricCard
         HostLoadMetricCardSpec(
             kind = HostLoadMetricKind.MEMORY,
             icon = KettuIcon.Chip,
-            title = KettuStrings.t("Memory"),
+            title = KettuStrings.t("Memory (RAM)"),
             primaryValue = "${load.memory.percent.roundToInt()}%",
             detailLines = listOf("${formatByteSize(load.memory.used)} / ${formatByteSize(load.memory.total)}"),
             progress = (load.memory.percent / 100.0).toFloat().coerceIn(0f, 1f),

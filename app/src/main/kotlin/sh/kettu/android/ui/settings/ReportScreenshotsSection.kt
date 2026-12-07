@@ -369,7 +369,7 @@ private fun AddReportScreenshotTile(
                 .size(84.dp)
                 .clip(shape)
                 .background(colors.subtle)
-                .border(1.dp, colors.lineStrong, shape)
+                .border(0.5.dp, colors.lineStrong, shape)
                 .semantics {
                     role = Role.Button
                     contentDescription = addDescription

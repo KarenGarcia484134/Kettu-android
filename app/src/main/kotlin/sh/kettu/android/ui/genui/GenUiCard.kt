@@ -1,13 +1,7 @@
 package sh.kettu.android.ui.genui
 
-import android.provider.Settings
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -43,7 +37,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -64,6 +57,8 @@ import sh.kettu.android.theme.KettuType
 import sh.kettu.android.theme.Palette
 import sh.kettu.android.ui.common.KettuButton
 import sh.kettu.android.ui.common.KettuButtonStyle
+import sh.kettu.android.ui.common.quantizedPingPongPhase
+import sh.kettu.android.ui.common.remember30FpsTimeMsState
 import sh.kettu.android.ui.common.KettuMarkdown
 import sh.kettu.kit.client.genUiDismiss
 import sh.kettu.kit.client.genUiPromote
@@ -658,33 +653,16 @@ private fun GenUiBodyContent(
 @Composable
 private fun GenUiWaitingPulseDot(modifier: Modifier = Modifier) {
     val colors = Palette.colors
-    val context = LocalContext.current
-    val animEnabled = remember(context) {
-        runCatching {
-            Settings.Global.getFloat(
-                context.contentResolver,
-                Settings.Global.ANIMATOR_DURATION_SCALE,
-                1f,
-            ) > 0f
-        }.getOrDefault(true)
-    }
-
-    val pulse = if (animEnabled) {
-        val transition = rememberInfiniteTransition(label = "genui_wait_pulse")
-        transition.animateFloat(
-            initialValue = 1f,
-            targetValue = 0.55f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 950, easing = FastOutSlowInEasing),
-                repeatMode = RepeatMode.Reverse,
-            ),
-            label = "genui_wait_alpha",
-        ).value
-    } else {
-        1f
-    }
+    val timeMsState = remember30FpsTimeMsState(active = true)
 
     Canvas(modifier = modifier.size(13.dp)) {
+        val elapsed = timeMsState.value
+        val pulse = if (elapsed > 0L) {
+            val raw = quantizedPingPongPhase(elapsedMs = elapsed, halfPeriodMs = 950L)
+            1f - 0.45f * FastOutSlowInEasing.transform(raw)
+        } else {
+            1f
+        }
         val center = Offset(size.width / 2f, size.height / 2f)
         val dotRadius = 3.5.dp.toPx() // 7dp diameter
         val ringRadius = dotRadius + 2.5.dp.toPx()

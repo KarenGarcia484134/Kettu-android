@@ -168,6 +168,15 @@ suspend fun HostClient.pinWorkflowStep(
     put("pick", pick?.toWireJson() ?: JsonNull)
 })
 
+/** 切换本机库中单个 Workflow 的启停状态（关闭后新建会话与 Agent 建议自动跳过）。 */
+suspend fun HostClient.setWorkflowEnabled(
+    workflowId: String,
+    enabled: Boolean,
+): WorkflowEntry = call("workflows.setEnabled", buildJsonObject {
+    put("workflowId", workflowId)
+    put("enabled", enabled)
+})
+
 suspend fun HostClient.workflowSettings(): WorkflowSettings = call("workflows.settings")
 
 suspend fun HostClient.setWorkflowSettings(

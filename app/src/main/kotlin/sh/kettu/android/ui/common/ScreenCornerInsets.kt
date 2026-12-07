@@ -3,19 +3,24 @@ package sh.kettu.android.ui.common
 import android.os.Build
 import android.view.RoundedCorner
 import android.view.View
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.ime
-import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.imeAnimationTarget
 import androidx.compose.foundation.layout.navigationBars
-import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.composed
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
@@ -26,9 +31,9 @@ import kotlin.math.max
 import kotlin.math.sqrt
 
 /**
- * 底部物理屏幕圆角安全边距快照（dp）。
- * - [bottomPadding]：配合 `imePadding()` 使用时的剩余底部安全内边距（保证总底距恒为 `max(effectiveBottom, imeBottom)`）；
- * - [bottomRowHorizontalPadding]：紧贴屏幕底边的最末一行内容（如会话状态微信息行）左右安全边距。
+ * Snapshot of bottom display rounded-corner safe clearance (in dp).
+ * - [bottomPadding]: residual bottom clearance when combined with IME lift (`max(effectiveBottom, imeBottom)`).
+ * - [bottomRowHorizontalPadding]: horizontal inset for bottom-most content rows near curved display corners.
  */
 data class BottomCornerSafeMetrics(
     val bottomPadding: Dp,
@@ -37,11 +42,29 @@ data class BottomCornerSafeMetrics(
 )
 
 /**
- * 纯数学计算物理屏幕底部圆角安全避让值（便于 JVM 单元测试验证）：
- * - 当系统导航栏高度足够覆盖圆角区（如三键导航或显示手势条）时，直接沿用 [navBottomDp] 不叠加多余留白；
- * - 当用户隐藏底部手势条（[navBottomDp] == 0）且设备有大物理圆角时，按圆角几何切角量自动补足底部与左右安全边距；
- * - 软键盘弹出或收起的逐帧动画中，剩余底距按 `(effectiveBottom - imeBottomDp).coerceAtLeast(0f)` 连续递减，
- *   确保 `imePadding() + bottomPadding` 始终平滑等于 `max(effectiveBottom, imeBottomDp)`，零瞬移跳动。
+ * Computes the minimum bottom corner floor (in dp) required to clear curved display corners when
+ * the system navigation bar / gesture bar is hidden.
+ */
+internal fun computeCornerBottomFloorDp(
+    bottomCornerRadiusDp: Float,
+    minBottomWhenNoNavBarDp: Float = 14f,
+): Float {
+    val radius = bottomCornerRadiusDp.coerceAtLeast(0f)
+    return if (radius > 0f) {
+        (radius * 0.36f).coerceIn(minBottomWhenNoNavBarDp, 24f)
+    } else {
+        minBottomWhenNoNavBarDp
+    }
+}
+
+/**
+ * Pure geometric calculation of bottom rounded-corner clearance (unit-tested on JVM):
+ * - When the system navigation bar already clears the display corners, uses [navBottomDp] without
+ *   double padding.
+ * - When the gesture bar is hidden (`navBottomDp == 0`) on curved displays, computes bottom and
+ *   horizontal corner clearance from the physical corner radius.
+ * - During IME slide transitions, `imeBottomDp + bottomPadding` remains continuously equal to
+ *   `max(effectiveBottom, imeBottomDp)` with zero jump.
  */
 internal fun computeBottomCornerSafeInsets(
     navBottomDp: Float,
@@ -51,18 +74,16 @@ internal fun computeBottomCornerSafeInsets(
     baseHorizontalDp: Float = 18f,
 ): BottomCornerSafeMetrics {
     val radius = bottomCornerRadiusDp.coerceAtLeast(0f)
-    // 大圆角手机（典型 36~52dp）在隐藏手势条时，抬高约 0.36R（至少 minBottomWhenNoNavBarDp，至多 24dp）
-    val cornerBottomPad = if (radius > 0f) {
-        (radius * 0.36f).coerceIn(minBottomWhenNoNavBarDp, 24f)
-    } else {
-        minBottomWhenNoNavBarDp
-    }
+    val cornerBottomPad = computeCornerBottomFloorDp(
+        bottomCornerRadiusDp = radius,
+        minBottomWhenNoNavBarDp = minBottomWhenNoNavBarDp,
+    )
     val effectiveBottom = max(navBottomDp, cornerBottomPad)
     val ime = imeBottomDp.coerceAtLeast(0f)
     val residualBottom = (effectiveBottom - ime).coerceAtLeast(0f)
     val totalLift = max(effectiveBottom, ime)
 
-    // 计算当前容器底边距屏底 y = totalLift + 6dp 处物理圆角向内切进的水平宽度 x_cut = R - sqrt(R^2 - (R - y)^2)
+    // Horizontal inward cut of a circular display corner at height y = totalLift + 6dp from bottom.
     val horizontalCut = if (radius > 0f) {
         val yFromBottom = totalLift + 6f
         if (yFromBottom < radius) {
@@ -93,20 +114,14 @@ private fun readBottomCornerRadiusPx(view: View): Int {
 }
 
 /**
- * 读取当前设备底部物理圆角半径（Android 12+ 原生 API，低版本安全回退为 0dp）。
- * 通过附着与布局变更监听实时刷新，避免冷启动首帧 `rootWindowInsets == null` 永久缓存 0 或旋转/折叠屏切换后过期。
+ * Observes the physical bottom display corner radius in pixels (Android 12+, `0` on older APIs).
+ * Refreshes on window attach, layout changes, and configuration changes (rotation / foldables)
+ * without touching IME insets.
  */
 @Composable
-fun rememberBottomCornerMetrics(
-    minBottomWhenNoNavBar: Dp = 14.dp,
-    baseHorizontal: Dp = 18.dp,
-): BottomCornerSafeMetrics {
+private fun rememberBottomCornerRadiusPx(): Int {
     val view = LocalView.current
     val configuration = LocalConfiguration.current
-    val density = LocalDensity.current
-    val navBottomPx = WindowInsets.navigationBars.getBottom(density)
-    val imeBottomPx = WindowInsets.ime.getBottom(density)
-
     var cornerRadiusPx by remember(view) { mutableIntStateOf(readBottomCornerRadiusPx(view)) }
     DisposableEffect(view, configuration) {
         fun refresh() {
@@ -126,37 +141,179 @@ fun rememberBottomCornerMetrics(
             view.removeOnLayoutChangeListener(layoutListener)
         }
     }
+    return cornerRadiusPx
+}
 
-    return remember(navBottomPx, imeBottomPx, cornerRadiusPx, minBottomWhenNoNavBar, baseHorizontal, density) {
+@Composable
+private fun rememberCornerBottomFloorDp(minBottomWhenNoNavBar: Dp): Dp {
+    val density = LocalDensity.current
+    val cornerRadiusPx = rememberBottomCornerRadiusPx()
+    return remember(cornerRadiusPx, minBottomWhenNoNavBar, density) {
+        val radiusDp = with(density) { cornerRadiusPx.toDp().value }
+        computeCornerBottomFloorDp(
+            bottomCornerRadiusDp = radiusDp,
+            minBottomWhenNoNavBarDp = minBottomWhenNoNavBar.value,
+        ).dp
+    }
+}
+
+/**
+ * 追踪软键盘（IME）的目标可见态（`imeAnimationTarget.bottom > 0`）。
+ *
+ * 读取目标态而非逐帧动画值 `WindowInsets.ime`：
+ * - 折叠/收起软键盘的第 0 帧即切换为 `false`，让托盘底行随键盘下滑同步平滑展开，
+ *   避免键盘退场过程中底行持续消失、落底最后一帧又突然弹出的跳变；
+ * - 弹出软键盘的第 0 帧即切换为 `true`，让底行随键盘升起同步收起；
+ * - 高刷 IME 动画期间最多仅触发一次布尔翻转，零逐帧重组开销。
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun rememberImeVisibleState(): State<Boolean> {
+    val density = LocalDensity.current
+    val imeTarget = WindowInsets.imeAnimationTarget
+    return remember(imeTarget, density) {
+        derivedStateOf { imeTarget.getBottom(density) > 0 }
+    }
+}
+
+/**
+ * Computes horizontal clearance for a bottom-most content row (such as the composer footer)
+ * sitting near curved display corners when the soft keyboard is closed.
+ * Never reads per-frame IME height in composition.
+ */
+@Composable
+fun rememberBottomRowHorizontalPadding(
+    minBottomWhenNoNavBar: Dp = 14.dp,
+    baseHorizontal: Dp = 18.dp,
+    imeVisible: Boolean = false,
+): Dp {
+    if (imeVisible) return baseHorizontal
+    val density = LocalDensity.current
+    val cornerRadiusPx = rememberBottomCornerRadiusPx()
+    val navBottomPx = WindowInsets.navigationBars.getBottom(density)
+    return remember(navBottomPx, cornerRadiusPx, minBottomWhenNoNavBar, baseHorizontal, density) {
         with(density) {
             computeBottomCornerSafeInsets(
                 navBottomDp = navBottomPx.toDp().value,
-                imeBottomDp = imeBottomPx.toDp().value,
+                imeBottomDp = 0f,
                 bottomCornerRadiusDp = cornerRadiusPx.toDp().value,
                 minBottomWhenNoNavBarDp = minBottomWhenNoNavBar.value,
                 baseHorizontalDp = baseHorizontal.value,
-            )
+            ).bottomRowHorizontalPadding
         }
     }
 }
 
 /**
- * 底部安全内边距（不随键盘抬升的场景，如首页悬浮底栏、纯底部按钮条）：
- * 优先尊重系统导航栏，同时在隐藏手势条的大圆角全面屏上自动补足物理圆角安全底距。
+ * Reads bottom rounded-corner safe metrics without subscribing composition to per-frame IME
+ * animations. Prefer [bottomSafeInsetPadding], [bottomSafeWithImePadding], [rememberImeVisibleState],
+ * and [rememberBottomRowHorizontalPadding] for layout-phase inset handling.
  */
-fun Modifier.bottomSafeInsetPadding(minBottomWhenNoNavBar: Dp = 14.dp): Modifier = composed {
-    val metrics = rememberBottomCornerMetrics(minBottomWhenNoNavBar = minBottomWhenNoNavBar)
-    this.padding(bottom = metrics.bottomPadding)
+@Composable
+fun rememberBottomCornerMetrics(
+    minBottomWhenNoNavBar: Dp = 14.dp,
+    baseHorizontal: Dp = 18.dp,
+): BottomCornerSafeMetrics {
+    val density = LocalDensity.current
+    val cornerRadiusPx = rememberBottomCornerRadiusPx()
+    val navBottomPx = WindowInsets.navigationBars.getBottom(density)
+    val imeVisible by rememberImeVisibleState()
+    return remember(navBottomPx, imeVisible, cornerRadiusPx, minBottomWhenNoNavBar, baseHorizontal, density) {
+        with(density) {
+            val closed = computeBottomCornerSafeInsets(
+                navBottomDp = navBottomPx.toDp().value,
+                imeBottomDp = 0f,
+                bottomCornerRadiusDp = cornerRadiusPx.toDp().value,
+                minBottomWhenNoNavBarDp = minBottomWhenNoNavBar.value,
+                baseHorizontalDp = baseHorizontal.value,
+            )
+            if (imeVisible) {
+                BottomCornerSafeMetrics(
+                    bottomPadding = 0.dp,
+                    bottomRowHorizontalPadding = baseHorizontal,
+                    imeVisible = true,
+                )
+            } else {
+                closed
+            }
+        }
+    }
 }
 
 /**
- * 带软键盘联动的底部安全内边距（如会话输入托盘 ComposerTray、请求审批区、新建会话、文件夹浏览器）：
- * - 软键盘收起时：自动避让系统导航栏与手机底部物理大圆角；
- * - 软键盘滑出/收起期间：`imePadding()` 与剩余 `bottomPadding` 互补过渡，全程平滑零跳动。
+ * Returns the bottom safe clearance (in dp) when the soft keyboard is closed
+ * (`max(navigationBarsBottom, cornerFloor)`), without reading per-frame IME height.
+ * Useful for computing `LazyColumn` bottom `contentPadding` beneath a floating glass tray.
  */
-fun Modifier.bottomSafeWithImePadding(minBottomWhenNoNavBar: Dp = 14.dp): Modifier = composed {
-    val metrics = rememberBottomCornerMetrics(minBottomWhenNoNavBar = minBottomWhenNoNavBar)
-    this
-        .imePadding()
-        .padding(bottom = metrics.bottomPadding)
+@Composable
+fun rememberClosedBottomSafeClearanceDp(minBottomWhenNoNavBar: Dp = 14.dp): Dp {
+    val density = LocalDensity.current
+    val cornerFloorDp = rememberCornerBottomFloorDp(minBottomWhenNoNavBar)
+    val navBottomPx = WindowInsets.navigationBars.getBottom(density)
+    return remember(navBottomPx, cornerFloorDp, density) {
+        val navBottomDp = with(density) { navBottomPx.toDp() }
+        if (navBottomDp > cornerFloorDp) navBottomDp else cornerFloorDp
+    }
+}
+
+/**
+ * Bottom safe clearance for chrome that does NOT rise with the keyboard (such as floating tab bars,
+ * bottom CTAs, and request bars).
+ * Never reads [WindowInsets.ime], and resolves `max(navigationBarsBottom, cornerFloor)` purely in
+ * the layout phase so IME animations cause zero recompositions.
+ */
+@Composable
+fun Modifier.bottomSafeInsetPadding(minBottomWhenNoNavBar: Dp = 14.dp): Modifier {
+    val cornerFloorDp = rememberCornerBottomFloorDp(minBottomWhenNoNavBar)
+    val navBottom = WindowInsets.navigationBars.only(WindowInsetsSides.Bottom)
+    val insets = remember(navBottom, cornerFloorDp) {
+        navBottom.union(WindowInsets(bottom = cornerFloorDp))
+    }
+    return this.windowInsetsPadding(insets)
+}
+
+/**
+ * Bottom safe clearance with smooth soft-keyboard lift (such as composer trays, request docks,
+ * new-session screens, task screens, and folder browsers).
+ * Resolves `max(imeBottom, navigationBarsBottom, cornerFloor)` purely in the layout phase via
+ * [WindowInsets.union] + [windowInsetsPadding], causing zero recompositions during 120Hz IME
+ * open/close animations.
+ */
+@Composable
+fun Modifier.bottomSafeWithImePadding(minBottomWhenNoNavBar: Dp = 14.dp): Modifier {
+    val cornerFloorDp = rememberCornerBottomFloorDp(minBottomWhenNoNavBar)
+    val imeBottom = WindowInsets.ime.only(WindowInsetsSides.Bottom)
+    val navBottom = WindowInsets.navigationBars.only(WindowInsetsSides.Bottom)
+    val insets = remember(imeBottom, navBottom, cornerFloorDp) {
+        imeBottom.union(navBottom).union(WindowInsets(bottom = cornerFloorDp))
+    }
+    return this.windowInsetsPadding(insets)
+}
+
+/**
+ * 构造位于外层 `Modifier.imePadding()` 内部时应传入 `windowInsetsPadding` 的静态底部安全区。
+ * 不手动 `.exclude(ime)`，由 Compose 的 `ModifierLocalConsumedWindowInsets` 自动扣减一次已消费的 IME 高度。
+ */
+internal fun buildResidualBottomSafeInsets(
+    navBottom: WindowInsets,
+    cornerFloorDp: Dp,
+): WindowInsets = navBottom.union(WindowInsets(bottom = cornerFloorDp))
+
+/**
+ * 位于外层已应用 `Modifier.imePadding()` 的背景容器内部时的剩余底部安全内边距。
+ *
+ * Compose 的 [windowInsetsPadding] 会通过 `ModifierLocalConsumedWindowInsets` 自动扣除父级已消费的
+ * [WindowInsets.ime]，因此此处只声明 `max(navBottom, cornerFloor)` 即可在布局阶段得到精确的
+ * `(max(navBottom, cornerFloor) - imeBottom).coerceAtLeast(0)`，使总底距在每一帧 IME 动画中
+ * 严格等于 `max(imeBottom, navBottom, cornerFloor)`；避免手动 `.exclude(imeBottom)` 造成的二次扣除
+ * 以及键盘滑过最后 14~24dp 时的下陷回弹。
+ */
+@Composable
+fun Modifier.bottomSafeResidualPadding(minBottomWhenNoNavBar: Dp = 14.dp): Modifier {
+    val cornerFloorDp = rememberCornerBottomFloorDp(minBottomWhenNoNavBar)
+    val navBottom = WindowInsets.navigationBars.only(WindowInsetsSides.Bottom)
+    val insets = remember(navBottom, cornerFloorDp) {
+        buildResidualBottomSafeInsets(navBottom = navBottom, cornerFloorDp = cornerFloorDp)
+    }
+    return this.windowInsetsPadding(insets)
 }

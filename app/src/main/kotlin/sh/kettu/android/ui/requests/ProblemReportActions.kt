@@ -37,6 +37,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -294,7 +295,7 @@ fun EditProblemReportSheet(
     val scope = rememberCoroutineScope()
 
     var description by remember(draft.entryId) { mutableStateOf(draft.description) }
-    var range by remember(draft.entryId) { mutableStateOf(ReportRange.HOUR) }
+    var range by remember(draft.entryId) { mutableStateOf<ReportRange>(ReportRange.HOUR) }
     var includeTitles by remember(draft.entryId) { mutableStateOf(false) }
     var includeMessages by remember(draft.entryId) { mutableStateOf(false) }
     var includeVerbose by remember(draft.entryId) { mutableStateOf(false) }
@@ -385,7 +386,7 @@ fun EditProblemReportSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        containerColor = colors.card,
+        containerColor = colors.desk,
     ) {
         Column(
             modifier = Modifier
@@ -418,7 +419,7 @@ fun EditProblemReportSheet(
                     modifier = Modifier
                         .size(30.dp)
                         .clip(CircleShape)
-                        .background(colors.subtle)
+                        .background(if (colors.isDark) colors.subtle else Color.Black.copy(alpha = 0.055f))
                         .clickable(onClick = onDismiss),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -607,7 +608,7 @@ fun EditProblemReportSheet(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(12.dp))
-                                .background(colors.subtle)
+                                .background(colors.card)
                                 .border(0.5.dp, colors.line, RoundedCornerShape(12.dp))
                                 .padding(12.dp),
                         ) {

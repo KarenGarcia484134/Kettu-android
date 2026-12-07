@@ -1,16 +1,21 @@
 package sh.kettu.android.system
 
+import androidx.compose.ui.graphics.toArgb
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import sh.kettu.android.app.KettuStrings
+import sh.kettu.android.theme.DarkKettuColors
+import sh.kettu.android.theme.LightKettuColors
 import sh.kettu.kit.model.LastTurn
 import sh.kettu.kit.model.PlanItem
 import sh.kettu.kit.model.PlanProgress
 import sh.kettu.kit.model.SessionAttention
 import sh.kettu.kit.model.SessionOrigin
 import sh.kettu.kit.model.SessionStatus
+import sh.kettu.kit.push.HostAttention
 import sh.kettu.kit.push.NotificationChoices
 
 class LiveUpdateReducerTest {
@@ -37,6 +42,7 @@ class LiveUpdateReducerTest {
         isShowingInForeground: Boolean = false,
         choices: NotificationChoices = NotificationChoices(),
         hostOnline: Boolean = true,
+        pendingApproval: LivePendingApproval? = null,
     ): LiveSessionSnapshot = LiveSessionSnapshot(
         hostId = hostId,
         hostName = hostName,
@@ -59,6 +65,7 @@ class LiveUpdateReducerTest {
         isShowingInForeground = isShowingInForeground,
         choices = choices,
         hostOnline = hostOnline,
+        pendingApproval = pendingApproval,
     )
 
     @Test
@@ -202,9 +209,19 @@ class LiveUpdateReducerTest {
         assertEquals(LiveUpdatePhase.ERROR, state.phase)
         assertEquals("5-hour", state.limitLabel)
         assertEquals(resetsAt, state.limitResetsAtMs)
-        assertEquals("1h 20m", LiveUpdateReducer.formatLimitCountdown(state.limitResetsAtMs, now))
-        assertEquals("1h20m", LiveUpdateReducer.formatShortLimitCountdown(state.limitResetsAtMs, now))
-        assertNull(LiveUpdateReducer.formatLimitCountdown(state.limitResetsAtMs, resetsAt + 1_000L))
+        val prevLocale = KettuStrings.currentLocale
+        try {
+            KettuStrings.currentLocale = "en"
+            assertEquals("1h 20m", LiveUpdateReducer.formatLimitCountdown(state.limitResetsAtMs, now))
+            assertEquals("1h20m", LiveUpdateReducer.formatShortLimitCountdown(state.limitResetsAtMs, now))
+            assertNull(LiveUpdateReducer.formatLimitCountdown(state.limitResetsAtMs, resetsAt + 1_000L))
+
+            KettuStrings.currentLocale = "zh-CN"
+            assertEquals("1 小时 20 分钟", LiveUpdateReducer.formatLimitCountdown(state.limitResetsAtMs, now))
+            assertEquals("1时20分", LiveUpdateReducer.formatShortLimitCountdown(state.limitResetsAtMs, now))
+        } finally {
+            KettuStrings.currentLocale = prevLocale
+        }
     }
 
     @Test
@@ -631,5 +648,261 @@ class LiveUpdateReducerTest {
         assertTrue(privItem.redacted)
         assertNull(privItem.title)
         assertNull(privItem.agentName)
+    }
+
+    @Test
+    fun liveUpdateContentLeadsWithLeadSessionAndUsesRealProgressBarSpec() {
+        val reducer = LiveUpdateReducer()
+        val s1 = session(
+            hostName = "friendMac",
+            sessionId = "s-1",
+            agentId = "antigravity~main",
+            agentName = "Google Antigravity",
+            title = "Agent Gateway And API Integration Design",
+            plan = PlanProgress(done = 2, total = 5, current = PlanProgress.Step(2, "Verify endpoints")),
+            turnStartedAtMs = 1_000L,
+        )
+        val s2 = session(
+            hostName = "friendMac",
+            sessionId = "s-2",
+            agentId = "antigravity~main",
+            agentName = "Google Antigravity",
+            title = "iOS App Cross-Platform Migration",
+            plan = PlanProgress(done = 4, total = 4, current = null),
+            turnStartedAtMs = 2_000L,
+        )
+
+        val state = reducer.reduce(
+            sessions = listOf(s1, s2),
+            appInForeground = false,
+            showLockScreenDetails = true,
+            nowMs = 3_000L,
+        )
+        assertTrue(state.canFetchDigest)
+
+        val prevLocale = KettuStrings.currentLocale
+        try {
+            KettuStrings.currentLocale = "zh-CN"
+            val content = buildLiveUpdateContent(state, nowMs = 3_000L)
+            assertEquals("Agent Gateway And API Integration Design", content.title)
+            assertEquals("第 3/5 步 · Verify endpoints", content.body)
+            assertEquals("friendMac · 另有 1 个运行中", content.subText)
+            assertEquals("2/5", content.chipText)
+
+            val barSpec = resolveLiveProgressBarSpec(state)
+            assertTrue(barSpec is LiveProgressBarSpec.Segmented)
+            val segmented = barSpec as LiveProgressBarSpec.Segmented
+            assertEquals(
+                listOf(
+                    LiveProgressSegmentKind.COMPLETED,
+                    LiveProgressSegmentKind.COMPLETED,
+                    LiveProgressSegmentKind.ACTIVE,
+                    LiveProgressSegmentKind.PENDING,
+                    LiveProgressSegmentKind.PENDING,
+                ),
+                segmented.segments,
+            )
+            assertEquals(250, segmented.progress)
+
+            // A running session whose plan is already 4/4 falls back cleanly to indeterminate progress.
+            val completedPlanOnly = reducer.reduce(
+                sessions = listOf(s2),
+                appInForeground = false,
+                showLockScreenDetails = true,
+                nowMs = 4_000L,
+            )
+            assertEquals(LiveProgressBarSpec.Indeterminate, resolveLiveProgressBarSpec(completedPlanOnly))
+        } finally {
+            KettuStrings.currentLocale = prevLocale
+        }
+    }
+
+    @Test
+    fun fluidCloudCapsuleChipPrioritizesPlanAndYieldsToChronometerWhenNoPlan() {
+        val reducer = LiveUpdateReducer()
+        val prevLocale = KettuStrings.currentLocale
+        try {
+            KettuStrings.currentLocale = "zh-CN"
+
+            // 单会话无多步 Plan 运行中：chipText 返回 null，让胶囊右翼展示系统原生实时计时器
+            val runningNoPlan = reducer.reduce(
+                sessions = listOf(session(sessionId = "s-run", status = SessionStatus.RUNNING, plan = null)),
+                appInForeground = false,
+                showLockScreenDetails = true,
+                nowMs = 5_000L,
+            )
+            assertNull(buildLiveShortCriticalChip(runningNoPlan, nowMs = 5_000L))
+
+            // 单会话隐私隐藏运行中：同样返回 null，保持原生计时器且不泄露信息
+            val runningRedacted = reducer.reduce(
+                sessions = listOf(session(sessionId = "s-run", status = SessionStatus.RUNNING, plan = PlanProgress(2, 5))),
+                appInForeground = false,
+                showLockScreenDetails = false,
+                nowMs = 6_000L,
+            )
+            assertNull(buildLiveShortCriticalChip(runningRedacted, nowMs = 6_000L))
+
+            // 单会话有多步未完成 Plan：优先展示步数 2/5
+            val runningWithPlan = reducer.reduce(
+                sessions = listOf(session(sessionId = "s-run", status = SessionStatus.RUNNING, plan = PlanProgress(2, 5))),
+                appInForeground = false,
+                showLockScreenDetails = true,
+                nowMs = 7_000L,
+            )
+            assertEquals("2/5", buildLiveShortCriticalChip(runningWithPlan, nowMs = 7_000L))
+
+            // 多会话并发无 Plan：展示并发总数
+            val multiRunning = reducer.reduce(
+                sessions = listOf(
+                    session(sessionId = "s-1", status = SessionStatus.RUNNING),
+                    session(sessionId = "s-2", status = SessionStatus.RUNNING),
+                    session(sessionId = "s-3", status = SessionStatus.RUNNING),
+                ),
+                appInForeground = false,
+                showLockScreenDetails = true,
+                nowMs = 8_000L,
+            )
+            assertEquals("3运行中", buildLiveShortCriticalChip(multiRunning, nowMs = 8_000L))
+
+            // WAITING 单请求 / 多请求 / 脱敏
+            val waitingSingle = reducer.reduce(
+                sessions = listOf(session(sessionId = "s-w1", status = SessionStatus.AWAITING_PERMISSION, permissionCount = 1)),
+                appInForeground = false,
+                showLockScreenDetails = true,
+                nowMs = 9_000L,
+            )
+            assertEquals("待审批", buildLiveShortCriticalChip(waitingSingle, nowMs = 9_000L))
+
+            val waitingRedacted = reducer.reduce(
+                sessions = listOf(session(sessionId = "s-w1", status = SessionStatus.AWAITING_PERMISSION, permissionCount = 1)),
+                appInForeground = false,
+                showLockScreenDetails = false,
+                nowMs = 9_500L,
+            )
+            assertEquals("1待批", buildLiveShortCriticalChip(waitingRedacted, nowMs = 9_500L))
+
+            val waitingMulti = reducer.reduce(
+                sessions = listOf(
+                    session(sessionId = "s-w1", status = SessionStatus.AWAITING_PERMISSION, permissionCount = 1),
+                    session(sessionId = "s-w2", status = SessionStatus.AWAITING_PERMISSION, permissionCount = 1),
+                ),
+                appInForeground = false,
+                showLockScreenDetails = true,
+                nowMs = 10_000L,
+            )
+            assertEquals("2待批", buildLiveShortCriticalChip(waitingMulti, nowMs = 10_000L))
+        } finally {
+            KettuStrings.currentLocale = prevLocale
+        }
+    }
+
+    @Test
+    fun fluidCloudApprovalActionsRespectBiometricAndLockScreenPrivacy() {
+        val reducer = LiveUpdateReducer()
+        val approval = LivePendingApproval(
+            allowOnce = HostAttention.AllowOnce(requestId = "req-42", optionId = "opt-allow-once"),
+            summary = "Run ./gradlew :app:testDebugUnitTest",
+        )
+        val waitingSnap = session(
+            sessionId = "s-wait",
+            status = SessionStatus.AWAITING_PERMISSION,
+            permissionCount = 1,
+            pendingApproval = approval,
+        )
+
+        // 1. 正常单请求且未开启生物验证：提供「拒绝 + 允许一次」双钮，且正文优先展示待审批命令摘要
+        val normalState = reducer.reduce(
+            sessions = listOf(waitingSnap),
+            appInForeground = false,
+            showLockScreenDetails = true,
+            nowMs = 2_000L,
+            requireBiometricForAllow = false,
+        )
+        val normalActions = resolveLiveNotificationActions(normalState)
+        assertTrue(normalActions is LiveNotificationActionsSpec.Approval)
+        normalActions as LiveNotificationActionsSpec.Approval
+        assertEquals("req-42", normalActions.requestId)
+        assertEquals("opt-allow-once", normalActions.optionId)
+        assertTrue(normalActions.allowOnceEnabled)
+        assertEquals("Run ./gradlew :app:testDebugUnitTest", buildLiveUpdateContent(normalState, 2_000L).body)
+
+        // 2. 开启「允许前需生物验证」：仅允许拒绝，禁用允许一次按钮
+        val biometricState = reducer.reduce(
+            sessions = listOf(waitingSnap),
+            appInForeground = false,
+            showLockScreenDetails = true,
+            nowMs = 3_000L,
+            requireBiometricForAllow = true,
+        )
+        val biometricActions = resolveLiveNotificationActions(biometricState) as LiveNotificationActionsSpec.Approval
+        assertFalse(biometricActions.allowOnceEnabled)
+
+        // 3. 开启「锁屏隐藏敏感内容」：不透出 allowOnce，彻底隐藏审批按钮
+        val redactedState = reducer.reduce(
+            sessions = listOf(waitingSnap),
+            appInForeground = false,
+            showLockScreenDetails = false,
+            nowMs = 4_000L,
+            requireBiometricForAllow = false,
+        )
+        assertNull(redactedState.leadAllowOnce)
+        assertEquals(LiveNotificationActionsSpec.None, resolveLiveNotificationActions(redactedState))
+
+        // 4. 多请求并发待审批：收敛为单一「打开总览」动作
+        val multiWaiting = reducer.reduce(
+            sessions = listOf(
+                waitingSnap,
+                session(sessionId = "s-wait-2", status = SessionStatus.AWAITING_PERMISSION, permissionCount = 1),
+            ),
+            appInForeground = false,
+            showLockScreenDetails = true,
+            nowMs = 5_000L,
+        )
+        assertNull(multiWaiting.leadAllowOnce)
+        assertEquals(LiveNotificationActionsSpec.OpenOverview, resolveLiveNotificationActions(multiWaiting))
+    }
+
+    @Test
+    fun fluidCloudUsesFoxOrangeForWaitingAndFullBarsForDoneAndLimit() {
+        // D4：浅色与深色模式 WAITING 强调色统一为狐狸橙 attDot
+        assertEquals(
+            LightKettuColors.attDot.toArgb(),
+            resolveLiveAccentColorArgb(LiveUpdatePhase.WAITING, LightKettuColors),
+        )
+        assertEquals(
+            DarkKettuColors.attDot.toArgb(),
+            resolveLiveAccentColorArgb(LiveUpdatePhase.WAITING, DarkKettuColors),
+        )
+
+        // D5：DONE 满格绿条 + 知道了；LIMIT 满格红条 + 知道了；普通 ERROR 无满格条（走 BigTextStyle）+ 知道了
+        val doneState = LiveUpdateState(phase = LiveUpdatePhase.DONE, leadKey = "h:s1")
+        assertEquals(LiveTerminalBarSpec.FullSuccess, resolveTerminalProgressBarSpec(doneState))
+        assertEquals(
+            LiveNotificationActionsSpec.DismissTransient("h:s1"),
+            resolveLiveNotificationActions(doneState),
+        )
+
+        val limitState = LiveUpdateState(
+            phase = LiveUpdatePhase.ERROR,
+            leadKey = "h:s2",
+            limitLabel = "5-hour",
+            limitResetsAtMs = 999_999L,
+        )
+        assertEquals(LiveTerminalBarSpec.FullLimitDanger, resolveTerminalProgressBarSpec(limitState))
+        assertEquals(
+            LiveNotificationActionsSpec.DismissTransient("h:s2"),
+            resolveLiveNotificationActions(limitState),
+        )
+
+        val plainErrorState = LiveUpdateState(
+            phase = LiveUpdatePhase.ERROR,
+            leadKey = "h:s3",
+            leadError = "Process exited with code 1",
+        )
+        assertNull(resolveTerminalProgressBarSpec(plainErrorState))
+        assertEquals(
+            LiveNotificationActionsSpec.DismissTransient("h:s3"),
+            resolveLiveNotificationActions(plainErrorState),
+        )
     }
 }

@@ -17,8 +17,14 @@ import sh.kettu.kit.core.HostRpcException
 import sh.kettu.kit.core.binaryUploadRef
 import sh.kettu.kit.core.bytes
 import sh.kettu.kit.core.bool
+import sh.kettu.kit.core.int
 import sh.kettu.kit.core.str
 import sh.kettu.kit.model.Attachment
+import sh.kettu.kit.model.BotGrantLevel
+import sh.kettu.kit.model.BotHostProjectMode
+import sh.kettu.kit.model.BotSshAccessDecision
+import sh.kettu.kit.model.BotSshGrantLevel
+import sh.kettu.kit.model.BotTargetAccessDecision
 import sh.kettu.kit.model.ContextEstimates
 import sh.kettu.kit.model.ControlAskEntry
 import sh.kettu.kit.model.ConversationSearch
@@ -44,6 +50,10 @@ import sh.kettu.kit.model.SessionSnapshot
 import sh.kettu.kit.model.SessionSummary
 import sh.kettu.kit.model.SettingsChangeEntry
 import sh.kettu.kit.model.SideChatAgent
+import sh.kettu.kit.model.SshAccessDecision
+import sh.kettu.kit.model.SshAccessLease
+import sh.kettu.kit.model.SshExecDecision
+import sh.kettu.kit.model.SshRolloutDecision
 import sh.kettu.kit.model.SurfaceAccessEntry
 import sh.kettu.kit.model.WorktreeInspection
 import java.util.UUID
@@ -251,6 +261,134 @@ suspend fun HostClient.answerSettingsChange(
         put("entryId", entryId)
         put("decision", decision.rawValue)
     })
+}
+
+/** Answers an in-session Bot target access card (`sessions.answerBotTargetAccess`). */
+suspend fun HostClient.answerBotTargetAccess(
+    sessionId: String,
+    entryId: String,
+    decision: BotTargetAccessDecision,
+    projectMode: BotHostProjectMode? = null,
+    projectPaths: List<String>? = null,
+    level: BotGrantLevel? = null,
+) {
+    send(
+        "sessions.answerBotTargetAccess",
+        buildJsonObject {
+            put("sessionId", sessionId)
+            put("entryId", entryId)
+            put("decision", decision.rawValue)
+            if (projectMode != null) put("projectMode", projectMode.rawValue)
+            if (projectPaths != null) {
+                put("projectPaths", JsonArray(projectPaths.map { JsonPrimitive(it) }))
+            }
+            if (level != null) put("level", level.rawValue)
+        },
+    )
+}
+
+/** Answers an in-session Bot managed SSH access card (`sessions.answerBotSshAccess`). */
+suspend fun HostClient.answerBotSshAccess(
+    sessionId: String,
+    entryId: String,
+    decision: BotSshAccessDecision,
+    level: BotSshGrantLevel? = null,
+) {
+    send(
+        "sessions.answerBotSshAccess",
+        buildJsonObject {
+            put("sessionId", sessionId)
+            put("entryId", entryId)
+            put("decision", decision.rawValue)
+            if (level != null) put("level", level.rawValue)
+        },
+    )
+}
+
+/** 响应普通会话中的托管 SSH 访问租约申请卡片（`sessions.answerSshAccess`）。 */
+suspend fun HostClient.answerSshAccess(
+    sessionId: String,
+    entryId: String,
+    decision: SshAccessDecision,
+    durationMinutes: Int? = null,
+) {
+    send(
+        "sessions.answerSshAccess",
+        buildJsonObject {
+            put("sessionId", sessionId)
+            put("entryId", entryId)
+            put("decision", decision.rawValue)
+            // 拒绝决策按协议不携带 durationMinutes 字段
+            if (decision != SshAccessDecision.DENY && durationMinutes != null) {
+                put("durationMinutes", durationMinutes)
+            }
+        },
+    )
+}
+
+/** 响应普通会话中的托管 SSH 命令执行审批卡片（`sessions.answerSshExec`）。 */
+suspend fun HostClient.answerSshExec(
+    sessionId: String,
+    entryId: String,
+    decision: SshExecDecision,
+    canary: Boolean? = null,
+    canaryAlias: String? = null,
+) {
+    send(
+        "sessions.answerSshExec",
+        buildJsonObject {
+            put("sessionId", sessionId)
+            put("entryId", entryId)
+            put("decision", decision.rawValue)
+            // 取消决策按协议不携带试跑相关字段
+            if (decision == SshExecDecision.RUN) {
+                if (canary != null) put("canary", canary)
+                if (!canaryAlias.isNullOrBlank()) put("canaryAlias", canaryAlias)
+            }
+        },
+    )
+}
+
+/** 响应托管 SSH 试跑完成后的全量执行确认卡片（`sessions.answerSshRollout`）。 */
+suspend fun HostClient.answerSshRollout(
+    sessionId: String,
+    entryId: String,
+    decision: SshRolloutDecision,
+) {
+    send(
+        "sessions.answerSshRollout",
+        buildJsonObject {
+            put("sessionId", sessionId)
+            put("entryId", entryId)
+            put("decision", decision.rawValue)
+        },
+    )
+}
+
+/**
+ * 拉取主机上活跃的托管 SSH 访问租约列表（`ssh.listLeases`）。
+ * 若旧版主机尚未实现该接口，安全降级为空列表。
+ */
+suspend fun HostClient.listSshLeases(sessionId: String? = null): List<SshAccessLease> = try {
+    val params = buildJsonObject {
+        if (sessionId != null) put("sessionId", sessionId)
+    }
+    call("ssh.listLeases", params)
+} catch (e: HostRpcException) {
+    if (e.isMethodUnavailable) emptyList() else throw e
+}
+
+/** 撤销单条或全部活跃的托管 SSH 访问租约（`ssh.revokeLease`），返回实际撤销数量。 */
+suspend fun HostClient.revokeSshLease(
+    leaseId: String? = null,
+    all: Boolean? = null,
+): Int {
+    val params = buildJsonObject {
+        if (leaseId != null) put("leaseId", leaseId)
+        if (all != null) put("all", all)
+    }
+    val result = channel.request("ssh.revokeLease", params) as? JsonObject
+    return result?.int("revoked") ?: 0
 }
 
 suspend fun HostClient.undoSettingsChange(sessionId: String, entryId: String) {

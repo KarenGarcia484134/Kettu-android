@@ -241,7 +241,7 @@ class ConnectionRelayPhase2AppTest {
             "Mac Studio",
             "设备",
         )
-        assertEquals("单向连接： 这台设备可访问 Mac Studio，Mac Studio 不会获得这台设备的访问权限。", zhOneWay)
+        assertEquals("单向连接： 此 设备 可以访问 Mac Studio；Mac Studio 不会获得访问此 设备 的权限。", zhOneWay)
         assertFalse(zhOneWay.contains("%"))
 
         val zhOfflineWarn = KettuStrings.tf(

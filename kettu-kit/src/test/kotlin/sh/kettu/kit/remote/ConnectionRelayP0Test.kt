@@ -938,6 +938,7 @@ class ConnectionRelayP0Test {
                                     hostEnd = hostEnd,
                                     relay = hostRelay,
                                     addresses = listOf(directAddr),
+                                    handshakeDelayMs = 80L,
                                     onStandbyJoined = {
                                         joinedStandbySockets.add(url to sock)
                                         firstStandbyReady.complete(Unit)

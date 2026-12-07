@@ -2,9 +2,13 @@ package sh.kettu.android.ui.terminal
 
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.Intent
+import android.net.Uri
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -21,6 +25,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -30,7 +35,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -54,6 +59,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.AnnotatedString
@@ -80,12 +86,16 @@ import sh.kettu.android.theme.KettuMonoFont
 import sh.kettu.android.theme.KettuType
 import sh.kettu.android.theme.Palette
 import sh.kettu.android.ui.common.AlertDialog
+import sh.kettu.android.ui.common.DotMatrix
+import sh.kettu.android.ui.common.DropdownMenu
 import sh.kettu.android.ui.common.KettuButton
 import sh.kettu.android.ui.common.KettuButtonStyle
 import sh.kettu.android.ui.common.KettuCard
 import sh.kettu.android.ui.common.KettuTag
+import sh.kettu.android.ui.common.SiteIconBadge
 import sh.kettu.android.ui.main.SecondaryTopBar
 import sh.kettu.kit.core.str
+import sh.kettu.kit.model.SessionBrowserTab
 import sh.kettu.kit.model.TerminalEvent
 import sh.kettu.kit.model.TerminalFlow
 import sh.kettu.kit.model.TerminalInfo
@@ -116,9 +126,15 @@ fun TerminalPanelScreen(
 ) {
     val colors = Palette.colors
     val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     val hostUi by host.state.collectAsState()
+    val browserTabs = hostUi.browserTabsBySession[sessionRef.sessionId].orEmpty()
+    var showBrowserTabs by remember(sessionRef) { mutableStateOf(false) }
+    LaunchedEffect(browserTabs.isEmpty()) {
+        if (browserTabs.isEmpty()) showBrowserTabs = false
+    }
 
     val sessionSummary = remember(hostUi.sessions, sessionRef.sessionId) {
         hostUi.sessions.firstOrNull { it.id == sessionRef.sessionId }
@@ -222,8 +238,9 @@ fun TerminalPanelScreen(
         }
     }
 
-    // 初次进入尝试拉取终端列表
-    LaunchedEffect(host.id, projectPath) {
+    // Load terminals and open browser tabs attached to this session on entry.
+    LaunchedEffect(host.id, projectPath, sessionRef.sessionId) {
+        host.refreshBrowserTabs(sessionRef.sessionId)
         loadTerminals()
     }
 
@@ -305,56 +322,70 @@ fun TerminalPanelScreen(
             .imePadding(),
     ) {
         SecondaryTopBar(
-            title = KettuStrings.t("Terminal"),
+            title = if (showBrowserTabs) KettuStrings.t("Browser tabs") else KettuStrings.t("Terminal"),
             subtitle = projectPath.substringAfterLast('/').ifBlank { hostUi.name },
             onBack = onBack,
             trailing = {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    // 字号缩小/放大
-                    Box(
-                        modifier = Modifier
-                            .size(34.dp)
-                            .clip(CircleShape)
-                            .background(colors.card)
-                            .border(0.5.dp, colors.line, CircleShape)
-                            .clickable { fontSizeSp = (fontSizeSp - 1).coerceAtLeast(10) },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text("A-", style = KettuType.tag, color = colors.ink)
+                if (!showBrowserTabs) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        // Decrease / increase terminal font size
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(colors.card)
+                                .border(0.5.dp, colors.line, CircleShape)
+                                .clickable { fontSizeSp = (fontSizeSp - 1).coerceAtLeast(10) },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text("A-", style = KettuType.tag, color = colors.ink)
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(colors.card)
+                                .border(0.5.dp, colors.line, CircleShape)
+                                .clickable { fontSizeSp = (fontSizeSp + 1).coerceAtMost(18) },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text("A+", style = KettuType.tag, color = colors.ink)
+                        }
+                        // Clear active terminal buffer
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(colors.card)
+                                .border(0.5.dp, colors.line, CircleShape)
+                                .clickable {
+                                    activeTerminal?.let { t ->
+                                        bufferOf(t.id).clear()
+                                        bumpRevision(t.id)
+                                    }
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            KettuIconView(icon = KettuIcon.Trash, size = 15.dp, tint = colors.ink)
+                        }
                     }
+                } else {
                     Box(
                         modifier = Modifier
                             .size(34.dp)
                             .clip(CircleShape)
                             .background(colors.card)
                             .border(0.5.dp, colors.line, CircleShape)
-                            .clickable { fontSizeSp = (fontSizeSp + 1).coerceAtMost(18) },
+                            .clickable { host.refreshBrowserTabs(sessionRef.sessionId) },
                         contentAlignment = Alignment.Center,
                     ) {
-                        Text("A+", style = KettuType.tag, color = colors.ink)
-                    }
-                    // 清空当前视图
-                    Box(
-                        modifier = Modifier
-                            .size(34.dp)
-                            .clip(CircleShape)
-                            .background(colors.card)
-                            .border(0.5.dp, colors.line, CircleShape)
-                            .clickable {
-                                activeTerminal?.let { t ->
-                                    bufferOf(t.id).clear()
-                                    bumpRevision(t.id)
-                                }
-                            },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        KettuIconView(icon = KettuIcon.Trash, size = 15.dp, tint = colors.ink)
+                        KettuIconView(icon = KettuIcon.Refresh, size = 15.dp, tint = colors.ink)
                     }
                 }
             },
         )
 
-        // 终端标签栏（可横滑切换 + 新建终端按钮）
+        // Terminal and session browser tab strip
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -365,7 +396,7 @@ fun TerminalPanelScreen(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             terminals.forEach { term ->
-                val isSelected = term.id == selectedId
+                val isSelected = !showBrowserTabs && term.id == selectedId
                 val isEnded = term.exitCode != null || term.id in staleIds
                 Row(
                     modifier = Modifier
@@ -381,6 +412,7 @@ fun TerminalPanelScreen(
                                 renamingTarget = term
                                 renameDraft = term.name
                             } else {
+                                showBrowserTabs = false
                                 selectedId = term.id
                             }
                         }
@@ -436,14 +468,72 @@ fun TerminalPanelScreen(
                     .clip(RoundedCornerShape(9.dp))
                     .background(colors.primaryBg)
                     .clickable(enabled = !locked) {
+                        showBrowserTabs = false
                         scope.launch { createNewTerminal() }
                     },
                 contentAlignment = Alignment.Center,
             ) {
                 KettuIconView(icon = KettuIcon.Plus, size = 15.dp, tint = colors.primaryInk)
             }
+
+            // Open desktop browser tabs surface switcher (shown whenever the session has open browser tabs)
+            if (browserTabs.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (showBrowserTabs) colors.controlTint else colors.subtle)
+                        .border(
+                            0.5.dp,
+                            if (showBrowserTabs) colors.control.copy(alpha = 0.65f) else colors.line,
+                            RoundedCornerShape(10.dp),
+                        )
+                        .clickable { showBrowserTabs = true }
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    KettuIconView(
+                        icon = KettuIcon.Browser,
+                        size = 13.dp,
+                        tint = if (showBrowserTabs) colors.control else colors.ink2,
+                    )
+                    Text(
+                        text = KettuStrings.tf("Browser (%lld)", browserTabs.size),
+                        style = KettuType.tag.copy(
+                            fontWeight = if (showBrowserTabs) FontWeight.SemiBold else FontWeight.Medium,
+                        ),
+                        color = if (showBrowserTabs) colors.control else colors.ink,
+                        maxLines = 1,
+                    )
+                }
+            }
         }
 
+        if (showBrowserTabs) {
+            BrowserTabsSurface(
+                tabs = browserTabs,
+                onMention = { tab ->
+                    host.sessionModel(sessionRef.sessionId).referenceBrowserTab(tab)
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    app.showToast(KettuStrings.tf("Referenced %@", tab.mentionToken))
+                    onBack()
+                },
+                onOpenUrl = { url ->
+                    runCatching {
+                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                    }.onFailure {
+                        app.showToast(KettuStrings.t("Cannot open link"))
+                    }
+                },
+                onCopyUrl = { url ->
+                    clipboard.setText(AnnotatedString(url))
+                    app.showToast(KettuStrings.t("Copied"))
+                },
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+            )
+        } else {
         // Agent 占用 / 用户接管 控制状态条
         if (activeTerminal != null && !locked && (activeTerminal.owner != null || activeHeldByAgent || activeHeldByYou)) {
             Row(
@@ -513,7 +603,7 @@ fun TerminalPanelScreen(
             when {
                 loading && activeTerminal == null -> {
                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        CircularProgressIndicator(color = colors.control)
+                        DotMatrix(size = 18.dp, color = colors.fox, animated = true)
                     }
                 }
                 activeTerminal == null -> {
@@ -815,6 +905,7 @@ fun TerminalPanelScreen(
                 }
             }
         }
+        }
     }
 
     // 重命名终端标签弹窗
@@ -856,6 +947,163 @@ fun TerminalPanelScreen(
                 }
             },
         )
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun BrowserTabsSurface(
+    tabs: List<SessionBrowserTab>,
+    onMention: (SessionBrowserTab) -> Unit,
+    onOpenUrl: (String) -> Unit,
+    onCopyUrl: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = Palette.colors
+    val haptic = LocalHapticFeedback.current
+    Column(
+        modifier = modifier
+            .background(colors.desk),
+    ) {
+        Text(
+            text = KettuStrings.t("Tap a tab to reference it in your message."),
+            style = KettuType.facts,
+            color = colors.ink3,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+        )
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            items(items = tabs, key = { it.id }) { tab ->
+                var menuOpen by remember(tab.id) { mutableStateOf(false) }
+                Box {
+                    KettuCard(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .combinedClickable(
+                                onClick = { onMention(tab) },
+                                onLongClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    menuOpen = true
+                                },
+                            ),
+                        padding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            SiteIconBadge(
+                                url = tab.webUrl,
+                                size = 24.dp,
+                                cornerRadius = 6.dp,
+                                fallbackIcon = KettuIcon.Browser,
+                                fallbackTint = colors.ink2,
+                            )
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text(
+                                        text = tab.displayName,
+                                        style = KettuType.rowTitle.copy(fontSize = 14.5.sp),
+                                        color = colors.ink,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false),
+                                    )
+                                    if (tab.active) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(7.dp)
+                                                .clip(CircleShape)
+                                                .background(colors.online),
+                                        )
+                                    }
+                                    when (tab.opener) {
+                                        SessionBrowserTab.Opener.USER -> KettuTag(
+                                            text = KettuStrings.t("Opened by you"),
+                                            color = colors.paneYouInk,
+                                            background = colors.controlTint,
+                                        )
+                                        SessionBrowserTab.Opener.AGENT -> KettuTag(
+                                            text = KettuStrings.t("Opened by agent"),
+                                            color = colors.paneAgentInk,
+                                            background = colors.attTint,
+                                        )
+                                        else -> Unit
+                                    }
+                                }
+                                tab.subtitle?.let { sub ->
+                                    Text(
+                                        text = sub,
+                                        style = KettuType.tag,
+                                        color = colors.ink3,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                            Text(
+                                text = tab.mentionToken,
+                                style = KettuType.code.copy(fontSize = 11.sp),
+                                color = colors.control,
+                                maxLines = 1,
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .clip(CircleShape)
+                                    .clickable { menuOpen = true },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                KettuIconView(icon = KettuIcon.More, size = 15.dp, tint = colors.ink3)
+                            }
+                        }
+                    }
+
+                    DropdownMenu(
+                        expanded = menuOpen,
+                        onDismissRequest = { menuOpen = false },
+                        modifier = Modifier.background(colors.card),
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text(KettuStrings.t("Reference in message"), style = KettuType.body, color = colors.ink) },
+                            leadingIcon = { KettuIconView(icon = KettuIcon.At, size = 16.dp, tint = colors.control) },
+                            onClick = {
+                                menuOpen = false
+                                onMention(tab)
+                            },
+                        )
+                        tab.webUrl?.let { webUrl ->
+                            DropdownMenuItem(
+                                text = { Text(KettuStrings.t("Open in browser"), style = KettuType.body, color = colors.ink) },
+                                leadingIcon = { KettuIconView(icon = KettuIcon.External, size = 16.dp, tint = colors.iconInk) },
+                                onClick = {
+                                    menuOpen = false
+                                    onOpenUrl(webUrl)
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text(KettuStrings.t("Copy link"), style = KettuType.body, color = colors.ink) },
+                                leadingIcon = { KettuIconView(icon = KettuIcon.Copy, size = 16.dp, tint = colors.iconInk) },
+                                onClick = {
+                                    menuOpen = false
+                                    onCopyUrl(webUrl)
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

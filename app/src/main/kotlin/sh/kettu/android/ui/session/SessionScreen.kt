@@ -5,14 +5,21 @@ import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -21,6 +28,8 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.indication
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,6 +43,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -52,12 +62,12 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
@@ -79,7 +89,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -88,22 +98,25 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -111,6 +124,8 @@ import sh.kettu.android.app.AppModel
 import sh.kettu.android.app.AppRoute
 import sh.kettu.android.app.HostModel
 import sh.kettu.android.app.KettuStrings
+import sh.kettu.android.app.MarketTabKind
+import sh.kettu.android.app.RoutineRunRef
 import sh.kettu.android.app.SessionModel
 import sh.kettu.android.app.SessionPanelKind
 import sh.kettu.android.app.SessionRef
@@ -120,6 +135,7 @@ import sh.kettu.android.theme.KettuIcon
 import sh.kettu.android.theme.KettuIconView
 import sh.kettu.android.theme.KettuType
 import sh.kettu.android.theme.Palette
+import sh.kettu.android.theme.tabular
 import sh.kettu.android.ui.bots.BotChangeTimelineCard
 import sh.kettu.android.ui.bots.BotDispatchCard
 import sh.kettu.android.ui.bots.BotHandoffRow
@@ -134,18 +150,30 @@ import sh.kettu.android.ui.common.HostLinkVisual
 import sh.kettu.android.ui.common.ImageViewerDialog
 import sh.kettu.android.ui.common.KettuButton
 import sh.kettu.android.ui.common.KettuButtonStyle
+import sh.kettu.android.ui.common.kettuShadow
+import sh.kettu.android.ui.common.rememberKettuHaptics
+import sh.kettu.android.ui.common.KettuDialogTextField
+import sh.kettu.android.ui.common.KettuGlassStyle
 import sh.kettu.android.ui.common.KettuMarkdown
 import sh.kettu.android.ui.common.KettuSwitch
 import sh.kettu.android.ui.common.KettuTag
 import sh.kettu.android.ui.common.LinkConfirmationDialog
 import sh.kettu.android.ui.common.LinkTapDecision
+import sh.kettu.android.ui.common.LocalKettuHazeState
 import sh.kettu.android.ui.common.ModalBottomSheet
 import sh.kettu.android.ui.common.PlanProgressRing
 import sh.kettu.android.ui.common.ViewerImage
 import sh.kettu.android.ui.common.bottomSafeWithImePadding
 import sh.kettu.android.ui.common.createRemoteMediaViewerImage
+import sh.kettu.android.ui.common.kettuGlass
+import sh.kettu.android.ui.common.kettuHazeSource
+import sh.kettu.android.ui.common.kettuPressScale
+import sh.kettu.android.ui.common.rememberClosedBottomSafeClearanceDp
+import sh.kettu.android.ui.common.rememberImeVisibleState
+import sh.kettu.android.ui.common.rememberKettuHazeState
 import sh.kettu.android.ui.common.routeLinkTap
 import sh.kettu.android.ui.common.shareImage
+import sh.kettu.android.ui.composer.ComposerBottomBackdrop
 import sh.kettu.android.ui.composer.ComposerTray
 import sh.kettu.android.ui.composer.SessionInfoSheet
 import sh.kettu.android.ui.genui.GenUiTimelineCard
@@ -173,7 +201,12 @@ import sh.kettu.kit.client.undoMemory
 import sh.kettu.kit.client.undoSettingsChange
 import sh.kettu.kit.client.worktreeSetupLog
 import sh.kettu.kit.model.EditFromFacts
+import sh.kettu.kit.model.NoticeEntry
 import sh.kettu.kit.model.OutlineEntry
+import sh.kettu.kit.model.SessionOrigin
+import sh.kettu.kit.model.StopReason
+import sh.kettu.kit.model.ThreadScrollSettlePlan
+import sh.kettu.kit.model.PermissionScope
 import sh.kettu.kit.model.PlanEntry
 import sh.kettu.kit.model.PlanItem
 import sh.kettu.kit.model.ReportContext
@@ -183,6 +216,8 @@ import sh.kettu.kit.model.SessionWorktree
 import sh.kettu.kit.model.SideChatAgent
 import sh.kettu.kit.model.SideChatEntry
 import sh.kettu.kit.model.SideChatView
+import sh.kettu.kit.model.SshAccessOutcome
+import sh.kettu.kit.model.SshExecPhase
 import sh.kettu.kit.model.ThreadEntry
 import sh.kettu.kit.model.ThreadRequest
 import sh.kettu.kit.model.ToolEntry
@@ -211,13 +246,14 @@ fun SessionScreen(
     app: AppModel,
     host: HostModel,
     sessionRef: SessionRef,
+    routineRun: RoutineRunRef? = null,
     onBack: () -> Unit,
     onNavigate: (AppRoute) -> Unit,
 ) {
     val colors = Palette.colors
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
-    val haptic = LocalHapticFeedback.current
+    val haptics = rememberKettuHaptics()
     val scope = rememberCoroutineScope()
 
     val sessionModel = remember(host.id, sessionRef.sessionId) { host.sessionModel(sessionRef.sessionId) }
@@ -252,11 +288,32 @@ fun SessionScreen(
 
     val summary = sessionState.summary ?: host.sessionSummary(sessionRef.sessionId)
     val view = sessionState.sessionView
+    LaunchedEffect(view?.id, summary?.id) {
+        if (view != null || summary != null) {
+            app.backfillExternalSessionIfNeeded(
+                hostId = host.id,
+                sessionId = sessionRef.sessionId,
+                view = view,
+            )
+        }
+    }
     val agentId = view?.agentId ?: summary?.agentId ?: "claude-code"
     val projectFolder = summary?.folder ?: view?.projectPath ?: ""
     val title = sessionTitle(summary, view)?.takeIf { it.isNotBlank() } ?: KettuStrings.t("New session")
     val isArchived = summary?.archivedAt != null || hostState.isSessionArchived(sessionRef.sessionId)
     val isOnline = host.isOnline
+    // 当会话存在已授予且未撤销的托管 SSH 租约条目时，按需拉取主机活跃租约以驱动「撤销」按钮显示
+    val hasGrantedSshAccess = remember(sessionState.entries) {
+        sessionState.entries.any { entry ->
+            val outcome = (entry as? ThreadEntry.SshAccess)?.entry?.outcome
+            outcome is SshAccessOutcome.Granted && outcome.revoked != true
+        }
+    }
+    LaunchedEffect(sessionRef, isOnline, hasGrantedSshAccess) {
+        if (isOnline && hasGrantedSshAccess) {
+            host.refreshSshLeases(sessionRef.sessionId)
+        }
+    }
     val currentAgent = remember(hostState.agents, agentId) {
         hostState.agents.firstOrNull { it.id == agentId }
     }
@@ -293,17 +350,76 @@ fun SessionScreen(
     val pendingRequests = sessionState.pendingRequests
     val activeRequestIndex = sessionState.activeRequestIndex.coerceIn(0, (pendingRequests.size - 1).coerceAtLeast(0))
 
-    // 其他会话的待办数角标（显示在返回按钮旁）
-    val otherWaitingCount = remember(hostState.sessions, sessionRef.sessionId) {
-        hostState.sessions
-            .filter { it.id != sessionRef.sessionId && it.prepared == null && !hostState.isSessionArchived(it.id) }
-            .sumOf { it.permissionCount }
+    // Waiting permission badge count across ALL paired hosts (excluding the current session).
+    val allHostStates = appState.hosts.map { it.state.collectAsState().value }
+    val otherWaitingCount = remember(allHostStates, host.id, sessionRef.sessionId) {
+        computeWaitingElsewhereCount(
+            allHostStates = allHostStates,
+            currentHostId = host.id,
+            currentSessionId = sessionRef.sessionId,
+        )
     }
+
+    // Track brief "Back online" transition in the top bar subtitle after reconnecting.
+    var prevLinkVisual by remember(sessionRef) { mutableStateOf(hostState.linkVisual) }
+    var justReconnected by remember(sessionRef) { mutableStateOf(false) }
+    LaunchedEffect(hostState.linkVisual) {
+        val current = hostState.linkVisual
+        if (current == HostLinkVisual.Online &&
+            (prevLinkVisual == HostLinkVisual.Connecting || prevLinkVisual == HostLinkVisual.Reconnecting)
+        ) {
+            justReconnected = true
+            prevLinkVisual = current
+            delay(1800L)
+            justReconnected = false
+        } else {
+            if (current != HostLinkVisual.Online) justReconnected = false
+            prevLinkVisual = current
+        }
+    }
+
+    val parentId = summary?.parentId ?: view?.parentId
+    val isSubagent = summary?.origin == SessionOrigin.SUBAGENT || view?.origin == SessionOrigin.SUBAGENT || view?.subagent != null
+    val parentTitle = remember(parentId, hostState.sessions) {
+        parentId?.let { pid -> hostState.sessions.firstOrNull { it.id == pid }?.title }
+    }
+    val sessionViewers = hostState.sessionViewers[sessionRef.sessionId].orEmpty()
+    val openOnCount = if (sessionViewers.isNotEmpty()) sessionViewers.size + 1 else 1
+    val projectPath = summary?.projectPath ?: view?.projectPath ?: ""
+    val isScratch = summary?.scratch == true
+    val resolvedProject = remember(isScratch, projectPath, hostState.projects) {
+        if (isScratch) null else hostState.projects.firstOrNull { it.path == projectPath }
+    }
+    val topBarSubtitle = resolveSessionTitleSubtitle(
+        linkVisual = hostState.linkVisual,
+        justReconnected = justReconnected,
+        isSubagent = isSubagent,
+        parentId = parentId,
+        parentTitle = parentTitle,
+        branch = summary?.branch ?: summary?.worktree?.branch,
+        pr = summary?.pr,
+        projectIcon = resolvedProject?.icon,
+        projectName = if (isScratch) {
+            KettuStrings.t("No project")
+        } else {
+            resolvedProject?.name ?: projectFolder.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\')
+        },
+        hostName = hostState.name,
+        openOn = openOnCount,
+        isRepository = resolvedProject?.isRepository == true,
+        isScratch = isScratch,
+    )
 
     // 分组后的对话时间线与本地兜底大纲（按用户轮次增量复用，避免流式期间全表重建）
     val timelineGrouper = remember(sessionRef) { IncrementalTimelineGrouper() }
-    val timelineGroupResult = remember(sessionState.entries, sessionState.suggestions) {
-        Traces.section(Traces.BUILD_ROWS) { timelineGrouper.group(sessionState.entries, sessionState.suggestions) }
+    val timelineGroupResult = remember(sessionState.entries, sessionState.suggestions, sessionState.turnRunState) {
+        Traces.section(Traces.BUILD_ROWS) {
+            timelineGrouper.group(
+                entries = sessionState.entries,
+                suggestions = sessionState.suggestions,
+                lastTurnRunState = sessionState.turnRunState,
+            )
+        }
     }
     val timelineItems = timelineGroupResult.items
     val localOutline = timelineGroupResult.localOutline
@@ -328,16 +444,71 @@ fun SessionScreen(
         }
     }
 
-    // 对话流滚动状态与智能跟底
+    // Conversation scroll state with deterministic follow-bottom and settling jump-to-bottom.
     val listState = rememberLazyListState()
     var initialScrollDone by remember(sessionRef) { mutableStateOf(false) }
+    var followBottom by remember(sessionRef) { mutableStateOf(true) }
+    var hasNewBelow by remember(sessionRef) { mutableStateOf(false) }
+    var jumpJob by remember(sessionRef) { mutableStateOf<Job?>(null) }
+
+    val followSlop = with(LocalDensity.current) { 24.dp.toPx() }
+    val readerScroll = remember { ReaderScroll() }
 
     val isNearBottom by remember {
         derivedStateOf {
-            val total = listState.layoutInfo.totalItemsCount
+            val info = listState.layoutInfo
+            val total = info.totalItemsCount
             if (total == 0) return@derivedStateOf true
-            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-            lastVisible >= total - 3
+            info.distanceToEnd() <= followSlop * 2f
+        }
+    }
+
+    fun tailMetrics(): ThreadScrollSettlePlan.TailMetrics {
+        val info = listState.layoutInfo
+        val last = info.visibleItemsInfo.lastOrNull()
+        return ThreadScrollSettlePlan.TailMetrics(
+            totalItemCount = info.totalItemsCount,
+            lastVisibleIndex = last?.index ?: -1,
+            lastVisibleEndPx = if (last != null) last.offset + last.size else 0,
+            viewportEndPx = info.viewportEndOffset - info.afterContentPadding,
+        )
+    }
+
+    // Deterministic multi-pass jump-to-bottom: re-latches followBottom, settles across async
+    // markdown/diagram re-measurement passes, and cancels immediately on user drag.
+    fun jumpToBottom(animated: Boolean = true) {
+        jumpJob?.cancel()
+        readerScroll.clear()
+        followBottom = true
+        hasNewBelow = false
+        jumpJob = scope.launch {
+            listState.scrollToEnd(animated = animated)
+            var stablePasses = 0
+            for (pass in 0 until ThreadScrollSettlePlan.MAX_SETTLE_PASSES) {
+                delay(ThreadScrollSettlePlan.SETTLE_FRAME_DELAY_MS)
+                val dragging = readerScroll.peekMoved()
+                when (
+                    ThreadScrollSettlePlan.nextAction(
+                        metrics = tailMetrics(),
+                        userDragging = dragging,
+                        pass = pass,
+                        consecutiveStablePasses = stablePasses,
+                    )
+                ) {
+                    ThreadScrollSettlePlan.Action.DONE -> break
+                    ThreadScrollSettlePlan.Action.CANCELLED -> {
+                        followBottom = false
+                        break
+                    }
+                    ThreadScrollSettlePlan.Action.VERIFY_STABLE -> {
+                        stablePasses += 1
+                    }
+                    ThreadScrollSettlePlan.Action.SCROLL_TO_TAIL -> {
+                        stablePasses = 0
+                        listState.scrollToEnd(animated = false)
+                    }
+                }
+            }
         }
     }
 
@@ -348,22 +519,36 @@ fun SessionScreen(
         listState.scrollToItem(targetIndex.coerceAtLeast(0))
         listState.scrollToEnd()
         initialScrollDone = true
+        followBottom = true
+    }
+
+    // Mark new unseen tail activity whenever new entries arrive while the reader scrolled up.
+    LaunchedEffect(sessionState.threadRevision) {
+        if (initialScrollDone && !followBottom && !isNearBottom && timelineItems.isNotEmpty()) {
+            hasNewBelow = true
+        }
     }
 
     // Follows the end while the reader is at it, as rows come in and as a reply grows; scrolling
-    // away from it stops that until the reader comes back.
-    val followSlop = with(LocalDensity.current) { 24.dp.toPx() }
-    val readerScroll = remember { ReaderScroll() }
+    // away from it stops that until the reader comes back or taps Jump to bottom.
     LaunchedEffect(listState) {
-        var atEnd = true
         snapshotFlow { listState.layoutInfo }.collect {
-            // A slow phone can finish a whole drag before this runs, so the reader's scroll is noted as it happens.
             val readerMoved = readerScroll.take()
-            if (atEnd && !readerMoved && !listState.isScrollInProgress) {
-                // Launched, so a drag that takes the list over ends this scroll and not the watch.
-                launch { listState.scrollToEnd() }
+            if (readerMoved) {
+                jumpJob?.cancel()
+                val atBottomNow = listState.layoutInfo.distanceToEnd() <= followSlop
+                followBottom = atBottomNow
+                if (atBottomNow) hasNewBelow = false
+            } else if (followBottom && !listState.isScrollInProgress) {
+                if (listState.layoutInfo.distanceToEnd() > ThreadScrollSettlePlan.BOTTOM_TOLERANCE_PX) {
+                    launch { listState.scrollToEnd() }
+                }
             } else {
-                atEnd = listState.layoutInfo.distanceToEnd() <= followSlop
+                val atBottomNow = listState.layoutInfo.distanceToEnd() <= followSlop
+                if (atBottomNow) {
+                    followBottom = true
+                    hasNewBelow = false
+                }
             }
         }
     }
@@ -423,6 +608,7 @@ fun SessionScreen(
                 is SessionTimelineItem.Entry -> item.entry.id == entryId
                 is SessionTimelineItem.WorkGroup -> item.steps.any { it.id == entryId }
                 is SessionTimelineItem.WorkflowCard -> item.suggestion.id == entryId
+                is SessionTimelineItem.Changes -> item.id == entryId
                 is SessionTimelineItem.TurnFooter -> item.id == entryId || item.reply.id == entryId
             }
         }
@@ -532,7 +718,7 @@ fun SessionScreen(
                 withContext(Dispatchers.IO) { writeReportZipToUri(context, uri, zipBytes) }
                 problemReportFailures.remove(reportRequest.entry.id)
                 sessionModel.answerRequest(reportRequest, "saved", emptyMap()) {
-                    haptic.performHapticFeedback(HapticFeedbackType.Confirm)
+                    haptics.confirm()
                 }
                 app.showToast(KettuStrings.t("Saved locally"))
                 onSaved()
@@ -563,7 +749,7 @@ fun SessionScreen(
                 problemReportBusy = null
                 problemReportFailures.remove(reportRequest.entry.id)
                 sessionModel.answerRequest(reportRequest, "saved", emptyMap()) {
-                    haptic.performHapticFeedback(HapticFeedbackType.Confirm)
+                    haptics.confirm()
                 }
                 onSaved()
             },
@@ -599,7 +785,7 @@ fun SessionScreen(
                     "sent",
                     mapOf("reportId" to submitted.id),
                 ) {
-                    haptic.performHapticFeedback(HapticFeedbackType.Confirm)
+                    haptics.confirm()
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -692,29 +878,55 @@ fun SessionScreen(
         }
     }
 
+    // Live Haze backdrop source shared across floating PlanStrip, JumpButton, WaitingBelowChip,
+    // RequestDock, and concentric Liquid Glass ComposerTray.
+    val hazeState = rememberKettuHazeState()
+    val density = LocalDensity.current
+    var bottomTrayHeightPx by remember(sessionRef) { mutableIntStateOf(0) }
+    val bottomTrayHeightDp = with(density) { bottomTrayHeightPx.toDp() }
+    val lastTurnFailed = remember(sessionState.entries, sessionState.isRunning) {
+        if (sessionState.isRunning) {
+            false
+        } else {
+            when (val tail = sessionState.entries.lastOrNull()) {
+                is ThreadEntry.Notice -> tail.entry.severity == NoticeEntry.Severity.ERROR
+                is ThreadEntry.TurnEnd -> tail.entry.stopReason == StopReason.REFUSAL
+                else -> false
+            }
+        }
+    }
+
+    CompositionLocalProvider(LocalKettuHazeState provides hazeState) {
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(colors.app),
     ) {
-        // 1. 顶部导航栏
+        // 1. Symmetric top navigation bar with corner waiting badge & stable dual-line title
         SessionTopBar(
-            agentId = agentId,
             title = title,
-            branch = summary?.branch ?: summary?.worktree?.branch,
-            prNumber = summary?.pr?.number,
+            subtitle = topBarSubtitle,
+            isSubSession = !parentId.isNullOrBlank(),
             otherWaitingCount = otherWaitingCount,
-            isRunning = sessionState.isRunning,
             onBack = onBack,
             onTitleClick = { showTitleMenu = true },
             onPanelsClick = { showPanelsSheet = true },
         )
 
-        // 2. 顶部状态条组合：PlanBanner / FindBar / 已归档 / 主机离线 / 其他设备打开 / Worktree 状态卡
-        val plan = sessionState.plan
-        if (plan != null && plan.items.isNotEmpty()) {
-            PlanBanner(plan = plan)
+        // 1.5 Routine run context banner when opened from a scheduled routine's run (matches iOS RoutineRunScreen)
+        if (routineRun != null) {
+            RoutineRunBanner(
+                runRef = routineRun,
+                onClick = { onNavigate(AppRoute.RoutineDetail(routineRun.hostId, routineRun.routineId)) },
+            )
         }
+
+        // 2. Top banners (PlanStrip now floats inside the conversation viewport below)
+        val plan = sessionState.plan
+        val showFloatingPlanStrip = plan != null &&
+            plan.items.isNotEmpty() &&
+            !sessionState.findOpen &&
+            (sessionState.isRunning || plan.items.any { it.status != PlanItem.Status.COMPLETED })
 
         AnimatedVisibility(
             visible = sessionState.findOpen,
@@ -733,64 +945,43 @@ fun SessionScreen(
             )
         }
 
-        if (isArchived) {
-            StatusStripBanner(
-                icon = KettuIcon.Archive,
-                message = KettuStrings.t("This session is archived"),
-                bg = colors.subtle,
-                fg = colors.ink2,
-                actionLabel = KettuStrings.t("Unarchive"),
-                onAction = { host.unarchiveSession(sessionRef.sessionId) },
-            )
-        }
+        // Archived sessions show ArchivedBar in place of the bottom composer (matching iOS ArchivedBar.swift).
 
-        // D9/D10: Show Bot attribution strip and quick Detach action for bot_work sessions.
+        // Bot attribution strip (clicking opens BotPage; actions live in BotWorkReadOnlyBar at bottom)
         val botSessionRef = summary?.bot ?: view?.bot
-        if (summary?.isBotWork == true && botSessionRef != null) {
+        val isBotWorkSession = summary?.isBotWork == true ||
+            view?.origin == sh.kettu.kit.model.SessionOrigin.BOT_WORK
+        val botHomeHostId = botSessionRef?.homeHostId ?: host.id
+        val botHomeHost = remember(botHomeHostId, host.id) {
+            app.hostById(botHomeHostId) ?: host
+        }
+        val botHomeState by botHomeHost.state.collectAsState()
+        val owningBot = remember(botHomeState.bots, botSessionRef?.botId) {
+            botSessionRef?.botId?.let { bid -> botHomeState.bot(bid) }
+        }
+        if (isBotWorkSession && botSessionRef != null) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(colors.subtle)
+                    .clickable { onNavigate(AppRoute.BotPage(botHomeHostId, botSessionRef.botId)) }
                     .padding(horizontal = 14.dp, vertical = 7.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Row(
-                    modifier = Modifier
-                        .weight(1f)
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable { onNavigate(AppRoute.BotChat(host.id, botSessionRef.botId)) }
-                        .padding(vertical = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    BotWorkAttributionChip(
-                        ref = botSessionRef,
-                        sourceBadgeLabel = resolveBotSessionSourceLabel(botSessionRef, hostState.botRequests),
-                    )
-                    Text(
-                        text = KettuStrings.t("Bot work session"),
-                        style = KettuType.tag,
-                        color = colors.ink3,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                if (isOnline && !isArchived) {
-                    Text(
-                        text = KettuStrings.t("Detach"),
-                        style = KettuType.tag.copy(fontWeight = FontWeight.SemiBold),
-                        color = colors.control,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable {
-                                host.detachBotSession(sessionRef.sessionId) {
-                                    app.showToast(KettuStrings.t("Detached to normal session"))
-                                }
-                            }
-                            .padding(horizontal = 8.dp, vertical = 3.dp),
-                    )
-                }
+                BotWorkAttributionChip(
+                    ref = botSessionRef,
+                    sourceBadgeLabel = resolveBotSessionSourceLabel(botSessionRef, botHomeState.botRequests),
+                )
+                Text(
+                    text = KettuStrings.t("Bot work session"),
+                    style = KettuType.tag,
+                    color = colors.ink3,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                KettuIconView(icon = KettuIcon.ChevronRight, size = 13.dp, tint = colors.faint)
             }
             HorizontalDivider(thickness = 0.5.dp, color = colors.lineSubtle)
         }
@@ -873,38 +1064,64 @@ fun SessionScreen(
             )
         }
 
-        // 3. 中部对话流 + 右侧消息大纲快速滚动条 + 跳到底部浮钮
+        // 3. Conversation viewport + live Haze source + floating PlanStrip, JumpButton & bottom tray
         val openFailure = sessionState.error?.takeIf { sessionState.thread == null }
+        val threadBottomPadding = if (openFailure == null) {
+            bottomTrayHeightDp + 10.dp
+        } else {
+            18.dp
+        }
         Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth(),
         ) {
-            // Opening until its thread was read or failed, so it never shows as empty before that.
-            if (sessionState.thread == null && openFailure == null) {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
+            // Sibling 1: scrollable thread body marked as the sole Haze source.
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .imePadding()
+                    .kettuHazeSource(hazeState),
+            ) {
+                // Opening until its thread was read or failed, so it never shows as empty before that.
+                if (sessionState.thread == null && openFailure == null) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(bottom = threadBottomPadding),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        DotMatrix(size = 20.dp, color = colors.fox, animated = true)
-                        Text(KettuStrings.t("Opening session…"), style = KettuType.facts, color = colors.ink3)
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            DotMatrix(size = 20.dp, color = colors.fox, animated = true)
+                            Text(KettuStrings.t("Opening session…"), style = KettuType.facts, color = colors.ink3)
+                        }
                     }
-                }
-            } else if (openFailure != null) {
-                SessionOpenFailure(message = openFailure, onRetry = { sessionModel.open() })
-            } else if (timelineItems.isEmpty()) {
-                EmptySessionPlaceholder(
-                    agentId = agentId,
-                    agentName = hostState.agents.firstOrNull { it.id == agentId }?.name ?: agentId,
-                    projectFolder = projectFolder,
-                )
-            } else {
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier.fillMaxSize().nestedScroll(readerScroll).testTag("thread"),
-                    contentPadding = PaddingValues(top = 8.dp, bottom = 18.dp),
-                ) {
+                } else if (openFailure != null) {
+                    SessionOpenFailure(message = openFailure, onRetry = { sessionModel.open() })
+                } else if (timelineItems.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(bottom = threadBottomPadding),
+                    ) {
+                        EmptySessionPlaceholder(
+                            agentId = agentId,
+                            agentName = hostState.agents.firstOrNull { it.id == agentId }?.name ?: agentId,
+                            projectFolder = projectFolder,
+                        )
+                    }
+                } else {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.fillMaxSize().nestedScroll(readerScroll).testTag("thread"),
+                        contentPadding = PaddingValues(
+                            top = if (showFloatingPlanStrip) 50.dp else 8.dp,
+                            bottom = threadBottomPadding,
+                        ),
+                    ) {
                     // 顶部加载更早历史按钮
                     if (sessionState.hasOlder) {
                         item(key = "load_older_header", contentType = "load_older") {
@@ -961,8 +1178,34 @@ fun SessionScreen(
                                                 .onFailure { app.showToast(it.message ?: KettuStrings.t("Undo failed")) }
                                         }
                                     },
+                                    onOpenBotMemory = botSessionRef?.let { ref ->
+                                        {
+                                            onNavigate(
+                                                AppRoute.BotPanel(
+                                                    hostId = botHomeHostId,
+                                                    botId = ref.botId,
+                                                    section = sh.kettu.android.ui.bots.BotPanelSection.Memory,
+                                                ),
+                                            )
+                                        }
+                                    },
                                     toolStartMillis = { sessionModel.toolStartMillis(it) },
                                     toolDurationMillis = { sessionModel.toolDurationMillis(it) },
+                                    disclosures = sessionModel.disclosures,
+                                )
+                            }
+
+                            is SessionTimelineItem.Changes -> {
+                                ChangesCard(
+                                    item = item,
+                                    projectFolder = projectFolder,
+                                    disclosures = sessionModel.disclosures,
+                                    expandedTools = expandedTools,
+                                    loadingToolIds = loadingToolIds,
+                                    onFetchFullTool = ::fetchFullTool,
+                                    onOpenFile = { relPath, line ->
+                                        onNavigate(AppRoute.FileViewer(host.id, projectFolder, relPath, line))
+                                    },
                                 )
                             }
 
@@ -1128,18 +1371,85 @@ fun SessionScreen(
                                     is ThreadEntry.BotHandoff -> BotHandoffRow(
                                         entry = entry.entry,
                                         onOpenBot = entry.entry.botId.takeIf { it.isNotBlank() }?.let { bid ->
-                                            { onNavigate(AppRoute.BotChat(host.id, bid)) }
+                                            { onNavigate(AppRoute.BotPage(host.id, bid)) }
                                         },
                                     )
 
                                     is ThreadEntry.BotChange -> BotChangeTimelineCard(
                                         entry = entry.entry,
+                                        sessionId = sessionRef.sessionId,
+                                        onEditFirst = { prefill ->
+                                            onNavigate(AppRoute.NewBot(host.id, prefill))
+                                        },
                                         onJumpToPending = {
                                             val idx = pendingRequests.indexOfFirst { it.id == entry.id }
                                             if (idx >= 0) {
                                                 sessionModel.setActiveRequestIndex(idx)
                                                 sessionModel.setReplyInstead(false)
                                             }
+                                        },
+                                    )
+
+                                    is ThreadEntry.BotReceipt -> sh.kettu.android.ui.bots.BotReceiptCard(
+                                        entry = entry.entry,
+                                        host = host,
+                                        hostState = hostState,
+                                        onOpenWorkSession = { thid, sid ->
+                                            onNavigate(AppRoute.Session(SessionRef(thid ?: host.id, sid)))
+                                        },
+                                        onOpenTask = { bid, rid ->
+                                            onNavigate(AppRoute.BotTaskDetail(host.id, bid, rid))
+                                        },
+                                    )
+
+                                    is ThreadEntry.BotDelivery -> sh.kettu.android.ui.bots.BotDeliveryCard(
+                                        entry = entry.entry,
+                                        host = host,
+                                        hostState = hostState,
+                                        onOpenWorkSession = { thid, sid ->
+                                            onNavigate(AppRoute.Session(SessionRef(thid ?: host.id, sid)))
+                                        },
+                                        onOpenTask = { bid, rid ->
+                                            onNavigate(AppRoute.BotTaskDetail(host.id, bid, rid))
+                                        },
+                                    )
+
+                                    is ThreadEntry.BotNotice -> sh.kettu.android.ui.bots.BotNoticeCard(
+                                        entry = entry.entry,
+                                        hostState = hostState,
+                                        onOpenWorkSession = { thid, sid ->
+                                            onNavigate(AppRoute.Session(SessionRef(thid ?: host.id, sid)))
+                                        },
+                                        onOpenTask = { bid, rid ->
+                                            onNavigate(AppRoute.BotTaskDetail(host.id, bid, rid))
+                                        },
+                                    )
+
+                                    is ThreadEntry.BotEvent -> sh.kettu.android.ui.bots.BotEventLine(entry = entry.entry)
+
+                                    is ThreadEntry.BotTargetAccess -> sh.kettu.android.ui.bots.BotTargetAccessCard(
+                                        entry = entry.entry,
+                                        sessionId = sessionRef.sessionId,
+                                        host = host,
+                                    )
+
+                                    is ThreadEntry.BotSshAccess -> sh.kettu.android.ui.bots.BotSshAccessCard(
+                                        entry = entry.entry,
+                                        sessionId = sessionRef.sessionId,
+                                        host = host,
+                                    )
+
+                                    is ThreadEntry.BotChannelReply -> sh.kettu.android.ui.bots.BotChannelReplyCard(
+                                        entry = entry.entry,
+                                        host = host,
+                                    )
+
+                                    is ThreadEntry.BotWorkRequest -> sh.kettu.android.ui.bots.BotWorkRequestCard(
+                                        entry = entry.entry,
+                                        app = app,
+                                        host = host,
+                                        onOpenWorkSession = { thid, sid ->
+                                            onNavigate(AppRoute.Session(SessionRef(thid ?: host.id, sid)))
                                         },
                                     )
 
@@ -1163,6 +1473,29 @@ fun SessionScreen(
                                         },
                                     )
 
+                                    is ThreadEntry.McpChange -> McpChangeTimelineItem(
+                                        entry = entry.entry,
+                                        agentName = hostState.agents.firstOrNull { it.id == agentId }?.name ?: agentId,
+                                        hostState = hostState,
+                                        connected = isOnline,
+                                        answersInDock = true,
+                                        onJumpToPending = if (entry.entry.outcome == null) {
+                                            {
+                                                val idx = pendingRequests.indexOfFirst { it.id == entry.id }
+                                                if (idx >= 0) {
+                                                    sessionModel.setActiveRequestIndex(idx)
+                                                    sessionModel.setReplyInstead(false)
+                                                }
+                                            }
+                                        } else {
+                                            null
+                                        },
+                                        onUndo = { sessionModel.undoMcpChange(entry.id) },
+                                        onOpenMarketplace = {
+                                            onNavigate(AppRoute.Marketplace(host.id, MarketTabKind.Installed))
+                                        },
+                                    )
+
                                     is ThreadEntry.GenUi -> GenUiTimelineCard(
                                         entry = entry.entry,
                                         sessionId = sessionRef.sessionId,
@@ -1172,6 +1505,56 @@ fun SessionScreen(
                                             onNavigate(AppRoute.Artifact(host.id, artifactId))
                                         },
                                         onToast = { app.showToast(it) },
+                                    )
+
+                                    is ThreadEntry.SshAccess -> SshAccessTimelineItem(
+                                        entry = entry.entry,
+                                        agentName = hostState.agents.firstOrNull { it.id == agentId }?.name ?: agentId,
+                                        hostName = hostState.name,
+                                        connected = isOnline,
+                                        activeLeaseIds = hostState.activeSshLeaseIds,
+                                        answersInDock = true,
+                                        onJumpToPending = if (entry.entry.outcome == null) {
+                                            {
+                                                val idx = pendingRequests.indexOfFirst { it.id == entry.id }
+                                                if (idx >= 0) {
+                                                    sessionModel.setActiveRequestIndex(idx)
+                                                    sessionModel.setReplyInstead(false)
+                                                }
+                                            }
+                                        } else {
+                                            null
+                                        },
+                                        onRevokeLease = { leaseId -> host.revokeSshLease(leaseId = leaseId) },
+                                        onToast = { app.showToast(it) },
+                                    )
+
+                                    is ThreadEntry.SshExec -> SshExecTimelineItem(
+                                        entry = entry.entry,
+                                        agentName = hostState.agents.firstOrNull { it.id == agentId }?.name ?: agentId,
+                                        hostName = hostState.name,
+                                        connected = isOnline,
+                                        answersInDock = true,
+                                        onJumpToPending = if (
+                                            entry.entry.phase == SshExecPhase.PENDING_EXEC ||
+                                            entry.entry.phase == SshExecPhase.PENDING_ROLLOUT
+                                        ) {
+                                            {
+                                                val idx = pendingRequests.indexOfFirst { it.id == entry.id }
+                                                if (idx >= 0) {
+                                                    sessionModel.setActiveRequestIndex(idx)
+                                                    sessionModel.setReplyInstead(false)
+                                                }
+                                            }
+                                        } else {
+                                            null
+                                        },
+                                        onToast = { app.showToast(it) },
+                                    )
+
+                                    is ThreadEntry.SshAlert -> SshAlertCard(
+                                        entry = entry.entry,
+                                        hostName = hostState.name,
                                     )
 
                                     is ThreadEntry.TurnEnd -> TurnEndRow(
@@ -1252,10 +1635,11 @@ fun SessionScreen(
                             }
                         }
                     }
+                    }
                 }
             }
 
-            // 右侧消息大纲快速滚动条（1:1 对齐 iOS OutlineScrubber：滚动/搜索/拖动时淡入，停止 1.2s 后自动淡出）
+            // Right-edge message outline scrubber
             if (outlineEntries.size >= 2) {
                 MessageOutlineScrubber(
                     entries = outlineEntries,
@@ -1278,99 +1662,155 @@ fun SessionScreen(
                 )
             }
 
-            // 远离底部时右下角浮显跳转到底部胶囊
-            androidx.compose.animation.AnimatedVisibility(
-                visible = !isNearBottom && timelineItems.isNotEmpty(),
-                enter = fadeIn(),
-                exit = fadeOut(),
+            // Floating centered glass PlanStrip overlaid over the top of the conversation viewport
+            if (showFloatingPlanStrip) {
+                FloatingPlanStrip(
+                    plan = plan,
+                    isRunning = sessionState.isRunning,
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 8.dp, start = 16.dp, end = 16.dp),
+                )
+            }
+
+            // Sibling 2: floating bottom chrome overlay (centered JumpButton / WaitingBelowChip + glass tray)
+            Column(
                 modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(end = 16.dp, bottom = 12.dp),
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .imePadding(),
+                horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = if (pendingRequests.isNotEmpty()) colors.attDot else colors.raised,
-                    border = if (pendingRequests.isNotEmpty()) null else BorderStroke(0.5.dp, colors.lineStrong),
-                    shadowElevation = 4.dp,
-                    modifier = Modifier.clickable { scope.launch { listState.scrollToEnd(animated = true) } },
+                // Jump controls float centered above the bottom tray without feeding back into afterContentPadding.
+                val jumpVisible = !isNearBottom && timelineItems.isNotEmpty()
+                val waitingBelow = pendingRequests.isNotEmpty() && !sessionState.replyInsteadMode
+                val jumpState = resolveJumpButtonState(
+                    hasPendingRequests = pendingRequests.isNotEmpty(),
+                    lastTurnFailed = lastTurnFailed,
+                    isRunning = sessionState.isRunning,
+                    hasNewBelow = hasNewBelow,
+                )
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = jumpVisible,
+                    enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.8f, animationSpec = tween(180)),
+                    exit = fadeOut(tween(150)) + scaleOut(targetScale = 0.8f, animationSpec = tween(150)),
+                    modifier = Modifier.padding(bottom = 12.dp),
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    ) {
-                        KettuIconView(
-                            icon = KettuIcon.ArrowDown,
-                            size = 14.dp,
-                            tint = if (pendingRequests.isNotEmpty()) Color.White else colors.ink,
+                    if (waitingBelow) {
+                        WaitingBelowChip(
+                            label = KettuStrings.t("Waiting below"),
+                            onClick = { jumpToBottom(animated = true) },
                         )
-                        if (pendingRequests.isNotEmpty()) {
-                            Text(
-                                text = KettuStrings.t("Waiting below"),
-                                style = KettuType.tag.copy(fontWeight = FontWeight.SemiBold),
-                                color = Color.White,
+                    } else {
+                        SessionJumpButton(
+                            state = jumpState,
+                            onClick = { jumpToBottom(animated = true) },
+                        )
+                    }
+                }
+
+                // Bottom interactive tray: RequestDock vs Archived vs BotWork vs ComposerTray
+                if (openFailure == null) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .onSizeChanged { bottomTrayHeightPx = it.height },
+                    ) {
+                        if (pendingRequests.isNotEmpty() && !sessionState.replyInsteadMode) {
+                            ComposerBottomBackdrop(
+                                fadeHeight = 14.dp,
+                                surfaceColor = colors.app,
+                                applyBottomInsets = true,
+                            ) {
+                                RequestDock(
+                                    requests = pendingRequests,
+                                    activeIndex = activeRequestIndex,
+                                    onSelectIndex = { sessionModel.setActiveRequestIndex(it) },
+                                    replyInstead = sessionState.replyInsteadMode,
+                                    onToggleReplyInstead = { sessionModel.setReplyInstead(it) },
+                                    onAnswer = { req, decision, payload ->
+                                        sessionModel.answerRequest(req, decision, payload)
+                                    },
+                                    failure = { req ->
+                                        sessionState.answers.failure(req)
+                                            ?: (req as? ThreadRequest.ProblemReport)?.let { problemReportFailures[it.entry.id] }
+                                    },
+                                    problemReportSaveOnly = reportSaveOnly,
+                                    problemReportBusy = problemReportBusy,
+                                    onProblemReportSend = { sendProblemReportCard(it) },
+                                    onProblemReportSave = { saveProblemReportCard(it) },
+                                    onProblemReportEdit = { req ->
+                                        problemReportFailures.remove(req.entry.id)
+                                        editingReportRequest = req
+                                    },
+                                    onJumpToEntry = { entryId ->
+                                        val target = findTimelineIndexForEntry(entryId)
+                                        if (target >= 0) {
+                                            scope.launch { listState.animateScrollToItem(target) }
+                                        }
+                                    },
+                                    hostState = hostState,
+                                    onOpenRoutine = { routineId ->
+                                        onNavigate(AppRoute.RoutineDetail(host.id, routineId))
+                                    },
+                                    onEditBotChange = { prefill ->
+                                        onNavigate(AppRoute.NewBot(host.id, prefill))
+                                    },
+                                    sessionId = sessionRef.sessionId,
+                                )
+                            }
+                        } else if (isArchived) {
+                            ComposerBottomBackdrop(
+                                fadeHeight = 14.dp,
+                                surfaceColor = colors.app,
+                                applyBottomInsets = true,
+                            ) {
+                                ArchivedSessionBottomBar(
+                                    connected = isOnline,
+                                    onDelete = { showDeleteConfirm = true },
+                                    onRestore = { host.unarchiveSession(sessionRef.sessionId) },
+                                )
+                            }
+                        } else if (isBotWorkSession && botSessionRef != null) {
+                            ComposerBottomBackdrop(
+                                fadeHeight = 14.dp,
+                                surfaceColor = colors.app,
+                                applyBottomInsets = true,
+                            ) {
+                                sh.kettu.android.ui.bots.BotWorkReadOnlyBar(
+                                    sessionId = sessionRef.sessionId,
+                                    sessionTitle = title,
+                                    botRef = botSessionRef,
+                                    bot = owningBot,
+                                    homeHostId = botHomeHostId,
+                                    homeHost = botHomeHost,
+                                    host = host,
+                                    isRunning = sessionState.isRunning,
+                                    isOnline = isOnline,
+                                    onStop = { sessionModel.stopTurn() },
+                                    onNavigate = onNavigate,
+                                    onToast = { app.showToast(it) },
+                                    applyBottomInsets = false,
+                                )
+                            }
+                        } else {
+                            ComposerTray(
+                                sessionModel = sessionModel,
+                                host = host,
+                                onNavigate = onNavigate,
+                                onOpenSideChat = { quote ->
+                                    sideChatInitialQuote = quote
+                                    showSideChat = true
+                                },
+                                onOpenLink = { url -> handleMarkdownLink(url) },
+                                applyBottomInsets = true,
                             )
                         }
                     }
                 }
             }
         }
-
-        // 4. 底部交互区：待办请求停靠区 RequestDock vs 输入托盘 ComposerTray（会话无法打开时不展示）
-        if (openFailure == null && pendingRequests.isNotEmpty() && !sessionState.replyInsteadMode) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(colors.tray)
-                    .bottomSafeWithImePadding(minBottomWhenNoNavBar = 14.dp)
-                    .padding(bottom = 4.dp),
-            ) {
-                RequestDock(
-                    requests = pendingRequests,
-                    activeIndex = activeRequestIndex,
-                    onSelectIndex = { sessionModel.setActiveRequestIndex(it) },
-                    replyInstead = sessionState.replyInsteadMode,
-                    onToggleReplyInstead = { sessionModel.setReplyInstead(it) },
-                    onAnswer = { req, decision, payload ->
-                        sessionModel.answerRequest(req, decision, payload) {
-                            haptic.performHapticFeedback(HapticFeedbackType.Confirm)
-                        }
-                    },
-                    failure = { req ->
-                        sessionState.answers.failure(req)
-                            ?: (req as? ThreadRequest.ProblemReport)?.let { problemReportFailures[it.entry.id] }
-                    },
-                    problemReportSaveOnly = reportSaveOnly,
-                    problemReportBusy = problemReportBusy,
-                    onProblemReportSend = { sendProblemReportCard(it) },
-                    onProblemReportSave = { saveProblemReportCard(it) },
-                    onProblemReportEdit = { req ->
-                        problemReportFailures.remove(req.entry.id)
-                        editingReportRequest = req
-                    },
-                    onJumpToEntry = { entryId ->
-                        val target = findTimelineIndexForEntry(entryId)
-                        if (target >= 0) {
-                            scope.launch { listState.animateScrollToItem(target) }
-                        }
-                    },
-                    hostState = hostState,
-                    onOpenRoutine = { routineId ->
-                        onNavigate(AppRoute.RoutineDetail(host.id, routineId))
-                    },
-                )
-            }
-        } else if (openFailure == null) {
-            ComposerTray(
-                sessionModel = sessionModel,
-                host = host,
-                onNavigate = onNavigate,
-                onOpenSideChat = { quote ->
-                    sideChatInitialQuote = quote
-                    showSideChat = true
-                },
-            )
-        }
+    }
     }
 
     // ========================================================================
@@ -1465,6 +1905,7 @@ fun SessionScreen(
         SessionPanelsGridSheet(
             subSessionCount = subSessionCount,
             pendingRequestCount = pendingRequests.size,
+            browserTabCount = hostState.browserTabsBySession[sessionRef.sessionId]?.size ?: 0,
             onSelect = { kind ->
                 showPanelsSheet = false
                 onNavigate(AppRoute.SessionPanel(sessionRef, kind))
@@ -1629,7 +2070,7 @@ fun SessionScreen(
                     "sent",
                     mapOf("reportId" to submitted.id),
                 ) {
-                    haptic.performHapticFeedback(HapticFeedbackType.Confirm)
+                    haptics.confirm()
                 }
             },
             onCopyId = { id ->
@@ -1659,196 +2100,8 @@ fun SessionScreen(
 }
 
 // ============================================================================
-// 顶部导航栏
+// Top utility strips: SessionFindBar / StatusStripBanner
 // ============================================================================
-
-@Composable
-private fun SessionTopBar(
-    agentId: String,
-    title: String,
-    branch: String?,
-    prNumber: Int?,
-    otherWaitingCount: Int,
-    isRunning: Boolean,
-    onBack: () -> Unit,
-    onTitleClick: () -> Unit,
-    onPanelsClick: () -> Unit,
-) {
-    val colors = Palette.colors
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(colors.app)
-            .statusBarsPadding(),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(52.dp)
-                .padding(horizontal = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            // 返回按钮 + 其他会话待办数角标（保障 48dp 无障碍触控热区与 TalkBack 语义）
-            val backLabel = KettuStrings.t("Back")
-            Row(
-                modifier = Modifier
-                    .height(48.dp)
-                    .semantics {
-                        contentDescription = backLabel
-                        role = Role.Button
-                    }
-                    .clip(RoundedCornerShape(10.dp))
-                    .clickable(onClick = onBack)
-                    .padding(horizontal = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                KettuIconView(icon = KettuIcon.Back, size = 20.dp, tint = colors.ink)
-                if (otherWaitingCount > 0) {
-                    AttentionCountBadge(count = otherWaitingCount)
-                }
-            }
-
-            // 中间标题区（点击弹出标题操作菜单）
-            Row(
-                modifier = Modifier
-                    .weight(1f)
-                    .clip(RoundedCornerShape(10.dp))
-                    .clickable(onClick = onTitleClick)
-                    .padding(horizontal = 6.dp, vertical = 5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                AgentMark(agentId = agentId, size = 20.dp)
-                Column(modifier = Modifier.weight(1f)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Text(
-                            text = title,
-                            style = KettuType.navTitle.copy(fontSize = 16.sp),
-                            color = colors.ink,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false),
-                        )
-                        if (isRunning) {
-                            DotMatrix(size = 10.dp, color = colors.fox, animated = true)
-                        }
-                        KettuIconView(icon = KettuIcon.ChevronDown, size = 13.dp, tint = colors.faint)
-                    }
-                    if (!branch.isNullOrBlank() || prNumber != null) {
-                        val sub = listOfNotNull(
-                            branch?.takeIf { it.isNotBlank() },
-                            prNumber?.let { "PR #$it" },
-                        ).joinToString(" · ")
-                        Text(
-                            text = sub,
-                            style = KettuType.tag,
-                            color = colors.ink3,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-            }
-
-            // 右侧面板菜单按钮（48dp 无障碍触控热区 + TalkBack 语义）
-            val panelsLabel = KettuStrings.t("Panels")
-            Box(
-                modifier = Modifier
-                    .size(48.dp)
-                    .semantics {
-                        contentDescription = panelsLabel
-                        role = Role.Button
-                    }
-                    .clip(RoundedCornerShape(10.dp))
-                    .clickable(onClick = onPanelsClick),
-                contentAlignment = Alignment.Center,
-            ) {
-                KettuIconView(icon = KettuIcon.Board, size = 20.dp, tint = colors.ink2)
-            }
-        }
-        HorizontalDivider(color = colors.lineSubtle, thickness = 0.5.dp)
-    }
-}
-
-// ============================================================================
-// 顶部状态条：PlanBanner / SessionFindBar / 通用状态横条
-// ============================================================================
-
-@Composable
-private fun PlanBanner(plan: PlanEntry) {
-    val colors = Palette.colors
-    var expanded by remember(plan.id) { mutableStateOf(false) }
-    val done = plan.items.count { it.status == PlanItem.Status.COMPLETED }
-    val total = plan.items.size
-    val active = plan.items.firstOrNull { it.status == PlanItem.Status.IN_PROGRESS }
-        ?: plan.items.firstOrNull { it.status == PlanItem.Status.PENDING }
-
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(colors.planPaper)
-            .clickable { expanded = !expanded },
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            PlanProgressRing(completed = done, total = total, size = 15.dp, showLabel = true)
-            Text(
-                text = active?.content?.lineSequence()?.firstOrNull()
-                    ?: KettuStrings.t("Plan complete"),
-                style = KettuType.facts.copy(fontWeight = FontWeight.Medium),
-                color = colors.ink,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            KettuIconView(
-                icon = if (expanded) KettuIcon.ChevronUp else KettuIcon.ChevronDown,
-                size = 14.dp,
-                tint = colors.ink3,
-            )
-        }
-        AnimatedVisibility(visible = expanded) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 14.dp)
-                    .padding(bottom = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                plan.items.forEach { step ->
-                    val (icon, tint) = when (step.status) {
-                        PlanItem.Status.COMPLETED -> KettuIcon.CheckCircle to colors.ok
-                        PlanItem.Status.IN_PROGRESS -> KettuIcon.Clock to colors.control
-                        PlanItem.Status.PENDING -> KettuIcon.Circle to colors.faint
-                    }
-                    Row(
-                        verticalAlignment = Alignment.Top,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        KettuIconView(icon = icon, size = 14.dp, tint = tint, modifier = Modifier.padding(top = 2.dp))
-                        Text(
-                            text = step.content,
-                            style = KettuType.facts,
-                            color = if (step.status == PlanItem.Status.COMPLETED) colors.ink3 else colors.ink,
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                }
-            }
-        }
-        HorizontalDivider(color = colors.lineSubtle, thickness = 0.5.dp)
-    }
-}
 
 @Composable
 private fun SessionFindBar(
@@ -2051,6 +2304,12 @@ private class ReaderScroll : NestedScrollConnection {
         return Offset.Zero
     }
 
+    fun peekMoved(): Boolean = moved
+
+    fun clear() {
+        moved = false
+    }
+
     fun take(): Boolean = moved.also { moved = false }
 }
 
@@ -2087,12 +2346,14 @@ private fun MessageOutlineScrubber(
     modifier: Modifier = Modifier,
 ) {
     val colors = Palette.colors
-    val haptic = LocalHapticFeedback.current
+    val haptics = rememberKettuHaptics()
     val density = LocalDensity.current
 
     var trackHeightPx by remember { mutableIntStateOf(1) }
     var dragging by remember { mutableStateOf(false) }
     var activeIndex by remember { mutableIntStateOf(-1) }
+    var shownIndex by remember { mutableIntStateOf(0) }
+    var shownEntry by remember { mutableStateOf<OutlineEntry?>(null) }
     var pointerY by remember { mutableIntStateOf(0) }
     var shown by remember { mutableStateOf(false) }
 
@@ -2122,37 +2383,65 @@ private fun MessageOutlineScrubber(
     }
 
     Box(modifier = modifier) {
-        // 拖动时在滑块左侧浮显大纲预览气泡
+        // Outline preview bubble beside the scrubber with hairline rim, tabular count, and spring entrance
         val activeEntry = entries.getOrNull(activeIndex)
         if (dragging && activeEntry != null) {
-            val bubbleY = (pointerY - with(density) { 26.dp.roundToPx() })
-                .coerceIn(0, (trackHeightPx - with(density) { 52.dp.roundToPx() }).coerceAtLeast(0))
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = colors.toast,
-                shadowElevation = 6.dp,
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(end = 26.dp)
-                    .offset { IntOffset(0, bubbleY) }
-                    .widthIn(min = 120.dp, max = 230.dp),
-            ) {
-                Column(
-                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
+            shownIndex = activeIndex
+            shownEntry = activeEntry
+        }
+        val bubbleY = (pointerY - with(density) { 26.dp.roundToPx() })
+            .coerceIn(0, (trackHeightPx - with(density) { 52.dp.roundToPx() }).coerceAtLeast(0))
+        val bubbleShape = RoundedCornerShape(12.dp)
+        AnimatedVisibility(
+            visible = dragging && activeEntry != null,
+            enter = fadeIn(tween(110)) + scaleIn(
+                initialScale = 0.88f,
+                transformOrigin = TransformOrigin(1f, 0.5f),
+                animationSpec = spring(dampingRatio = 0.78f, stiffness = 580f),
+            ),
+            exit = fadeOut(tween(110)) + scaleOut(
+                targetScale = 0.92f,
+                transformOrigin = TransformOrigin(1f, 0.5f),
+            ),
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(end = 26.dp)
+                .offset { IntOffset(0, bubbleY) },
+        ) {
+            shownEntry?.let { preview ->
+                Surface(
+                    shape = bubbleShape,
+                    color = colors.toast,
+                    shadowElevation = 0.dp,
+                    border = BorderStroke(0.5.dp, colors.toastInk.copy(alpha = 0.14f)),
+                    modifier = Modifier
+                        .kettuShadow(
+                            elevation = 6.dp,
+                            shape = bubbleShape,
+                            ambientAlphaLight = 0.08f,
+                            spotAlphaLight = 0.16f,
+                            ambientAlphaDark = 0.34f,
+                            spotAlphaDark = 0.56f,
+                        )
+                        .widthIn(min = 120.dp, max = 230.dp),
                 ) {
-                    Text(
-                        text = "${activeIndex + 1} / ${entries.size}",
-                        style = KettuType.tag.copy(fontWeight = FontWeight.SemiBold),
-                        color = colors.fox,
-                    )
-                    Text(
-                        text = activeEntry.title?.takeIf { it.isNotBlank() } ?: activeEntry.text,
-                        style = KettuType.facts,
-                        color = colors.toastInk,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Column(
+                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = "${shownIndex + 1} / ${entries.size}",
+                            style = KettuType.tag.copy(fontWeight = FontWeight.SemiBold).tabular,
+                            color = colors.fox,
+                        )
+                        Text(
+                            text = preview.title?.takeIf { it.isNotBlank() } ?: preview.text,
+                            style = KettuType.facts,
+                            color = colors.toastInk,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
         }
@@ -2166,7 +2455,7 @@ private fun MessageOutlineScrubber(
                         val idx = indexForY(offset.y)
                         val target = currentEntries.getOrNull(idx)
                         if (target != null) {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            haptics.segmentTick()
                             currentOnJump(target)
                         }
                     }
@@ -2180,7 +2469,7 @@ private fun MessageOutlineScrubber(
                                 val idx = indexForY(offset.y)
                                 if (idx != activeIndex && idx >= 0) {
                                     activeIndex = idx
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    haptics.segmentFrequentTick()
                                 }
                             },
                             onVerticalDrag = { change, _ ->
@@ -2190,7 +2479,7 @@ private fun MessageOutlineScrubber(
                                 val idx = indexForY(y)
                                 if (idx != activeIndex && idx >= 0) {
                                     activeIndex = idx
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    haptics.segmentFrequentTick()
                                 }
                             },
                             onDragEnd = {
@@ -2391,6 +2680,7 @@ private fun MenuSheetRow(
 private fun SessionPanelsGridSheet(
     subSessionCount: Int,
     pendingRequestCount: Int,
+    browserTabCount: Int = 0,
     onSelect: (SessionPanelKind) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -2400,7 +2690,7 @@ private fun SessionPanelsGridSheet(
     val tiles = listOf(
         PanelTile(SessionPanelKind.Files, KettuIcon.Folder, KettuStrings.t("Files")),
         PanelTile(SessionPanelKind.Changes, KettuIcon.GitCompare, KettuStrings.t("Changes")),
-        PanelTile(SessionPanelKind.Terminal, KettuIcon.Terminal, KettuStrings.t("Terminal")),
+        PanelTile(SessionPanelKind.Terminal, KettuIcon.Terminal, KettuStrings.t("Terminal"), browserTabCount),
         PanelTile(SessionPanelKind.Devices, KettuIcon.Devices, KettuStrings.t("Devices")),
         PanelTile(SessionPanelKind.Board, KettuIcon.Board, KettuStrings.t("Board")),
         PanelTile(SessionPanelKind.SubSessions, KettuIcon.Subsession, KettuStrings.t("Sub-sessions"), subSessionCount),
@@ -2623,12 +2913,11 @@ private fun RenameSessionDialog(
         containerColor = colors.card,
         title = { Text(KettuStrings.t("Rename session"), style = KettuType.navTitle, color = colors.ink) },
         text = {
-            OutlinedTextField(
+            KettuDialogTextField(
                 value = value,
                 onValueChange = { value = it },
-                placeholder = { Text(KettuStrings.t("Leave empty for automatic title")) },
+                placeholder = KettuStrings.t("Leave empty for automatic title"),
                 singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
             )
         },
         confirmButton = {
@@ -2960,14 +3249,51 @@ private fun entryMatchesQuery(entry: ThreadEntry, query: String): Boolean {
         is ThreadEntry.BotChange -> entry.entry.bot.name.contains(query, ignoreCase = true) ||
             entry.entry.bot.handle.contains(query, ignoreCase = true) ||
             entry.entry.bot.description.contains(query, ignoreCase = true)
+        is ThreadEntry.BotTargetAccess -> entry.entry.hostName.contains(query, ignoreCase = true) ||
+            (entry.entry.requestedProjectName?.contains(query, ignoreCase = true) == true) ||
+            entry.entry.reason.contains(query, ignoreCase = true)
+        is ThreadEntry.BotSshAccess -> entry.entry.alias.contains(query, ignoreCase = true) ||
+            entry.entry.endpoint.contains(query, ignoreCase = true) ||
+            entry.entry.reason.contains(query, ignoreCase = true)
+        is ThreadEntry.BotWorkRequest -> entry.entry.toolTitle.contains(query, ignoreCase = true) ||
+            entry.entry.workSessionTitle.contains(query, ignoreCase = true) ||
+            (entry.entry.reason?.contains(query, ignoreCase = true) == true)
+        is ThreadEntry.BotChannelReply -> entry.entry.body.contains(query, ignoreCase = true) ||
+            entry.entry.channelTitle.contains(query, ignoreCase = true) ||
+            (entry.entry.chatTitle?.contains(query, ignoreCase = true) == true)
+        is ThreadEntry.BotReceipt -> entry.entry.jobs.any {
+            it.title.contains(query, ignoreCase = true) || it.projectName.contains(query, ignoreCase = true)
+        }
+        is ThreadEntry.BotNotice -> entry.entry.sourceLabel.contains(query, ignoreCase = true) ||
+            entry.entry.asked.contains(query, ignoreCase = true) ||
+            entry.entry.job.title.contains(query, ignoreCase = true)
+        is ThreadEntry.BotEvent -> entry.entry.botName.contains(query, ignoreCase = true)
+        is ThreadEntry.BotDelivery -> entry.entry.title.contains(query, ignoreCase = true) ||
+            entry.entry.projectName.contains(query, ignoreCase = true) ||
+            entry.entry.delivery.summary.contains(query, ignoreCase = true)
         is ThreadEntry.RoutineChange -> entry.entry.routine.name.contains(query, ignoreCase = true) ||
             entry.entry.routine.prompt.contains(query, ignoreCase = true) ||
             (entry.entry.before?.name?.contains(query, ignoreCase = true) == true) ||
             (entry.entry.before?.prompt?.contains(query, ignoreCase = true) == true)
+        is ThreadEntry.McpChange -> mcpChangeMatchesQuery(entry.entry, query)
         is ThreadEntry.GenUi -> entry.entry.title.contains(query, ignoreCase = true) ||
             (entry.entry.spec?.subtitle?.contains(query, ignoreCase = true) == true) ||
             (entry.entry.fallbackMarkdown?.contains(query, ignoreCase = true) == true) ||
             (entry.entry.submission?.summary?.contains(query, ignoreCase = true) == true)
+        is ThreadEntry.SshAccess -> entry.entry.reason.contains(query, ignoreCase = true) ||
+            (entry.entry.groupLabel?.contains(query, ignoreCase = true) == true) ||
+            entry.entry.targets.any {
+                it.alias.contains(query, ignoreCase = true) || it.endpoint.contains(query, ignoreCase = true)
+            }
+        is ThreadEntry.SshExec -> entry.entry.command.contains(query, ignoreCase = true) ||
+            (entry.entry.cwd?.contains(query, ignoreCase = true) == true) ||
+            entry.entry.targets.any {
+                it.alias.contains(query, ignoreCase = true) || it.endpoint.contains(query, ignoreCase = true)
+            }
+        is ThreadEntry.SshAlert -> entry.entry.alias.contains(query, ignoreCase = true) ||
+            entry.entry.endpoint.contains(query, ignoreCase = true) ||
+            (entry.entry.expectedFingerprint?.contains(query, ignoreCase = true) == true) ||
+            (entry.entry.receivedFingerprint?.contains(query, ignoreCase = true) == true)
         else -> false
     }
 }
@@ -2980,5 +3306,325 @@ private fun buildCliResumeCommand(agentId: String, sessionId: String): String {
         "opencode" in harness -> "opencode -s $sessionId"
         "gemini" in harness -> "gemini --resume $sessionId"
         else -> "kettu resume $sessionId"
+    }
+}
+
+/** Compact top capsule identifying the scheduled routine run that owns this session (matches iOS `RoutineRunScreen`). */
+@Composable
+private fun RoutineRunBanner(
+    runRef: RoutineRunRef,
+    onClick: () -> Unit,
+) {
+    val colors = Palette.colors
+    val levelLabel = when (runRef.level) {
+        PermissionScope.Level.READ -> KettuStrings.t("Read")
+        PermissionScope.Level.EDIT -> KettuStrings.t("Edit")
+        PermissionScope.Level.COMMANDS -> KettuStrings.t("Commands")
+    }.lowercase(java.util.Locale.getDefault())
+    val runWhen = remember(runRef.runTime) {
+        runRef.runTime?.let { formatRoutineBannerTime(it) }
+    }
+    val shape = RoundedCornerShape(999.dp)
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(colors.app)
+            .padding(horizontal = 16.dp, vertical = 6.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(
+            modifier = Modifier
+                .clip(shape)
+                .background(colors.card)
+                .border(0.5.dp, colors.line, shape)
+                .clickable(onClick = onClick)
+                .padding(horizontal = 12.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
+        ) {
+            KettuIconView(icon = KettuIcon.Repeat, size = 13.dp, tint = colors.ink3)
+            Text(
+                text = buildAnnotatedString {
+                    withStyle(SpanStyle(fontWeight = FontWeight.SemiBold, color = colors.ink)) {
+                        append(runRef.routineName.ifBlank { KettuStrings.t("Routine") })
+                    }
+                    if (runWhen != null) {
+                        append(" · ")
+                        append(KettuStrings.tf("run of %@", runWhen))
+                    }
+                    append(" · ")
+                    append(levelLabel)
+                },
+                style = KettuType.facts,
+                color = colors.ink2,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+private fun formatRoutineBannerTime(epochMs: Double): String {
+    val locale = if (KettuStrings.isChinese()) java.util.Locale.SIMPLIFIED_CHINESE else java.util.Locale.getDefault()
+    val cal = java.util.Calendar.getInstance().apply { timeInMillis = epochMs.toLong() }
+    val now = java.util.Calendar.getInstance()
+    val sameDay = cal.get(java.util.Calendar.YEAR) == now.get(java.util.Calendar.YEAR) &&
+        cal.get(java.util.Calendar.DAY_OF_YEAR) == now.get(java.util.Calendar.DAY_OF_YEAR)
+    val pattern = if (sameDay) "HH:mm" else if (KettuStrings.isChinese()) "M月d日 HH:mm" else "MMM d, HH:mm"
+    return java.text.SimpleDateFormat(pattern, locale).format(java.util.Date(epochMs.toLong()))
+}
+
+/**
+ * Visual states for [SessionJumpButton] when scrolled above the latest entry.
+ */
+internal enum class JumpButtonState {
+    Idle,
+    Running,
+    Waiting,
+    NewBelow,
+    Failed,
+}
+
+internal fun resolveJumpButtonState(
+    hasPendingRequests: Boolean,
+    lastTurnFailed: Boolean,
+    isRunning: Boolean,
+    hasNewBelow: Boolean,
+): JumpButtonState = when {
+    hasPendingRequests -> JumpButtonState.Waiting
+    lastTurnFailed -> JumpButtonState.Failed
+    isRunning -> JumpButtonState.Running
+    hasNewBelow -> JumpButtonState.NewBelow
+    else -> JumpButtonState.Idle
+}
+
+/**
+ * Circular `40dp` Liquid Glass jump-to-latest disc (`44dp` hit target) with subtle semantic
+ * status rings and tactile press scale.
+ */
+@Composable
+private fun SessionJumpButton(
+    state: JumpButtonState,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = Palette.colors
+    val interactionSource = remember { MutableInteractionSource() }
+    val indication = LocalIndication.current
+    val jumpLabel = KettuStrings.t("Jump to the latest")
+    val nudgeY = remember { Animatable(0f) }
+    val shakeX = remember { Animatable(0f) }
+
+    LaunchedEffect(state) {
+        nudgeY.snapTo(0f)
+        shakeX.snapTo(0f)
+        when (state) {
+            JumpButtonState.NewBelow -> {
+                nudgeY.animateTo(3f, tween(140))
+                nudgeY.animateTo(-1f, tween(140))
+                nudgeY.animateTo(0f, tween(140))
+            }
+            JumpButtonState.Failed -> {
+                shakeX.animateTo(-3f, tween(100))
+                shakeX.animateTo(3f, tween(100))
+                shakeX.animateTo(-2f, tween(100))
+                shakeX.animateTo(0f, tween(100))
+            }
+            else -> Unit
+        }
+    }
+
+    val ringColor = when (state) {
+        JumpButtonState.Waiting -> colors.fox.copy(alpha = 0.55f)
+        JumpButtonState.Failed -> colors.dangerStrong.copy(alpha = 0.45f)
+        else -> Color.Unspecified
+    }
+    val ringWidth = if (ringColor != Color.Unspecified) 1.dp else 0.5.dp
+
+    Box(
+        modifier = modifier
+            .size(44.dp)
+            .semantics {
+                contentDescription = jumpLabel
+                role = Role.Button
+            }
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(40.dp)
+                .kettuPressScale(pressedScale = 0.92f, interactionSource = interactionSource)
+                .kettuGlass(
+                    shape = CircleShape,
+                    style = KettuGlassStyle.Surface,
+                    borderColor = ringColor,
+                    borderWidth = ringWidth,
+                    shadowElevation = 8.dp,
+                )
+                .indication(interactionSource = interactionSource, indication = indication),
+            contentAlignment = Alignment.Center,
+        ) {
+            AnimatedContent(
+                targetState = state,
+                transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(120)) },
+                label = "jumpButtonFace",
+            ) { current ->
+                when (current) {
+                    JumpButtonState.Idle -> KettuIconView(
+                        icon = KettuIcon.ChevronDown,
+                        size = 16.dp,
+                        tint = colors.ink,
+                    )
+                    JumpButtonState.Running -> DotMatrix(
+                        size = 14.dp,
+                        color = colors.fox,
+                        animated = true,
+                    )
+                    JumpButtonState.Waiting -> AttentionDot(size = 8.dp)
+                    JumpButtonState.NewBelow -> KettuIconView(
+                        icon = KettuIcon.ChevronDown,
+                        size = 16.dp,
+                        tint = colors.fox,
+                        modifier = Modifier.offset(y = nudgeY.value.dp),
+                    )
+                    JumpButtonState.Failed -> Text(
+                        text = "!",
+                        style = KettuType.navTitle.copy(fontSize = 17.sp, fontWeight = FontWeight.Bold),
+                        color = colors.dangerStrong,
+                        modifier = Modifier.offset(x = shakeX.value.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Floating frosted capsule paired beside [SessionJumpButton] whenever an unanswered request
+ * awaits below the visible viewport.
+ */
+@Composable
+private fun WaitingBelowChip(
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = Palette.colors
+    val interactionSource = remember { MutableInteractionSource() }
+    val indication = LocalIndication.current
+
+    Box(
+        modifier = modifier
+            .height(36.dp)
+            .semantics(mergeDescendants = true) {
+                contentDescription = label
+                role = Role.Button
+            }
+            .kettuPressScale(pressedScale = 0.95f, interactionSource = interactionSource)
+            .kettuGlass(
+                shape = CircleShape,
+                style = KettuGlassStyle.Surface,
+                borderColor = colors.attRing,
+                borderWidth = 1.dp,
+                shadowElevation = 8.dp,
+            )
+            .indication(interactionSource = interactionSource, indication = indication)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick,
+            )
+            .padding(horizontal = 13.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
+        ) {
+            AttentionDot(size = 8.dp)
+            Text(
+                text = label,
+                style = KettuType.facts.copy(fontSize = 14.sp, fontWeight = FontWeight.Medium),
+                color = colors.ink,
+                maxLines = 1,
+                softWrap = false,
+            )
+            KettuIconView(
+                icon = KettuIcon.ArrowDown,
+                size = 14.dp,
+                tint = colors.ink2,
+            )
+        }
+    }
+}
+
+/**
+ * Read-only floating glass bottom bar shown in place of the composer for archived sessions.
+ */
+@Composable
+private fun ArchivedSessionBottomBar(
+    connected: Boolean,
+    onDelete: () -> Unit,
+    onRestore: () -> Unit,
+) {
+    val colors = Palette.colors
+    val trayShape = RoundedCornerShape(30.dp)
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 8.dp, vertical = 2.dp)
+            .kettuGlass(
+                shape = trayShape,
+                style = KettuGlassStyle.Tray,
+            ),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            KettuIconView(icon = KettuIcon.Archive, size = 15.dp, tint = colors.ink3)
+            Text(
+                text = KettuStrings.t("Archived · read-only"),
+                style = KettuType.facts,
+                color = colors.ink3,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            val trashShape = RoundedCornerShape(9.dp)
+            Box(
+                modifier = Modifier
+                    .size(width = 34.dp, height = 32.dp)
+                    .clip(trashShape)
+                    .background(colors.dangerTint)
+                    .border(0.5.dp, colors.dangerBorder, trashShape)
+                    .clickable(enabled = connected, onClick = onDelete)
+                    .semantics {
+                        contentDescription = KettuStrings.t("Delete")
+                        role = Role.Button
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                KettuIconView(
+                    icon = KettuIcon.Trash,
+                    size = 15.dp,
+                    tint = if (connected) colors.danger else colors.danger.copy(alpha = 0.45f),
+                )
+            }
+            KettuButton(
+                text = KettuStrings.t("Restore"),
+                style = KettuButtonStyle.Primary,
+                enabled = connected,
+                onClick = onRestore,
+            )
+        }
     }
 }

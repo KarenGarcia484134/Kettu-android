@@ -414,4 +414,403 @@ class MarkdownMathParserTest {
             parsePlainTextLinks("**raw** $artUrl and [View]($artUrl) (\$10)"),
         )
     }
+
+    @Test
+    fun `parses backslash parens and brackets inline including screenshot bold list and table`() {
+        val boldItem = "**二阶行列式因子 \\(D_2\\)** 取整个矩阵的行列式"
+        assertEquals(
+            listOf(
+                InlineMdNode.Bold(
+                    listOf(
+                        InlineMdNode.Text("二阶行列式因子 "),
+                        InlineMdNode.Math("D_2"),
+                    ),
+                ),
+                InlineMdNode.Text(" 取整个矩阵的行列式"),
+            ),
+            parseInlineMarkdown(boldItem),
+        )
+
+        val paragraph = "把最高次项的系数化为 \\(1\\)。公因式只有非零常数时，\\(D_1\\) 就写成 \\(1\\)。"
+        assertEquals(
+            listOf(
+                InlineMdNode.Text("把最高次项的系数化为 "),
+                InlineMdNode.Math("1"),
+                InlineMdNode.Text("。公因式只有非零常数时，"),
+                InlineMdNode.Math("D_1"),
+                InlineMdNode.Text(" 就写成 "),
+                InlineMdNode.Math("1"),
+                InlineMdNode.Text("。"),
+            ),
+            parseInlineMarkdown(paragraph),
+        )
+
+        val tableMd = listOf(
+            "| 矩阵 | \\(D_1\\) | \\(D_2\\) |",
+            "| --- | --- | --- |",
+            "| \\(\\lambda I-M\\) | \\(1\\) | \\((\\lambda - 2)^2\\) |",
+            "| \\(\\lambda I-D\\) | \\(\\lambda - 2\\) | \\((\\lambda - 2)^2\\) |",
+        ).joinToString("\n")
+        val blocks = parseMarkdownBlocks(tableMd)
+        assertEquals(1, blocks.size)
+        val table = blocks.single() as MdBlock.Table
+        assertEquals(listOf(InlineMdNode.Math("D_1")), parseInlineMarkdown(table.headers[1]))
+        assertEquals(listOf(InlineMdNode.Math("D_2")), parseInlineMarkdown(table.headers[2]))
+        assertEquals(listOf(InlineMdNode.Math("\\lambda I-M")), parseInlineMarkdown(table.rows[0][0]))
+        assertEquals(listOf(InlineMdNode.Math("1")), parseInlineMarkdown(table.rows[0][1]))
+        assertEquals(listOf(InlineMdNode.Math("(\\lambda - 2)^2")), parseInlineMarkdown(table.rows[0][2]))
+        assertEquals(listOf(InlineMdNode.Math("\\lambda - 2")), parseInlineMarkdown(table.rows[1][1]))
+    }
+
+    @Test
+    fun `parses inline and display bracket maths and protects escapes and code`() {
+        val inlineBrackets = "行内 \\[a + b\\] 与 \\[c + d\\] 都在同一行。"
+        val inlineBlocks = parseMarkdownBlocks(inlineBrackets)
+        assertEquals(listOf(MdBlock.Paragraph(inlineBrackets)), inlineBlocks)
+        assertEquals(
+            listOf(
+                InlineMdNode.Text("行内 "),
+                InlineMdNode.Math("a + b"),
+                InlineMdNode.Text(" 与 "),
+                InlineMdNode.Math("c + d"),
+                InlineMdNode.Text(" 都在同一行。"),
+            ),
+            parseInlineMarkdown(inlineBrackets),
+        )
+
+        val displayMd = listOf(
+            "推导：",
+            "\\[ \\det(\\lambda I - M) = (\\lambda - 2)^2 \\]",
+            "",
+            "\\[",
+            "A = \\begin{pmatrix} 2 & 1 \\\\ 0 & 2 \\end{pmatrix}",
+            "\\]",
+            "",
+            "```tex",
+            "\\[",
+            "stay code",
+            "\\]",
+            "```",
+        ).joinToString("\n")
+        assertEquals(
+            listOf(
+                MdBlock.Paragraph("推导："),
+                MdBlock.MathBlock("\\det(\\lambda I - M) = (\\lambda - 2)^2"),
+                MdBlock.MathBlock("A = \\begin{pmatrix} 2 & 1 \\\\ 0 & 2 \\end{pmatrix}"),
+                MdBlock.CodeBlock("tex", "\\[\nstay code\n\\]"),
+            ),
+            parseMarkdownBlocks(displayMd),
+        )
+
+        // 转义反斜杠与行内代码内的公式标记保持原文。
+        val escaped = parseInlineMarkdown("代码 `\\(x\\)` 与转义 \\\\(y\\) 以及 \\\\[z\\\\] 和 \\\\\$w\$")
+        assertEquals(
+            listOf(
+                InlineMdNode.Text("代码 "),
+                InlineMdNode.Code("\\(x\\)"),
+                InlineMdNode.Text(" 与转义 \\\\(y\\) 以及 \\\\[z\\\\] 和 \\\\"),
+                InlineMdNode.Math("w"),
+            ),
+            escaped,
+        )
+
+        // 粗体与删除线内部包含 `*` / `~` 运算符的单 `$` 与 `\(...\)` 公式不会被截断。
+        assertEquals(
+            listOf(
+                InlineMdNode.Bold(
+                    listOf(
+                        InlineMdNode.Text("乘法 "),
+                        InlineMdNode.Math("a ** b"),
+                        InlineMdNode.Text(" 与 "),
+                        InlineMdNode.Math("c ** d"),
+                    ),
+                ),
+            ),
+            parseInlineMarkdown("**乘法 \$a ** b\$ 与 \\(c ** d\\)**"),
+        )
+    }
+
+    @Test
+    fun `incremental parser stays consistent across streaming bracket display and inline math`() {
+        val full = listOf(
+            "前面段落",
+            "\\[",
+            "x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}",
+            "\\]",
+            "",
+            "\\[a\\] and \\[b\\] stay inline.",
+            "",
+            "\\[ E = mc^2 \\]",
+            "",
+            "结尾段落。",
+        ).joinToString("\n")
+
+        val parser = IncrementalMarkdownParser()
+        var pos = 0
+        while (pos < full.length) {
+            pos = (pos + 2).coerceAtMost(full.length)
+            val prefix = full.substring(0, pos)
+            assertEquals(
+                parseMarkdownBlocks(prefix),
+                parser.parse(prefix),
+                "流式前缀长度 $pos 处增量解析结果与全量解析不一致",
+            )
+        }
+    }
+
+    @Test
+    fun `parses italic bold-italic underscore protection and math code inside emphasis`() {
+        assertEquals(
+            listOf(
+                InlineMdNode.Text("支持 "),
+                InlineMdNode.Italic(listOf(InlineMdNode.Text("星号斜体"))),
+                InlineMdNode.Text("、"),
+                InlineMdNode.Italic(listOf(InlineMdNode.Text("下划线斜体"))),
+                InlineMdNode.Text("、"),
+                InlineMdNode.Bold(listOf(InlineMdNode.Text("双下划线粗体"))),
+                InlineMdNode.Text(" 与 "),
+                InlineMdNode.Bold(listOf(InlineMdNode.Italic(listOf(InlineMdNode.Text("粗斜体"))))),
+                InlineMdNode.Text("。"),
+            ),
+            parseInlineMarkdown("支持 *星号斜体*、_下划线斜体_、__双下划线粗体__ 与 ***粗斜体***。"),
+        )
+
+        // 嵌套粗体与斜体
+        assertEquals(
+            listOf(
+                InlineMdNode.Bold(
+                    listOf(
+                        InlineMdNode.Text("bold "),
+                        InlineMdNode.Italic(listOf(InlineMdNode.Text("italic"))),
+                    ),
+                ),
+            ),
+            parseInlineMarkdown("**bold *italic***"),
+        )
+        assertEquals(
+            listOf(
+                InlineMdNode.Italic(
+                    listOf(
+                        InlineMdNode.Text("italic "),
+                        InlineMdNode.Bold(listOf(InlineMdNode.Text("bold"))),
+                    ),
+                ),
+            ),
+            parseInlineMarkdown("*italic **bold***"),
+        )
+
+        // 保护词内下划线与乘号空格
+        assertEquals(
+            listOf(InlineMdNode.Text("变量 foo_bar_baz 和 foo__bar__baz 以及 3 * 4 * 5 不误解析")),
+            parseInlineMarkdown("变量 foo_bar_baz 和 foo__bar__baz 以及 3 * 4 * 5 不误解析"),
+        )
+
+        // 斜体内含行内代码和公式
+        assertEquals(
+            listOf(
+                InlineMdNode.Italic(
+                    listOf(
+                        InlineMdNode.Text("含 "),
+                        InlineMdNode.Code("a*b"),
+                        InlineMdNode.Text(" 与 "),
+                        InlineMdNode.Math("x * y"),
+                    ),
+                ),
+            ),
+            parseInlineMarkdown("*含 `a*b` 与 \$x * y\$*"),
+        )
+    }
+
+    @Test
+    fun `parses code fence metadata titles and h1 to h6 headings`() {
+        assertEquals(CodeFenceInfo("ts", "src/clock.ts"), parseCodeFenceInfo("ts title=\"src/clock.ts\""))
+        assertEquals(CodeFenceInfo("python", "app.py"), parseCodeFenceInfo("python title='app.py'"))
+        assertEquals(CodeFenceInfo("sh", "deploy.sh"), parseCodeFenceInfo("sh file=deploy.sh"))
+        assertEquals(CodeFenceInfo("ts", "src/clock.ts"), parseCodeFenceInfo("ts:src/clock.ts"))
+        assertEquals(CodeFenceInfo("ts", "src/clock.ts"), parseCodeFenceInfo("ts {1,3} showLineNumbers src/clock.ts"))
+        assertEquals(CodeFenceInfo("", "README.md"), parseCodeFenceInfo("title=\"README.md\""))
+
+        val md = listOf(
+            "##### 五级标题 ###",
+            "###### 六级标题",
+            "```kotlin title=\"Main.kt\"",
+            "fun main() = Unit",
+            "```",
+        ).joinToString("\n")
+        assertEquals(
+            listOf(
+                MdBlock.Heading(5, "五级标题"),
+                MdBlock.Heading(6, "六级标题"),
+                MdBlock.CodeBlock(language = "kotlin", code = "fun main() = Unit", closed = true, title = "Main.kt"),
+            ),
+            parseMarkdownBlocks(md),
+        )
+    }
+
+    @Test
+    fun `parses nested lists ordered start numbers and gfm task checklists`() {
+        val md = listOf(
+            "- [x] 已完成任务",
+            "- [ ] 待办任务",
+            "  - 嵌套无序子项",
+            "    3. 自定义序号三",
+            "    4) 括号序号四",
+            "+ 加号列表项",
+        ).joinToString("\n")
+        val blocks = parseMarkdownBlocks(md)
+        assertEquals(1, blocks.size)
+        val list = blocks.single() as MdBlock.BulletList
+        assertEquals(
+            listOf(
+                MdListItem("已完成任务", depth = 0, ordered = false, ordinal = 1, taskChecked = true),
+                MdListItem("待办任务", depth = 0, ordered = false, ordinal = 1, taskChecked = false),
+                MdListItem("嵌套无序子项", depth = 1, ordered = false, ordinal = 1, taskChecked = null),
+                MdListItem("自定义序号三", depth = 2, ordered = true, ordinal = 3, taskChecked = null),
+                MdListItem("括号序号四", depth = 2, ordered = true, ordinal = 4, taskChecked = null),
+                MdListItem("加号列表项", depth = 0, ordered = false, ordinal = 1, taskChecked = null),
+            ),
+            list.entries,
+        )
+    }
+
+    @Test
+    fun `parses tables with backtick pipes escaped pipes and column alignments`() {
+        val md = listOf(
+            "| 表达式 | 说明 | 数值 | 默认 |",
+            "| :--- | :---: | ---: | --- |",
+            "| `a | b` | 转义 \\| 竖线 | 42 | ok |",
+            "| `x || y` | 末尾竖线 \\| | 99 | done |",
+        ).joinToString("\n")
+        val table = parseMarkdownBlocks(md).single() as MdBlock.Table
+        assertEquals(listOf("表达式", "说明", "数值", "默认"), table.headers)
+        assertEquals(listOf(TableAlign.LEFT, TableAlign.CENTER, TableAlign.RIGHT, null), table.alignments)
+        assertEquals(
+            listOf(
+                listOf("`a | b`", "转义 | 竖线", "42", "ok"),
+                listOf("`x || y`", "末尾竖线 |", "99", "done"),
+            ),
+            table.rows,
+        )
+
+        // 纯空竖线不构成合法表格分隔行
+        assertEquals(false, isTableSeparatorLine("| | |"))
+        assertEquals(true, isTableSeparatorLine("| :--- | :---: | ---: |"))
+    }
+
+    @Test
+    fun `parses github alerts and keeps inline-text markers as normal quotes`() {
+        val md = listOf(
+            "> [!NOTE]",
+            "> 第一行 **加粗**",
+            "> 第二行",
+            "",
+            "> [!tip]",
+            ">",
+            "> 小技巧",
+            "",
+            "> [!IMPORTANT]",
+            "> 重要说明",
+            "",
+            "> [!WARNING]",
+            "> 警告内容",
+            "",
+            "> [!CAUTION]",
+            "> 危险操作",
+            "",
+            "> [!NOTE] 同行正文不算 Alert",
+        ).joinToString("\n")
+        assertEquals(
+            listOf(
+                MdBlock.Quote(lines = listOf("第一行 **加粗**", "第二行"), alertKind = MarkdownAlertKind.NOTE),
+                MdBlock.Quote(lines = listOf("小技巧"), alertKind = MarkdownAlertKind.TIP),
+                MdBlock.Quote(lines = listOf("重要说明"), alertKind = MarkdownAlertKind.IMPORTANT),
+                MdBlock.Quote(lines = listOf("警告内容"), alertKind = MarkdownAlertKind.WARNING),
+                MdBlock.Quote(lines = listOf("危险操作"), alertKind = MarkdownAlertKind.CAUTION),
+                MdBlock.Quote(lines = listOf("[!NOTE] 同行正文不算 Alert"), alertKind = null),
+            ),
+            parseMarkdownBlocks(md),
+        )
+    }
+
+    @Test
+    fun `parses bare svg blocks nested self-closing streaming and keeps code protected`() {
+        val singleAndNested = listOf(
+            "前文：",
+            "<svg viewBox=\"0 0 20 20\"><svg x=\"2\"><circle r=\"4\"/></svg></svg> 后接说明",
+            "",
+            "<svg viewBox=\"0 0 10 10\" />",
+            "",
+            "```html",
+            "<svg><rect width=\"10\" height=\"10\"/></svg>",
+            "```",
+        ).joinToString("\n")
+        assertEquals(
+            listOf(
+                MdBlock.Paragraph("前文："),
+                MdBlock.CodeBlock(
+                    language = "svg",
+                    code = "<svg viewBox=\"0 0 20 20\"><svg x=\"2\"><circle r=\"4\"/></svg></svg>",
+                    closed = true,
+                ),
+                MdBlock.Paragraph("后接说明"),
+                MdBlock.CodeBlock(
+                    language = "svg",
+                    code = "<svg viewBox=\"0 0 10 10\" />",
+                    closed = true,
+                ),
+                MdBlock.CodeBlock(
+                    language = "html",
+                    code = "<svg><rect width=\"10\" height=\"10\"/></svg>",
+                    closed = true,
+                ),
+            ),
+            parseMarkdownBlocks(singleAndNested),
+        )
+
+        // 4 空格缩进的 `<svg>` 属于缩进代码，不触发裸 SVG
+        val indented = "    <svg><rect/></svg>"
+        assertEquals(listOf(MdBlock.Paragraph(indented)), parseMarkdownBlocks(indented))
+
+        // 未闭合 `<svg>`：流式输出时渲染占位（closed = false），完成后按普通文本原样保留
+        val partialSvg = "图示：\n<svg viewBox=\"0 0 100 100\">\n  <circle cx=\"50\" cy=\"50\" r=\"40\""
+        assertEquals(
+            listOf(
+                MdBlock.Paragraph("图示："),
+                MdBlock.CodeBlock(
+                    language = "svg",
+                    code = "<svg viewBox=\"0 0 100 100\">\n  <circle cx=\"50\" cy=\"50\" r=\"40\"",
+                    closed = false,
+                ),
+            ),
+            parseMarkdownBlocks(partialSvg, streaming = true),
+        )
+        assertEquals(
+            listOf(MdBlock.Paragraph(partialSvg)),
+            parseMarkdownBlocks(partialSvg, streaming = false),
+        )
+
+        // 增量解析器流式分块喂入多行裸 SVG 与 Alerts 保持全量一致
+        val fullStreaming = listOf(
+            "> [!TIP]",
+            "> 看下图：",
+            "",
+            "<svg viewBox=\"0 0 64 64\">",
+            "  <rect width=\"64\" height=\"64\" rx=\"8\" />",
+            "</svg>",
+            "",
+            "渲染完成。",
+        ).joinToString("\n")
+        val inc = IncrementalMarkdownParser()
+        var pos = 0
+        while (pos < fullStreaming.length) {
+            pos = (pos + 3).coerceAtMost(fullStreaming.length)
+            val prefix = fullStreaming.substring(0, pos)
+            assertEquals(
+                parseMarkdownBlocks(prefix, streaming = true),
+                inc.parse(prefix, streaming = true),
+                "流式前缀长度 $pos 处增量解析不一致",
+            )
+        }
+        assertEquals(parseMarkdownBlocks(fullStreaming, streaming = false), inc.parse(fullStreaming, streaming = false))
+    }
 }

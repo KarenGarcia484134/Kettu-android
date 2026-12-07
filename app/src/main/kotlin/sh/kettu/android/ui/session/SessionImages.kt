@@ -6,6 +6,7 @@ import androidx.core.graphics.scale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import sh.kettu.android.app.HostModel
+import sh.kettu.android.app.KettuStrings
 import sh.kettu.android.ui.common.ViewerImage
 import sh.kettu.kit.client.blob
 import sh.kettu.kit.client.readAttachment
@@ -217,6 +218,7 @@ internal fun buildViewerGallery(
     val startIndex = match.coerceAtLeast(0)
     val viewerImages = shown.map { item ->
         ViewerImage(
+            id = item.stableKey,
             mimeType = item.mimeType,
             title = item.title,
             bytes = if (item.stableKey == picked.stableKey) preloadedFullBytes else null,
@@ -288,11 +290,11 @@ internal suspend fun loadConversationImageBytes(
         val inline = image.ref.data
         if (inline != null) {
             withContext(Dispatchers.Default) {
-                decodeBase64Payload(inline) ?: throw IllegalStateException("Malformed image data")
+                decodeBase64Payload(inline) ?: throw IllegalStateException(KettuStrings.t("Malformed image data"))
             }
         } else {
             val hash = image.ref.blob?.takeIf { it.isNotBlank() }
-                ?: throw IllegalStateException("The picture has no content")
+                ?: throw IllegalStateException(KettuStrings.t("The picture has no content"))
             val key = imageBlobCacheKey(host.id, sessionId, hash)
             cache.get(key) ?: host.client.blob(sessionId, hash).bytes.also { cache.put(key, it) }
         }
@@ -313,7 +315,7 @@ internal suspend fun loadConversationImageBytes(
                     fallbackThumb ?: throw err
                 }
             } else {
-                fallbackThumb ?: throw IllegalStateException("The picture has no content")
+                fallbackThumb ?: throw IllegalStateException(KettuStrings.t("The picture has no content"))
             }
         }
     }

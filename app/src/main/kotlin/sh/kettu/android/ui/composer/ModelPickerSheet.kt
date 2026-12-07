@@ -1,7 +1,13 @@
 package sh.kettu.android.ui.composer
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -12,35 +18,50 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -50,10 +71,14 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.MeasurePolicy
-import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -62,8 +87,13 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
+import android.view.WindowManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -77,14 +107,20 @@ import sh.kettu.android.theme.KettuIcon
 import sh.kettu.android.theme.KettuIconView
 import sh.kettu.android.theme.KettuType
 import sh.kettu.android.theme.Palette
+import sh.kettu.android.theme.tabular
 import sh.kettu.android.ui.common.ConcentricLimitRings
 import sh.kettu.android.ui.common.ContextPie
+import sh.kettu.android.ui.common.DotMatrix
 import sh.kettu.android.ui.common.KettuButton
 import sh.kettu.android.ui.common.KettuButtonStyle
 import sh.kettu.android.ui.common.KettuSegmentedControl
 import sh.kettu.android.ui.common.KettuSwitch
+import sh.kettu.android.ui.common.LocalAppLocked
 import sh.kettu.android.ui.common.ModalBottomSheet
+import sh.kettu.android.ui.common.kettuShadow
+import sh.kettu.android.ui.common.rememberKettuHaptics
 import sh.kettu.android.ui.newsession.shouldShowCodexSpeedUnavailableNotice
+import sh.kettu.android.ui.session.SessionMcpSection
 import sh.kettu.kit.client.autoCompact
 import sh.kettu.kit.client.context
 import sh.kettu.kit.client.contextEstimates
@@ -102,6 +138,7 @@ import sh.kettu.kit.model.ModelRating
 import sh.kettu.kit.model.ModelRequestsOverview
 import sh.kettu.kit.model.OutputSpeed
 import sh.kettu.kit.model.PlanLimit
+import sh.kettu.kit.model.PlanLimitDisplayMode
 import sh.kettu.kit.model.PlanLimitLevel
 import sh.kettu.kit.model.SessionUsage
 import sh.kettu.kit.model.cardGroups
@@ -127,14 +164,148 @@ import kotlin.math.roundToInt
 
 private enum class ModelPickerLevel { Main, More, Agents }
 
+private val FloatingMenuCardShape = RoundedCornerShape(20.dp)
+private val FloatingMenuRowShape = RoundedCornerShape(12.dp)
+private val FloatingMenuEnterSpring = spring<Float>(
+    dampingRatio = 0.84f,
+    stiffness = 560f,
+)
+private val ModelMenuLevelSpring = spring<IntOffset>(
+    dampingRatio = Spring.DampingRatioNoBouncy,
+    stiffness = 520f,
+)
+private val MODEL_BAR_WIDTH = 32.dp
+private val MODEL_BAR_GAP = 10.dp
+
 /**
- * 桌面同款 Model Picker 底部卡片：
- * - 顶部 4 个推荐模型，每行严格还原「供应商图标 + 模型名/描述 + SPEED/QUALITY/COST 三项五格评分短条 + 蓝色勾选」
- * - 二级「More models」页面：带实时搜索框与按供应商分组的全量模型列表
- * - 底部思考强度分段选择器（`KettuSegmentedControl`）、Fast mode / Ultracode 等开关条（`KettuSwitch`）
- * - 最底部「Switch agent」二级页面，支持切换主机上的任意可用 Agent
+ * Lock-aware floating rounded composer menu card matching iOS `ModelMenu` / `ModeMenu` geometry:
+ * floats above the navigation bar and keyboard over a light scrim (`0.12f` light / `0.38f` dark)
+ * with continuous 20dp corners, hairline border, and snappy spring anchor reveal.
  */
-@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun FloatingComposerMenuDialog(
+    onDismiss: () -> Unit,
+    maxCardWidth: Dp,
+    cardTransformOrigin: TransformOrigin,
+    onBackRequest: (() -> Boolean)? = null,
+    content: @Composable (maxCardHeight: Dp, dismissAnimated: () -> Unit) -> Unit,
+) {
+    if (LocalAppLocked.current) {
+        LaunchedEffect(Unit) { onDismiss() }
+        return
+    }
+
+    val colors = Palette.colors
+    val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
+    val hostTopClearance = WindowInsets.statusBars
+        .union(WindowInsets.displayCutout)
+        .asPaddingValues()
+        .calculateTopPadding()
+        .coerceAtLeast(24.dp) + 12.dp
+    var visible by remember { mutableStateOf(false) }
+    var dismissing by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) { visible = true }
+
+    fun dismissAnimated() {
+        if (dismissing) return
+        dismissing = true
+        visible = false
+        scope.launch {
+            delay(145L)
+            onDismiss()
+        }
+    }
+
+    val animProgress by animateFloatAsState(
+        targetValue = if (visible) 1f else 0f,
+        animationSpec = if (visible) {
+            FloatingMenuEnterSpring
+        } else {
+            tween(durationMillis = 140, easing = FastOutSlowInEasing)
+        },
+        label = "floatingComposerMenuReveal",
+    )
+    val maxScrimAlpha = if (colors.isDark) 0.38f else 0.12f
+
+    Dialog(
+        onDismissRequest = {
+            if (onBackRequest?.invoke() != true) {
+                dismissAnimated()
+            }
+        },
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+        ),
+    ) {
+        val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
+        SideEffect {
+            dialogWindow?.let { w ->
+                w.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+                w.setDimAmount(0f)
+            }
+        }
+
+        BackHandler {
+            if (onBackRequest?.invoke() != true) {
+                dismissAnimated()
+            }
+        }
+
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = (maxScrimAlpha * animProgress).coerceIn(0f, 1f)))
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                ) { dismissAnimated() }
+                .padding(top = hostTopClearance)
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(horizontal = 12.dp)
+                .padding(bottom = 12.dp),
+            contentAlignment = Alignment.BottomCenter,
+        ) {
+            val maxCardHeight = (maxHeight - 16.dp).coerceAtLeast(240.dp)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = maxCardWidth)
+                    .heightIn(max = maxCardHeight)
+                    .graphicsLayer {
+                        val p = animProgress
+                        alpha = p.coerceIn(0f, 1f)
+                        scaleX = 0.94f + 0.06f * p
+                        scaleY = 0.94f + 0.06f * p
+                        translationY = (1f - p) * with(density) { 14.dp.toPx() }
+                        transformOrigin = cardTransformOrigin
+                    }
+                    .kettuShadow(elevation = 18.dp, shape = FloatingMenuCardShape)
+                    .clip(FloatingMenuCardShape)
+                    .background(colors.raised)
+                    .border(0.5.dp, colors.line, FloatingMenuCardShape)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                    ) { /* Consume card-surface taps so backdrop scrim does not dismiss. */ },
+            ) {
+                content(maxCardHeight, ::dismissAnimated)
+            }
+        }
+    }
+}
+
+/**
+ * Floating 1:1 iOS `ModelMenu` card:
+ * - Main level: top 4 recommended models (transparent at rest, press-to-preview dim + staggered
+ *   blue rating-bar cascade + footer crossfade), More models drill-down, effort/service-tier
+ *   segmented controls, Fast mode / Ultracode switches, and Switch agent.
+ * - Sublevels (`More` & `Agents`): height-locked smooth directional slide with swipe-right and
+ *   system back returning cleanly to Main.
+ */
 @Composable
 fun ModelPickerSheet(
     agentId: String,
@@ -149,14 +320,19 @@ fun ModelPickerSheet(
     footerNote: String? = null,
 ) {
     val colors = Palette.colors
-    val haptic = LocalHapticFeedback.current
+    val haptics = rememberKettuHaptics()
+    val density = LocalDensity.current
     val hostState by host.state.collectAsState()
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     var level by remember { mutableStateOf(ModelPickerLevel.Main) }
     var searchQuery by remember { mutableStateOf("") }
     var footHint by remember { mutableStateOf<String?>(null) }
+    var pressedModelValue by remember { mutableStateOf<String?>(null) }
+    var mainHeightPx by remember { mutableIntStateOf(0) }
 
+    val activeAgent = remember(hostState.agents, agentId) {
+        hostState.agents.firstOrNull { it.id == agentId }
+    }
     val modelOption = remember(options) {
         options.firstOrNull { it.category == ConfigOption.Category.MODEL && !it.isBoolean }
     }
@@ -190,21 +366,20 @@ fun ModelPickerSheet(
         allChoices.firstOrNull { it.value == currentModelValue }
     }
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = colors.raised,
-        dragHandle = {
-            Box(
-                modifier = Modifier
-                    .padding(top = 10.dp, bottom = 6.dp)
-                    .size(width = 36.dp, height = 4.dp)
-                    .clip(CircleShape)
-                    .background(colors.lineStrong),
-            )
-        },
-        shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp),
-    ) {
+    fun navigateBackToMain(): Boolean {
+        if (level == ModelPickerLevel.Main) return false
+        searchQuery = ""
+        pressedModelValue = null
+        level = ModelPickerLevel.Main
+        return true
+    }
+
+    FloatingComposerMenuDialog(
+        onDismiss = onDismiss,
+        maxCardWidth = 440.dp,
+        cardTransformOrigin = TransformOrigin(0.84f, 1f),
+        onBackRequest = ::navigateBackToMain,
+    ) { maxCardHeight, dismissAnimated ->
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -219,15 +394,33 @@ fun ModelPickerSheet(
                         Modifier
                     },
                 )
-                .padding(horizontal = 10.dp)
-                .padding(bottom = 18.dp),
+                .pointerInput(level) {
+                    if (level == ModelPickerLevel.Main) return@pointerInput
+                    var dragged = 0f
+                    detectHorizontalDragGestures(
+                        onDragStart = { dragged = 0f },
+                        onHorizontalDrag = { _, dragAmount -> dragged += dragAmount },
+                        onDragEnd = {
+                            if (dragged > with(density) { 64.dp.toPx() }) {
+                                navigateBackToMain()
+                            }
+                        },
+                    )
+                },
         ) {
             AnimatedContent(
                 targetState = level,
                 transitionSpec = {
                     val forward = targetState != ModelPickerLevel.Main
-                    (slideInHorizontally { if (forward) it / 3 else -it / 3 } + fadeIn(tween(180)))
-                        .togetherWith(slideOutHorizontally { if (forward) -it / 3 else it / 3 } + fadeOut(tween(150)))
+                    val enter = slideInHorizontally(
+                        animationSpec = ModelMenuLevelSpring,
+                        initialOffsetX = { if (forward) (it * 0.28f).roundToInt() else -(it * 0.28f).roundToInt() },
+                    ) + fadeIn(tween(180, easing = FastOutSlowInEasing))
+                    val exit = slideOutHorizontally(
+                        animationSpec = ModelMenuLevelSpring,
+                        targetOffsetX = { if (forward) -(it * 0.22f).roundToInt() else (it * 0.22f).roundToInt() },
+                    ) + fadeOut(tween(130, easing = FastOutSlowInEasing))
+                    enter togetherWith exit using SizeTransform(clip = true)
                 },
                 label = "modelPickerLevel",
             ) { currentLevel ->
@@ -242,11 +435,17 @@ fun ModelPickerSheet(
                             modelConfigSelects.isNotEmpty() ||
                             switchOptions.isNotEmpty() ||
                             onSwitchAgent != null
+                        val litModelValue = pressedModelValue ?: currentModelValue
+                        val litChoice = shownModels.firstOrNull { it.value == litModelValue } ?: activeChoice
 
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .verticalScroll(rememberScrollState()),
+                                .onSizeChanged { sz ->
+                                    if (sz.height > 0) mainHeightPx = sz.height
+                                }
+                                .verticalScroll(rememberScrollState())
+                                .padding(6.dp),
                         ) {
                             if (!hasControls) {
                                 Column(
@@ -254,12 +453,11 @@ fun ModelPickerSheet(
                                         .fillMaxWidth()
                                         .padding(horizontal = 20.dp, vertical = 28.dp),
                                     horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
                                     if (loading && isOnline) {
-                                        CircularProgressIndicator(
-                                            modifier = Modifier.size(20.dp),
-                                            strokeWidth = 2.dp,
+                                        DotMatrix(
+                                            size = 18.dp,
                                             color = colors.control,
                                         )
                                         Text(
@@ -291,51 +489,65 @@ fun ModelPickerSheet(
                                 }
                             }
 
-                            // Model table header: MODEL + SPEED / QUALITY / COST
+                            // Model table header: Model + centered Speed / Quality / Cost aligned 1:1 over bars
                             if (modelOption != null && shownModels.isNotEmpty()) {
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                                        .height(26.dp)
+                                        .padding(horizontal = 12.dp)
+                                        .padding(top = 2.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     Text(
-                                        text = KettuStrings.t("MODEL").uppercase(),
+                                        text = KettuStrings.t("Model"),
                                         style = KettuType.tag.copy(
-                                            fontSize = 10.sp,
-                                            letterSpacing = 0.6.sp,
+                                            fontSize = 11.sp,
                                             fontWeight = FontWeight.Medium,
                                         ),
                                         color = colors.faint,
+                                        maxLines = 1,
                                         modifier = Modifier.weight(1f),
                                     )
                                     if (hasAnyRating) {
-                                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                            MetricHeaderLabel(KettuStrings.t("SPEED"))
-                                            MetricHeaderLabel(KettuStrings.t("QUALITY"))
-                                            MetricHeaderLabel(KettuStrings.t("COST"))
+                                        Row(horizontalArrangement = Arrangement.spacedBy(MODEL_BAR_GAP)) {
+                                            MetricHeaderLabel(KettuStrings.t("Speed"))
+                                            MetricHeaderLabel(KettuStrings.t("Quality"))
+                                            MetricHeaderLabel(KettuStrings.t("Cost"))
                                         }
                                     }
                                 }
 
-                                // Recommended models list
+                                // Top 4 recommended models
                                 shownModels.forEach { choice ->
                                     val chosen = currentModelValue == choice.value
+                                    val isLit = litModelValue == choice.value
                                     DesktopModelRow(
                                         agentId = agentId,
                                         choice = choice,
                                         chosen = chosen,
+                                        lit = isLit,
+                                        dimmed = pressedModelValue != null && pressedModelValue != choice.value,
                                         rated = hasAnyRating,
                                         locked = modelLocked,
+                                        onPressedChange = { down ->
+                                            pressedModelValue = if (down) {
+                                                choice.value
+                                            } else if (pressedModelValue == choice.value) {
+                                                null
+                                            } else {
+                                                pressedModelValue
+                                            }
+                                        },
                                         onClick = {
                                             if (!isOnline) {
                                                 footHint = KettuStrings.t("Computer is offline")
                                             } else if (modelLocked) {
                                                 footHint = KettuStrings.t("Changes between turns")
                                             } else {
-                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                haptics.segmentTick()
                                                 onSetOption(modelOption.id, ConfigValue.Text(choice.value))
-                                                onDismiss()
+                                                dismissAnimated()
                                             }
                                         },
                                     )
@@ -343,17 +555,27 @@ fun ModelPickerSheet(
 
                                 // More models drill-down entry
                                 if (moreModels.isNotEmpty()) {
+                                    val moreInteraction = remember { MutableInteractionSource() }
+                                    val morePressed by moreInteraction.collectIsPressedAsState()
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .clip(RoundedCornerShape(13.dp))
-                                            .clickable {
+                                            .heightIn(min = 40.dp)
+                                            .clip(FloatingMenuRowShape)
+                                            .background(if (morePressed) colors.selected else Color.Transparent)
+                                            .clickable(
+                                                interactionSource = moreInteraction,
+                                                indication = null,
+                                            ) {
+                                                haptics.segmentTick()
                                                 searchQuery = ""
                                                 footHint = null
+                                                pressedModelValue = null
                                                 level = ModelPickerLevel.More
                                             }
-                                            .padding(horizontal = 12.dp, vertical = 12.dp),
+                                            .padding(horizontal = 12.dp),
                                         verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     ) {
                                         Text(
                                             text = KettuStrings.t("More models"),
@@ -363,11 +585,10 @@ fun ModelPickerSheet(
                                         )
                                         Text(
                                             text = moreModels.size.toString(),
-                                            style = KettuType.facts,
+                                            style = KettuType.facts.copy(fontSize = 12.5.sp).tabular,
                                             color = colors.faint,
                                         )
-                                        Spacer(Modifier.width(6.dp))
-                                        KettuIconView(icon = KettuIcon.ChevronRight, size = 14.dp, tint = colors.faint)
+                                        KettuIconView(icon = KettuIcon.ChevronRight, size = 13.dp, tint = colors.faint)
                                     }
                                 }
                             }
@@ -400,13 +621,14 @@ fun ModelPickerSheet(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .alpha(if (effortLocked) 0.45f else 1f)
-                                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                                    verticalArrangement = Arrangement.spacedBy(7.dp),
+                                        .padding(horizontal = 12.dp)
+                                        .padding(top = 8.dp, bottom = 6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
                                     Text(
                                         text = effortOption.name,
-                                        style = KettuType.facts,
-                                        color = colors.ink2,
+                                        style = KettuType.facts.copy(fontSize = 12.5.sp),
+                                        color = colors.ink3,
                                     )
                                     KettuSegmentedControl(
                                         options = effortStops.map { it.value to it.name },
@@ -418,7 +640,7 @@ fun ModelPickerSheet(
                                                 footHint = KettuStrings.t("Changes between turns")
                                             } else {
                                                 footHint = KettuStrings.t("Higher thinks longer, uses more of your plan")
-                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                haptics.segmentTick()
                                                 onSetOption(effortOption.id, ConfigValue.Text(nextVal))
                                             }
                                         },
@@ -444,8 +666,9 @@ fun ModelPickerSheet(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .alpha(if (locked) 0.45f else 1f)
-                                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                                    verticalArrangement = Arrangement.spacedBy(7.dp),
+                                        .padding(horizontal = 12.dp)
+                                        .padding(top = 8.dp, bottom = 6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
@@ -454,14 +677,17 @@ fun ModelPickerSheet(
                                     ) {
                                         Text(
                                             text = selectOpt.name,
-                                            style = KettuType.facts,
-                                            color = colors.ink2,
+                                            style = KettuType.facts.copy(fontSize = 12.5.sp),
+                                            color = colors.ink3,
                                             maxLines = 1,
                                         )
                                         if (choiceHint != null) {
                                             Text(
                                                 text = choiceHint,
-                                                style = KettuType.tag.copy(fontWeight = FontWeight.Normal),
+                                                style = KettuType.tag.copy(
+                                                    fontSize = 11.5.sp,
+                                                    fontWeight = FontWeight.Normal,
+                                                ),
                                                 color = colors.faint,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis,
@@ -483,7 +709,7 @@ fun ModelPickerSheet(
                                                     ?: picked?.name
                                                     ?: selectOpt.name
                                                 if (nextVal != selectedValue) {
-                                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                    haptics.segmentTick()
                                                     onSetOption(selectOpt.id, ConfigValue.Text(nextVal))
                                                 }
                                             }
@@ -518,8 +744,8 @@ fun ModelPickerSheet(
                                 ) {
                                     Text(
                                         text = KettuStrings.t("Speed"),
-                                        style = KettuType.facts,
-                                        color = colors.ink2,
+                                        style = KettuType.facts.copy(fontSize = 12.5.sp),
+                                        color = colors.ink3,
                                     )
                                     Text(
                                         text = KettuStrings.t(
@@ -544,8 +770,9 @@ fun ModelPickerSheet(
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .alpha(if (locked) 0.45f else 1f)
-                                        .clip(RoundedCornerShape(13.dp))
+                                        .heightIn(min = 42.dp)
+                                        .alpha(if (locked) 0.42f else 1f)
+                                        .clip(FloatingMenuRowShape)
                                         .clickable {
                                             if (!isOnline) {
                                                 footHint = KettuStrings.t("Computer is offline")
@@ -553,21 +780,28 @@ fun ModelPickerSheet(
                                                 footHint = KettuStrings.t("Changes between turns")
                                             } else {
                                                 footHint = opt.description ?: opt.name
+                                                haptics.toggle(!checked)
                                                 onSetOption(opt.id, ConfigValue.Bool(!checked))
                                             }
                                         }
-                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                        .padding(horizontal = 12.dp, vertical = 6.dp),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
-                                    KettuIconView(
-                                        icon = icon,
-                                        size = 19.dp,
-                                        tint = if (isUltra && checked) colors.ultra else if (checked) colors.ink else colors.iconInk,
-                                    )
+                                    Box(
+                                        modifier = Modifier.width(20.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        KettuIconView(
+                                            icon = icon,
+                                            size = 17.dp,
+                                            tint = if (isUltra && checked) colors.ultra else if (checked) colors.ink else colors.iconInk,
+                                        )
+                                    }
                                     Text(
                                         text = opt.name,
                                         style = KettuType.body.copy(
+                                            fontSize = 15.sp,
                                             fontWeight = if (isUltra && checked) FontWeight.SemiBold else FontWeight.Normal,
                                         ),
                                         color = if (isUltra && checked) colors.ultra else colors.ink,
@@ -580,6 +814,7 @@ fun ModelPickerSheet(
                                         enabled = !locked,
                                         onCheckedChange = { next ->
                                             footHint = opt.description ?: opt.name
+                                            haptics.toggle(next)
                                             onSetOption(opt.id, ConfigValue.Bool(next))
                                         },
                                     )
@@ -589,57 +824,59 @@ fun ModelPickerSheet(
                             // Switch agent entry (shown only when caller supports agent handoff)
                             if (onSwitchAgent != null) {
                                 val switchLocked = !isOnline || running
+                                val switchInteraction = remember { MutableInteractionSource() }
+                                val switchPressed by switchInteraction.collectIsPressedAsState()
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .alpha(if (switchLocked) 0.45f else 1f)
-                                        .clip(RoundedCornerShape(13.dp))
-                                        .clickable {
+                                        .heightIn(min = 42.dp)
+                                        .alpha(if (switchLocked) 0.42f else 1f)
+                                        .clip(FloatingMenuRowShape)
+                                        .background(if (switchPressed) colors.selected else Color.Transparent)
+                                        .clickable(
+                                            interactionSource = switchInteraction,
+                                            indication = null,
+                                        ) {
                                             if (!isOnline) {
                                                 footHint = KettuStrings.t("Computer is offline")
                                             } else if (running) {
                                                 footHint = KettuStrings.t("Switch between turns")
                                             } else {
+                                                haptics.segmentTick()
                                                 searchQuery = ""
                                                 footHint = null
+                                                pressedModelValue = null
                                                 level = ModelPickerLevel.Agents
                                             }
                                         }
-                                        .padding(horizontal = 12.dp, vertical = 12.dp),
+                                        .padding(horizontal = 12.dp),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
-                                    KettuIconView(icon = KettuIcon.Relay, size = 19.dp, tint = colors.iconInk)
+                                    Box(
+                                        modifier = Modifier.width(20.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        KettuIconView(icon = KettuIcon.Relay, size = 17.dp, tint = colors.iconInk)
+                                    }
                                     Text(
                                         text = KettuStrings.t("Switch agent…"),
-                                        style = KettuType.body,
+                                        style = KettuType.body.copy(fontSize = 15.sp),
                                         color = colors.ink,
                                         modifier = Modifier.weight(1f),
                                     )
-                                    KettuIconView(icon = KettuIcon.ChevronRight, size = 14.dp, tint = colors.faint)
+                                    KettuIconView(icon = KettuIcon.ChevronRight, size = 13.dp, tint = colors.faint)
                                 }
                             }
 
-                            // Footer hint line
+                            // Smooth crossfading footer hint line matching iOS ModelMenu.foot
                             val footerLine = footHint
                                 ?: if (!isOnline && hasControls) KettuStrings.t("Reconnect to switch models.") else null
                                 ?: footerNote
-                                ?: activeChoice?.let { splitModelChoice(it).second ?: it.name }
+                                ?: litChoice?.let { splitModelChoice(it).second ?: it.name }
                                 ?: ""
                             if (footerLine.isNotBlank()) {
-                                HorizontalDivider(
-                                    color = colors.lineSubtle,
-                                    thickness = 0.5.dp,
-                                    modifier = Modifier.padding(top = 4.dp),
-                                )
-                                Text(
-                                    text = footerLine,
-                                    style = KettuType.facts,
-                                    color = colors.ink3,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                                )
+                                ModelMenuFooterLine(text = footerLine)
                             }
                         }
                     }
@@ -665,8 +902,22 @@ fun ModelPickerSheet(
                             map.entries.toList()
                         }
                         val moreLocked = !isOnline || (modelOption?.idleOnly == true && running)
+                        val lockedHeight = with(density) {
+                            maxOf(mainHeightPx.toDp(), 360.dp).coerceAtMost(maxCardHeight)
+                        }
+                        val sourceLabel = remember(activeAgent, agentId) {
+                            listOfNotNull(
+                                activeAgent?.name?.takeIf { it.isNotBlank() },
+                                activeAgent?.version?.takeIf { it.isNotBlank() },
+                            ).joinToString(" ").ifBlank { agentId.substringBefore("~") }
+                        }
 
-                        Column(modifier = Modifier.fillMaxWidth()) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(lockedHeight)
+                                .padding(6.dp),
+                        ) {
                             PickerSubLevelHeader(
                                 title = KettuStrings.t("More models"),
                                 trailing = if (searchQuery.isBlank()) {
@@ -674,21 +925,18 @@ fun ModelPickerSheet(
                                 } else {
                                     "${filtered.size} / ${allChoices.size}"
                                 },
-                                onBack = {
-                                    searchQuery = ""
-                                    level = ModelPickerLevel.Main
-                                },
+                                onBack = { navigateBackToMain() },
                             )
                             PickerSearchField(
                                 value = searchQuery,
                                 onValueChange = { searchQuery = it },
                                 placeholder = KettuStrings.t("Search models"),
                             )
-                            Spacer(Modifier.height(6.dp))
+                            Spacer(Modifier.height(4.dp))
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .heightIn(min = 240.dp, max = 420.dp)
+                                    .weight(1f)
                                     .verticalScroll(rememberScrollState()),
                             ) {
                                 if (filtered.isEmpty()) {
@@ -696,9 +944,10 @@ fun ModelPickerSheet(
                                         text = KettuStrings.t("No models match"),
                                         style = KettuType.facts,
                                         color = colors.ink3,
+                                        textAlign = TextAlign.Center,
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .padding(vertical = 28.dp),
+                                            .padding(vertical = 24.dp),
                                     )
                                 } else {
                                     grouped.forEach { (groupName, items) ->
@@ -707,11 +956,11 @@ fun ModelPickerSheet(
                                                 text = if (groupName == "Other") {
                                                     KettuStrings.t("Other")
                                                 } else {
-                                                    groupName.uppercase()
+                                                    groupName
                                                 },
                                                 style = KettuType.tag.copy(
-                                                    fontSize = 10.sp,
-                                                    letterSpacing = 0.6.sp,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.Medium,
                                                 ),
                                                 color = colors.faint,
                                                 modifier = Modifier.padding(
@@ -724,32 +973,48 @@ fun ModelPickerSheet(
                                         }
                                         items.forEach { choice ->
                                             val chosen = currentModelValue == choice.value
-                                            val rating = ModelRating.ofRow(choice)
+                                            val rowInteraction = remember { MutableInteractionSource() }
+                                            val rowPressed by rowInteraction.collectIsPressedAsState()
                                             Row(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
+                                                    .heightIn(min = 42.dp)
                                                     .alpha(if (moreLocked) 0.45f else 1f)
-                                                    .clip(RoundedCornerShape(13.dp))
-                                                    .background(if (chosen) colors.selected else Color.Transparent)
-                                                    .clickable(enabled = !moreLocked) {
+                                                    .clip(FloatingMenuRowShape)
+                                                    .background(
+                                                        if (chosen || rowPressed) colors.selected else Color.Transparent,
+                                                    )
+                                                    .clickable(
+                                                        enabled = !moreLocked,
+                                                        interactionSource = rowInteraction,
+                                                        indication = null,
+                                                    ) {
                                                         if (modelOption != null) {
-                                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                            haptics.segmentTick()
                                                             onSetOption(modelOption.id, ConfigValue.Text(choice.value))
-                                                            onDismiss()
+                                                            dismissAnimated()
                                                         }
                                                     }
-                                                    .padding(horizontal = 12.dp, vertical = 11.dp),
+                                                    .padding(horizontal = 12.dp, vertical = 9.dp),
                                                 verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                                horizontalArrangement = Arrangement.spacedBy(10.dp),
                                             ) {
-                                                AgentMark(
-                                                    agentId = resolveModelVendorMark(choice, agentId),
-                                                    size = 20.dp,
-                                                )
+                                                Box(
+                                                    modifier = Modifier.width(20.dp),
+                                                    contentAlignment = Alignment.Center,
+                                                ) {
+                                                    AgentMark(
+                                                        agentId = resolveModelVendorMark(choice, agentId),
+                                                        size = 18.dp,
+                                                    )
+                                                }
                                                 Column(modifier = Modifier.weight(1f)) {
                                                     Text(
                                                         text = choice.name,
-                                                        style = KettuType.rowTitle.copy(fontSize = 15.sp),
+                                                        style = KettuType.rowTitle.copy(
+                                                            fontSize = 15.sp,
+                                                            fontWeight = FontWeight.Medium,
+                                                        ),
                                                         color = colors.ink,
                                                         maxLines = 2,
                                                         overflow = TextOverflow.Ellipsis,
@@ -757,20 +1022,17 @@ fun ModelPickerSheet(
                                                     if (!choice.description.isNullOrBlank()) {
                                                         Text(
                                                             text = choice.description!!,
-                                                            style = KettuType.facts,
+                                                            style = KettuType.facts.copy(fontSize = 12.5.sp),
                                                             color = colors.ink3,
                                                             maxLines = 1,
                                                             overflow = TextOverflow.Ellipsis,
                                                         )
                                                     }
                                                 }
-                                                if (rating != null) {
-                                                    ModelRatingBars(rating = rating, lit = chosen)
-                                                }
                                                 if (chosen) {
                                                     KettuIconView(
                                                         icon = KettuIcon.Check,
-                                                        size = 15.dp,
+                                                        size = 13.dp,
                                                         tint = colors.control,
                                                     )
                                                 }
@@ -779,6 +1041,7 @@ fun ModelPickerSheet(
                                     }
                                 }
                             }
+                            ModelMenuFooterLine(text = KettuStrings.tf("From %@", sourceLabel))
                         }
                     }
 
@@ -792,27 +1055,28 @@ fun ModelPickerSheet(
                             else availableAgents.filter { it.name.contains(q, ignoreCase = true) }
                         }
 
-                        Column(modifier = Modifier.fillMaxWidth()) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(6.dp),
+                        ) {
                             PickerSubLevelHeader(
                                 title = KettuStrings.t("Switch agent"),
                                 trailing = "",
-                                onBack = {
-                                    searchQuery = ""
-                                    level = ModelPickerLevel.Main
-                                },
+                                onBack = { navigateBackToMain() },
                             )
-                            if (availableAgents.size > 6) {
+                            if (availableAgents.size > 7) {
                                 PickerSearchField(
                                     value = searchQuery,
                                     onValueChange = { searchQuery = it },
                                     placeholder = KettuStrings.t("Search agents"),
                                 )
-                                Spacer(Modifier.height(6.dp))
+                                Spacer(Modifier.height(4.dp))
                             }
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .heightIn(max = 360.dp)
+                                    .weight(1f, fill = false)
                                     .verticalScroll(rememberScrollState()),
                             ) {
                                 val nowMs = System.currentTimeMillis().toDouble()
@@ -827,26 +1091,42 @@ fun ModelPickerSheet(
                                             "${tightest.limit.label} ${tightest.percent}%" to false
                                         else -> null
                                     }
+                                    val agentInteraction = remember { MutableInteractionSource() }
+                                    val agentPressed by agentInteraction.collectIsPressedAsState()
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .clip(RoundedCornerShape(13.dp))
-                                            .background(if (isCurrent) colors.selected else Color.Transparent)
-                                            .clickable {
+                                            .heightIn(min = 44.dp)
+                                            .clip(FloatingMenuRowShape)
+                                            .background(
+                                                if (isCurrent || agentPressed) colors.selected else Color.Transparent,
+                                            )
+                                            .clickable(
+                                                interactionSource = agentInteraction,
+                                                indication = null,
+                                            ) {
                                                 if (!isCurrent) {
-                                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                    haptics.segmentTick()
                                                     onSwitchAgent?.invoke(item.id)
                                                 }
-                                                onDismiss()
+                                                dismissAnimated()
                                             }
-                                            .padding(horizontal = 12.dp, vertical = 12.dp),
+                                            .padding(horizontal = 12.dp, vertical = 10.dp),
                                         verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                                     ) {
-                                        AgentMark(agentId = item.id, size = 22.dp)
+                                        Box(
+                                            modifier = Modifier.width(20.dp),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            AgentMark(agentId = item.id, size = 20.dp)
+                                        }
                                         Text(
                                             text = item.name,
-                                            style = KettuType.rowTitle,
+                                            style = KettuType.rowTitle.copy(
+                                                fontSize = 15.sp,
+                                                fontWeight = FontWeight.Medium,
+                                            ),
                                             color = colors.ink,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
@@ -855,26 +1135,19 @@ fun ModelPickerSheet(
                                         if (warnTag != null) {
                                             Text(
                                                 text = warnTag.first,
-                                                style = KettuType.facts,
+                                                style = KettuType.facts.copy(fontSize = 12.5.sp).tabular,
                                                 color = if (warnTag.second) colors.dangerStrong else colors.warning,
+                                                maxLines = 1,
                                             )
                                         }
                                         if (isCurrent) {
-                                            KettuIconView(icon = KettuIcon.Check, size = 16.dp, tint = colors.control)
+                                            KettuIconView(icon = KettuIcon.Check, size = 13.dp, tint = colors.control)
                                         }
                                     }
                                 }
                             }
-                            HorizontalDivider(
-                                color = colors.lineSubtle,
-                                thickness = 0.5.dp,
-                                modifier = Modifier.padding(top = 6.dp),
-                            )
-                            Text(
+                            ModelMenuFooterLine(
                                 text = KettuStrings.t("Takes over from your next message"),
-                                style = KettuType.facts,
-                                color = colors.ink3,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                             )
                         }
                     }
@@ -885,17 +1158,48 @@ fun ModelPickerSheet(
 }
 
 @Composable
+private fun ModelMenuFooterLine(text: String) {
+    val colors = Palette.colors
+    HorizontalDivider(
+        color = colors.lineSubtle,
+        thickness = 0.5.dp,
+        modifier = Modifier.padding(top = 4.dp),
+    )
+    AnimatedContent(
+        targetState = text,
+        transitionSpec = {
+            fadeIn(tween(180, easing = FastOutSlowInEasing)) togetherWith
+                fadeOut(tween(120, easing = FastOutSlowInEasing))
+        },
+        label = "modelMenuFooter",
+    ) { line ->
+        Text(
+            text = line,
+            style = KettuType.facts.copy(fontSize = 12.5.sp),
+            color = colors.ink3,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp)
+                .padding(top = 9.dp, bottom = 5.dp),
+        )
+    }
+}
+
+@Composable
 private fun MetricHeaderLabel(text: String) {
     Text(
-        text = text.uppercase(),
+        text = text,
         style = KettuType.tag.copy(
-            fontSize = 9.sp,
-            letterSpacing = 0.2.sp,
+            fontSize = 11.sp,
             fontWeight = FontWeight.Medium,
         ),
         color = Palette.colors.faint,
         maxLines = 1,
-        modifier = Modifier.width(44.dp),
+        softWrap = false,
+        textAlign = TextAlign.Center,
+        modifier = Modifier.width(MODEL_BAR_WIDTH),
     )
 }
 
@@ -904,49 +1208,82 @@ private fun DesktopModelRow(
     agentId: String,
     choice: ConfigOption.Choice,
     chosen: Boolean,
+    lit: Boolean,
+    dimmed: Boolean,
     rated: Boolean,
     locked: Boolean,
+    onPressedChange: (Boolean) -> Unit,
     onClick: () -> Unit,
 ) {
     val colors = Palette.colors
     val rating = remember(choice) { ModelRating.ofRow(choice) }
     val (shortName, subtitle) = remember(choice) { splitModelChoice(choice) }
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+
+    LaunchedEffect(pressed) {
+        onPressedChange(pressed)
+    }
+
+    val rowAlpha by animateFloatAsState(
+        targetValue = when {
+            locked -> 0.45f
+            dimmed -> 0.50f
+            else -> 1f
+        },
+        animationSpec = tween(180, easing = FastOutSlowInEasing),
+        label = "modelRowAlpha",
+    )
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .alpha(if (locked) 0.45f else 1f)
-            .clip(RoundedCornerShape(15.dp))
-            .background(if (chosen) colors.selected else Color.Transparent)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 9.dp),
+            .heightIn(min = 46.dp)
+            .alpha(rowAlpha)
+            .clip(FloatingMenuRowShape)
+            .background(if (pressed) colors.selected else Color.Transparent)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick,
+            )
+            .padding(horizontal = 12.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        AgentMark(agentId = resolveModelVendorMark(choice, agentId), size = 20.dp)
+        Box(
+            modifier = Modifier.width(20.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            AgentMark(agentId = resolveModelVendorMark(choice, agentId), size = 18.dp)
+        }
         Column(
             modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.spacedBy(1.dp),
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 Text(
                     text = shortName,
-                    style = KettuType.rowTitle.copy(fontSize = 15.5.sp),
+                    style = KettuType.rowTitle.copy(
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Medium,
+                    ),
                     color = colors.ink,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
                 )
                 if (chosen) {
-                    KettuIconView(icon = KettuIcon.Check, size = 14.dp, tint = colors.control)
+                    KettuIconView(icon = KettuIcon.Check, size = 12.dp, tint = colors.control)
                 }
             }
             if (!subtitle.isNullOrBlank()) {
                 Text(
                     text = subtitle,
-                    style = KettuType.facts,
+                    style = KettuType.facts.copy(fontSize = 12.5.sp),
                     color = colors.ink3,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -954,19 +1291,20 @@ private fun DesktopModelRow(
             }
         }
         if (rating != null) {
-            ModelRatingBars(rating = rating, lit = chosen)
+            ModelRatingBars(rating = rating, lit = lit)
         } else if (rated) {
             Text(
                 text = KettuStrings.t("Varies"),
-                style = KettuType.facts,
+                style = KettuType.facts.copy(fontSize = 12.5.sp),
                 color = colors.faint,
-                modifier = Modifier.width(144.dp),
+                textAlign = TextAlign.Center,
+                modifier = Modifier.width(MODEL_BAR_WIDTH * 3 + MODEL_BAR_GAP * 2),
             )
         }
     }
 }
 
-/** 桌面同款 SPEED / QUALITY / COST 三列五格小短条指示器。 */
+/** Speed / Quality / Cost three-column five-segment bars with staggered blue cascade on lit row (1:1 iOS ModelMenu.Bars). */
 @Composable
 fun ModelRatingBars(
     rating: ModelRating,
@@ -974,31 +1312,41 @@ fun ModelRatingBars(
     modifier: Modifier = Modifier,
 ) {
     val colors = Palette.colors
-    val activeDefault = if (colors.isDark) Color.White.copy(alpha = 0.28f) else Color.Black.copy(alpha = 0.22f)
+    val activeDefault = if (colors.isDark) Color.White.copy(alpha = 0.26f) else Color.Black.copy(alpha = 0.20f)
     val inactiveTrack = if (colors.isDark) Color.White.copy(alpha = 0.09f) else Color.Black.copy(alpha = 0.07f)
-    val litColor by animateColorAsState(
-        targetValue = if (lit) colors.control.copy(alpha = 0.85f) else activeDefault,
-        animationSpec = tween(180),
-        label = "ratingBarLit",
-    )
+    val litAccent = colors.control.copy(alpha = 0.80f)
 
     Row(
         modifier = modifier,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        horizontalArrangement = Arrangement.spacedBy(MODEL_BAR_GAP),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        listOf(rating.speed, rating.quality, rating.cost).forEach { level ->
+        listOf(rating.speed, rating.quality, rating.cost).forEachIndexed { column, level ->
             Row(
-                modifier = Modifier.width(44.dp),
+                modifier = Modifier.width(MODEL_BAR_WIDTH),
                 horizontalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 for (step in 0 until 5) {
+                    val filled = step < level
+                    val segColor by animateColorAsState(
+                        targetValue = when {
+                            !filled -> inactiveTrack
+                            lit -> litAccent
+                            else -> activeDefault
+                        },
+                        animationSpec = tween(
+                            durationMillis = 180,
+                            delayMillis = if (lit && filled) column * 65 + step * 40 else 0,
+                            easing = FastOutSlowInEasing,
+                        ),
+                        label = "ratingSeg_${column}_$step",
+                    )
                     Box(
                         modifier = Modifier
                             .weight(1f)
-                            .height(5.dp)
-                            .clip(RoundedCornerShape(1.5.dp))
-                            .background(if (step < level) litColor else inactiveTrack),
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(1.dp))
+                            .background(segColor),
                     )
                 }
             }
@@ -1016,21 +1364,36 @@ private fun PickerSubLevelHeader(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
+            .heightIn(min = 42.dp)
+            .clip(FloatingMenuRowShape)
             .clickable(onClick = onBack)
-            .padding(horizontal = 6.dp, vertical = 10.dp),
+            .padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        KettuIconView(icon = KettuIcon.ChevronLeft, size = 18.dp, tint = colors.ink3)
+        Box(
+            modifier = Modifier.width(20.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            KettuIconView(icon = KettuIcon.ChevronLeft, size = 16.dp, tint = colors.ink3)
+        }
         Text(
             text = title,
-            style = KettuType.rowTitle.copy(fontWeight = FontWeight.SemiBold),
+            style = KettuType.rowTitle.copy(
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+            ),
             color = colors.ink,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
         )
         if (trailing.isNotBlank()) {
-            Text(text = trailing, style = KettuType.facts, color = colors.faint)
+            Text(
+                text = trailing,
+                style = KettuType.facts.copy(fontSize = 12.5.sp).tabular,
+                color = colors.faint,
+            )
         }
     }
 }
@@ -1042,20 +1405,21 @@ private fun PickerSearchField(
     placeholder: String,
 ) {
     val colors = Palette.colors
-    val shape = RoundedCornerShape(12.dp)
+    val shape = RoundedCornerShape(10.dp)
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 6.dp)
-            .height(40.dp)
+            .padding(bottom = 4.dp)
+            .height(36.dp)
             .clip(shape)
             .background(colors.hover)
             .border(0.5.dp, colors.line, shape)
-            .padding(horizontal = 12.dp),
+            .padding(horizontal = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        KettuIconView(icon = KettuIcon.Search, size = 16.dp, tint = colors.faint)
+        KettuIconView(icon = KettuIcon.Search, size = 15.dp, tint = colors.faint)
         Box(modifier = Modifier.weight(1f)) {
             if (value.isEmpty()) {
                 Text(placeholder, style = KettuType.body.copy(fontSize = 15.sp), color = colors.faint)
@@ -1072,7 +1436,7 @@ private fun PickerSearchField(
         if (value.isNotEmpty()) {
             KettuIconView(
                 icon = KettuIcon.XCircle,
-                size = 16.dp,
+                size = 15.dp,
                 tint = colors.faint,
                 modifier = Modifier.clickable { onValueChange("") },
             )
@@ -1081,55 +1445,61 @@ private fun PickerSearchField(
 }
 
 // ============================================================================
-// PermissionModeSheet：权限模式卡片（1:1 复刻 ModeMenu）
+// PermissionModeSheet: Floating 1:1 iOS ModeMenu card
 // ============================================================================
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PermissionModeSheet(
     option: ConfigOption,
     running: Boolean,
     onSelect: (String) -> Unit,
     onDismiss: () -> Unit,
+    isAllowed: ((String) -> Boolean)? = null,
+    footerNote: String? = null,
+    footerActionLabel: String? = null,
+    onFooterAction: (() -> Unit)? = null,
 ) {
     val colors = Palette.colors
-    val haptic = LocalHapticFeedback.current
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val haptics = rememberKettuHaptics()
     val choices = option.choices.orEmpty()
     val currentVal = (option.value as? ConfigValue.Text)?.value
     val plainChoices = remember(choices) { choices.filterNot { isFullAccessMode(it.value, it.name) } }
     val dangerChoices = remember(choices) { choices.filter { isFullAccessMode(it.value, it.name) } }
     val locked = option.idleOnly == true && running
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = colors.raised,
-        shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp),
-    ) {
+    FloatingComposerMenuDialog(
+        onDismiss = onDismiss,
+        maxCardWidth = 340.dp,
+        cardTransformOrigin = TransformOrigin(0.16f, 1f),
+    ) { _, dismissAnimated ->
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .alpha(if (locked) 0.5f else 1f)
-                .padding(horizontal = 12.dp)
-                .padding(bottom = 24.dp),
+                .verticalScroll(rememberScrollState())
+                .padding(6.dp),
         ) {
             Text(
                 text = KettuStrings.t("Permission mode"),
-                style = KettuType.section,
+                style = KettuType.facts.copy(
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                ),
                 color = colors.ink3,
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
             )
             plainChoices.forEach { ch ->
+                val allowed = isAllowed?.invoke(ch.value) ?: true
                 PermissionModeRow(
                     choice = ch,
                     selected = currentVal == ch.value,
                     dangerous = false,
-                    enabled = !locked,
+                    enabled = !locked && allowed,
+                    ceilingLocked = !allowed,
                     onClick = {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        haptics.segmentTick()
                         onSelect(ch.value)
-                        onDismiss()
+                        dismissAnimated()
                     },
                 )
             }
@@ -1138,21 +1508,61 @@ fun PermissionModeSheet(
                     HorizontalDivider(
                         color = colors.lineSubtle,
                         thickness = 0.5.dp,
-                        modifier = Modifier.padding(vertical = 6.dp),
+                        modifier = Modifier.padding(vertical = 4.dp),
                     )
                 }
                 dangerChoices.forEach { ch ->
+                    val allowed = isAllowed?.invoke(ch.value) ?: true
                     PermissionModeRow(
                         choice = ch,
                         selected = currentVal == ch.value,
                         dangerous = true,
-                        enabled = !locked,
+                        enabled = !locked && allowed,
+                        ceilingLocked = !allowed,
                         onClick = {
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            haptics.reject()
                             onSelect(ch.value)
-                            onDismiss()
+                            dismissAnimated()
                         },
                     )
+                }
+            }
+            if (!footerNote.isNullOrBlank() || (!footerActionLabel.isNullOrBlank() && onFooterAction != null)) {
+                HorizontalDivider(
+                    color = colors.lineSubtle,
+                    thickness = 0.5.dp,
+                    modifier = Modifier.padding(vertical = 6.dp),
+                )
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    if (!footerNote.isNullOrBlank()) {
+                        Text(
+                            text = footerNote,
+                            style = KettuType.tag.copy(fontSize = 11.5.sp, lineHeight = 16.sp),
+                            color = colors.ink3,
+                        )
+                    }
+                    if (!footerActionLabel.isNullOrBlank() && onFooterAction != null) {
+                        Text(
+                            text = footerActionLabel,
+                            style = KettuType.tag.copy(
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium,
+                            ),
+                            color = colors.control,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable {
+                                    dismissAnimated()
+                                    onFooterAction()
+                                }
+                                .padding(vertical = 2.dp),
+                        )
+                    }
                 }
             }
         }
@@ -1165,46 +1575,71 @@ private fun PermissionModeRow(
     selected: Boolean,
     dangerous: Boolean,
     enabled: Boolean,
+    ceilingLocked: Boolean = false,
     onClick: () -> Unit,
 ) {
     val colors = Palette.colors
     val fg = if (dangerous) colors.dangerStrong else colors.ink
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .background(if (selected) colors.hover else Color.Transparent)
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
+            .alpha(if (ceilingLocked) 0.42f else 1f)
+            .clip(FloatingMenuRowShape)
+            .background(if (pressed) colors.selected else Color.Transparent)
+            .clickable(
+                enabled = enabled,
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick,
+            )
+            .padding(horizontal = 12.dp, vertical = 9.dp),
         verticalAlignment = Alignment.Top,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        KettuIconView(
-            icon = permissionModeIcon(choice.value, choice.name),
-            size = 18.dp,
-            tint = if (dangerous) colors.dangerStrong else colors.iconInk,
-            modifier = Modifier.padding(top = 2.dp),
-        )
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Box(
+            modifier = Modifier
+                .width(20.dp)
+                .padding(top = 2.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            KettuIconView(
+                icon = permissionModeIcon(choice.value, choice.name),
+                size = 17.dp,
+                tint = if (dangerous) colors.dangerStrong else colors.iconInk,
+            )
+        }
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
             Text(
                 text = choice.name,
-                style = KettuType.body.copy(fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal),
+                style = KettuType.body.copy(
+                    fontSize = 15.sp,
+                    fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+                ),
                 color = fg,
             )
             if (!choice.description.isNullOrBlank()) {
                 Text(
                     text = choice.description!!,
-                    style = KettuType.facts,
+                    style = KettuType.facts.copy(fontSize = 12.5.sp),
                     color = if (dangerous) colors.dangerStrong.copy(alpha = 0.85f) else colors.ink3,
                 )
             }
         }
-        if (selected) {
+        if (ceilingLocked) {
+            KettuIconView(
+                icon = KettuIcon.Lock,
+                size = 14.dp,
+                tint = colors.ink3,
+                modifier = Modifier.padding(top = 3.dp),
+            )
+        } else if (selected) {
             KettuIconView(
                 icon = KettuIcon.Check,
-                size = 16.dp,
+                size = 13.dp,
                 tint = colors.control,
-                modifier = Modifier.padding(top = 2.dp),
+                modifier = Modifier.padding(top = 4.dp),
             )
         }
     }
@@ -1225,6 +1660,7 @@ fun SessionInfoSheet(
     val colors = Palette.colors
     val sessionState by sessionModel.state.collectAsState()
     val hostState by host.state.collectAsState()
+    val planDisplayMode = host.app?.state?.collectAsState()?.value?.planLimitDisplayMode ?: PlanLimitDisplayMode.USED
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     val view = sessionState.sessionView
@@ -1500,7 +1936,15 @@ fun SessionInfoSheet(
                     }
                 }
 
-                // 2. Prompt cache section (hit rate, TTL status, and token breakdown)
+                // 2. MCP servers section (active library & project servers, held tool diffs, live Use now apply)
+                SessionMcpSection(
+                    sessionModel = sessionModel,
+                    host = host,
+                    onDismissSheet = onDismiss,
+                    onNavigate = onNavigate,
+                )
+
+                // 3. Prompt cache section (hit rate, TTL status, and token breakdown)
                 if (promptCacheInfo != null) {
                     PromptCacheSection(info = promptCacheInfo)
                 }
@@ -1533,6 +1977,7 @@ fun SessionInfoSheet(
                                 ratios = windows.map { it.percent / 100f },
                                 size = 16.dp,
                                 strokeWidth = 2.dp,
+                                showRemaining = planDisplayMode.showsRemaining,
                             )
                         },
                     ) {
@@ -1551,7 +1996,11 @@ fun SessionInfoSheet(
                                         if (idx > 0) {
                                             HorizontalDivider(color = colors.lineSubtle, thickness = 0.5.dp)
                                         }
-                                        SessionPlanLimitWindowRow(row = row, nowMs = nowMs)
+                                        SessionPlanLimitWindowRow(
+                                            row = row,
+                                            nowMs = nowMs,
+                                            displayMode = planDisplayMode,
+                                        )
                                     }
                                 }
                                 is SessionPlanLimitsPresentation.Grouped -> {
@@ -1580,7 +2029,11 @@ fun SessionInfoSheet(
                                             if (rowIdx > 0) {
                                                 HorizontalDivider(color = colors.lineSubtle, thickness = 0.5.dp)
                                             }
-                                            SessionPlanLimitWindowRow(row = row, nowMs = nowMs)
+                                            SessionPlanLimitWindowRow(
+                                                row = row,
+                                                nowMs = nowMs,
+                                                displayMode = planDisplayMode,
+                                            )
                                         }
                                     }
                                 }
@@ -2265,10 +2718,26 @@ internal fun formatCountdownMs(remainMs: Double): String {
     val sec = (remainMs / 1000.0).toLong().coerceAtLeast(0L)
     val hours = sec / 3600L
     val mins = (sec % 3600L) / 60L
+    val isZh = KettuStrings.isChinese()
     return when {
-        hours >= 24L -> "${hours / 24L}d ${hours % 24L}h"
-        hours > 0L -> "${hours}h ${mins}m"
-        else -> "${mins.coerceAtLeast(1L)}m"
+        hours >= 24L -> {
+            val days = hours / 24L
+            val remHours = hours % 24L
+            if (isZh) {
+                if (remHours > 0L) "${days} 天 ${remHours} 小时" else "${days} 天"
+            } else {
+                "${days}d ${remHours}h"
+            }
+        }
+        hours > 0L -> if (isZh) {
+            if (mins > 0L) "${hours} 小时 ${mins} 分钟" else "${hours} 小时"
+        } else {
+            "${hours}h ${mins}m"
+        }
+        else -> {
+            val m = mins.coerceAtLeast(1L)
+            if (isZh) "${m} 分钟" else "${m}m"
+        }
     }
 }
 
@@ -2355,6 +2824,7 @@ internal fun buildSessionPlanLimitsPresentation(
 private fun SessionPlanLimitWindowRow(
     row: SessionPlanLimitRow,
     nowMs: Double,
+    displayMode: PlanLimitDisplayMode = PlanLimitDisplayMode.USED,
 ) {
     val colors = Palette.colors
     val w = row.window
@@ -2369,6 +2839,7 @@ private fun SessionPlanLimitWindowRow(
             ratios = listOf(w.percent / 100f),
             size = 20.dp,
             strokeWidth = 2.5.dp,
+            showRemaining = displayMode.showsRemaining,
         )
         Column(modifier = Modifier.weight(1f)) {
             Text(row.label, style = KettuType.facts.copy(fontSize = 14.sp), color = colors.ink)
@@ -2382,7 +2853,7 @@ private fun SessionPlanLimitWindowRow(
             }
         }
         Text(
-            text = "${w.percent}%",
+            text = w.formattedPercent(displayMode),
             style = KettuType.facts.copy(fontWeight = FontWeight.SemiBold),
             color = when (w.level) {
                 PlanLimitLevel.BAD -> colors.planBadText

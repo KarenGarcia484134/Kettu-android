@@ -1,0 +1,21 @@
+{
+  "%@ left · %@ tokens cached": "剩余 %1$@ · 已缓存 %2$@ token",
+  "%lld B": "%lld 字节",
+  "%lldm": "%lld 分钟",
+  "About %@ left · %@ tokens cached": "约剩 %1$@ · 已缓存 %2$@ token",
+  "Agent default": "跟随智能体默认",
+  "Confirm": "确认",
+  "Copy code": "复制验证码",
+  "Emoji": "表情符号",
+  "Error": "错误",
+  "Flowchart": "流程图",
+  "Instructions": "指令",
+  "Isolate in git worktree": "在独立 Git 工作树中隔离执行",
+  "Not included (%lld)": "未包含（%lld）",
+  "Pace": "节奏",
+  "Skipped": "已跳过",
+  "This computer": "这台电脑",
+  "This device": "这台设备",
+  "Timeline": "时间线",
+  "When a computer has running sessions": "当电脑有会话正在运行时"
+}

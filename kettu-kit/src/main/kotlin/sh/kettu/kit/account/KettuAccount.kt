@@ -83,12 +83,47 @@ class AccountStore(
 class KettuAccount(
     private val service: AccountService,
     private val store: AccountStore,
-    private val client: AccountClientInfo,
+    private val clientProvider: () -> AccountClientInfo,
     private val language: () -> String = { "en" },
     private val nowMs: () -> Long = System::currentTimeMillis,
 ) {
+    /** 兼容静态 [AccountClientInfo] 构造入口。 */
+    constructor(
+        service: AccountService,
+        store: AccountStore,
+        client: AccountClientInfo,
+        language: () -> String = { "en" },
+        nowMs: () -> Long = System::currentTimeMillis,
+    ) : this(
+        service = service,
+        store = store,
+        clientProvider = { client },
+        language = language,
+        nowMs = nowMs,
+    )
+
     private data class CachedAccess(val token: String, val expiresAtMs: Long)
     private class SignedOutMidflightException : Exception()
+
+    /** 待同步或已同步到账号服务端的本机客户端元数据快照。 */
+    private data class ClientMetadataTarget(
+        val generation: Long,
+        val accountId: String,
+        val name: String,
+        val version: String?,
+        val os: String?,
+        val arch: String?,
+    )
+
+    /** 最近一次由 `GET /api/v1/me/clients` 或 `PATCH /api/v1/me/clients/current` 观察到的服务端本机状态。 */
+    private data class ReportedClientState(
+        val generation: Long,
+        val accountId: String,
+        val name: String,
+        val version: String?,
+        val os: String?,
+        val arch: String?,
+    )
 
     private val mutex = Mutex()
     private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -101,6 +136,16 @@ class KettuAccount(
 
     /** 每次切换账号、取消或登出递增，用于丢弃过期并发请求的返回结果。 */
     private var generation: Long = 0L
+
+    /** 客户端元数据同步去重与串行队列状态（对齐桌面端 `syncClientName()`）。 */
+    private var syncedClientMetadata: ClientMetadataTarget? = null
+    private var reportedClientState: ReportedClientState? = null
+    private var desiredClientMetadata: ClientMetadataTarget? = null
+    private var inFlightClientMetadata: ClientMetadataTarget? = null
+    private var syncingClientMetadata: CompletableDeferred<Unit>? = null
+    private var clientMetadataSyncUnsupportedGen: Long? = null
+    private var clientMetadataSyncVersion: Long = 0L
+    private var lastSyncedClient: AccountClient? = null
 
     private val _status: MutableStateFlow<AccountStatus>
 
@@ -137,7 +182,7 @@ class KettuAccount(
             generation += 1L
             val gen = generation
             setStatusLocked(AccountStatus.SigningIn)
-            val url = service.signInUrl(challenge = p.challenge, state = s, client = client, language = language())
+            val url = service.signInUrl(challenge = p.challenge, state = s, client = clientProvider(), language = language())
             Quadruple(gen, p, s, url)
         }
         // Kept until its callback is read, so one that comes after Android ended the app still signs in.
@@ -259,6 +304,7 @@ class KettuAccount(
             stored = null
             access = null
             dirtyStored = false
+            resetClientMetadataSyncLocked()
             setStatusLocked(AccountStatus.PlainSignedOut)
             currentToken
         }
@@ -310,6 +356,10 @@ class KettuAccount(
                     }
                 }
             }
+            val stillSameGen = mutex.withLock { checkingGen == generation && stored != null }
+            if (stillSameGen) {
+                syncClientMetadata()
+            }
             _status.value
         } catch (e: Throwable) {
             handleError(e, expectedGen = checkingGen)
@@ -317,9 +367,234 @@ class KettuAccount(
         }
     }
 
-    /** 获取账号下已登录客户端列表。 */
-    suspend fun clients(): List<AccountClient> = authorized { token ->
-        service.clients(token)
+    /**
+     * 获取账号下已登录客户端列表；若服务端返回的当前设备元数据（`name`/`version`/`os`/`arch`）
+     * 与本机最新状态不一致，则自动触发去重同步并将更新后的本机条目反映到返回列表中。
+     */
+    suspend fun clients(): List<AccountClient> {
+        val (startGen, accountId, startSyncVersion) = mutex.withLock {
+            val kept = stored
+            if (kept == null || _status.value !is AccountStatus.SignedIn) {
+                throw AccountNotSignedInException()
+            }
+            Triple(generation, kept.account.profile.id, clientMetadataSyncVersion)
+        }
+        val list = authorized { token ->
+            service.clients(token)
+        }
+        val info = runCatching { clientProvider() }.getOrNull()
+        val shouldSync = mutex.withLock {
+            if (generation != startGen || stored?.account?.profile?.id != accountId) {
+                false
+            } else {
+                if (clientMetadataSyncVersion == startSyncVersion) {
+                    val current = list.firstOrNull { it.current }
+                    val reportedName = current?.let { AccountClientMetadata.normalizeClientName(it.name) }
+                    if (current != null && reportedName != null) {
+                        reportedClientState = ReportedClientState(
+                            generation = startGen,
+                            accountId = accountId,
+                            name = reportedName,
+                            version = AccountClientMetadata.normalizeClientField(current.version),
+                            os = AccountClientMetadata.normalizeClientField(current.os),
+                            arch = AccountClientMetadata.normalizeClientField(current.arch),
+                        )
+                    }
+                }
+                val target = resolveClientMetadataTarget(startGen, accountId, info, nameOverride = null)
+                target != null &&
+                    clientMetadataSyncUnsupportedGen != startGen &&
+                    !isClientMetadataSyncedLocked(target)
+            }
+        }
+        if (shouldSync) {
+            syncClientMetadata()
+            val updatedCurrent = mutex.withLock {
+                if (generation == startGen && stored?.account?.profile?.id == accountId) {
+                    lastSyncedClient
+                } else {
+                    null
+                }
+            }
+            if (updatedCurrent != null) {
+                return list.map { if (it.current) updatedCurrent else it }
+            }
+        }
+        return list
+    }
+
+    /**
+     * 将本机最新客户端元数据（`name`/`version`/`os`/`arch`）同步至 `PATCH /api/v1/me/clients/current`：
+     * - 相同登录代内对一致的元数据快照去重，避免重复请求；
+     * - 并发改名时按单飞队列串行收敛至最新目标快照；
+     * - 旧版账号服务返回 404/405 时按登录代标记不支持并静默降级，网络异常同样静默降级。
+     */
+    suspend fun syncClientMetadata(nameOverride: String? = null) {
+        val (gen, accountId) = mutex.withLock {
+            val kept = stored
+            if (kept == null || _status.value !is AccountStatus.SignedIn) return
+            if (clientMetadataSyncUnsupportedGen == generation) return
+            generation to kept.account.profile.id
+        }
+        val info = runCatching { clientProvider() }.getOrNull()
+        val target = resolveClientMetadataTarget(gen, accountId, info, nameOverride) ?: return
+
+        val (waiter, shouldStartDrain) = mutex.withLock {
+            if (
+                stored == null ||
+                _status.value !is AccountStatus.SignedIn ||
+                generation != gen ||
+                stored?.account?.profile?.id != accountId ||
+                clientMetadataSyncUnsupportedGen == gen
+            ) {
+                return
+            }
+            if (isClientMetadataSyncedLocked(target)) return
+            val existing = syncingClientMetadata
+            if (existing != null) {
+                if (!(desiredClientMetadata == null && inFlightClientMetadata == target)) {
+                    desiredClientMetadata = target
+                }
+                existing to false
+            } else {
+                val created = CompletableDeferred<Unit>()
+                desiredClientMetadata = target
+                syncingClientMetadata = created
+                created to true
+            }
+        }
+        if (!shouldStartDrain) {
+            waiter.await()
+            return
+        }
+        drainClientMetadataSync(waiter)
+    }
+
+    private suspend fun drainClientMetadataSync(deferred: CompletableDeferred<Unit>) {
+        try {
+            while (true) {
+                val target = mutex.withLock {
+                    val next = desiredClientMetadata ?: return@withLock null
+                    desiredClientMetadata = null
+                    if (
+                        stored == null ||
+                        _status.value !is AccountStatus.SignedIn ||
+                        generation != next.generation ||
+                        stored?.account?.profile?.id != next.accountId ||
+                        clientMetadataSyncUnsupportedGen == next.generation
+                    ) {
+                        return@withLock null
+                    }
+                    if (isClientMetadataSyncedLocked(next)) return@withLock null
+                    inFlightClientMetadata = next
+                    clientMetadataSyncVersion += 1L
+                    next
+                } ?: break
+
+                try {
+                    val updated = authorized { token ->
+                        service.updateCurrentClient(
+                            accessToken = token,
+                            patch = CurrentClientPatch(
+                                name = target.name,
+                                version = target.version,
+                                os = target.os,
+                                arch = target.arch,
+                            ),
+                        )
+                    }
+                    mutex.withLock {
+                        if (generation == target.generation && stored?.account?.profile?.id == target.accountId) {
+                            syncedClientMetadata = target
+                            reportedClientState = ReportedClientState(
+                                generation = target.generation,
+                                accountId = target.accountId,
+                                name = target.name,
+                                version = target.version,
+                                os = target.os,
+                                arch = target.arch,
+                            )
+                            if (updated != null) {
+                                lastSyncedClient = updated
+                            }
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: AccountNotSignedInException) {
+                    break
+                } catch (e: AccountServiceException) {
+                    if (e.status == 404 || e.status == 405) {
+                        mutex.withLock {
+                            if (generation == target.generation) {
+                                clientMetadataSyncUnsupportedGen = target.generation
+                            }
+                        }
+                        break
+                    }
+                    // 其他服务端错误静默降级，保留未同步状态待后续重试
+                } catch (_: Throwable) {
+                    // 网络异常等静默降级，不中断主流程
+                } finally {
+                    withContext(NonCancellable) {
+                        mutex.withLock {
+                            if (inFlightClientMetadata == target) {
+                                inFlightClientMetadata = null
+                            }
+                        }
+                    }
+                }
+            }
+        } finally {
+            withContext(NonCancellable) {
+                mutex.withLock {
+                    if (syncingClientMetadata === deferred) {
+                        syncingClientMetadata = null
+                    }
+                }
+                deferred.complete(Unit)
+            }
+        }
+    }
+
+    private fun resolveClientMetadataTarget(
+        generation: Long,
+        accountId: String,
+        info: AccountClientInfo?,
+        nameOverride: String?,
+    ): ClientMetadataTarget? {
+        val name = AccountClientMetadata.normalizeClientName(nameOverride ?: info?.name) ?: return null
+        return ClientMetadataTarget(
+            generation = generation,
+            accountId = accountId,
+            name = name,
+            version = AccountClientMetadata.normalizeClientField(info?.version),
+            os = AccountClientMetadata.normalizeClientField(info?.os),
+            arch = AccountClientMetadata.normalizeClientField(info?.arch),
+        )
+    }
+
+    private fun isClientMetadataSyncedLocked(target: ClientMetadataTarget): Boolean {
+        if (syncedClientMetadata == target) return true
+        val reported = reportedClientState ?: return false
+        if (reported.generation != target.generation || reported.accountId != target.accountId) {
+            return false
+        }
+        if (reported.name != target.name) return false
+        if (target.version != null && reported.version != target.version) return false
+        if (target.os != null && reported.os != target.os) return false
+        if (target.arch != null && reported.arch != target.arch) return false
+        return true
+    }
+
+    private fun resetClientMetadataSyncLocked() {
+        syncedClientMetadata = null
+        reportedClientState = null
+        desiredClientMetadata = null
+        inFlightClientMetadata = null
+        clientMetadataSyncUnsupportedGen = null
+        lastSyncedClient = null
+        clientMetadataSyncVersion += 1L
     }
 
     /** 下线账号下的某个客户端。 */
@@ -472,6 +747,7 @@ class KettuAccount(
         stored = kept
         dirtyStored = false
         access = CachedAccess(tokens.accessToken, tokens.accessExpiresAtMs)
+        resetClientMetadataSyncLocked()
         setStatusLocked(AccountStatus.SignedIn(account))
     }
 
@@ -508,6 +784,7 @@ class KettuAccount(
         stored = null
         access = null
         dirtyStored = false
+        resetClientMetadataSyncLocked()
         setStatusLocked(AccountStatus.SignedOut(reason = reason, failure = null))
     }
 

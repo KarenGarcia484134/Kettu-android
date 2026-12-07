@@ -268,4 +268,122 @@ class BotEditorHelpersTest {
         assertEquals(1, legacyScopeEdit.targets?.size)
         assertEquals("/Users/dev/Kettu", legacyScopeEdit.targets?.single()?.projectPath)
     }
+
+    @Test
+    fun `ALL_PRESETS and desktop origami presets resolve palettes and drawables without nulls`() {
+        // Touch BotAvatar.DEFAULT first to verify class-init order never leaks a null preset into ALL_PRESETS.
+        assertEquals(BotAvatar.Preset(BotAvatarPreset.Architect, BotAvatarPalette.FOX), BotAvatar.DEFAULT)
+
+        val presetsAsAny: List<Any?> = BotAvatarPreset.ALL_PRESETS
+        assertEquals(12, presetsAsAny.size)
+        assertTrue(presetsAsAny.all { it != null })
+
+        for (preset in BotAvatarPreset.ALL_PRESETS) {
+            assertTrue(preset.drawableRes() != 0)
+            assertTrue(defaultPaletteForPreset(preset) in BotAvatarPalette.entries)
+        }
+
+        val allWireIds = listOf(
+            "whale", "fox", "elephant", "penguin", "rabbit", "bear",
+            "owl", "lion", "turtle", "snail", "bat", "lamb",
+            "architect", "sentinel", "scribe", "courier", "compass", "anvil", "spark",
+            "unknown-future-preset", "", null,
+        )
+        for (raw in allWireIds) {
+            val resolved = BotAvatarPreset.fromRaw(raw)
+            assertTrue(resolved.drawableRes() != 0, "drawableRes for '$raw'")
+            assertTrue(defaultPaletteForPreset(resolved) in BotAvatarPalette.entries, "palette for '$raw'")
+        }
+    }
+
+    @Test
+    fun `initialBotEditorAvatar resolves edit, template, and blank states and preserves untouched desktop presets`() {
+        // Blank create mode defaults to Architect + FOX.
+        assertEquals(
+            BotAvatar.Preset(BotAvatarPreset.Architect, BotAvatarPalette.FOX),
+            initialBotEditorAvatar(editingBot = null, initialTemplate = null),
+        )
+
+        // Starter template create mode carries the template preset and palette.
+        for (tpl in BotStarterTemplates.presets()) {
+            assertEquals(
+                tpl.avatar,
+                initialBotEditorAvatar(editingBot = null, initialTemplate = tpl),
+            )
+        }
+
+        // Edit mode preserves all 12 desktop presets (including desktop-only turtle/snail/bat/lamb).
+        val desktopIds = listOf(
+            "whale", "fox", "elephant", "penguin", "rabbit", "bear",
+            "owl", "lion", "turtle", "snail", "bat", "lamb",
+        )
+        for (id in desktopIds) {
+            val expectedAvatar = BotAvatar.Preset(BotAvatarPreset.fromRaw(id), BotAvatarPalette.SAGE)
+            val bot = BotView(
+                id = "bot-$id",
+                name = "Bot $id",
+                handle = id,
+                avatar = expectedAvatar,
+            )
+            val initial = initialBotEditorAvatar(editingBot = bot, initialTemplate = null)
+            assertEquals(expectedAvatar, initial)
+
+            // Saving a name change without editing the avatar omits avatar so desktop's preset stays intact.
+            val changes = buildBotChanges(
+                existing = bot,
+                name = "Renamed $id",
+                handleInput = id,
+                description = "",
+                selectedAvatar = initial,
+                avatarEdited = false,
+                agentId = bot.agentId,
+                model = null,
+                projectsModified = false,
+                anyProject = true,
+                selectedTargets = emptyList(),
+                sections = emptyList(),
+                homeHostId = "host-home",
+                homeHostName = "MacBook Pro",
+                scope = bot.scope,
+                limits = bot.limits,
+                roleMarkdown = "",
+            )
+            assertNull(changes.avatar, "untouched desktop preset '$id' should not be overwritten")
+        }
+
+        // Editing a Bot with a Monogram or Image avatar falls back to Architect/FOX in the picker grid.
+        val monogramBot = BotView(
+            id = "bot-mono",
+            name = "Mono",
+            handle = "mono",
+            avatar = BotAvatar.Monogram("MO", BotAvatarPalette.CYAN),
+        )
+        assertEquals(
+            BotAvatar.Preset(BotAvatarPreset.Architect, BotAvatarPalette.FOX),
+            initialBotEditorAvatar(editingBot = monogramBot, initialTemplate = null),
+        )
+        val imageBot = BotView(
+            id = "bot-img",
+            name = "Image",
+            handle = "img",
+            avatar = BotAvatar.Image("avatar.webp"),
+        )
+        assertEquals(
+            BotAvatar.Preset(BotAvatarPreset.Architect, BotAvatarPalette.FOX),
+            initialBotEditorAvatar(editingBot = imageBot, initialTemplate = null),
+        )
+    }
+
+    @Test
+    fun `starter templates default to unlimited BotLimits`() {
+        val presets = BotStarterTemplates.presets()
+        assertEquals(3, presets.size)
+        for (tpl in presets) {
+            assertEquals(BotLimits.STANDARD, tpl.limits, "Starter template '${tpl.id}' should default to unlimited limits")
+            assertNull(tpl.limits.maxConcurrent)
+            assertNull(tpl.limits.maxDaily)
+            assertNull(tpl.limits.timeLimitMinutes)
+            assertNull(tpl.limits.maxUnattendedRounds)
+        }
+    }
 }

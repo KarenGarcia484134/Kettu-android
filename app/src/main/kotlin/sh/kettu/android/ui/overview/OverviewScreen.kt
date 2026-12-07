@@ -1150,7 +1150,7 @@ private fun OverviewTimelineContent(
                         )
                     }
                     Text(
-                        text = KettuStrings.t("Now"),
+                        text = KettuStrings.t("Now (axis)"),
                         style = KettuType.tag.copy(fontWeight = FontWeight.SemiBold),
                         color = colors.fox,
                     )

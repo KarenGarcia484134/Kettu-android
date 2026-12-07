@@ -319,11 +319,7 @@ class AppUpdateController internal constructor(
         if (release.sha256.isNullOrBlank()) {
             val snapshot = abortActiveDownload {
                 _state.value = AppUpdateState.Failed(
-                    message = if (KettuStrings.isChinese()) {
-                        "服务端缺少 SHA-256 校验值，请稍后重试或前往官网下载。"
-                    } else {
-                        "Missing SHA-256 checksum for this release. Try again later or download from kettu.sh."
-                    },
+                    message = KettuStrings.t("Missing SHA-256 checksum for this release. Try again later or download from kettu.sh."),
                     release = release,
                 )
             }
@@ -450,11 +446,7 @@ class AppUpdateController internal constructor(
                             if (!AppUpdateHelper.verifySha256(actualHex, release.sha256)) {
                                 deleteQuietly(partFile)
                                 throw SecurityException(
-                                    if (KettuStrings.isChinese()) {
-                                        "安装包 SHA-256 校验失败，已自动丢弃，请重试。"
-                                    } else {
-                                        "Package SHA-256 verification failed. The download was discarded."
-                                    },
+                                    KettuStrings.t("Package SHA-256 verification failed. The download was discarded."),
                                 )
                             }
 

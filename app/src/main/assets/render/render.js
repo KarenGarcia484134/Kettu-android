@@ -3,6 +3,8 @@
 // Draws a formula, a Mermaid diagram or an SVG picture into #stage for the app to take a
 // snapshot of. Nothing here reaches the network: the page's CSP allows only its own files.
 
+const MAX_STAGE_SIDE = 4096
+
 // Mermaid leaves what it measures, and what it fails on, in the page; only the stage may be drawn.
 function stage(kind) {
   for (const child of [...document.body.children]) if (child.id !== 'stage') child.remove()
@@ -62,11 +64,98 @@ function loadMermaid() {
       const script = document.createElement('script')
       script.src = 'mermaid.min.js'
       script.onload = resolve
-      script.onerror = () => reject(new Error('Mermaid did not load'))
+      script.onerror = () => {
+        mermaidLoaded = null
+        script.remove()
+        reject(new Error('Mermaid did not load'))
+      }
       document.head.appendChild(script)
     })
   }
   return mermaidLoaded
+}
+
+// Whether an attribute or inline style value gives a concrete positive length (never a percentage).
+function isLength(value) {
+  return (
+    typeof value === 'string' &&
+    /^\s*(\d+\.?\d*|\.\d+)\s*(px|pt|pc|in|cm|mm|q|em|rem|ex|ch)?\s*$/i.test(value) &&
+    parseFloat(value) > 0
+  )
+}
+
+function isPercentageOrAuto(value) {
+  return typeof value === 'string' && /^\s*(auto|(\d+\.?\d*|\.\d+)\s*%)\s*$/i.test(value)
+}
+
+function parseViewBox(svg) {
+  const parts = (svg.getAttribute('viewBox') || '').trim().split(/[\s,]+/).map(Number)
+  if (parts.length === 4 && parts.every(Number.isFinite) && parts[2] > 0 && parts[3] > 0) {
+    return { width: parts[2], height: parts[3] }
+  }
+  return null
+}
+
+// Ensures the root <svg> carries concrete dimensions when rendered inside an auto-sized <img>:
+// strips conflicting percentage/auto inline styles and falls back to viewBox or 300x150.
+function sizeSvg(svg) {
+  const style = svg.style
+  const styleWidth = style && style.width ? style.width.trim() : ''
+  const styleHeight = style && style.height ? style.height.trim() : ''
+  if (style) {
+    if (styleWidth && !isLength(styleWidth)) style.removeProperty('width')
+    if (styleHeight && !isLength(styleHeight)) style.removeProperty('height')
+    if (style.maxWidth && isPercentageOrAuto(style.maxWidth)) style.removeProperty('max-width')
+    if (style.maxHeight && isPercentageOrAuto(style.maxHeight)) style.removeProperty('max-height')
+    if (style.display === 'none') style.removeProperty('display')
+    if (style.visibility === 'hidden') style.removeProperty('visibility')
+    if (!svg.getAttribute('style') || !svg.getAttribute('style').trim()) {
+      svg.removeAttribute('style')
+    }
+  }
+
+  const rawW = svg.getAttribute('width')
+  const rawH = svg.getAttribute('height')
+  const validW = isLength(rawW) ? rawW.trim() : isLength(styleWidth) ? styleWidth : null
+  const validH = isLength(rawH) ? rawH.trim() : isLength(styleHeight) ? styleHeight : null
+  const box = parseViewBox(svg)
+
+  if (validW && validH) {
+    if (!isLength(rawW)) svg.setAttribute('width', validW)
+    if (!isLength(rawH)) svg.setAttribute('height', validH)
+    return
+  }
+
+  if (!validW && !validH) {
+    svg.setAttribute('width', String(box ? box.width : 300))
+    svg.setAttribute('height', String(box ? box.height : 150))
+    return
+  }
+
+  const pxNumber = /^\s*(\d+\.?\d*|\.\d+)\s*(px)?\s*$/i
+  if (validW && !validH) {
+    if (!isLength(rawW)) svg.setAttribute('width', validW)
+    const match = pxNumber.exec(validW)
+    if (box && match) {
+      const computed = Math.max(1, Math.round(((parseFloat(match[1]) * box.height) / box.width) * 100) / 100)
+      svg.setAttribute('height', String(computed))
+    } else if (box) {
+      svg.removeAttribute('height')
+    } else {
+      svg.setAttribute('height', '150')
+    }
+  } else if (!validW && validH) {
+    if (!isLength(rawH)) svg.setAttribute('height', validH)
+    const match = pxNumber.exec(validH)
+    if (box && match) {
+      const computed = Math.max(1, Math.round(((parseFloat(match[1]) * box.width) / box.height) * 100) / 100)
+      svg.setAttribute('width', String(computed))
+    } else if (box) {
+      svg.removeAttribute('width')
+    } else {
+      svg.setAttribute('width', '300')
+    }
+  }
 }
 
 let drawn = 0
@@ -77,10 +166,11 @@ window.kettuMermaid = async function (code, variables) {
     startOnLoad: false,
     securityLevel: 'strict',
     suppressErrorRendering: true,
+    htmlLabels: false,
     theme: 'base',
     themeVariables: variables,
     themeCSS: '.node rect, .node polygon { rx: 8px; ry: 8px; } .cluster rect { rx: 10px; ry: 10px; stroke-dasharray: 4 3; }',
-    flowchart: { htmlLabels: false, padding: 14 },
+    flowchart: { htmlLabels: false, padding: 14, useMaxWidth: false },
   })
   let svg
   try {
@@ -89,23 +179,20 @@ window.kettuMermaid = async function (code, variables) {
     stage('picture')
     return { ok: false, message: error && error.message ? error.message : String(error) }
   }
-  // Mermaid sizes its SVG to its container, so the picture takes the size its view box gives it.
-  // When Mermaid emits HTML tags such as unclosed <br> inside foreignObject labels, strict XML
-  // parsing yields a parsererror; falling back to the HTML parser lets XMLSerializer produce valid XML.
-  const xmlRoot = new DOMParser().parseFromString(svg, 'image/svg+xml').documentElement
-  const root =
-    xmlRoot && xmlRoot.nodeName === 'svg'
-      ? xmlRoot
-      : new DOMParser().parseFromString(svg, 'text/html').querySelector('svg')
-  if (!root || root.nodeName !== 'svg') return { ok: false, message: '' }
-  const [, , rawW, rawH] = (root.getAttribute('viewBox') || '').split(/[\s,]+/).map(Number)
-  if (!Number.isFinite(rawW) || !Number.isFinite(rawH) || rawW <= 0 || rawH <= 0) {
-    return { ok: false, message: '' }
+  // Prefer strict XML parsing; fall back to HTML parsing when labels include bare <br> tags.
+  let root = new DOMParser().parseFromString(svg, 'image/svg+xml').documentElement
+  if (!root || root.nodeName !== 'svg' || root.querySelector('parsererror')) {
+    root = new DOMParser().parseFromString(svg, 'text/html').querySelector('svg')
   }
-  const scale = Math.min(1, 2048 / Math.max(rawW, rawH))
-  root.setAttribute('width', String(Math.ceil(rawW * scale)))
-  root.setAttribute('height', String(Math.ceil(rawH * scale)))
-  root.removeAttribute('style')
+  if (!root || root.nodeName.toLowerCase() !== 'svg') return { ok: false, message: '' }
+  const box = parseViewBox(root)
+  if (box) {
+    root.setAttribute('width', String(box.width))
+    root.setAttribute('height', String(box.height))
+    root.removeAttribute('style')
+  } else {
+    sizeSvg(root)
+  }
   return picture(root)
 }
 
@@ -114,12 +201,20 @@ window.kettuMermaid = async function (code, variables) {
 window.kettuSvg = async function (code) {
   const svg = new DOMParser().parseFromString(code, 'text/html').querySelector('svg')
   if (!svg) return { ok: false, message: '' }
+  sizeSvg(svg)
   return picture(svg)
 }
 
 // As an image, none of the SVG's scripts run and nothing it references loads.
 async function picture(svg) {
-  const xml = new XMLSerializer().serializeToString(svg)
+  if (!svg.getAttribute('xmlns')) {
+    svg.setAttribute('xmlns', 'http://www.w3.org/2000/svg')
+  }
+  let xml = new XMLSerializer().serializeToString(svg)
+  if (xml.includes('xlink:') && !xml.includes('xmlns:xlink')) {
+    svg.setAttribute('xmlns:xlink', 'http://www.w3.org/1999/xlink')
+    xml = new XMLSerializer().serializeToString(svg)
+  }
   const element = stage('picture')
   const image = new Image()
   image.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(xml)
@@ -129,6 +224,89 @@ async function picture(svg) {
     return { ok: false, message: '' }
   }
   element.appendChild(image)
+  let dims = size(element)
+  if (dims.width > MAX_STAGE_SIDE || dims.height > MAX_STAGE_SIDE) {
+    const scale = Math.min(MAX_STAGE_SIDE / dims.width, MAX_STAGE_SIDE / dims.height)
+    image.style.width = Math.max(1, Math.floor(dims.width * scale)) + 'px'
+    image.style.height = Math.max(1, Math.floor(dims.height * scale)) + 'px'
+    dims = size(element)
+  }
   const title = svg.querySelector('title')
-  return { ok: true, ...size(element), title: title ? title.textContent.trim() : null }
+  return { ok: true, ...dims, title: title ? title.textContent.trim() : null }
+}
+
+// Waits until the WebView commits updated viewport bounds and completes layout/paint frames
+// before capturing an off-screen snapshot, preventing right-side crops on wide diagrams.
+window.kettuWaitForPaint = function (minWidth, minHeight) {
+  return new Promise((resolve) => {
+    const targetW = Math.max(1, Math.ceil(Number(minWidth) || 0))
+    const targetH = Math.max(1, Math.ceil(Number(minHeight) || 0))
+    const deadline = performance.now() + 800
+    let finished = false
+    let painting = false
+    let pollTimer = null
+
+    const cleanup = () => {
+      window.removeEventListener('resize', check)
+      if (window.visualViewport) {
+        window.visualViewport.removeEventListener('resize', check)
+      }
+      if (pollTimer !== null) {
+        clearTimeout(pollTimer)
+        pollTimer = null
+      }
+    }
+
+    const finish = (matched) => {
+      if (finished) return
+      finished = true
+      cleanup()
+      resolve({
+        matched,
+        width: window.innerWidth || document.documentElement.clientWidth || 0,
+        height: window.innerHeight || document.documentElement.clientHeight || 0,
+        scale: window.visualViewport ? window.visualViewport.scale : 1,
+      })
+    }
+
+    const waitFrames = (matched) => {
+      if (painting || finished) return
+      painting = true
+      cleanup()
+      const element = document.getElementById('stage')
+      if (element) void element.getBoundingClientRect()
+      void document.body.offsetHeight
+      // Bound rAF waiting in case frames are throttled on an off-screen WebView.
+      const fallback = setTimeout(() => finish(matched), 120)
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          clearTimeout(fallback)
+          finish(matched)
+        })
+      })
+    }
+
+    const check = () => {
+      if (finished || painting) return
+      const vw = window.innerWidth || document.documentElement.clientWidth || 0
+      const vh = window.innerHeight || document.documentElement.clientHeight || 0
+      const scale = window.visualViewport ? window.visualViewport.scale : 1
+      const sizeMatched = vw >= targetW - 1 && vh >= targetH - 1 && Math.abs(scale - 1) < 0.02
+      if (sizeMatched) {
+        waitFrames(true)
+        return
+      }
+      if (performance.now() >= deadline) {
+        waitFrames(false)
+        return
+      }
+      pollTimer = setTimeout(check, 16)
+    }
+
+    window.addEventListener('resize', check)
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener('resize', check)
+    }
+    check()
+  })
 }

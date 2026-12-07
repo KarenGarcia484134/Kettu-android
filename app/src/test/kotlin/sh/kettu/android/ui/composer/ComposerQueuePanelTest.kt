@@ -125,7 +125,7 @@ class ComposerQueuePanelTest {
 
         withLocale("zh-CN") {
             assertEquals(
-                "1 个附件 · 2 条批注 · 来自 MacBook Pro",
+                "1 个附件 · 2 条评论 · 来自 MacBook Pro",
                 formatQueuedPromptMeta(
                     prompt = withTextAndAttachment,
                     preview = withTextAndAttachment.preview(),
