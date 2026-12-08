@@ -36,6 +36,7 @@ class LiveUpdatesController(
     private val context: Context,
     private val scope: CoroutineScope,
     private val onTransientExpired: () -> Unit,
+    private val onActiveHeartbeatCheck: () -> Unit = {},
 ) {
     companion object {
         const val CHANNEL_LIVE_PROMOTED = "kettu_live_promoted"
@@ -43,6 +44,11 @@ class LiveUpdatesController(
         const val ACTION_LIVE_UPDATE_DISMISSED = "sh.kettu.android.action.LIVE_UPDATE_DISMISSED"
         const val EXTRA_DISMISSED_KEY = "live_dismissed_key"
         const val EXTRA_OPEN_OVERVIEW = "open_overview"
+
+        /** 活跃态系统级通知超时租约（30 分钟）：进程被系统冻结或回收后由 SystemUI 兜底自动撤卡。 */
+        internal const val ACTIVE_NOTIFICATION_LEASE_MS = LiveUpdateReducer.ACTIVE_STALE_TIMEOUT_MS
+        /** 活跃态续约核验与无感刷卡周期（15 分钟）：正常长耗时任务存活时自动续期，防止被误取消。 */
+        internal const val ACTIVE_LEASE_RENEW_INTERVAL_MS = 15 * 60_000L
 
         private const val EXTRA_REQUEST_PROMOTED_ONGOING = "android.requestPromotedOngoing"
         internal const val SEGMENT_UNIT = 100
@@ -52,6 +58,7 @@ class LiveUpdatesController(
         private const val ALLOW_ACTION_REQUEST_CODE = 90013
         private const val DENY_ACTION_REQUEST_CODE = 90014
         private const val OVERVIEW_ACTION_REQUEST_CODE = 90015
+        private const val OPEN_SESSION_ACTION_REQUEST_CODE = 90016
 
         /** Returns true on Android 16 (API 36) and later where Promoted Live Updates are supported. */
         fun supportsPromotedLiveUpdates(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA
@@ -109,7 +116,14 @@ class LiveUpdatesController(
     private var lastRenderKey: RenderKey? = null
     private var activeNotification: Notification? = null
     private var activeIsOngoingSession: Boolean = false
+    private var lastPostedAtMs: Long = 0L
+    private var lastPostedTimeoutDeadlineMs: Long = 0L
     private var expiryJob: Job? = null
+
+    /** 当前是否正在展示活跃态（WAITING / RUNNING）流体云通知，供回到前台时触发状态核验。 */
+    fun hasActiveNotification(): Boolean = synchronized(lock) {
+        activeNotification != null && activeIsOngoingSession
+    }
 
     /** Returns the currently posted Live Update notification for [KettuKeepAliveService] single-island attach. */
     fun currentActiveNotification(): KettuKeepAliveService.ActiveLiveUpdate? = synchronized(lock) {
@@ -139,7 +153,13 @@ class LiveUpdatesController(
         val content = buildContent(state, nowMs)
         val planSig = LiveUpdateReducer.planSignature(state.leadPlan, state.leadPlanItems)
         val activeSig = "${state.waitingSessionCount}:${state.waitingRequestCount}:${state.runningSessionCount}:${state.totalActiveCount}"
-        val allowOnceSig = state.leadAllowOnce?.let { "${it.requestId}:${it.optionId}" }
+        val allowOnceSig = buildString {
+            append(state.leadAllowOnce?.let { "${it.requestId}:${it.optionId}" }.orEmpty())
+            append(':')
+            append(state.leadApprovalIsDestructive)
+            append(':')
+            append(state.leadDenyRequestId.orEmpty())
+        }
         val key = RenderKey(
             phase = state.phase,
             leadKey = state.leadKey,
@@ -159,22 +179,50 @@ class LiveUpdatesController(
             isDark = isDark,
         )
 
-        val shouldPost = synchronized(lock) {
-            if (lastRenderKey == key && activeNotification != null) {
-                false
-            } else {
+        val (shouldPost, maintenancePlan) = synchronized(lock) {
+            val plan = resolveLiveUpdateMaintenancePlan(
+                state = state,
+                lastPostedAtMs = lastPostedAtMs,
+                lastPostedTimeoutDeadlineMs = lastPostedTimeoutDeadlineMs,
+                nowMs = nowMs,
+            )
+            val contentChanged = lastRenderKey != key || activeNotification == null
+            val needPost = contentChanged || plan.forceRepostForLease
+            if (needPost) {
                 lastRenderKey = key
-                true
             }
+            val effectivePlan = if (needPost && !plan.forceRepostForLease && state.isActive) {
+                // 若因内容变化即将重发通知，则续约核验起点以本次实际发布时间 nowMs 为准
+                resolveLiveUpdateMaintenancePlan(
+                    state = state,
+                    lastPostedAtMs = nowMs,
+                    lastPostedTimeoutDeadlineMs = nowMs + resolveActiveNotificationTimeoutMs(state.expiresAtMs, nowMs),
+                    nowMs = nowMs,
+                )
+            } else {
+                plan
+            }
+            needPost to effectivePlan
         }
-        scheduleExpiryIfNeeded(state.expiresAtMs, nowMs)
+        scheduleMaintenanceIfNeeded(maintenancePlan)
         if (!shouldPost) return
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA) {
-            val notification = buildPromotedNotification(state, content, palette, isDark, nowMs)
+            val timeoutMs = if (state.isActive) {
+                resolveActiveNotificationTimeoutMs(state.expiresAtMs, nowMs)
+            } else {
+                state.expiresAtMs?.let { (it - nowMs).coerceAtLeast(1_000L) }
+            }
+            val notification = buildPromotedNotification(state, content, palette, isDark, nowMs, timeoutMs)
+            // 从活跃态切换到 DONE / ERROR 瞬态前先解除前台服务挂靠，避免系统强制保留 FLAG_FOREGROUND_SERVICE 阻塞划走与自动超时退场
+            if (!state.isActive) {
+                KettuKeepAliveService.detachIfUsing(LIVE_PROMOTED_NOTIFICATION_ID)
+            }
             synchronized(lock) {
                 activeNotification = notification
                 activeIsOngoingSession = state.isActive
+                lastPostedAtMs = nowMs
+                lastPostedTimeoutDeadlineMs = timeoutMs?.let { nowMs + it } ?: 0L
             }
             runCatching {
                 NotificationManagerCompat.from(context).notify(LIVE_PROMOTED_NOTIFICATION_ID, notification)
@@ -187,15 +235,18 @@ class LiveUpdatesController(
 
     /** Detaches keep-alive if needed and cancels the promoted Live Update notification. */
     fun cancel() {
-        expiryJob?.cancel()
-        expiryJob = null
-        val hadActive = synchronized(lock) {
+        val (hadActive, oldJob) = synchronized(lock) {
             val prev = activeNotification != null || lastRenderKey != null
+            val prevJob = expiryJob
+            expiryJob = null
             lastRenderKey = null
             activeNotification = null
             activeIsOngoingSession = false
-            prev
+            lastPostedAtMs = 0L
+            lastPostedTimeoutDeadlineMs = 0L
+            prev to prevJob
         }
+        oldJob?.cancel()
         KettuKeepAliveService.detachIfUsing(LIVE_PROMOTED_NOTIFICATION_ID)
         if (hadActive || supportsPromotedLiveUpdates()) {
             runCatching {
@@ -204,14 +255,24 @@ class LiveUpdatesController(
         }
     }
 
-    private fun scheduleExpiryIfNeeded(expiresAtMs: Long?, nowMs: Long) {
-        expiryJob?.cancel()
-        expiryJob = null
-        if (expiresAtMs == null) return
-        val remainingMs = (expiresAtMs - nowMs).coerceAtLeast(250L)
-        expiryJob = scope.launch {
-            delay(remainingMs)
-            onTransientExpired()
+    private fun scheduleMaintenanceIfNeeded(plan: LiveUpdateMaintenancePlan) {
+        val prevJob = synchronized(lock) {
+            val old = expiryJob
+            expiryJob = null
+            old
+        }
+        prevJob?.cancel()
+        val delayMs = plan.nextDelayMs ?: return
+        val action = plan.action ?: return
+        val nextJob = scope.launch {
+            delay(delayMs)
+            when (action) {
+                LiveUpdateMaintenanceAction.HEARTBEAT_CHECK -> onActiveHeartbeatCheck()
+                LiveUpdateMaintenanceAction.EXPIRE_CHECK -> onTransientExpired()
+            }
+        }
+        synchronized(lock) {
+            expiryJob = nextJob
         }
     }
 
@@ -225,6 +286,7 @@ class LiveUpdatesController(
         palette: KettuColors,
         isDark: Boolean,
         nowMs: Long,
+        timeoutAfterMs: Long?,
     ): Notification {
         // Lead-session-first card: always display the lead session's harness mark unless redacted,
         // so the icon matches the card's title and progress bar without duplicate icons on the track.
@@ -271,9 +333,12 @@ class LiveUpdatesController(
             .setShowWhen(true)
             .setUsesChronometer(state.isActive)
 
-        // D5：活跃态使用分段/不确定 ProgressStyle；完成与限额瞬态使用满格绿/红 ProgressStyle，普通错误用 BigTextStyle
+        // D5：活跃态使用分段/不确定 ProgressStyle 并附加系统级超时租约兜底；完成与限额瞬态使用满格绿/红 ProgressStyle，普通错误用 BigTextStyle
         if (state.isActive) {
             builder.setStyle(buildActiveProgressStyle(state, palette))
+            if (timeoutAfterMs != null) {
+                builder.setTimeoutAfter(timeoutAfterMs)
+            }
         } else {
             when (resolveTerminalProgressBarSpec(state)) {
                 LiveTerminalBarSpec.FullSuccess -> {
@@ -302,9 +367,8 @@ class LiveUpdatesController(
                     builder.setStyle(Notification.BigTextStyle().bigText(content.expandedBody))
                 }
             }
-            val remainingMs = state.expiresAtMs?.let { (it - nowMs).coerceAtLeast(1_000L) }
-            if (remainingMs != null) {
-                builder.setTimeoutAfter(remainingMs)
+            if (timeoutAfterMs != null) {
+                builder.setTimeoutAfter(timeoutAfterMs)
             }
             builder.setDeleteIntent(buildDismissPendingIntent(state.leadKey))
         }
@@ -344,20 +408,22 @@ class LiveUpdatesController(
         when (spec) {
             LiveNotificationActionsSpec.None -> Unit
             is LiveNotificationActionsSpec.Approval -> {
-                val denyPi = KettuNotificationManager.quickActionPendingIntent(
-                    context = context,
-                    action = KettuNotificationManager.ACTION_DENY,
-                    hostId = spec.hostId,
-                    sessionId = spec.sessionId,
-                    requestId = spec.requestId,
-                    optionId = null,
-                    notifId = LIVE_PROMOTED_NOTIFICATION_ID,
-                    requestCode = DENY_ACTION_REQUEST_CODE,
-                )
-                builder.addAction(
-                    Notification.Action.Builder(null, KettuStrings.t("Deny"), denyPi).build(),
-                )
-                if (spec.allowOnceEnabled) {
+                if (spec.requestId.isNotBlank()) {
+                    val denyPi = KettuNotificationManager.quickActionPendingIntent(
+                        context = context,
+                        action = KettuNotificationManager.ACTION_DENY,
+                        hostId = spec.hostId,
+                        sessionId = spec.sessionId,
+                        requestId = spec.requestId,
+                        optionId = null,
+                        notifId = LIVE_PROMOTED_NOTIFICATION_ID,
+                        requestCode = DENY_ACTION_REQUEST_CODE,
+                    )
+                    builder.addAction(
+                        Notification.Action.Builder(null, KettuStrings.t("Deny"), denyPi).build(),
+                    )
+                }
+                if (spec.allowOnceEnabled && spec.optionId.isNotBlank()) {
                     val allowPi = KettuNotificationManager.quickActionPendingIntent(
                         context = context,
                         action = KettuNotificationManager.ACTION_ALLOW_ONCE,
@@ -368,11 +434,20 @@ class LiveUpdatesController(
                         notifId = LIVE_PROMOTED_NOTIFICATION_ID,
                         requestCode = ALLOW_ACTION_REQUEST_CODE,
                     )
-                    // 锁屏点击「允许一次」必须先解锁设备，与普通通知和 iOS 灵动岛保持同等安全红线
+                    // Require device unlock before allowing from the lock screen.
                     builder.addAction(
                         Notification.Action.Builder(null, KettuStrings.t("Allow once"), allowPi)
                             .setAuthenticationRequired(true)
                             .build(),
+                    )
+                }
+                if (spec.openActionEnabled) {
+                    val openPi = buildTapPendingIntent(
+                        LiveTapTarget.Session(spec.hostId, spec.sessionId),
+                        OPEN_SESSION_ACTION_REQUEST_CODE,
+                    )
+                    builder.addAction(
+                        Notification.Action.Builder(null, KettuStrings.t("Open"), openPi).build(),
                     )
                 }
             }
@@ -481,6 +556,83 @@ class LiveUpdatesController(
     }
 }
 
+/** 流体云定时维护动作类型：区分活跃态心跳核验与终态/失联到期退场。 */
+internal enum class LiveUpdateMaintenanceAction {
+    HEARTBEAT_CHECK,
+    EXPIRE_CHECK,
+}
+
+/** 流体云单次渲染后的系统租约续约决策与下次唤醒计划（纯 JVM 可单测）。 */
+internal data class LiveUpdateMaintenancePlan(
+    val forceRepostForLease: Boolean,
+    val nextDelayMs: Long?,
+    val action: LiveUpdateMaintenanceAction?,
+)
+
+/** 计算活跃态通知交由系统自动超时退场的 `setTimeoutAfter` 租约时长（下限 5s，上限 30 分钟）。 */
+internal fun resolveActiveNotificationTimeoutMs(
+    expiresAtMs: Long?,
+    nowMs: Long,
+): Long {
+    val maxLease = LiveUpdatesController.ACTIVE_NOTIFICATION_LEASE_MS
+    val remaining = expiresAtMs?.let { it - nowMs } ?: return maxLease
+    return remaining.coerceIn(5_000L, maxLease)
+}
+
+/**
+ * 计算活跃态与瞬态卡片的租约续约重发策略及下一次定时维护唤醒计划：
+ * - 活跃态：达到 15 分钟续约间隔或截止时刻明显提前（如主机断线进入 2 分钟宽限）时强制重发刷新系统租约，
+ *   并在续约核验点与过期截止点之间选择较早者调度。
+ * - 瞬态（DONE / ERROR）：直接按 `expiresAtMs` 调度到期退场。
+ */
+internal fun resolveLiveUpdateMaintenancePlan(
+    state: LiveUpdateState,
+    lastPostedAtMs: Long,
+    lastPostedTimeoutDeadlineMs: Long,
+    nowMs: Long,
+): LiveUpdateMaintenancePlan {
+    if (state.phase == LiveUpdatePhase.IDLE) {
+        return LiveUpdateMaintenancePlan(forceRepostForLease = false, nextDelayMs = null, action = null)
+    }
+
+    val expiresAtMs = state.expiresAtMs
+    if (!state.isActive) {
+        val delayMs = expiresAtMs?.let { (it - nowMs).coerceAtLeast(250L) }
+        return LiveUpdateMaintenancePlan(
+            forceRepostForLease = false,
+            nextDelayMs = delayMs,
+            action = if (delayMs != null) LiveUpdateMaintenanceAction.EXPIRE_CHECK else null,
+        )
+    }
+
+    val renewInterval = LiveUpdatesController.ACTIVE_LEASE_RENEW_INTERVAL_MS
+    val leaseExpiredForRepost = lastPostedAtMs > 0L && (nowMs - lastPostedAtMs) >= renewInterval
+    val deadlineTightened = expiresAtMs != null &&
+        lastPostedTimeoutDeadlineMs > 0L &&
+        expiresAtMs + 5_000L < lastPostedTimeoutDeadlineMs
+    // 主机从短宽限恢复在线或心跳刷新显著延展过期截止时刻（>= 5 分钟）时同步拉长系统 setTimeoutAfter 租约
+    val deadlineSignificantlyExtended = expiresAtMs != null &&
+        lastPostedTimeoutDeadlineMs > 0L &&
+        expiresAtMs >= lastPostedTimeoutDeadlineMs + 5 * 60_000L
+    val forceRepost = leaseExpiredForRepost || deadlineTightened || deadlineSignificantlyExtended
+
+    val effectivePostedAt = if (lastPostedAtMs <= 0L || forceRepost) nowMs else lastPostedAtMs
+    val renewAtMs = effectivePostedAt + renewInterval
+
+    return when {
+        expiresAtMs != null && expiresAtMs <= renewAtMs -> LiveUpdateMaintenancePlan(
+            forceRepostForLease = forceRepost,
+            nextDelayMs = (expiresAtMs - nowMs).coerceAtLeast(250L),
+            action = LiveUpdateMaintenanceAction.EXPIRE_CHECK,
+        )
+        else -> LiveUpdateMaintenancePlan(
+            forceRepostForLease = forceRepost,
+            nextDelayMs = (renewAtMs - nowMs).coerceAtLeast(250L),
+            action = LiveUpdateMaintenanceAction.HEARTBEAT_CHECK,
+        )
+    }
+}
+
 /** Pure render-ready text fields for an Android 16 / ColorOS 16 Promoted Live Update card. */
 internal data class LiveUpdateRenderedContent(
     val title: String,
@@ -500,8 +652,9 @@ internal sealed interface LiveNotificationActionsSpec {
         val hostId: String,
         val sessionId: String,
         val requestId: String,
-        val optionId: String,
+        val optionId: String = "",
         val allowOnceEnabled: Boolean,
+        val openActionEnabled: Boolean = false,
     ) : LiveNotificationActionsSpec
 
     data object OpenOverview : LiveNotificationActionsSpec
@@ -524,10 +677,21 @@ internal fun resolveLiveAccentColorArgb(phase: LiveUpdatePhase, palette: KettuCo
     LiveUpdatePhase.IDLE -> palette.fox.toArgb()
 }
 
-/** D3 & D5：根据阶段、隐私脱敏与生物识别锁状态，决定流体云展开卡片上的操作按钮。 */
+/** Resolves expanded Live Update notification actions from phase, privacy, risk, and biometric state. */
 internal fun resolveLiveNotificationActions(state: LiveUpdateState): LiveNotificationActionsSpec = when (state.phase) {
     LiveUpdatePhase.WAITING -> when {
         state.redacted -> LiveNotificationActionsSpec.None
+        state.waitingRequestCount == 1 &&
+            state.leadApprovalIsDestructive &&
+            !state.leadHostId.isNullOrBlank() &&
+            !state.leadSessionId.isNullOrBlank() -> LiveNotificationActionsSpec.Approval(
+                hostId = state.leadHostId,
+                sessionId = state.leadSessionId,
+                requestId = state.leadDenyRequestId.orEmpty(),
+                optionId = "",
+                allowOnceEnabled = false,
+                openActionEnabled = true,
+            )
         state.waitingRequestCount == 1 &&
             state.leadAllowOnce != null &&
             !state.leadHostId.isNullOrBlank() &&
@@ -537,6 +701,7 @@ internal fun resolveLiveNotificationActions(state: LiveUpdateState): LiveNotific
                 requestId = state.leadAllowOnce.requestId,
                 optionId = state.leadAllowOnce.optionId,
                 allowOnceEnabled = !state.requireBiometricForAllow,
+                openActionEnabled = false,
             )
         state.waitingRequestCount > 1 -> LiveNotificationActionsSpec.OpenOverview
         else -> LiveNotificationActionsSpec.None

@@ -26,7 +26,9 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -90,6 +92,7 @@ import kotlin.math.abs
 // ============================================================================
 
 /** 首页按电脑分组时，单台电脑下整理完毕的展示数据。 */
+@Immutable
 internal data class HomeHostProjectGroup(
     val host: HostModel,
     val hostState: HostUiState,
@@ -110,6 +113,7 @@ internal data class HomeHostProjectGroup(
 }
 
 /** 首页项目区的完整计算快照，统一支撑按电脑分组、平铺列表与编辑排序。 */
+@Immutable
 internal data class HomeProjectsSnapshot(
     /** 按电脑分组后的列表（多机 + 按电脑分组时渲染）。 */
     val groups: List<HomeHostProjectGroup>,
@@ -270,6 +274,7 @@ internal fun HomeProjectsSectionBar(
     layout: HomeProjectLayout,
     sort: HomeProjectSort,
     showEmptyProjects: Boolean,
+    showBots: Boolean,
     hiddenEmptyCount: Int,
     allCollapsed: Boolean,
     allProjectsCollapsed: Boolean,
@@ -279,6 +284,7 @@ internal fun HomeProjectsSectionBar(
     onSelectLayout: (HomeProjectLayout) -> Unit,
     onSelectSort: (HomeProjectSort) -> Unit,
     onToggleShowEmpty: () -> Unit,
+    onToggleShowBots: () -> Unit,
     onToggleCollapseAll: () -> Unit,
     onToggleCollapseAllProjects: () -> Unit,
     onEnterEditOrder: () -> Unit,
@@ -339,6 +345,7 @@ internal fun HomeProjectsSectionBar(
             layout = layout,
             sort = sort,
             showEmptyProjects = showEmptyProjects,
+            showBots = showBots,
             allCollapsed = allCollapsed,
             allProjectsCollapsed = allProjectsCollapsed,
             hasCollapsibleProjects = hasCollapsibleProjects,
@@ -347,6 +354,7 @@ internal fun HomeProjectsSectionBar(
             onSelectLayout = onSelectLayout,
             onSelectSort = onSelectSort,
             onToggleShowEmpty = onToggleShowEmpty,
+            onToggleShowBots = onToggleShowBots,
             onToggleCollapseAll = onToggleCollapseAll,
             onToggleCollapseAllProjects = onToggleCollapseAllProjects,
             onEnterEditOrder = onEnterEditOrder,
@@ -395,6 +403,7 @@ internal fun HomeProjectsDisplayMenu(
     layout: HomeProjectLayout,
     sort: HomeProjectSort,
     showEmptyProjects: Boolean,
+    showBots: Boolean,
     allCollapsed: Boolean,
     allProjectsCollapsed: Boolean,
     hasCollapsibleProjects: Boolean,
@@ -403,6 +412,7 @@ internal fun HomeProjectsDisplayMenu(
     onSelectLayout: (HomeProjectLayout) -> Unit,
     onSelectSort: (HomeProjectSort) -> Unit,
     onToggleShowEmpty: () -> Unit,
+    onToggleShowBots: () -> Unit,
     onToggleCollapseAll: () -> Unit,
     onToggleCollapseAllProjects: () -> Unit,
     onEnterEditOrder: () -> Unit,
@@ -411,7 +421,9 @@ internal fun HomeProjectsDisplayMenu(
 ) {
     val colors = Palette.colors
     var mainMenuOpen by remember { mutableStateOf(false) }
+    var mainMenuEverOpened by remember { mutableStateOf(false) }
     var sortMenuOpen by remember { mutableStateOf(false) }
+    var sortMenuEverOpened by remember { mutableStateOf(false) }
 
     if (editing) {
         Text(
@@ -433,17 +445,21 @@ internal fun HomeProjectsDisplayMenu(
                 .size(36.dp)
                 .clip(CircleShape)
                 .semantics { contentDescription = optionsLabel }
-                .clickable { mainMenuOpen = true },
+                .clickable {
+                    mainMenuEverOpened = true
+                    mainMenuOpen = true
+                },
             contentAlignment = Alignment.Center,
         ) {
             KettuIconView(icon = KettuIcon.More, size = 17.dp, tint = colors.ink3)
         }
 
-        // 一级展示配置菜单
-        DropdownMenu(
-            expanded = mainMenuOpen,
-            onDismissRequest = { mainMenuOpen = false },
-        ) {
+        // 一级展示配置菜单（懒挂载，首次点击前零 DropdownMenu 节点开销）
+        if (mainMenuEverOpened || mainMenuOpen) {
+            DropdownMenu(
+                expanded = mainMenuOpen,
+                onDismissRequest = { mainMenuOpen = false },
+            ) {
             // 分节 1（单机与多机均常驻）：项目列表 ↔ 展开树样式单选组
             DropdownMenuItem(
                 text = {
@@ -540,6 +556,7 @@ internal fun HomeProjectsDisplayMenu(
                 trailingIcon = { KettuIconView(icon = KettuIcon.ChevronRight, size = 14.dp, tint = colors.faint) },
                 onClick = {
                     mainMenuOpen = false
+                    sortMenuEverOpened = true
                     sortMenuOpen = true
                 },
             )
@@ -558,6 +575,23 @@ internal fun HomeProjectsDisplayMenu(
                 onClick = {
                     mainMenuOpen = false
                     onToggleShowEmpty()
+                },
+            )
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        text = KettuStrings.t("Show Bots"),
+                        style = KettuType.rowTitle.copy(fontSize = 14.5.sp),
+                        color = colors.ink,
+                    )
+                },
+                leadingIcon = { KettuIconView(icon = KettuIcon.Bot, size = 16.dp, tint = colors.ink) },
+                trailingIcon = if (showBots) {
+                    { KettuIconView(icon = KettuIcon.Check, size = 16.dp, tint = colors.control) }
+                } else null,
+                onClick = {
+                    mainMenuOpen = false
+                    onToggleShowBots()
                 },
             )
             if (style == HomeProjectStyle.TREE && hasCollapsibleProjects) {
@@ -641,34 +675,37 @@ internal fun HomeProjectsDisplayMenu(
                     onOpenArchived()
                 },
             )
+            }
         }
 
-        // 二级「排序方式」选择菜单
-        DropdownMenu(
-            expanded = sortMenuOpen,
-            onDismissRequest = { sortMenuOpen = false },
-        ) {
-            listOf(
-                HomeProjectSort.CUSTOM to KettuStrings.t("Custom"),
-                HomeProjectSort.RECENT to KettuStrings.t("Recent activity"),
-                HomeProjectSort.NAME to KettuStrings.t("Name"),
-            ).forEach { (option, label) ->
-                DropdownMenuItem(
-                    text = {
-                        Text(
-                            text = label,
-                            style = KettuType.rowTitle.copy(fontSize = 14.5.sp),
-                            color = colors.ink,
-                        )
-                    },
-                    trailingIcon = if (sort == option) {
-                        { KettuIconView(icon = KettuIcon.Check, size = 16.dp, tint = colors.control) }
-                    } else null,
-                    onClick = {
-                        sortMenuOpen = false
-                        onSelectSort(option)
-                    },
-                )
+        // 二级「排序方式」选择菜单（懒挂载）
+        if (sortMenuEverOpened || sortMenuOpen) {
+            DropdownMenu(
+                expanded = sortMenuOpen,
+                onDismissRequest = { sortMenuOpen = false },
+            ) {
+                listOf(
+                    HomeProjectSort.CUSTOM to KettuStrings.t("Custom"),
+                    HomeProjectSort.RECENT to KettuStrings.t("Recent activity"),
+                    HomeProjectSort.NAME to KettuStrings.t("Name"),
+                ).forEach { (option, label) ->
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = label,
+                                style = KettuType.rowTitle.copy(fontSize = 14.5.sp),
+                                color = colors.ink,
+                            )
+                        },
+                        trailingIcon = if (sort == option) {
+                            { KettuIconView(icon = KettuIcon.Check, size = 16.dp, tint = colors.control) }
+                        } else null,
+                        onClick = {
+                            sortMenuOpen = false
+                            onSelectSort(option)
+                        },
+                    )
+                }
             }
         }
     }
@@ -708,6 +745,7 @@ internal fun HomeHostSectionHeader(
     val offline = visual == HostLinkVisual.Offline
     val online = visual == HostLinkVisual.Online
     var menuOpen by remember(group.id) { mutableStateOf(false) }
+    var menuEverOpened by remember(group.id) { mutableStateOf(false) }
 
     val foldHint = if (collapsed) {
         KettuStrings.t("Double-tap to expand")
@@ -727,6 +765,7 @@ internal fun HomeHostSectionHeader(
                     },
                     onLongClick = {
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        menuEverOpened = true
                         menuOpen = true
                     },
                 )
@@ -837,78 +876,80 @@ internal fun HomeHostSectionHeader(
             }
         }
 
-        // 长按分组头快捷菜单
-        DropdownMenu(
-            expanded = menuOpen,
-            onDismissRequest = { menuOpen = false },
-        ) {
-            DropdownMenuItem(
-                text = {
-                    Text(
-                        text = if (collapsed) {
-                            KettuStrings.tf("Expand %@", hostState.name)
-                        } else {
-                            KettuStrings.tf("Collapse %@", hostState.name)
-                        },
-                        style = KettuType.rowTitle.copy(fontSize = 14.5.sp),
-                        color = colors.ink,
-                    )
-                },
-                leadingIcon = {
-                    KettuIconView(
-                        icon = if (collapsed) KettuIcon.Expand else KettuIcon.Shrink,
-                        size = 16.dp,
-                        tint = colors.ink,
-                    )
-                },
-                onClick = {
-                    menuOpen = false
-                    onToggle()
-                },
-            )
-            DropdownMenuItem(
-                text = {
-                    Text(
-                        text = KettuStrings.tf("Show only %@", hostState.name),
-                        style = KettuType.rowTitle.copy(fontSize = 14.5.sp),
-                        color = colors.ink,
-                    )
-                },
-                leadingIcon = { KettuIconView(icon = KettuIcon.Filter, size = 16.dp, tint = colors.ink) },
-                onClick = {
-                    menuOpen = false
-                    onShowOnlyHost()
-                },
-            )
-            HorizontalDivider(thickness = 0.5.dp, color = colors.line)
-            DropdownMenuItem(
-                text = {
-                    Text(
-                        text = KettuStrings.t("Edit order"),
-                        style = KettuType.rowTitle.copy(fontSize = 14.5.sp),
-                        color = colors.ink,
-                    )
-                },
-                leadingIcon = { KettuIconView(icon = KettuIcon.Drag, size = 16.dp, tint = colors.ink) },
-                onClick = {
-                    menuOpen = false
-                    onEditOrder()
-                },
-            )
-            DropdownMenuItem(
-                text = {
-                    Text(
-                        text = KettuStrings.t("Computer settings"),
-                        style = KettuType.rowTitle.copy(fontSize = 14.5.sp),
-                        color = colors.ink,
-                    )
-                },
-                leadingIcon = { KettuIconView(icon = KettuIcon.Settings, size = 16.dp, tint = colors.ink) },
-                onClick = {
-                    menuOpen = false
-                    onOpenSettings()
-                },
-            )
+        // 长按分组头快捷菜单（懒挂载，未长按前零 DropdownMenu 节点开销）
+        if (menuEverOpened || menuOpen) {
+            DropdownMenu(
+                expanded = menuOpen,
+                onDismissRequest = { menuOpen = false },
+            ) {
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            text = if (collapsed) {
+                                KettuStrings.tf("Expand %@", hostState.name)
+                            } else {
+                                KettuStrings.tf("Collapse %@", hostState.name)
+                            },
+                            style = KettuType.rowTitle.copy(fontSize = 14.5.sp),
+                            color = colors.ink,
+                        )
+                    },
+                    leadingIcon = {
+                        KettuIconView(
+                            icon = if (collapsed) KettuIcon.Expand else KettuIcon.Shrink,
+                            size = 16.dp,
+                            tint = colors.ink,
+                        )
+                    },
+                    onClick = {
+                        menuOpen = false
+                        onToggle()
+                    },
+                )
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            text = KettuStrings.tf("Show only %@", hostState.name),
+                            style = KettuType.rowTitle.copy(fontSize = 14.5.sp),
+                            color = colors.ink,
+                        )
+                    },
+                    leadingIcon = { KettuIconView(icon = KettuIcon.Filter, size = 16.dp, tint = colors.ink) },
+                    onClick = {
+                        menuOpen = false
+                        onShowOnlyHost()
+                    },
+                )
+                HorizontalDivider(thickness = 0.5.dp, color = colors.line)
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            text = KettuStrings.t("Edit order"),
+                            style = KettuType.rowTitle.copy(fontSize = 14.5.sp),
+                            color = colors.ink,
+                        )
+                    },
+                    leadingIcon = { KettuIconView(icon = KettuIcon.Drag, size = 16.dp, tint = colors.ink) },
+                    onClick = {
+                        menuOpen = false
+                        onEditOrder()
+                    },
+                )
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            text = KettuStrings.t("Computer settings"),
+                            style = KettuType.rowTitle.copy(fontSize = 14.5.sp),
+                            color = colors.ink,
+                        )
+                    },
+                    leadingIcon = { KettuIconView(icon = KettuIcon.Settings, size = 16.dp, tint = colors.ink) },
+                    onClick = {
+                        menuOpen = false
+                        onOpenSettings()
+                    },
+                )
+            }
         }
     }
 }
@@ -1020,6 +1061,7 @@ internal fun HomeHostNoProjectsHint(
  * - 拖拽期间维护本地 [workingOrder] 驱动实时平滑换位，松手时一次性提交真实数据源变更，避免中途高频 RPC；
  * - 支持靠近视口上下边缘时自动滚动并同步补齐位移偏移。
  */
+@Stable
 internal class VerticalDragReorderState(
     private val listState: LazyListState,
     private val haptics: KettuHaptics,

@@ -125,6 +125,7 @@ import sh.kettu.kit.client.autoCompact
 import sh.kettu.kit.client.context
 import sh.kettu.kit.client.contextEstimates
 import sh.kettu.kit.client.modelRequestsOverview
+import sh.kettu.kit.client.refreshLimits
 import sh.kettu.kit.model.ActiveSpeed
 import sh.kettu.kit.model.AgentStatus
 import sh.kettu.kit.model.AutoCompactSettings
@@ -1670,6 +1671,14 @@ fun SessionInfoSheet(
     val agent = remember(agentId, hostState.agents) {
         agentId?.let { id -> hostState.agents.firstOrNull { it.id == id } }
     }
+    // 套餐限额分区在待切换智能体时跟随即将接手的目标智能体；上下文与缓存仍归属原会话智能体
+    val limitTarget = remember(agentId, sessionState.pendingSwitchAgentId, hostState.agents) {
+        resolveSessionPlanLimitTarget(
+            sessionAgentId = agentId,
+            pendingSwitchAgentId = sessionState.pendingSwitchAgentId,
+            agents = hostState.agents,
+        )
+    }
     val promptCacheSnapshot = remember(view, summary, agent?.account) {
         resolvePromptCacheSnapshot(
             session = view,
@@ -1716,6 +1725,14 @@ fun SessionInfoSheet(
             runCatching { host.client.contextEstimates(view.id) }.onSuccess { estimates = it }
             runCatching { host.client.autoCompact(view.agentId) }.onSuccess { autoCompact = it }
             runCatching { host.client.modelRequestsOverview(view.id) }.onSuccess { overview = it }
+        }
+    }
+
+    // 打开会话信息页时刷新目标限额智能体的最新套餐限额（目标不存在或非账号限额时跳过）
+    LaunchedEffect(limitTarget.agentId, host.isOnline) {
+        val targetAgent = limitTarget.agent ?: return@LaunchedEffect
+        if (host.isOnline && (targetAgent.limits.isNotEmpty() || targetAgent.account?.kind == "account")) {
+            runCatching { host.client.refreshLimits(targetAgent.id) }
         }
     }
 
@@ -1963,7 +1980,7 @@ fun SessionInfoSheet(
 
                 // 4. Plan limits section (grouped by model pool when applicable, flat for single base-pool plans)
                 val nowMs = System.currentTimeMillis().toDouble()
-                val limits = agent?.limits.orEmpty()
+                val limits = limitTarget.agent?.limits.orEmpty()
                 val windows = remember(limits, nowMs) { limits.cardWindows(nowMs) }
                 val limitsPresentation = remember(limits, nowMs) {
                     buildSessionPlanLimitsPresentation(limits, nowMs)
@@ -1971,7 +1988,7 @@ fun SessionInfoSheet(
                 if (windows.isNotEmpty()) {
                     InfoSectionBlock(
                         title = KettuStrings.t("Plan limits"),
-                        detail = agent?.account?.label ?: agent?.name.orEmpty(),
+                        detail = limitTarget.detailLabel,
                         leading = {
                             ConcentricLimitRings(
                                 ratios = windows.map { it.percent / 100f },

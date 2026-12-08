@@ -12,18 +12,23 @@ import kotlinx.serialization.json.put
 import sh.kettu.kit.core.HostRpcException
 import sh.kettu.kit.core.str
 import sh.kettu.kit.model.AgentOwnPlugins
+import sh.kettu.kit.model.BuiltinSkillsResult
 import sh.kettu.kit.model.BundlePlan
 import sh.kettu.kit.model.CatalogServer
+import sh.kettu.kit.model.CommandsAndRolesResult
 import sh.kettu.kit.model.CommunityDirectory
 import sh.kettu.kit.model.CommunityInstalled
 import sh.kettu.kit.model.CommunityListing
 import sh.kettu.kit.model.CommunityWorkflow
 import sh.kettu.kit.model.ConnectStart
+import sh.kettu.kit.model.ExternalSkillConflictStrategy
+import sh.kettu.kit.model.ExternalSkillImportResult
 import sh.kettu.kit.model.InstalledKettuPlugin
 import sh.kettu.kit.model.KettuCommand
 import sh.kettu.kit.model.KettuRole
 import sh.kettu.kit.model.ListingChange
 import sh.kettu.kit.model.ListingVisibility
+import sh.kettu.kit.model.LocalSkillPreview
 import sh.kettu.kit.model.MarketAccount
 import sh.kettu.kit.model.MarketAgents
 import sh.kettu.kit.model.MarketCatalog
@@ -51,7 +56,10 @@ import sh.kettu.kit.model.PluginViewActionResult
 import sh.kettu.kit.model.PluginViewResult
 import sh.kettu.kit.model.PublishPlan
 import sh.kettu.kit.model.PublishResult
+import sh.kettu.kit.model.SkillFilesResult
 import sh.kettu.kit.model.SkillSource
+import sh.kettu.kit.model.SkillTerminalRow
+import sh.kettu.kit.model.SkillUpdatesResult
 import sh.kettu.kit.model.WorkflowEntry
 
 // ============================================================================
@@ -140,6 +148,62 @@ suspend fun HostClient.disconnectServer(serverId: String) {
 suspend fun HostClient.addSkill(source: SkillSource): MarketSkill =
     call("market.addSkill", buildJsonObject { put("source", source.toJson()) })
 
+/** Reads SKILL.md and file list for an installed, built-in, or local skill. */
+suspend fun HostClient.skillFiles(
+    id: String,
+    kind: String? = null,
+    path: String? = null,
+): SkillFilesResult = call("market.skillFiles", buildJsonObject {
+    put("id", id)
+    if (kind != null) put("kind", kind)
+    if (path != null) put("path", path)
+})
+
+/** Re-reads SKILL.md metadata for an installed skill and persists updates. */
+suspend fun HostClient.reloadSkill(id: String): MarketSkill =
+    call("market.reloadSkill", buildJsonObject { put("id", id) })
+
+/** Pre-flight preview for a local skill folder without writing anything. */
+suspend fun HostClient.previewLocalSkill(path: String): LocalSkillPreview =
+    call("market.previewLocalSkill", buildJsonObject { put("path", path) })
+
+/** Imports an external agent skill directory into Kettu's managed library. */
+suspend fun HostClient.importExternalSkill(
+    path: String,
+    agents: MarketAgents? = null,
+    conflict: ExternalSkillConflictStrategy? = null,
+    newName: String? = null,
+): ExternalSkillImportResult = call("market.importExternalSkill", buildJsonObject {
+    put("path", path)
+    if (agents != null) put("agents", ModelJson.encodeToJsonElement(agents))
+    if (conflict != null) put("conflict", conflict.rawValue)
+    if (newName != null) put("newName", newName)
+})
+
+/** Checks upstream updates for installed managed skills. */
+suspend fun HostClient.checkSkillUpdates(ids: List<String>? = null): SkillUpdatesResult =
+    call(
+        "market.checkSkillUpdates",
+        if (ids != null) buildJsonObject { put("ids", JsonArray(ids.map { JsonPrimitive(it) })) }
+        else JsonObject(emptyMap()),
+    )
+
+/** Lists Kettu built-in skills with full metadata and SKILL.md contents. */
+suspend fun HostClient.builtinSkills(): BuiltinSkillsResult = call("market.builtinSkills")
+
+/** Lists terminal skills directory sync status per agent. */
+suspend fun HostClient.skillTerminal(): List<SkillTerminalRow> = call("market.skillTerminal")
+
+/** Toggles managed symlink sync for an agent's terminal skills directory. */
+suspend fun HostClient.setSkillTerminal(agentId: String, on: Boolean): List<SkillTerminalRow> =
+    call("market.setSkillTerminal", buildJsonObject {
+        put("agentId", agentId)
+        put("on", on)
+    })
+
+/** Lists installed custom commands and roles with origin metadata. */
+suspend fun HostClient.commandsAndRoles(): CommandsAndRolesResult = call("market.commandsAndRoles")
+
 /** 检测手动添加的远程 MCP URL 所需的 OAuth 流程（`browser`、`device` 或 null）。 */
 suspend fun HostClient.detectSignIn(url: String, headers: List<Pair<String, String>>): String? {
     val answer = channel.request("market.detectSignIn", buildJsonObject {
@@ -208,6 +272,10 @@ suspend fun HostClient.reportCommunity(id: String, message: String) {
 
 suspend fun HostClient.bundlePrepare(id: String): BundlePlan =
     call("market.bundlePrepare", buildJsonObject { put("id", id) })
+
+/** Stages and validates a local `.mcpb` bundle file on the host without running it. */
+suspend fun HostClient.bundlePrepareLocal(path: String): BundlePlan =
+    call("market.bundlePrepareLocal", buildJsonObject { put("path", path) })
 
 suspend fun HostClient.bundleCommit(token: String, values: Map<String, String>): CatalogServer =
     call("market.bundleCommit", buildJsonObject {

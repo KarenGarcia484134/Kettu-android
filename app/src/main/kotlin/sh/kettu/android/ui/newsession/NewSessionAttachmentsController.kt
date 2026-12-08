@@ -18,7 +18,9 @@ import sh.kettu.android.app.KettuStrings
 import sh.kettu.android.app.SharedFile
 import sh.kettu.android.share.discard
 import sh.kettu.android.share.read
+import sh.kettu.android.ui.composer.EMBED_TEXT_MAX_BYTES
 import sh.kettu.android.ui.composer.MAX_ATTACHMENTS_PER_MESSAGE
+import sh.kettu.android.ui.composer.isTextAttachmentMimeType
 import sh.kettu.android.ui.composer.planAttachmentBatch
 import sh.kettu.android.ui.session.createImageThumbnailDataUrl
 import sh.kettu.kit.model.Attachment
@@ -436,9 +438,10 @@ internal class NewSessionAttachmentsController(
     ): NewSessionPendingAttachment {
         val localId = "local-${UUID.randomUUID()}"
         val normalizedMime = mimeType.trim().lowercase(Locale.ROOT)
+        // 与主机端一致：仅不超过内联阈值的文本类附件归为 text，大文本文件归为 file 链接卡片。
         val kind = when {
             normalizedMime.startsWith("image/") -> "image"
-            normalizedMime.startsWith("text/") -> "text"
+            isTextAttachmentMimeType(normalizedMime) && size <= EMBED_TEXT_MAX_BYTES -> "text"
             else -> "file"
         }
         return NewSessionPendingAttachment(

@@ -336,4 +336,96 @@ class AttachmentMultiSelectTest {
             host.stop()
         }
     }
+
+    @Test
+    fun `preparePickedAttachmentBytes scales oversized native JPEG or PNG images and rejects still-oversized ones`() {
+        val fakeSmallJpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 1, 2, 3)
+
+        // 原生 JPEG 像素超 2000px 时必须触发缩放重编码
+        var normalizedCalled = false
+        val (scaledBytes, scaledMime, scaledName) = preparePickedAttachmentBytes(
+            bytes = fakeSmallJpeg,
+            reportedMime = "image/jpeg",
+            fileName = "camera.jpg",
+            mode = AttachmentPickMode.IMAGE,
+            inspectImageBounds = { ImageBoundsInfo(width = 4000, height = 3000) },
+            normalizeImage = {
+                normalizedCalled = true
+                fakeSmallJpeg to "image/jpeg"
+            },
+        )
+        assertTrue(normalizedCalled)
+        assertEquals("image/jpeg", scaledMime)
+        assertEquals("camera.jpg", scaledName)
+        assertEquals(fakeSmallJpeg.size, scaledBytes.size)
+
+        // 原生 PNG 超过 3.75 MB 时触发压缩，若重编码为 JPEG 则后缀同步为 .jpg
+        val oversizedPng = ByteArray(IMAGE_MAX_BYTES + 1024).also {
+            it[0] = 0x89.toByte()
+            it[1] = 0x50
+            it[2] = 0x4E
+            it[3] = 0x47
+            it[4] = 0x0D
+            it[5] = 0x0A
+            it[6] = 0x1A
+            it[7] = 0x0A
+        }
+        val (compressedBytes, compressedMime, compressedName) = preparePickedAttachmentBytes(
+            bytes = oversizedPng,
+            reportedMime = "image/png",
+            fileName = "screen.png",
+            mode = AttachmentPickMode.IMAGE,
+            inspectImageBounds = { ImageBoundsInfo(width = 1800, height = 1200) },
+            normalizeImage = { fakeSmallJpeg to "image/jpeg" },
+        )
+        assertEquals("image/jpeg", compressedMime)
+        assertEquals("screen.jpg", compressedName)
+        assertEquals(fakeSmallJpeg.size, compressedBytes.size)
+
+        // 缩放后依然超过 3.75 MB 或无法缩小应报 TOO_LARGE
+        val stillTooLarge = assertThrows(AttachmentValidationException::class.java) {
+            preparePickedAttachmentBytes(
+                bytes = oversizedPng,
+                reportedMime = "image/png",
+                fileName = "huge.png",
+                mode = AttachmentPickMode.IMAGE,
+                inspectImageBounds = { ImageBoundsInfo(width = 4000, height = 4000) },
+                normalizeImage = { null },
+            )
+        }
+        assertEquals(AttachmentFailureReason.TOO_LARGE, stillTooLarge.reason)
+    }
+
+    @Test
+    fun `estimatePromptBytes excludes large XML files sent as links and counts images in base64`() {
+        val largeXml = sh.kettu.kit.model.Attachment(
+            id = "xml-1",
+            type = "file",
+            name = "payload.xml",
+            mimeType = "application/xml",
+            size = 15 * 1024 * 1024,
+        )
+        val smallXml = sh.kettu.kit.model.Attachment(
+            id = "xml-2",
+            type = "text",
+            name = "sample.xml",
+            mimeType = "application/xml",
+            size = 64 * 1024,
+        )
+        val maxImage = sh.kettu.kit.model.Attachment(
+            id = "img-1",
+            type = "image",
+            name = "photo.jpg",
+            mimeType = "image/jpeg",
+            size = IMAGE_MAX_BYTES,
+        )
+
+        // 15 MB 大 XML 以文件链接发送，不计入 prompt 体积
+        assertEquals(5L, estimatePromptBytes("hello", listOf(largeXml)))
+        // 64 KB 小 XML 会内联，计入真实字节
+        assertEquals(5L + 64L * 1024L, estimatePromptBytes("hello", listOf(smallXml)))
+        // 3 张 3.75 MB 图片（base64 共 15 MB）在 20 MB 预算内，5 张（25 MB）超限
+        assertTrue(estimatePromptBytes("hello", listOf(maxImage, maxImage, maxImage)) <= MAX_PROMPT_BYTES)
+        assertTrue(estimatePromptBytes("hello", List(5) { maxImage }) > MAX_PROMPT_BYTES)
+    }
 }

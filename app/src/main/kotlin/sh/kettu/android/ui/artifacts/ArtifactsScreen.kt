@@ -111,9 +111,11 @@ import sh.kettu.kit.model.ArtifactSummary
 import sh.kettu.kit.model.Artifacts
 import sh.kettu.kit.model.ShareAccess
 import sh.kettu.kit.model.SharingStatus
-import java.text.SimpleDateFormat
-import java.util.Calendar
-import java.util.Date
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
 import java.util.Locale
 
 // ============================================================================
@@ -200,51 +202,69 @@ internal fun artifactHostAgentName(host: HostModel, agentId: String?): String {
         ?: agentId.substringBefore("~").replaceFirstChar { it.uppercase() }
 }
 
+private val ARTIFACT_TIME_FORMATTER: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("HH:mm", Locale.US)
+private val ARTIFACT_SAME_YEAR_ZH_FORMATTER: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("M月d日", Locale.SIMPLIFIED_CHINESE)
+private val ARTIFACT_SAME_YEAR_EN_FORMATTER: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("MMM d", Locale.US)
+private val ARTIFACT_OTHER_YEAR_ZH_FORMATTER: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("yyyy/M/d", Locale.SIMPLIFIED_CHINESE)
+private val ARTIFACT_OTHER_YEAR_EN_FORMATTER: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("MMM d, yyyy", Locale.US)
+private val ARTIFACT_MONTH_ZH_FORMATTER: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("M月", Locale.SIMPLIFIED_CHINESE)
+private val ARTIFACT_MONTH_EN_FORMATTER: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("MMMM", Locale.US)
+private val ARTIFACT_YEAR_MONTH_ZH_FORMATTER: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("yyyy年M月", Locale.SIMPLIFIED_CHINESE)
+private val ARTIFACT_YEAR_MONTH_EN_FORMATTER: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("MMM yyyy", Locale.US)
+
 /** 紧凑格式化 Artifact 更新时间（当天显示 HH:mm，昨天显示 Yesterday，今年显示月日，跨年含年份）。 */
 internal fun formatArtifactShortTime(epochMs: Double): String {
     if (epochMs <= 0.0) return ""
-    val now = Calendar.getInstance()
-    val target = Calendar.getInstance().apply { timeInMillis = epochMs.toLong() }
-    val locale = if (KettuStrings.isChinese()) Locale.SIMPLIFIED_CHINESE else Locale.US
-    val sameYear = now.get(Calendar.YEAR) == target.get(Calendar.YEAR)
-    val sameDay = sameYear && now.get(Calendar.DAY_OF_YEAR) == target.get(Calendar.DAY_OF_YEAR)
-    if (sameDay) {
-        return SimpleDateFormat("HH:mm", locale).format(Date(epochMs.toLong()))
+    val zone = ZoneId.systemDefault()
+    val nowDate = LocalDate.now(zone)
+    val target = Instant.ofEpochMilli(epochMs.toLong()).atZone(zone)
+    val targetDate = target.toLocalDate()
+    if (targetDate == nowDate) {
+        return target.format(ARTIFACT_TIME_FORMATTER)
     }
-    val yesterday = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, -1) }
-    if (yesterday.get(Calendar.YEAR) == target.get(Calendar.YEAR) &&
-        yesterday.get(Calendar.DAY_OF_YEAR) == target.get(Calendar.DAY_OF_YEAR)
-    ) {
+    if (targetDate == nowDate.minusDays(1)) {
         return KettuStrings.t("Yesterday")
     }
-    val pattern = if (sameYear) {
-        if (KettuStrings.isChinese()) "M月d日" else "MMM d"
+    val isZh = KettuStrings.isChinese()
+    val formatter = if (targetDate.year == nowDate.year) {
+        if (isZh) ARTIFACT_SAME_YEAR_ZH_FORMATTER else ARTIFACT_SAME_YEAR_EN_FORMATTER
     } else {
-        if (KettuStrings.isChinese()) "yyyy/M/d" else "MMM d, yyyy"
+        if (isZh) ARTIFACT_OTHER_YEAR_ZH_FORMATTER else ARTIFACT_OTHER_YEAR_EN_FORMATTER
     }
-    return SimpleDateFormat(pattern, locale).format(Date(epochMs.toLong()))
+    return target.format(formatter)
 }
 
 /** 按日期分组时的自然日标题。 */
 private fun formatArtifactDateGroup(epochMs: Double): String {
     if (epochMs <= 0.0) return KettuStrings.t("Earlier")
-    val now = Calendar.getInstance()
-    val target = Calendar.getInstance().apply { timeInMillis = epochMs.toLong() }
-    val sameYear = now.get(Calendar.YEAR) == target.get(Calendar.YEAR)
-    val dayDiff = now.get(Calendar.DAY_OF_YEAR) - target.get(Calendar.DAY_OF_YEAR)
+    val zone = ZoneId.systemDefault()
+    val nowDate = LocalDate.now(zone)
+    val target = Instant.ofEpochMilli(epochMs.toLong()).atZone(zone)
+    val targetDate = target.toLocalDate()
+    val sameYear = targetDate.year == nowDate.year
+    val dayDiff = ChronoUnit.DAYS.between(targetDate, nowDate)
     return when {
-        sameYear && dayDiff == 0 -> KettuStrings.t("Today")
-        sameYear && dayDiff == 1 -> KettuStrings.t("Yesterday")
-        sameYear && dayDiff in 2..6 -> KettuStrings.t("This week")
-        sameYear && now.get(Calendar.MONTH) == target.get(Calendar.MONTH) -> KettuStrings.t("This month")
+        sameYear && dayDiff == 0L -> KettuStrings.t("Today")
+        sameYear && dayDiff == 1L -> KettuStrings.t("Yesterday")
+        sameYear && dayDiff in 2L..6L -> KettuStrings.t("This week")
+        sameYear && targetDate.month == nowDate.month -> KettuStrings.t("This month")
         else -> {
-            val locale = if (KettuStrings.isChinese()) Locale.SIMPLIFIED_CHINESE else Locale.US
-            val pattern = if (sameYear) {
-                if (KettuStrings.isChinese()) "M月" else "MMMM"
+            val isZh = KettuStrings.isChinese()
+            val formatter = if (sameYear) {
+                if (isZh) ARTIFACT_MONTH_ZH_FORMATTER else ARTIFACT_MONTH_EN_FORMATTER
             } else {
-                if (KettuStrings.isChinese()) "yyyy年M月" else "MMM yyyy"
+                if (isZh) ARTIFACT_YEAR_MONTH_ZH_FORMATTER else ARTIFACT_YEAR_MONTH_EN_FORMATTER
             }
-            SimpleDateFormat(pattern, locale).format(Date(epochMs.toLong()))
+            target.format(formatter)
         }
     }
 }
@@ -532,12 +552,12 @@ fun ArtifactsTabScreen(
         ) {
             // 空库状态：引导用户通过新建会话向 Agent 请求产物
             if (nothingAnywhere) {
-                item(key = "empty_library") {
+                item(key = "empty_library", contentType = "empty_library") {
                     ArtifactsEmptyGuide(onNavigate = onNavigate)
                 }
             } else {
                 // 顶部问候标题与状态行
-                item(key = "header") {
+                item(key = "header", contentType = "header") {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -623,7 +643,7 @@ fun ArtifactsTabScreen(
                 }
 
                 // 可展开标题搜索框
-                item(key = "search_bar") {
+                item(key = "search_bar", contentType = "search_bar") {
                     AnimatedVisibility(visible = searchOpen) {
                         Row(
                             modifier = Modifier
@@ -666,7 +686,7 @@ fun ArtifactsTabScreen(
                 }
 
                 // 顶部分类胶囊栏 + 右侧筛选与排序分组圆形按钮
-                item(key = "filter_bar") {
+                item(key = "filter_bar", contentType = "filter_bar") {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -724,11 +744,11 @@ fun ArtifactsTabScreen(
 
                 // 加载态骨架卡片（2 列 × 3 行带 1.5s 扫光动画）
                 if (isLoadingInitial && allLiveItems.isEmpty()) {
-                    item(key = "skeleton_grid") {
+                    item(key = "skeleton_grid", contentType = "skeleton_grid") {
                         ArtifactSkeletonGrid()
                     }
                 } else if (scopedHosts.isEmpty()) {
-                    item(key = "no_hosts") {
+                    item(key = "no_hosts", contentType = "no_hosts") {
                         KettuCard(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -755,7 +775,7 @@ fun ArtifactsTabScreen(
                         }
                     }
                 } else if (filteredItems.isEmpty()) {
-                    item(key = "empty_filtered") {
+                    item(key = "empty_filtered", contentType = "empty_filtered") {
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -794,7 +814,7 @@ fun ArtifactsTabScreen(
                     }
                 } else if (activeFilter == ArtifactTabFilter.TRASH) {
                     // 废纸篓提示脚注 + 两列废纸篓网格
-                    item(key = "trash_note") {
+                    item(key = "trash_note", contentType = "trash_note") {
                         Text(
                             text = KettuStrings.t("Items stay in Recently deleted for 30 days, then are permanently deleted with all versions."),
                             style = KettuType.facts,
@@ -803,7 +823,11 @@ fun ArtifactsTabScreen(
                         )
                     }
                     val pairs = filteredItems.chunked(2)
-                    items(pairs, key = { row -> "trash_" + row.joinToString("_") { it.key } }) { pair ->
+                    items(
+                        items = pairs,
+                        key = { row -> "trash_" + row.joinToString("_") { it.key } },
+                        contentType = { "artifact_row_trash" },
+                    ) { pair ->
                         ArtifactTwoColumnRow(
                             pair = pair,
                             showHostName = scopedHosts.size > 1,
@@ -820,7 +844,11 @@ fun ArtifactsTabScreen(
                     when (groupMode) {
                         ArtifactGroupMode.FLAT -> {
                             val pairs = filteredItems.chunked(2)
-                            items(pairs, key = { row -> "flat_" + row.joinToString("_") { it.key } }) { pair ->
+                            items(
+                                items = pairs,
+                                key = { row -> "flat_" + row.joinToString("_") { it.key } },
+                                contentType = { "artifact_row" },
+                            ) { pair ->
                                 ArtifactTwoColumnRow(
                                     pair = pair,
                                     showHostName = scopedHosts.size > 1,
@@ -849,7 +877,10 @@ fun ArtifactsTabScreen(
                                 } else {
                                     hostStateById[first.host.id]?.projectIcon(first.artifact.project)
                                 }
-                                item(key = "proj_hdr_${first.host.id}_${first.artifact.project}_${first.artifact.scratch}") {
+                                item(
+                                    key = "proj_hdr_${first.host.id}_${first.artifact.project}_${first.artifact.scratch}",
+                                    contentType = "artifact_project_header",
+                                ) {
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -899,7 +930,11 @@ fun ArtifactsTabScreen(
                                     }
                                 }
                                 val pairs = groupItems.chunked(2)
-                                items(pairs, key = { row -> "proj_" + row.joinToString("_") { it.key } }) { pair ->
+                                items(
+                                    items = pairs,
+                                    key = { row -> "proj_" + row.joinToString("_") { it.key } },
+                                    contentType = { "artifact_row" },
+                                ) { pair ->
                                     ArtifactTwoColumnRow(
                                         pair = pair,
                                         showHostName = false,
@@ -916,7 +951,7 @@ fun ArtifactsTabScreen(
                         ArtifactGroupMode.DATE -> {
                             val groups = filteredItems.groupBy { formatArtifactDateGroup(it.artifact.updatedAt) }
                             groups.forEach { (dateLabel, groupItems) ->
-                                item(key = "date_hdr_$dateLabel") {
+                                item(key = "date_hdr_$dateLabel", contentType = "artifact_date_header") {
                                     KettuSectionHeader(
                                         title = dateLabel,
                                         count = groupItems.size,
@@ -924,7 +959,11 @@ fun ArtifactsTabScreen(
                                     )
                                 }
                                 val pairs = groupItems.chunked(2)
-                                items(pairs, key = { row -> "date_${dateLabel}_" + row.joinToString("_") { it.key } }) { pair ->
+                                items(
+                                    items = pairs,
+                                    key = { row -> "date_${dateLabel}_" + row.joinToString("_") { it.key } },
+                                    contentType = { "artifact_row" },
+                                ) { pair ->
                                     ArtifactTwoColumnRow(
                                         pair = pair,
                                         showHostName = scopedHosts.size > 1,

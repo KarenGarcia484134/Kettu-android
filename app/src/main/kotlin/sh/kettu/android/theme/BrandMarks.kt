@@ -196,19 +196,21 @@ fun HostSystemIcon(
         return
     }
     val path = remember(key) { HostVectorPaths.of(key) }
+    val matrix = remember { Matrix() }
+    val paint = remember {
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+        }
+    }
     val pad = if (key == "Windows") 3.2f else 2.4f
     val argb = tint.toArgb()
     Canvas(modifier = modifier.size(size)) {
         val vbW = 24f + 2f * pad
         val scale = min(this.size.width, this.size.height) / vbW
-        val matrix = Matrix().apply {
-            postTranslate(pad, pad)
-            postScale(scale, scale)
-        }
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL
-            color = argb
-        }
+        matrix.reset()
+        matrix.postTranslate(pad, pad)
+        matrix.postScale(scale, scale)
+        paint.color = argb
         drawIntoCanvas { canvas ->
             val native = canvas.nativeCanvas
             native.save()

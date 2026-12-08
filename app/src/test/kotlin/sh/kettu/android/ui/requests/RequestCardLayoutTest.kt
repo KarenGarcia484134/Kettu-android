@@ -8,6 +8,7 @@ import org.junit.jupiter.api.Test
 import sh.kettu.android.app.KettuStrings
 import sh.kettu.kit.model.PendingPermission
 import sh.kettu.kit.model.PermissionKind
+import sh.kettu.kit.model.PermissionRisk
 import sh.kettu.kit.model.ToolEntry
 import java.io.File
 
@@ -51,6 +52,27 @@ class RequestCardLayoutTest {
         assertEquals(PermissionActionRole.Destructive, orderedPreferred[2].role)
 
         assertEquals(emptyList<OrderedPermissionOption>(), orderPermissionOptions(emptyList()))
+    }
+
+    @Test
+    fun `orderPermissionOptions removes Always allow and styles Allow once as DestructiveAllow for destructive risk`() {
+        val options = listOf(
+            PendingPermission.Option(id = "deny", name = "Deny", kind = PermissionKind.REJECT_ONCE),
+            PendingPermission.Option(id = "always", name = "Always allow", kind = PermissionKind.ALLOW_ALWAYS, preferred = true),
+            PendingPermission.Option(id = "once", name = "Allow once", kind = PermissionKind.ALLOW_ONCE),
+        )
+
+        val destructive = orderPermissionOptions(options, risk = PermissionRisk.DESTRUCTIVE)
+        assertEquals(listOf("once", "deny"), destructive.map { it.option.id })
+        assertEquals(
+            listOf(PermissionActionRole.DestructiveAllow, PermissionActionRole.Destructive),
+            destructive.map { it.role },
+        )
+
+        // Risky and safe keep the existing primary allow + Always allow options.
+        val risky = orderPermissionOptions(options, risk = PermissionRisk.RISKY)
+        assertEquals(listOf("always", "once", "deny"), risky.map { it.option.id })
+        assertEquals(PermissionActionRole.Primary, risky.first().role)
     }
 
     @Test

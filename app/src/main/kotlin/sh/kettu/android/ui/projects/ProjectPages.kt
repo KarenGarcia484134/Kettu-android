@@ -50,6 +50,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -111,6 +112,7 @@ import sh.kettu.android.ui.common.SwipeRowAction
 import sh.kettu.android.ui.common.TypingDotsCapsule
 import sh.kettu.android.ui.common.WorkflowSegmentedRing
 import sh.kettu.android.ui.common.bottomSafeInsetPadding
+import sh.kettu.android.ui.common.collectSliceAsState
 import sh.kettu.android.ui.common.dustAnchor
 import sh.kettu.android.ui.common.kettuGlass
 import sh.kettu.android.ui.common.kettuHazeSource
@@ -182,11 +184,12 @@ fun ProjectPageScreen(
     val scope = rememberCoroutineScope()
     val dustCoordinator = LocalDustCoordinator.current
 
-    val appState by app.state.collectAsState()
+    // 仅订阅项目页实际关心的全局字段切片，不再订阅全部主机的完整流式状态
+    val projectAppSlice by app.state.collectSliceAsState { it.hosts to it.foldedParents }
+    val allHosts = projectAppSlice.first
+    val foldedParents = projectAppSlice.second
     val hostState by host.state.collectAsState()
     val requestSnapshot by app.requests.state.collectAsState()
-    val allHosts = appState.hosts
-    val allHostStates = allHosts.associate { it.id to it.state.collectAsState().value }
 
     // Supports in-place project switching without pushing onto the nav stack.
     var activePath by remember(host.id, initialPath) { mutableStateOf(initialPath) }
@@ -218,7 +221,7 @@ fun ProjectPageScreen(
         gitStatus = runCatching { host.client.gitStatus(path) }.getOrNull()
     }
 
-    val hostProjects = remember(host, hostState) { HomeProject.rows(listOf(host to hostState)) }
+    val hostProjects = remember(host, hostState) { HomeProject.rowsForHost(host, hostState) }
     val currentItem = remember(hostProjects, activePath, project) {
         hostProjects.firstOrNull { it.project?.path == activePath }
             ?: HomeProject(host = host, hostState = hostState, project = project, nodes = emptyList())
@@ -229,17 +232,8 @@ fun ProjectPageScreen(
     }
     val hasTitleMenu = switcherChoices.size > 1 || project != null
 
-    val waitingElsewhere = remember(allHostStates, host.id, activePath) {
-        val total = allHostStates.values.sumOf { it.cachedPermissionCount() }
-        val local = hostState.cachedPermissionCount(
-            inProject = activePath,
-            noProjectOnly = activePath == null,
-        )
-        maxOf(0, total - local)
-    }
-
-    // Active Bots working inside this project
-    val botsAtWork = remember(activePath, hostState.sessions, allHostStates) {
+    // 仅当本项目内确实存在活跃 Bot 工作会话时才跨主机匹配所属 Bot，避免常态订阅全主机状态
+    val activeBotSessions = remember(activePath, hostState.sessions) {
         val path = activePath ?: return@remember emptyList()
         hostState.sessions
             .filter { s ->
@@ -250,19 +244,23 @@ fun ProjectPageScreen(
                     s.projectPath == path
             }
             .sortedByDescending { it.updatedAt }
-            .mapNotNull { summary ->
-                val ref = summary.bot ?: return@mapNotNull null
-                val candidateHosts = buildList {
-                    ref.homeHostId?.let { id -> allHosts.firstOrNull { it.id == id }?.let(::add) }
-                    add(host)
-                    addAll(allHosts)
-                }.distinctBy { it.id }
-                val match = candidateHosts.firstNotNullOfOrNull { h ->
-                    val b = allHostStates[h.id]?.bot(ref.botId)
-                    if (b != null) h to b else null
-                } ?: return@mapNotNull null
-                ProjectBotWorkItem(bot = match.second, home = match.first, summary = summary)
-            }
+    }
+    val botsAtWork = remember(activeBotSessions, hostState.bots, allHosts) {
+        if (activeBotSessions.isEmpty()) return@remember emptyList()
+        activeBotSessions.mapNotNull { summary ->
+            val ref = summary.bot ?: return@mapNotNull null
+            val candidateHosts = buildList {
+                ref.homeHostId?.let { id -> allHosts.firstOrNull { it.id == id }?.let(::add) }
+                add(host)
+                addAll(allHosts)
+            }.distinctBy { it.id }
+            val match = candidateHosts.firstNotNullOfOrNull { h ->
+                val st = if (h.id == host.id) hostState else h.state.value
+                val b = st.bot(ref.botId)
+                if (b != null) h to b else null
+            } ?: return@mapNotNull null
+            ProjectBotWorkItem(bot = match.second, home = match.first, summary = summary)
+        }
     }
 
     // Worktrees created by Kettu for live sessions in this project
@@ -356,11 +354,12 @@ fun ProjectPageScreen(
         ) {
             // Centered dual-line top bar with corner-badged Back button + in-place quick switcher
             ProjectTopBar(
+                app = app,
+                hostId = host.id,
                 hostState = hostState,
                 project = project,
                 isRepo = isRepo,
                 sessionCount = allNodes.size,
-                waitingElsewhere = waitingElsewhere,
                 hasTitleMenu = hasTitleMenu,
                 switcherChoices = switcherChoices,
                 activePath = activePath,
@@ -499,7 +498,7 @@ fun ProjectPageScreen(
                                 groups.forEach { group ->
                                     val headerTitle = projectGroupTitle(group.kind, pinnedShown)
                                     if (headerTitle != null) {
-                                        item(key = "hdr_${group.kind}") {
+                                        item(key = "hdr_${group.kind}", contentType = "project_group_header") {
                                             Row(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
@@ -520,9 +519,13 @@ fun ProjectPageScreen(
                                             }
                                         }
                                     }
-                                    items(group.items, key = { it.id }) { node ->
-                                        val isExpanded = remember(node.id, appState.foldedParents, node.defaultOpen) {
-                                            val folded = node.id in appState.foldedParents
+                                    items(
+                                        items = group.items,
+                                        key = { it.id },
+                                        contentType = { node -> if (node.isTask) "project_task_row" else "project_session_row" },
+                                    ) { node ->
+                                        val isExpanded = remember(node.id, foldedParents, node.defaultOpen) {
+                                            val folded = node.id in foldedParents
                                             if (node.defaultOpen) !folded else folded
                                         }
                                         ProjectTreeNodeItem(
@@ -551,7 +554,7 @@ fun ProjectPageScreen(
                                 }
 
                                 if (archivedCount > 0 && trimmedQuery.isEmpty()) {
-                                    item(key = "archived_foot") {
+                                    item(key = "archived_foot", contentType = "project_archived_foot") {
                                         ProjectArchivedFootRow(
                                             count = archivedCount,
                                             onClick = {
@@ -762,13 +765,45 @@ fun ProjectPageScreen(
 // Centered dual-line top bar + in-place project quick switcher (#128)
 // ============================================================================
 
+/** 隔离跨主机待审批计数订阅的项目页返回按钮，避免其他电脑流式更新引起整页项目列表重组。 */
+@Composable
+private fun ProjectWaitingElsewhereBackButton(
+    app: AppModel,
+    currentHostId: String,
+    activePath: String?,
+    onClick: () -> Unit,
+) {
+    val hosts by app.state.collectSliceAsState { it.hosts }
+    var waitingElsewhere = 0
+    for (h in hosts) {
+        val count by h.state.collectSliceAsState(currentHostId, activePath) { st ->
+            val total = st.cachedPermissionCount()
+            if (st.id == currentHostId) {
+                val local = st.cachedPermissionCount(
+                    inProject = activePath,
+                    noProjectOnly = activePath == null,
+                )
+                maxOf(0, total - local)
+            } else {
+                total
+            }
+        }
+        waitingElsewhere += count
+    }
+    SessionBackButton(
+        otherWaitingCount = waitingElsewhere,
+        onClick = onClick,
+    )
+}
+
 @Composable
 private fun ProjectTopBar(
+    app: AppModel,
+    hostId: String,
     hostState: HostUiState,
     project: Project?,
     isRepo: Boolean,
     sessionCount: Int,
-    waitingElsewhere: Int,
     hasTitleMenu: Boolean,
     switcherChoices: List<HomeProject>,
     activePath: String?,
@@ -792,6 +827,10 @@ private fun ProjectTopBar(
     onRemoveProject: () -> Unit,
 ) {
     val colors = Palette.colors
+    var switcherEverOpened by remember { mutableStateOf(false) }
+    var moreMenuEverOpened by remember { mutableStateOf(false) }
+    if (switcherMenuOpen) switcherEverOpened = true
+    if (moreMenuOpen) moreMenuEverOpened = true
     val duplicateNames = remember(switcherChoices) {
         switcherChoices.mapNotNull { it.project }
             .groupBy { it.name }
@@ -812,8 +851,10 @@ private fun ProjectTopBar(
                 .padding(horizontal = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            SessionBackButton(
-                otherWaitingCount = waitingElsewhere,
+            ProjectWaitingElsewhereBackButton(
+                app = app,
+                currentHostId = hostId,
+                activePath = activePath,
                 onClick = onBack,
             )
 
@@ -878,10 +919,11 @@ private fun ProjectTopBar(
                     }
                 }
 
-                DropdownMenu(
-                    expanded = switcherMenuOpen,
-                    onDismissRequest = { onSwitcherMenuChange(false) },
-                ) {
+                if (switcherEverOpened || switcherMenuOpen) {
+                    DropdownMenu(
+                        expanded = switcherMenuOpen,
+                        onDismissRequest = { onSwitcherMenuChange(false) },
+                    ) {
                     switcherChoices.forEach { choice ->
                         val choicePath = choice.project?.path
                         val isCurrent = choicePath == activePath
@@ -941,6 +983,7 @@ private fun ProjectTopBar(
                                 onCustomizeIcon()
                             },
                         )
+                    }
                     }
                 }
             }
@@ -1026,10 +1069,11 @@ private fun ProjectTopBar(
                             hazeState = null,
                         )
 
-                        DropdownMenu(
-                            expanded = moreMenuOpen,
-                            onDismissRequest = { onMoreMenuChange(false) },
-                        ) {
+                        if (moreMenuEverOpened || moreMenuOpen) {
+                            DropdownMenu(
+                                expanded = moreMenuOpen,
+                                onDismissRequest = { onMoreMenuChange(false) },
+                            ) {
                             if (hasPanelSession) {
                                 DropdownMenuItem(
                                     text = { Text(KettuStrings.t("Files"), style = KettuType.rowTitle.copy(fontSize = 14.5.sp), color = colors.ink) },
@@ -1121,6 +1165,7 @@ private fun ProjectTopBar(
                                 },
                             )
                         }
+                        }
                     }
                 } else {
                     Spacer(modifier = Modifier.width(48.dp))
@@ -1166,53 +1211,79 @@ private fun ProjectTreeNodeItem(
         else -> node.id
     }
     var menuOpen by remember(node.id) { mutableStateOf(false) }
+    var menuEverOpened by remember(node.id) { mutableStateOf(false) }
+    val latestOnPinSession by rememberUpdatedState(onPinSession)
+    val latestOnMarkSessionReadToggle by rememberUpdatedState(onMarkSessionReadToggle)
+    val latestOnArchiveSession by rememberUpdatedState(onArchiveSession)
+    val latestOnDeleteSession by rememberUpdatedState(onDeleteSession)
+    val latestOnPinTask by rememberUpdatedState(onPinTask)
+    val latestOnArchiveTask by rememberUpdatedState(onArchiveTask)
+    val latestOnDeleteTask by rememberUpdatedState(onDeleteTask)
 
-    val leadingActions = if (session != null) {
+    val pinLabel = when {
+        session != null -> if (session.isPinned) KettuStrings.t("Unpin") else KettuStrings.t("Pin")
+        task != null -> if (task.pinnedAt != null) KettuStrings.t("Unpin") else KettuStrings.t("Pin")
+        else -> ""
+    }
+    val readLabel = if (session != null) {
+        if (session.isUnread) KettuStrings.t("Read (mark read)") else KettuStrings.t("Unread")
+    } else {
+        ""
+    }
+    val leadingActions = remember(session, task, pinLabel, readLabel, colors.usageOrange, colors.control) {
+        if (session != null) {
+            listOf(
+                SwipeRowAction(
+                    icon = if (session.isPinned) KettuIcon.Unpin else KettuIcon.Pin,
+                    label = pinLabel,
+                    backgroundColor = colors.usageOrange,
+                    onClick = { latestOnPinSession(session) },
+                ),
+                SwipeRowAction(
+                    icon = KettuIcon.CheckDouble,
+                    label = readLabel,
+                    backgroundColor = colors.control,
+                    onClick = { latestOnMarkSessionReadToggle(session) },
+                ),
+            )
+        } else if (task != null) {
+            listOf(
+                SwipeRowAction(
+                    icon = if (task.pinnedAt != null) KettuIcon.Unpin else KettuIcon.Pin,
+                    label = pinLabel,
+                    backgroundColor = colors.usageOrange,
+                    onClick = { latestOnPinTask(task) },
+                ),
+            )
+        } else {
+            emptyList()
+        }
+    }
+
+    val archiveLabel = KettuStrings.t("Archive")
+    val deleteLabel = KettuStrings.t("Delete")
+    val trailingActions = remember(session, task, archiveLabel, deleteLabel, colors.info, colors.danger) {
         listOf(
             SwipeRowAction(
-                icon = if (session.isPinned) KettuIcon.Unpin else KettuIcon.Pin,
-                label = if (session.isPinned) KettuStrings.t("Unpin") else KettuStrings.t("Pin"),
-                backgroundColor = colors.usageOrange,
-                onClick = { onPinSession(session) },
+                icon = KettuIcon.Archive,
+                label = archiveLabel,
+                backgroundColor = colors.info,
+                onClick = {
+                    if (session != null) latestOnArchiveSession(session)
+                    else if (task != null) latestOnArchiveTask(task)
+                },
             ),
             SwipeRowAction(
-                icon = KettuIcon.CheckDouble,
-                label = if (session.isUnread) KettuStrings.t("Read (mark read)") else KettuStrings.t("Unread"),
-                backgroundColor = colors.control,
-                onClick = { onMarkSessionReadToggle(session) },
+                icon = KettuIcon.Trash,
+                label = deleteLabel,
+                backgroundColor = colors.danger,
+                onClick = {
+                    if (session != null) latestOnDeleteSession(session)
+                    else if (task != null) latestOnDeleteTask(task)
+                },
             ),
         )
-    } else if (task != null) {
-        listOf(
-            SwipeRowAction(
-                icon = if (task.pinnedAt != null) KettuIcon.Unpin else KettuIcon.Pin,
-                label = if (task.pinnedAt != null) KettuStrings.t("Unpin") else KettuStrings.t("Pin"),
-                backgroundColor = colors.usageOrange,
-                onClick = { onPinTask(task) },
-            ),
-        )
-    } else emptyList()
-
-    val trailingActions = listOf(
-        SwipeRowAction(
-            icon = KettuIcon.Archive,
-            label = KettuStrings.t("Archive"),
-            backgroundColor = colors.info,
-            onClick = {
-                if (session != null) onArchiveSession(session)
-                else if (task != null) onArchiveTask(task)
-            },
-        ),
-        SwipeRowAction(
-            icon = KettuIcon.Trash,
-            label = KettuStrings.t("Delete"),
-            backgroundColor = colors.danger,
-            onClick = {
-                if (session != null) onDeleteSession(session)
-                else if (task != null) onDeleteTask(task)
-            },
-        ),
-    )
+    }
 
     Column(modifier = Modifier.fillMaxWidth()) {
         SwipeRevealRow(
@@ -1250,6 +1321,7 @@ private fun ProjectTreeNodeItem(
                             },
                             onLongClick = {
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                menuEverOpened = true
                                 menuOpen = true
                             },
                         )
@@ -1453,11 +1525,12 @@ private fun ProjectTreeNodeItem(
                     }
                 }
 
-                // Long-press context menu
-                DropdownMenu(
-                    expanded = menuOpen,
-                    onDismissRequest = { menuOpen = false },
-                ) {
+                // 长按上下文菜单（懒挂载，未长按前零 DropdownMenu 节点开销）
+                if (menuEverOpened || menuOpen) {
+                    DropdownMenu(
+                        expanded = menuOpen,
+                        onDismissRequest = { menuOpen = false },
+                    ) {
                     if (session != null) {
                         DropdownMenuItem(
                             text = { Text(if (session.isPinned) KettuStrings.t("Unpin") else KettuStrings.t("Pin"), style = KettuType.rowTitle.copy(fontSize = 14.5.sp), color = colors.ink) },
@@ -1527,6 +1600,7 @@ private fun ProjectTreeNodeItem(
                             },
                         )
                     }
+                }
                 }
             }
         }

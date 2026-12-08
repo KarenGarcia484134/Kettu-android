@@ -7,6 +7,8 @@ import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import sh.kettu.android.ui.common.HostLinkVisual
+import sh.kettu.android.ui.home.compactHeaderConnection
+import sh.kettu.android.ui.main.pickerConnection
 import sh.kettu.kit.model.RelayLink
 import sh.kettu.kit.model.RelayRegionStatus
 import sh.kettu.kit.remote.DirectAddress
@@ -456,5 +458,134 @@ class RelayDisplayTest {
                 snapshot = snapshot,
             ),
         )
+    }
+
+    @Test
+    fun `dual-relay host on unknown bare-IP official node never leaks IP across all UI formatters`() {
+        val snapshot = sampleSnapshot()
+        val unknownBareIp = "https://198.51.100.7:24443"
+        val configuredOwn = "https://192.168.1.9:8443"
+
+        val variants = listOf(
+            HostReach.Relay(origin = unknownBareIp, region = null, own = null),
+            HostReach.Relay(origin = unknownBareIp, region = null, own = false),
+        )
+
+        for (reach in variants) {
+            val dualHost = HostUiState(
+                id = "dual-unknown",
+                name = "Dual Mac",
+                linkVisual = HostLinkVisual.Online,
+                reach = reach,
+                ownRelay = configuredOwn,
+                ownRelayName = "192.168.1.9:8443",
+                usesKettuRelay = true,
+            )
+
+            assertFalse(RelayDisplay.isOwnRelayRoute(reach, dualHost, snapshot))
+
+            for (locale in listOf("en", "zh-CN")) {
+                KettuStrings.currentLocale = locale
+                val pill = RelayDisplay.formatHostRoutePill(dualHost, snapshot)
+                val listLine = RelayDisplay.formatHostListConnectionLine(dualHost, snapshot)
+                val connRoute = RelayDisplay.formatConnectionHostRoute(
+                    hostUi = dualHost,
+                    officialRelayOn = true,
+                    signedIn = true,
+                    snapshot = snapshot,
+                )
+                val detailRoute = RelayDisplay.formatHostDetailCurrentRoute(dualHost, snapshot)
+                val shortLabel = RelayDisplay.formatHostReachShort(dualHost, snapshot)
+                val reachLabel = RelayDisplay.formatHostReachLabel(dualHost, snapshot)
+                val compactHeader = dualHost.compactHeaderConnection(snapshot)
+                val pickerLabel = dualHost.pickerConnection(snapshot)
+
+                val allOutputs = listOfNotNull(
+                    pill?.label,
+                    listLine,
+                    connRoute.detail,
+                    connRoute.pill.label,
+                    detailRoute,
+                    shortLabel,
+                    reachLabel,
+                    compactHeader,
+                    pickerLabel,
+                )
+                for (text in allOutputs) {
+                    assertFalse(text.contains("198.51.100.7"), "Bare IP leaked in [$locale]: $text")
+                }
+                if (locale == "en") {
+                    assertEquals("Relay", compactHeader)
+                    assertEquals("Kettu relay · Official relay", pickerLabel)
+                    assertEquals("Official relay", detailRoute)
+                } else {
+                    assertEquals("中继", compactHeader)
+                    assertEquals("Kettu 中继 · 官方中继", pickerLabel)
+                    assertEquals("官方中继", detailRoute)
+                }
+            }
+
+            // Active official origin detection includes the unknown bare-IP official node.
+            val active = RelayDisplay.activeOfficialRelayOrigins(
+                hosts = listOf(
+                    RelayDisplay.HostConnectionEntry(
+                        linkVisual = HostLinkVisual.Online,
+                        reach = reach,
+                        ownRelay = configuredOwn,
+                        isOwnRelay = false,
+                        usesKettuRelay = true,
+                    ),
+                ),
+                snapshot = snapshot,
+            )
+            assertTrue(unknownBareIp in active)
+        }
+    }
+
+    @Test
+    fun `HostReach Relay regionNames provides sanitized localized fallback when snapshot lacks region`() {
+        val emptySnapshot = RelayRegionService.Snapshot()
+        val bareIp = "https://203.0.113.55:24443"
+
+        val localizedReach = HostReach.Relay(
+            origin = bareIp,
+            region = "Osaka",
+            regionNames = mapOf("en" to "Osaka", "zh-CN" to "大阪"),
+            own = false,
+        )
+        val hostWithNames = HostUiState(
+            id = "osaka-host",
+            name = "Osaka Mac",
+            linkVisual = HostLinkVisual.Online,
+            reach = localizedReach,
+            usesKettuRelay = true,
+        )
+
+        KettuStrings.currentLocale = "zh-CN"
+        assertEquals("官方中继 · 大阪", RelayDisplay.formatHostReachShort(hostWithNames, emptySnapshot))
+        assertEquals("官方中继 · 大阪", RelayDisplay.formatHostReachLabel(hostWithNames, emptySnapshot))
+        assertEquals("官方中继 · 大阪", RelayDisplay.formatHostDetailCurrentRoute(hostWithNames, emptySnapshot))
+        assertEquals("大阪", RelayDisplay.formatHostRoutePill(hostWithNames, emptySnapshot)?.label)
+        assertEquals("Kettu 中继 · 大阪", hostWithNames.pickerConnection(emptySnapshot))
+
+        KettuStrings.currentLocale = "en"
+        assertEquals("Official relay · Osaka", RelayDisplay.formatHostReachShort(hostWithNames, emptySnapshot))
+        assertEquals("Kettu relay · Osaka", hostWithNames.pickerConnection(emptySnapshot))
+
+        // Unsafe values inside regionNames (bare IP, hostname, raw node ID) must be filtered out.
+        val unsafeReach = HostReach.Relay(
+            origin = bareIp,
+            region = "node-deadbeef1234",
+            regionNames = mapOf(
+                "zh-CN" to "203.0.113.55:24443",
+                "en" to "relay.internal.example",
+            ),
+            own = false,
+        )
+        val unsafeHost = hostWithNames.copy(reach = unsafeReach)
+        KettuStrings.currentLocale = "zh-CN"
+        assertEquals("官方中继", RelayDisplay.formatHostReachLabel(unsafeHost, emptySnapshot))
+        KettuStrings.currentLocale = "en"
+        assertEquals("Official relay", RelayDisplay.formatHostReachLabel(unsafeHost, emptySnapshot))
     }
 }

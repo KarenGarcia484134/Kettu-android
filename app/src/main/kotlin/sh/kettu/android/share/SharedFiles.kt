@@ -4,7 +4,8 @@ import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import sh.kettu.android.app.SharedFile
-import sh.kettu.android.ui.composer.resolveAttachmentMimeType
+import sh.kettu.android.ui.composer.AttachmentPickMode
+import sh.kettu.android.ui.composer.preparePickedAttachmentBytes
 import sh.kettu.kit.remote.MAX_UPLOAD_BYTES
 import java.io.File
 import java.io.FileNotFoundException
@@ -78,13 +79,24 @@ internal fun copySharedFiles(context: Context, uris: List<Uri>): SharedCopies {
     return SharedCopies(files, tooLarge, unreadable)
 }
 
-/** The bytes of a copy and the type to send them as; only copies this app made are read. */
-internal fun SharedFile.read(context: Context): Pair<ByteArray, String> {
+/** 读取已复制的分享文件并执行统一的格式探测与大图压缩，返回规范化后的字节、MIME 与文件名。 */
+internal fun SharedFile.readPrepared(context: Context): Triple<ByteArray, String, String> {
     val file = File(path)
     val root = File(context.cacheDir, FOLDER).canonicalPath + File.separator
     require(file.canonicalPath.startsWith(root)) { "Not a shared copy" }
     val bytes = file.readBytes()
-    return bytes to resolveAttachmentMimeType(bytes, mimeType, name, "application/octet-stream")
+    return preparePickedAttachmentBytes(
+        bytes = bytes,
+        reportedMime = mimeType,
+        fileName = name,
+        mode = AttachmentPickMode.FILE,
+    )
+}
+
+/** 读取已复制的分享文件字节与 MIME 类型（大图自动缩放压缩）。 */
+internal fun SharedFile.read(context: Context): Pair<ByteArray, String> {
+    val (bytes, resolvedMime, _) = readPrepared(context)
+    return bytes to resolvedMime
 }
 
 /** Removes a copy with its folder, once it is uploaded or no longer wanted. */

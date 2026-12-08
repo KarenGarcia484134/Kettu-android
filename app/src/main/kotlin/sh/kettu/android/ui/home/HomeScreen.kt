@@ -43,6 +43,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -85,6 +86,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import sh.kettu.android.app.AppModel
 import sh.kettu.android.app.AppRoute
+import sh.kettu.android.app.AppUiState
 import sh.kettu.android.app.HostModel
 import sh.kettu.android.app.HostUiState
 import sh.kettu.android.app.KettuStrings
@@ -126,6 +128,7 @@ import sh.kettu.android.ui.common.SwipeRevealRow
 import sh.kettu.android.ui.common.SwipeRowAction
 import sh.kettu.android.ui.common.TypingDotsCapsule
 import sh.kettu.android.ui.common.WorkflowSegmentedRing
+import sh.kettu.android.ui.common.collectSliceAsState
 import sh.kettu.android.ui.common.kettuRaised
 import sh.kettu.android.ui.common.rememberKettuHaptics
 import sh.kettu.android.ui.common.rememberLazyListScrolledState
@@ -150,7 +153,91 @@ import sh.kettu.kit.model.SessionSummary
 import sh.kettu.kit.model.StepState
 import sh.kettu.kit.model.TaskSummary
 import sh.kettu.kit.model.homeProjectFoldKey
+import sh.kettu.kit.model.resolveHomeShowBots
 import sh.kettu.kit.model.resolveHomeTreeExpanded
+import sh.kettu.kit.model.shouldShowHomeBotsSection
+
+/** 首页仅需订阅的全局设置与主机切片，隔离 toast、section 等无关顶层状态变化引发的整页重组。 */
+@Immutable
+private data class HomeAppSlice(
+    val hosts: List<HostModel>,
+    val hostFilter: String?,
+    val homeProjectLayout: HomeProjectLayout,
+    val homeProjectStyle: HomeProjectStyle,
+    val homeProjectSort: HomeProjectSort,
+    val homeShowEmptyProjects: Boolean,
+    val homeShowBots: Boolean?,
+    val homeFlatProjectOrder: List<String>,
+    val homeBotOrder: List<String>,
+    val homeFolds: Map<String, Boolean>,
+) {
+    fun isHomeFoldOpen(key: String, defaultOpen: Boolean = true): Boolean = homeFolds[key] ?: defaultOpen
+
+    companion object {
+        fun from(state: AppUiState): HomeAppSlice = HomeAppSlice(
+            hosts = state.hosts,
+            hostFilter = state.hostFilter,
+            homeProjectLayout = state.homeProjectLayout,
+            homeProjectStyle = state.homeProjectStyle,
+            homeProjectSort = state.homeProjectSort,
+            homeShowEmptyProjects = state.homeShowEmptyProjects,
+            homeShowBots = state.homeShowBots,
+            homeFlatProjectOrder = state.homeFlatProjectOrder,
+            homeBotOrder = state.homeBotOrder,
+            homeFolds = state.homeFolds,
+        )
+    }
+}
+
+/** 隔离配对横幅状态订阅，避免 pairingRequests 变更导致整个 HomeScreen 重组。 */
+@Composable
+private fun HomePairingBannerSlot(app: AppModel) {
+    val hasDismissed by app.pairingRequests.state.collectSliceAsState { it.dismissedCards.isNotEmpty() }
+    if (hasDismissed) {
+        PendingPairingBanner(
+            app = app,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+        )
+    }
+}
+
+/** 隔离问候头部所需的账号、全局请求与中继快照订阅，防止请求轮询与账号状态波及下方整棵项目树。 */
+@Composable
+private fun HomeGreetingHeaderSlot(
+    app: AppModel,
+    chosenState: HostUiState?,
+    isEmpty: Boolean,
+    reachingPairs: List<Pair<HostModel, HostUiState>>,
+    scopedHostIds: Set<String>,
+    runningCount: Int,
+    runningAgents: List<String>,
+    readyCount: Int,
+    regionSnapshot: sh.kettu.kit.remote.RelayRegionService.Snapshot,
+    nowMs: Long,
+) {
+    val accountStatus by app.account.status.collectAsState()
+    val (globalNeeds, _) = rememberGlobalNeedItems(app)
+    val scopedNeeds = remember(globalNeeds, scopedHostIds) {
+        globalNeeds.filter { it.host.id in scopedHostIds }
+    }
+    val requestAgents = remember(scopedNeeds) { scopedNeeds.flatMap { it.agentIds } }
+    val profileName = (accountStatus as? AccountStatus.SignedIn)?.account?.profile?.name
+
+    HomeGreetingHeader(
+        chosenState = chosenState,
+        profileName = profileName,
+        isEmpty = isEmpty,
+        reachingPairs = reachingPairs,
+        requestsCount = scopedNeeds.size,
+        requestAgents = requestAgents,
+        runningCount = runningCount,
+        runningAgents = runningAgents,
+        readyCount = readyCount,
+        regionSnapshot = regionSnapshot,
+        relayMain = app.regions.main,
+        nowMs = nowMs,
+    )
+}
 
 /**
  * Home — the Sessions tab root (1:1 parity with iOS `HomeView.swift`, `HomeGreeting.swift`,
@@ -172,13 +259,10 @@ fun HomeScreen(
     val context = LocalContext.current
     val dustCoordinator = LocalDustCoordinator.current
     val scope = rememberCoroutineScope()
-    val appState by app.state.collectAsState()
-    val accountStatus by app.account.status.collectAsState()
+    val appState by app.state.collectSliceAsState { HomeAppSlice.from(it) }
     val regionSnapshot by app.regionSnapshot.collectAsState()
-    val requestState by app.requests.state.collectAsState()
-    val (globalNeeds, _) = rememberGlobalNeedItems(app)
-    val pairingState by app.pairingRequests.state.collectAsState()
-    val dismissedPairings = pairingState.dismissedCards
+    val requestBarHeightDp by app.requests.state.collectSliceAsState { it.barHeightDp }
+    val routinesByHost by app.requests.state.collectSliceAsState { it.routinesByHost }
 
     val allHosts = appState.hosts
     val allHostStates = allHosts.associate { it.id to it.state.collectAsState().value }
@@ -334,9 +418,6 @@ fun HomeScreen(
     }
 
     val scopedHostIds = remember(visibleHosts) { visibleHosts.map { it.id }.toSet() }
-    val scopedNeeds = remember(globalNeeds, scopedHostIds) {
-        globalNeeds.filter { it.host.id in scopedHostIds }
-    }
     val runningNodes = remember(visibleNodes) { visibleNodes.filter { it.group == HomeGroup.Running } }
     val onlineRunningHostIds = visiblePairs
         .filter { (_, state) -> state.effectiveLinkVisual(nowMs) == HostLinkVisual.Online }
@@ -367,6 +448,7 @@ fun HomeScreen(
             }
         }
     }
+    val runningAgents = remember(runningNodes) { runningNodes.flatMap { it.runningAgents } }
     val readyCount = remember(visibleNodes) {
         visibleNodes.count { classifyOverviewBucket(it) == OverviewBucket.Ready }
     }
@@ -394,14 +476,14 @@ fun HomeScreen(
     LaunchedEffect(topBarScrolled, reportTopBarScrolled) {
         reportTopBarScrolled?.invoke(topBarScrolled)
     }
-    val bottomPad = 110.dp + requestState.barHeightDp.dp
-    val idleBots = remember(visibleBots, requestState.routinesByHost, nowMs) {
+    val bottomPad = 110.dp + requestBarHeightDp.dp
+    val idleBots = remember(visibleBots, routinesByHost, nowMs) {
         visibleBots.filter { item ->
             if (item.hostState.effectiveLinkVisual(nowMs) != HostLinkVisual.Online) return@filter false
             val isChannelDefault = item.hostState.botChannels.any {
                 it.config.defaultBotId == item.bot.id || it.connection(item.bot.id) != null
             }
-            val hostRoutines = requestState.routinesByHost[item.host.id].orEmpty()
+            val hostRoutines = routinesByHost[item.host.id].orEmpty()
             val hasRoutine = hostRoutines.any {
                 it.enabled && (it.agentId == item.bot.id || it.agentId == "bot:${item.bot.id}")
             }
@@ -417,6 +499,50 @@ fun HomeScreen(
         visiblePairs.filter { it.second.effectiveLinkVisual(nowMs) == HostLinkVisual.Online }
     }
 
+    val foldKeyOf: (HomeProject) -> String = remember {
+        { item: HomeProject -> homeProjectFoldKey(item.host.id, item.project?.path) }
+    }
+    val onOpenProjectItem: (HomeProject) -> Unit = remember(onNavigate) {
+        { item: HomeProject ->
+            if (item.project != null) {
+                onNavigate(AppRoute.Project(item.host.id, item.project.path))
+            } else {
+                onNavigate(AppRoute.NoProject(item.host.id))
+            }
+        }
+    }
+    val onNewSessionForProject: (HomeProject) -> Unit = remember(onNavigate) {
+        { item: HomeProject ->
+            onNavigate(
+                AppRoute.NewSession(
+                    NewSessionTarget(
+                        hostId = item.host.id,
+                        projectPath = item.project?.path,
+                        noProject = item.project == null,
+                    ),
+                ),
+            )
+        }
+    }
+    val onMarkProjectRead: (HomeProject) -> Unit = remember {
+        { item: HomeProject ->
+            item.host.markProjectAllRead(
+                projectPath = item.project?.path,
+                scratchOnly = item.project == null,
+            )
+        }
+    }
+    val onOpenProjectPanel: (HomeProject, SessionPanelKind) -> Unit = remember(onNavigate) {
+        { item: HomeProject, kind: SessionPanelKind ->
+            val sid = item.panelSession?.id
+            if (sid != null) {
+                onNavigate(AppRoute.SessionPanel(SessionRef(item.host.id, sid), kind))
+            } else if (item.project != null) {
+                onNavigate(AppRoute.Project(item.host.id, item.project.path))
+            }
+        }
+    }
+
     LazyColumn(
         state = listState,
         userScrollEnabled = reorderState.draggingItemKey == null,
@@ -425,30 +551,22 @@ fun HomeScreen(
             .background(colors.app),
         contentPadding = PaddingValues(top = topBarOverlayPad + 6.dp, bottom = bottomPad),
     ) {
-        if (dismissedPairings.isNotEmpty()) {
-            item(key = "home_pairing_banner") {
-                PendingPairingBanner(
-                    app = app,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
-                )
-            }
+        item(key = "home_pairing_banner", contentType = "home_pairing_banner") {
+            HomePairingBannerSlot(app = app)
         }
 
         // 1. Greeting header + live status line
-        item(key = "home_greeting") {
-            val profileName = (accountStatus as? AccountStatus.SignedIn)?.account?.profile?.name
-            HomeGreetingHeader(
+        item(key = "home_greeting", contentType = "home_greeting") {
+            HomeGreetingHeaderSlot(
+                app = app,
                 chosenState = filteredState,
-                profileName = profileName,
                 isEmpty = isEmpty,
                 reachingPairs = reachingPairs,
-                requestsCount = scopedNeeds.size,
-                requestAgents = scopedNeeds.flatMap { it.agentIds },
+                scopedHostIds = scopedHostIds,
                 runningCount = runningNodes.size,
-                runningAgents = runningNodes.flatMap { it.runningAgents },
+                runningAgents = runningAgents,
                 readyCount = readyCount,
                 regionSnapshot = regionSnapshot,
-                relayMain = app.regions.main,
                 nowMs = nowMs,
             )
         }
@@ -458,14 +576,14 @@ fun HomeScreen(
             if (filteredState.linkVisual != HostLinkVisual.Online &&
                 filteredState.isActivelyRestartingForUpdate(nowMs)
             ) {
-                item(key = "home_restarting_banner") {
+                item(key = "home_restarting_banner", contentType = "home_status_banner") {
                     RestartingHostBanner(
                         hostName = filteredState.name,
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
                     )
                 }
             } else if (filteredState.effectiveLinkVisual(nowMs) == HostLinkVisual.Offline) {
-                item(key = "home_offline_banner") {
+                item(key = "home_offline_banner", contentType = "home_status_banner") {
                     OfflineHostBanner(
                         onRetry = { filteredHost.remote?.retry() },
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
@@ -474,9 +592,18 @@ fun HomeScreen(
             }
         }
 
-        // 2. 顶部跨机 Bots 横排（B3 方案）+ 30 天闲置清理提示
-        if (visibleBots.isNotEmpty() || onlineHosts.isNotEmpty()) {
-            item(key = "home_bots_strip") {
+        // 2. 顶部跨机 Bots 横排（B3 方案 + A1 显隐策略）+ 30 天闲置清理提示
+        val showBotsInMenu = resolveHomeShowBots(
+            preference = appState.homeShowBots,
+            hasBots = visibleBots.isNotEmpty(),
+        )
+        val showBotsSection = shouldShowHomeBotsSection(
+            preference = appState.homeShowBots,
+            hasBots = visibleBots.isNotEmpty(),
+            hasOnlineHost = onlineHosts.isNotEmpty(),
+        )
+        if (showBotsSection) {
+            item(key = "home_bots_strip", contentType = "home_bots_strip") {
                 HomeBotsStrip(
                     bots = visibleBots,
                     idleBots = idleBots,
@@ -527,7 +654,7 @@ fun HomeScreen(
         }
 
         if (isEmpty) {
-            item(key = "home_empty_state") {
+            item(key = "home_empty_state", contentType = "home_empty_state") {
                 HomeEmptyCard(
                     hasHosts = allHosts.isNotEmpty(),
                     onNewSession = { onNavigate(AppRoute.NewSession(NewSessionTarget(hostId = appState.hostFilter))) },
@@ -590,7 +717,7 @@ fun HomeScreen(
             }
 
             // 3. Projects 标题栏与 M1 展示配置菜单（编辑态替换为蓝色 Done）
-            item(key = "home_projects_header") {
+            item(key = "home_projects_header", contentType = "home_projects_header") {
                 HomeProjectsSectionBar(
                     count = snapshot.visibleProjectCount,
                     several = several,
@@ -600,6 +727,7 @@ fun HomeScreen(
                     layout = appState.homeProjectLayout,
                     sort = appState.homeProjectSort,
                     showEmptyProjects = appState.homeShowEmptyProjects,
+                    showBots = showBotsInMenu,
                     hiddenEmptyCount = snapshot.hiddenEmptyCount,
                     allCollapsed = allHostsCollapsed,
                     allProjectsCollapsed = allProjectsCollapsed,
@@ -609,6 +737,7 @@ fun HomeScreen(
                     onSelectLayout = { app.setHomeProjectLayout(it) },
                     onSelectSort = { app.setHomeProjectSort(it) },
                     onToggleShowEmpty = { app.setHomeShowEmptyProjects(!appState.homeShowEmptyProjects) },
+                    onToggleShowBots = { app.setHomeShowBots(!showBotsInMenu) },
                     onToggleCollapseAll = toggleCollapseAll,
                     onToggleCollapseAllProjects = toggleCollapseAllProjects,
                     onEnterEditOrder = enterEditOrder,
@@ -624,7 +753,7 @@ fun HomeScreen(
             }
 
             if (snapshot.flatItems.isEmpty() && snapshot.hiddenEmptyCount == 0 && filteredState != null) {
-                item(key = "home_projects_empty_scoped") {
+                item(key = "home_projects_empty_scoped", contentType = "home_projects_empty_note") {
                     Text(
                         text = if (filteredState.effectiveLinkVisual(nowMs) == HostLinkVisual.Online) {
                             KettuStrings.tf("No projects on %@ yet.", filteredState.name)
@@ -642,7 +771,7 @@ fun HomeScreen(
                 // - 多机平铺：单列表跨机自由拖拽（存本机 homeFlatProjectOrder）；
                 // - 单机视角：直接拖拽该项目列表（同步桌面）。
                 if (isGrouped) {
-                    item(key = "home_edit_order_tabs") {
+                    item(key = "home_edit_order_tabs", contentType = "home_edit_order_tabs") {
                         KettuSegmentedControl(
                             options = listOf(
                                 HomeOrderTab.PROJECTS to KettuStrings.t("Projects"),
@@ -694,7 +823,7 @@ fun HomeScreen(
                 snapshot.groups.forEachIndexed { index, group ->
                     val foldKey = homeHostFoldKey(group.id)
                     val isOpen = appState.isHomeFoldOpen(foldKey, defaultOpen = true)
-                    item(key = "host_hdr_${group.id}") {
+                    item(key = "host_hdr_${group.id}", contentType = "home_host_header") {
                         HomeHostSectionHeader(
                             group = group,
                             isFirst = index == 0,
@@ -710,90 +839,66 @@ fun HomeScreen(
                     }
                     if (isOpen) {
                         if (group.items.isEmpty() && group.hiddenEmptyCount > 0) {
-                            item(key = "host_empty_${group.id}") {
+                            item(key = "host_empty_${group.id}", contentType = "home_projects_empty_note") {
                                 HomeHostEmptyProjectsNote(
                                     hiddenCount = group.hiddenEmptyCount,
                                     onShowAll = { app.setHomeShowEmptyProjects(true) },
                                 )
                             }
                         } else if (group.items.isEmpty()) {
-                            item(key = "host_noproj_${group.id}") {
+                            item(key = "host_noproj_${group.id}", contentType = "home_projects_empty_note") {
                                 HomeHostNoProjectsHint(hostState = group.hostState, nowMs = nowMs)
                             }
                         } else if (isTreeStyle) {
-                            items(group.items, key = { "tree_${it.id}" }) { item ->
-                                val projectFoldKey = homeProjectFoldKey(item.host.id, item.project?.path)
-                                val projectExpanded = treeExpandedMap[projectFoldKey] == true
-                                HomeTreeProjectBlock(
-                                    item = item,
-                                    expanded = projectExpanded,
-                                    showHostPill = false,
-                                    nowMs = nowMs,
-                                    openedSwipeKey = openedSwipeKey,
-                                    onOpenedSwipeKeyChange = { openedSwipeKey = it },
-                                    onToggleExpand = { app.setHomeFold(projectFoldKey, !projectExpanded) },
-                                    onOpenProject = {
-                                        if (item.project != null) {
-                                            onNavigate(AppRoute.Project(item.host.id, item.project.path))
-                                        } else {
-                                            onNavigate(AppRoute.NoProject(item.host.id))
-                                        }
-                                    },
-                                    onNewSession = {
-                                        onNavigate(
-                                            AppRoute.NewSession(
-                                                NewSessionTarget(
-                                                    hostId = item.host.id,
-                                                    projectPath = item.project?.path,
-                                                    noProject = item.project == null,
-                                                ),
-                                            ),
-                                        )
-                                    },
-                                    onMarkAllRead = {
-                                        item.host.markProjectAllRead(
-                                            projectPath = item.project?.path,
-                                            scratchOnly = item.project == null,
-                                        )
-                                    },
-                                    onOpenPanel = { kind ->
-                                        val sid = item.panelSession?.id
-                                        if (sid != null) {
-                                            onNavigate(AppRoute.SessionPanel(SessionRef(item.host.id, sid), kind))
-                                        } else if (item.project != null) {
-                                            onNavigate(AppRoute.Project(item.host.id, item.project.path))
-                                        }
-                                    },
-                                    onImportSessions = {
-                                        item.project?.let { importSessionsTarget = item.host to it }
-                                    },
-                                    onCustomizeIcon = {
-                                        item.project?.let { customizingProject = item.host to it }
-                                    },
-                                    onRemoveProject = {
-                                        item.project?.let { removingProject = item.host to it }
-                                    },
-                                    onOpenSession = { sid ->
-                                        onNavigate(AppRoute.Session(SessionRef(item.host.id, sid)))
-                                    },
-                                    onOpenTask = { tid ->
-                                        onNavigate(AppRoute.Task(TaskRef(item.host.id, tid)))
-                                    },
-                                    onPinSession = { s -> item.host.togglePinSession(s.id, !s.isPinned) },
-                                    onMarkSessionReadToggle = { s -> item.host.markSessionUnread(s.id, !s.isUnread) },
-                                    onRenameSession = { s ->
-                                        renamingSession = item.host to s
-                                        renameText = s.title.orEmpty()
-                                    },
-                                    onArchiveSession = { s -> item.host.archiveSession(s.id) },
-                                    onDeleteSession = { s -> pendingDeleteSession = item.host to s },
-                                    onPinTask = { t -> item.host.togglePinTask(t.id, t.pinnedAt == null) },
-                                    onArchiveTask = { t -> item.host.archiveTask(t.id, true) },
-                                    onDeleteTask = { t -> pendingDeleteTask = item.host to t },
-                                )
-                            }
+                            // 拆平为独立 LazyColumn 槽位，按需组合与复用每一条子会话行
+                            homeTreeProjectItems(
+                                items = group.items,
+                                treeExpandedMap = treeExpandedMap,
+                                foldKeyOf = foldKeyOf,
+                                showHostPill = false,
+                                nowMs = nowMs,
+                                openedSwipeKey = openedSwipeKey,
+                                onOpenedSwipeKeyChange = { openedSwipeKey = it },
+                                onToggleExpand = { item, wasExpanded ->
+                                    app.setHomeFold(foldKeyOf(item), !wasExpanded)
+                                },
+                                onOpenProject = onOpenProjectItem,
+                                onNewSession = onNewSessionForProject,
+                                onMarkAllRead = onMarkProjectRead,
+                                onOpenPanel = onOpenProjectPanel,
+                                onImportSessions = { item ->
+                                    item.project?.let { importSessionsTarget = item.host to it }
+                                },
+                                onCustomizeIcon = { item ->
+                                    item.project?.let { customizingProject = item.host to it }
+                                },
+                                onRemoveProject = { item ->
+                                    item.project?.let { removingProject = item.host to it }
+                                },
+                                onOpenSession = { item, sid ->
+                                    onNavigate(AppRoute.Session(SessionRef(item.host.id, sid)))
+                                },
+                                onOpenTask = { item, tid ->
+                                    onNavigate(AppRoute.Task(TaskRef(item.host.id, tid)))
+                                },
+                                onPinSession = { item, s -> item.host.togglePinSession(s.id, !s.isPinned) },
+                                onMarkSessionReadToggle = { item, s -> item.host.markSessionUnread(s.id, !s.isUnread) },
+                                onRenameSession = { item, s ->
+                                    renamingSession = item.host to s
+                                    renameText = s.title.orEmpty()
+                                },
+                                onArchiveSession = { item, s -> item.host.archiveSession(s.id) },
+                                onDeleteSession = { item, s -> pendingDeleteSession = item.host to s },
+                                onPinTask = { item, t -> item.host.togglePinTask(t.id, t.pinnedAt == null) },
+                                onArchiveTask = { item, t -> item.host.archiveTask(t.id, true) },
+                                onDeleteTask = { item, t -> pendingDeleteTask = item.host to t },
+                            )
                         } else {
-                            items(group.items, key = { it.id }) { item ->
+                            items(
+                                items = group.items,
+                                key = { it.id },
+                                contentType = { "home_project_row" },
+                            ) { item ->
                                 HomeProjectRowItem(
                                     item = item,
                                     several = several,
@@ -801,38 +906,10 @@ fun HomeScreen(
                                     nowMs = nowMs,
                                     openedSwipeKey = openedSwipeKey,
                                     onOpenedSwipeKeyChange = { openedSwipeKey = it },
-                                    onOpen = {
-                                        if (item.project != null) {
-                                            onNavigate(AppRoute.Project(item.host.id, item.project.path))
-                                        } else {
-                                            onNavigate(AppRoute.NoProject(item.host.id))
-                                        }
-                                    },
-                                    onNewSession = {
-                                        onNavigate(
-                                            AppRoute.NewSession(
-                                                NewSessionTarget(
-                                                    hostId = item.host.id,
-                                                    projectPath = item.project?.path,
-                                                    noProject = item.project == null,
-                                                ),
-                                            ),
-                                        )
-                                    },
-                                    onMarkAllRead = {
-                                        item.host.markProjectAllRead(
-                                            projectPath = item.project?.path,
-                                            scratchOnly = item.project == null,
-                                        )
-                                    },
-                                    onOpenPanel = { kind ->
-                                        val sid = item.panelSession?.id
-                                        if (sid != null) {
-                                            onNavigate(AppRoute.SessionPanel(SessionRef(item.host.id, sid), kind))
-                                        } else if (item.project != null) {
-                                            onNavigate(AppRoute.Project(item.host.id, item.project.path))
-                                        }
-                                    },
+                                    onOpen = { onOpenProjectItem(item) },
+                                    onNewSession = { onNewSessionForProject(item) },
+                                    onMarkAllRead = { onMarkProjectRead(item) },
+                                    onOpenPanel = { kind -> onOpenProjectPanel(item, kind) },
                                     onImportSessions = {
                                         item.project?.let { importSessionsTarget = item.host to it }
                                     },
@@ -850,86 +927,61 @@ fun HomeScreen(
             } else {
                 // 正常浏览态：平铺列表或单机视图
                 if (snapshot.flatItems.isEmpty() && snapshot.hiddenEmptyCount > 0) {
-                    item(key = "flat_empty_note") {
+                    item(key = "flat_empty_note", contentType = "home_projects_empty_note") {
                         HomeHostEmptyProjectsNote(
                             hiddenCount = snapshot.hiddenEmptyCount,
                             onShowAll = { app.setHomeShowEmptyProjects(true) },
                         )
                     }
                 } else if (isTreeStyle) {
-                    items(snapshot.flatItems, key = { "tree_${it.id}" }) { item ->
-                        val projectFoldKey = homeProjectFoldKey(item.host.id, item.project?.path)
-                        val projectExpanded = treeExpandedMap[projectFoldKey] == true
-                        HomeTreeProjectBlock(
-                            item = item,
-                            expanded = projectExpanded,
-                            showHostPill = several,
-                            nowMs = nowMs,
-                            openedSwipeKey = openedSwipeKey,
-                            onOpenedSwipeKeyChange = { openedSwipeKey = it },
-                            onToggleExpand = { app.setHomeFold(projectFoldKey, !projectExpanded) },
-                            onOpenProject = {
-                                if (item.project != null) {
-                                    onNavigate(AppRoute.Project(item.host.id, item.project.path))
-                                } else {
-                                    onNavigate(AppRoute.NoProject(item.host.id))
-                                }
-                            },
-                            onNewSession = {
-                                onNavigate(
-                                    AppRoute.NewSession(
-                                        NewSessionTarget(
-                                            hostId = item.host.id,
-                                            projectPath = item.project?.path,
-                                            noProject = item.project == null,
-                                        ),
-                                    ),
-                                )
-                            },
-                            onMarkAllRead = {
-                                item.host.markProjectAllRead(
-                                    projectPath = item.project?.path,
-                                    scratchOnly = item.project == null,
-                                )
-                            },
-                            onOpenPanel = { kind ->
-                                val sid = item.panelSession?.id
-                                if (sid != null) {
-                                    onNavigate(AppRoute.SessionPanel(SessionRef(item.host.id, sid), kind))
-                                } else if (item.project != null) {
-                                    onNavigate(AppRoute.Project(item.host.id, item.project.path))
-                                }
-                            },
-                            onImportSessions = {
-                                item.project?.let { importSessionsTarget = item.host to it }
-                            },
-                            onCustomizeIcon = {
-                                item.project?.let { customizingProject = item.host to it }
-                            },
-                            onRemoveProject = {
-                                item.project?.let { removingProject = item.host to it }
-                            },
-                            onOpenSession = { sid ->
-                                onNavigate(AppRoute.Session(SessionRef(item.host.id, sid)))
-                            },
-                            onOpenTask = { tid ->
-                                onNavigate(AppRoute.Task(TaskRef(item.host.id, tid)))
-                            },
-                            onPinSession = { s -> item.host.togglePinSession(s.id, !s.isPinned) },
-                            onMarkSessionReadToggle = { s -> item.host.markSessionUnread(s.id, !s.isUnread) },
-                            onRenameSession = { s ->
-                                renamingSession = item.host to s
-                                renameText = s.title.orEmpty()
-                            },
-                            onArchiveSession = { s -> item.host.archiveSession(s.id) },
-                            onDeleteSession = { s -> pendingDeleteSession = item.host to s },
-                            onPinTask = { t -> item.host.togglePinTask(t.id, t.pinnedAt == null) },
-                            onArchiveTask = { t -> item.host.archiveTask(t.id, true) },
-                            onDeleteTask = { t -> pendingDeleteTask = item.host to t },
-                        )
-                    }
+                    homeTreeProjectItems(
+                        items = snapshot.flatItems,
+                        treeExpandedMap = treeExpandedMap,
+                        foldKeyOf = foldKeyOf,
+                        showHostPill = several,
+                        nowMs = nowMs,
+                        openedSwipeKey = openedSwipeKey,
+                        onOpenedSwipeKeyChange = { openedSwipeKey = it },
+                        onToggleExpand = { item, wasExpanded ->
+                            app.setHomeFold(foldKeyOf(item), !wasExpanded)
+                        },
+                        onOpenProject = onOpenProjectItem,
+                        onNewSession = onNewSessionForProject,
+                        onMarkAllRead = onMarkProjectRead,
+                        onOpenPanel = onOpenProjectPanel,
+                        onImportSessions = { item ->
+                            item.project?.let { importSessionsTarget = item.host to it }
+                        },
+                        onCustomizeIcon = { item ->
+                            item.project?.let { customizingProject = item.host to it }
+                        },
+                        onRemoveProject = { item ->
+                            item.project?.let { removingProject = item.host to it }
+                        },
+                        onOpenSession = { item, sid ->
+                            onNavigate(AppRoute.Session(SessionRef(item.host.id, sid)))
+                        },
+                        onOpenTask = { item, tid ->
+                            onNavigate(AppRoute.Task(TaskRef(item.host.id, tid)))
+                        },
+                        onPinSession = { item, s -> item.host.togglePinSession(s.id, !s.isPinned) },
+                        onMarkSessionReadToggle = { item, s -> item.host.markSessionUnread(s.id, !s.isUnread) },
+                        onRenameSession = { item, s ->
+                            renamingSession = item.host to s
+                            renameText = s.title.orEmpty()
+                        },
+                        onArchiveSession = { item, s -> item.host.archiveSession(s.id) },
+                        onDeleteSession = { item, s -> pendingDeleteSession = item.host to s },
+                        onPinTask = { item, t -> item.host.togglePinTask(t.id, t.pinnedAt == null) },
+                        onArchiveTask = { item, t -> item.host.archiveTask(t.id, true) },
+                        onDeleteTask = { item, t -> pendingDeleteTask = item.host to t },
+                    )
                 } else {
-                    items(snapshot.flatItems, key = { it.id }) { item ->
+                    items(
+                        items = snapshot.flatItems,
+                        key = { it.id },
+                        contentType = { "home_project_row" },
+                    ) { item ->
                         HomeProjectRowItem(
                             item = item,
                             several = several,
@@ -937,38 +989,10 @@ fun HomeScreen(
                             nowMs = nowMs,
                             openedSwipeKey = openedSwipeKey,
                             onOpenedSwipeKeyChange = { openedSwipeKey = it },
-                            onOpen = {
-                                if (item.project != null) {
-                                    onNavigate(AppRoute.Project(item.host.id, item.project.path))
-                                } else {
-                                    onNavigate(AppRoute.NoProject(item.host.id))
-                                }
-                            },
-                            onNewSession = {
-                                onNavigate(
-                                    AppRoute.NewSession(
-                                        NewSessionTarget(
-                                            hostId = item.host.id,
-                                            projectPath = item.project?.path,
-                                            noProject = item.project == null,
-                                        ),
-                                    ),
-                                )
-                            },
-                            onMarkAllRead = {
-                                item.host.markProjectAllRead(
-                                    projectPath = item.project?.path,
-                                    scratchOnly = item.project == null,
-                                )
-                            },
-                            onOpenPanel = { kind ->
-                                val sid = item.panelSession?.id
-                                if (sid != null) {
-                                    onNavigate(AppRoute.SessionPanel(SessionRef(item.host.id, sid), kind))
-                                } else if (item.project != null) {
-                                    onNavigate(AppRoute.Project(item.host.id, item.project.path))
-                                }
-                            },
+                            onOpen = { onOpenProjectItem(item) },
+                            onNewSession = { onNewSessionForProject(item) },
+                            onMarkAllRead = { onMarkProjectRead(item) },
+                            onOpenPanel = { kind -> onOpenProjectPanel(item, kind) },
                             onImportSessions = {
                                 item.project?.let { importSessionsTarget = item.host to it }
                             },
@@ -1042,26 +1066,11 @@ fun HomeScreen(
 
     // 30-day idle Bots cleanup sheet
     if (idleCleanupOpen) {
-        val liveIdleBots = visibleBots.filter { item ->
-            if (item.hostState.effectiveLinkVisual(nowMs) != HostLinkVisual.Online) return@filter false
-            val isChannelDefault = item.hostState.botChannels.any {
-                it.config.defaultBotId == item.bot.id || it.connection(item.bot.id) != null
-            }
-            val hostRoutines = requestState.routinesByHost[item.host.id].orEmpty()
-            val hasRoutine = hostRoutines.any {
-                it.enabled && (it.agentId == item.bot.id || it.agentId == "bot:${item.bot.id}")
-            }
-            item.bot.isIdleEligible(
-                now = nowMs.toDouble(),
-                hasRoutine = hasRoutine,
-                isChannelDefault = isChannelDefault,
-            )
-        }
-        if (liveIdleBots.isEmpty()) {
+        if (idleBots.isEmpty()) {
             idleCleanupOpen = false
         } else {
             IdleBotsCleanupSheet(
-                items = liveIdleBots,
+                items = idleBots,
                 onToast = { app.showToast(it) },
                 onDismiss = { idleCleanupOpen = false },
             )
@@ -1452,7 +1461,9 @@ private fun HomeBotsStrip(
     val scrollState = rememberScrollState()
 
     var headerNewBotMenuOpen by remember { mutableStateOf(false) }
+    var headerNewBotMenuEverOpened by remember { mutableStateOf(false) }
     var emptyNewBotMenuOpen by remember { mutableStateOf(false) }
+    var emptyNewBotMenuEverOpened by remember { mutableStateOf(false) }
     var draggingBotKey by remember { mutableStateOf<String?>(null) }
     var dragOffsetX by remember { mutableFloatStateOf(0f) }
 
@@ -1542,6 +1553,7 @@ private fun HomeBotsStrip(
                                 if (onlineHosts.size == 1) {
                                     onNewBot(onlineHosts.first().first)
                                 } else {
+                                    headerNewBotMenuEverOpened = true
                                     headerNewBotMenuOpen = true
                                 }
                             },
@@ -1549,7 +1561,7 @@ private fun HomeBotsStrip(
                     ) {
                         KettuIconView(icon = KettuIcon.Plus, size = 16.dp, tint = colors.ink2)
                     }
-                    if (onlineHosts.size > 1) {
+                    if (onlineHosts.size > 1 && (headerNewBotMenuEverOpened || headerNewBotMenuOpen)) {
                         DropdownMenu(
                             expanded = headerNewBotMenuOpen,
                             onDismissRequest = { headerNewBotMenuOpen = false },
@@ -1595,6 +1607,7 @@ private fun HomeBotsStrip(
         ) {
             bots.forEachIndexed { idx, item ->
                 var menuOpen by remember(item.key) { mutableStateOf(false) }
+                var menuEverOpened by remember(item.key) { mutableStateOf(false) }
                 val bot = item.bot
                 val hostState = item.hostState
                 val offline = hostState.effectiveLinkVisual() == HostLinkVisual.Offline
@@ -1615,11 +1628,11 @@ private fun HomeBotsStrip(
                     bot.allChats.any { chat ->
                         chat.unread == true ||
                             chat.sessionId?.let { sid ->
-                                item.hostState.sessions.firstOrNull { it.id == sid }?.attention == SessionAttention.UNREAD
+                                item.hostState.session(sid)?.attention == SessionAttention.UNREAD
                             } == true
                     } ||
                     bot.mainSessionId?.let { mid ->
-                        item.hostState.sessions.firstOrNull { it.id == mid }?.attention == SessionAttention.UNREAD
+                        item.hostState.session(mid)?.attention == SessionAttention.UNREAD
                     } == true
 
                 val isDragging = draggingBotKey == item.key
@@ -1733,6 +1746,7 @@ private fun HomeBotsStrip(
                                         onLongClick = {
                                             if (!editing) {
                                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                menuEverOpened = true
                                                 menuOpen = true
                                             }
                                         },
@@ -1884,11 +1898,12 @@ private fun HomeBotsStrip(
                         }
                     }
 
-                    // Bot 长按快捷菜单（对齐 iOS HomeBotsSection，含编辑顺序快捷入口）
-                    DropdownMenu(
-                        expanded = menuOpen,
-                        onDismissRequest = { menuOpen = false },
-                    ) {
+                    // Bot 长按快捷菜单（懒挂载，未长按前零 DropdownMenu 节点开销）
+                    if (menuEverOpened || menuOpen) {
+                        DropdownMenu(
+                            expanded = menuOpen,
+                            onDismissRequest = { menuOpen = false },
+                        ) {
                         DropdownMenuItem(
                             text = { Text(KettuStrings.t("Open Bot"), style = KettuType.rowTitle.copy(fontSize = 14.5.sp), color = colors.ink) },
                             leadingIcon = { KettuIconView(icon = KettuIcon.Chat, size = 16.dp, tint = colors.ink) },
@@ -1954,12 +1969,22 @@ private fun HomeBotsStrip(
                                 onEditOrder()
                             },
                         )
+                        }
                     }
                 }
             }
 
             // 无 Bot 时的虚线新建占位块：仅一台在线直接新建，多台在线弹菜单选目标电脑
             if (bots.isEmpty() && onlineHosts.isNotEmpty()) {
+                val dashedBoxStroke = remember(density) {
+                    with(density) {
+                        Stroke(
+                            width = 1.dp.toPx(),
+                            pathEffect = PathEffect.dashPathEffect(floatArrayOf(4.dp.toPx(), 3.dp.toPx())),
+                        )
+                    }
+                }
+                val dashedBoxRadiusPx = remember(density) { with(density) { 15.dp.toPx() } }
                 Box {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -1971,6 +1996,7 @@ private fun HomeBotsStrip(
                                 if (onlineHosts.size == 1) {
                                     onNewBot(onlineHosts.first().first)
                                 } else {
+                                    emptyNewBotMenuEverOpened = true
                                     emptyNewBotMenuOpen = true
                                 }
                             }
@@ -1984,11 +2010,8 @@ private fun HomeBotsStrip(
                             Canvas(modifier = Modifier.fillMaxSize()) {
                                 drawRoundRect(
                                     color = lineColor,
-                                    cornerRadius = CornerRadius(15.dp.toPx(), 15.dp.toPx()),
-                                    style = Stroke(
-                                        width = 1.dp.toPx(),
-                                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(4.dp.toPx(), 3.dp.toPx())),
-                                    ),
+                                    cornerRadius = CornerRadius(dashedBoxRadiusPx, dashedBoxRadiusPx),
+                                    style = dashedBoxStroke,
                                 )
                             }
                             KettuIconView(icon = KettuIcon.Plus, size = 20.dp, tint = colors.ink3)
@@ -2001,7 +2024,7 @@ private fun HomeBotsStrip(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    if (onlineHosts.size > 1) {
+                    if (onlineHosts.size > 1 && (emptyNewBotMenuEverOpened || emptyNewBotMenuOpen)) {
                         DropdownMenu(
                             expanded = emptyNewBotMenuOpen,
                             onDismissRequest = { emptyNewBotMenuOpen = false },
@@ -2310,18 +2333,22 @@ private fun HomeProjectRowItem(
     val unread = line is HomeProject.Line.Unread
 
     var contextMenuOpen by remember(item.id) { mutableStateOf(false) }
-
-    val trailingSwipe = if (item.hasUnread) {
-        listOf(
-            SwipeRowAction(
-                icon = KettuIcon.CheckDouble,
-                label = KettuStrings.t("Mark as read"),
-                backgroundColor = colors.control,
-                onClick = onMarkAllRead,
-            ),
-        )
-    } else {
-        emptyList()
+    var contextMenuEverOpened by remember(item.id) { mutableStateOf(false) }
+    val latestOnMarkAllRead by rememberUpdatedState(onMarkAllRead)
+    val markAsReadLabel = if (item.hasUnread) KettuStrings.t("Mark as read") else null
+    val trailingSwipe = remember(item.hasUnread, markAsReadLabel, colors.control) {
+        if (markAsReadLabel != null) {
+            listOf(
+                SwipeRowAction(
+                    icon = KettuIcon.CheckDouble,
+                    label = markAsReadLabel,
+                    backgroundColor = colors.control,
+                    onClick = { latestOnMarkAllRead() },
+                ),
+            )
+        } else {
+            emptyList()
+        }
     }
 
     SwipeRevealRow(
@@ -2347,6 +2374,7 @@ private fun HomeProjectRowItem(
                         },
                         onLongClick = {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            contextMenuEverOpened = true
                             contextMenuOpen = true
                         },
                     )
@@ -2462,11 +2490,12 @@ private fun HomeProjectRowItem(
                 }
             }
 
-            // Long-press project context menu
-            DropdownMenu(
-                expanded = contextMenuOpen,
-                onDismissRequest = { contextMenuOpen = false },
-            ) {
+            // 长按项目行菜单（懒挂载，未长按前零 DropdownMenu 节点开销）
+            if (contextMenuEverOpened || contextMenuOpen) {
+                DropdownMenu(
+                    expanded = contextMenuOpen,
+                    onDismissRequest = { contextMenuOpen = false },
+                ) {
                 DropdownMenuItem(
                     text = { Text(KettuStrings.t("New session"), style = KettuType.rowTitle.copy(fontSize = 14.5.sp), color = colors.ink) },
                     leadingIcon = { KettuIconView(icon = KettuIcon.NewSession, size = 16.dp, tint = colors.ink) },
@@ -2547,6 +2576,7 @@ private fun HomeProjectRowItem(
                         },
                     )
                 }
+            }
             }
         }
     }
@@ -2757,7 +2787,7 @@ private fun LazyListScope.homeOrderGroupedProjectItems(
         val groupItemKeys = orderedProjects.map { "edit_proj:${it.id}" }
 
         if (several || !movable) {
-            item(key = "edit_hdr:${host.id}") {
+            item(key = "edit_hdr:${host.id}", contentType = "home_edit_heading") {
                 HomeOrderHeading(
                     hostState = st,
                     online = online,
@@ -2767,7 +2797,7 @@ private fun LazyListScope.homeOrderGroupedProjectItems(
             }
         }
         if (noProject != null) {
-            item(key = "edit_noproj:${noProject.id}") {
+            item(key = "edit_noproj:${noProject.id}", contentType = "home_edit_project_row") {
                 HomeProjectGroupedEditRow(
                     item = noProject,
                     itemKey = "edit_noproj:${noProject.id}",
@@ -2780,7 +2810,11 @@ private fun LazyListScope.homeOrderGroupedProjectItems(
                 )
             }
         }
-        items(orderedProjects, key = { "edit_proj:${it.id}" }) { item ->
+        items(
+            items = orderedProjects,
+            key = { "edit_proj:${it.id}" },
+            contentType = { "home_edit_project_row" },
+        ) { item ->
             val itemKey = "edit_proj:${item.id}"
             val isDragging = reorderState.draggingItemKey == itemKey
             HomeProjectGroupedEditRow(
@@ -2831,7 +2865,11 @@ private fun LazyListScope.homeOrderComputersItems(
     val orderedPairs = reorderState.orderedForGroup(groupKey, visiblePairs) { "edit_host:${it.first.id}" }
     val groupItemKeys = orderedPairs.map { "edit_host:${it.first.id}" }
 
-    items(orderedPairs, key = { "edit_host:${it.first.id}" }) { (host, st) ->
+    items(
+        items = orderedPairs,
+        key = { "edit_host:${it.first.id}" },
+        contentType = { "home_edit_computer_row" },
+    ) { (host, st) ->
         val itemKey = "edit_host:${host.id}"
         val isDragging = reorderState.draggingItemKey == itemKey
         val projectCount = st.projects.count { it.archivedAt == null }
@@ -2857,7 +2895,7 @@ private fun LazyListScope.homeOrderComputersItems(
         )
     }
 
-    item(key = "edit_computers_footer") {
+    item(key = "edit_computers_footer", contentType = "home_edit_footer") {
         val colors = Palette.colors
         Text(
             text = KettuStrings.t(
@@ -2883,7 +2921,11 @@ private fun LazyListScope.homeOrderFlatProjectItems(
     val orderedItems = reorderState.orderedForGroup(groupKey, items) { "edit_flat:${it.id}" }
     val groupItemKeys = orderedItems.map { "edit_flat:${it.id}" }
 
-    items(orderedItems, key = { "edit_flat:${it.id}" }) { item ->
+    items(
+        items = orderedItems,
+        key = { "edit_flat:${it.id}" },
+        contentType = { "home_edit_flat_row" },
+    ) { item ->
         val itemKey = "edit_flat:${item.id}"
         val isDragging = reorderState.draggingItemKey == itemKey
         HomeProjectFlatEditRow(
@@ -2908,7 +2950,7 @@ private fun LazyListScope.homeOrderFlatProjectItems(
         )
     }
 
-    item(key = "edit_flat_footer") {
+    item(key = "edit_flat_footer", contentType = "home_edit_footer") {
         val colors = Palette.colors
         Text(
             text = KettuStrings.t(

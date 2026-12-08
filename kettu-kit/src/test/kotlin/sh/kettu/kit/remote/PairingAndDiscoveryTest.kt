@@ -26,8 +26,14 @@ import sh.kettu.kit.core.jsonObj
 import sh.kettu.kit.core.obj
 import sh.kettu.kit.core.str
 import java.io.File
+import java.net.InetAddress
+import java.net.ServerSocket
 import java.nio.file.Files
 import java.util.Base64
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
 
 class PairingAndDiscoveryTest {
 
@@ -165,6 +171,20 @@ class PairingAndDiscoveryTest {
         assertEquals(64, foxes.codePointCount(0, foxes.length))
         assertNull(normalizedDeviceName(" \n\t "))
         assertNull(normalizedDeviceName("a".repeat(1025)))
+    }
+
+    @Test
+    fun `normalizedAgentName 严格对齐宿主 40 字符上限`() {
+        assertEquals("Claude 主号", normalizedAgentName("  Claude 主号 \n"))
+        assertEquals("abc", normalizedAgentName("a\u0007b\u007fc"))
+        assertNull(normalizedAgentName(" \n\t "))
+        assertEquals("x".repeat(MAX_AGENT_NAME), normalizedAgentName("x".repeat(MAX_AGENT_NAME)))
+        assertNull(normalizedAgentName("x".repeat(MAX_AGENT_NAME + 1)))
+        assertFalse(isAgentNameTooLong("x".repeat(MAX_AGENT_NAME)))
+        assertTrue(isAgentNameTooLong("x".repeat(MAX_AGENT_NAME + 1)))
+        val foxes = normalizedAgentName("🦊".repeat(MAX_AGENT_NAME))!!
+        assertEquals(MAX_AGENT_NAME, foxes.codePointCount(0, foxes.length))
+        assertTrue(isAgentNameTooLong("🦊".repeat(MAX_AGENT_NAME + 1)))
     }
 
     @Test
@@ -516,5 +536,292 @@ class PairingAndDiscoveryTest {
         assertEquals(idB, listed[1].relayId)
         assertEquals(listOf(relay1, relay2), listed[1].relays)
         assertEquals("fam-b", listed[1].clientId)
+    }
+
+    @Test
+    fun `Discovery ownRelayHosts 校验地址密钥与状态码映射并过滤已配对主机`() = runBlocking {
+        val pairedKey = ByteArray(32) { 0x11 }
+        val freshKey = ByteArray(32) { 0x22 }
+        val pairedId = Relay.hostId(pairedKey)
+        val freshId = Relay.hostId(freshKey)
+        val pin = Base64Url.encode(ByteArray(32) { 0x5a })
+        val accessKey = "krk_0123456789abcdef0123456789"
+        val origin = "https://203.0.113.10:7443"
+        val body = """{"hosts":[""" +
+            """{"id":"$pairedId","key":"${Base64Url.encode(pairedKey)}","name":"PairedMac","platform":"darwin"},""" +
+            """{"id":"$freshId","key":"${Base64Url.encode(freshKey)}","name":"LabServer","platform":"linux"}""" +
+            """]}"""
+
+        // 1. 200 正常返回：过滤已配对主机，并携带 ownRelay 端点与证书 Pin，且 sendsToken 必须为 false
+        var capturedEndpoint: RelayEndpoint? = null
+        var capturedUrl: String? = null
+        var capturedKey: String? = null
+        val okRes = Discovery.ownRelayHosts(
+            link = OwnRelay.Link(url = origin, key = accessKey, pin = pin),
+            pairedPublicKeys = setOf(HexCodec.encode(pairedKey)),
+        ) { endpoint, url, key ->
+            capturedEndpoint = endpoint
+            capturedUrl = url
+            capturedKey = key
+            200 to body.toByteArray(Charsets.UTF_8)
+        }
+        assertEquals(RelayEndpoint(origin = origin, pin = pin, sendsToken = false), capturedEndpoint)
+        assertEquals("$origin/v1/hosts", capturedUrl)
+        assertEquals(accessKey, capturedKey)
+        val listed = (okRes as OwnRelayHosts.Listed).hosts
+        assertEquals(1, listed.size)
+        assertEquals(freshId, listed[0].relayId)
+        assertEquals("LabServer", listed[0].name)
+        assertEquals(listOf(origin), listed[0].relays)
+        assertEquals(mapOf(origin to pin), listed[0].relayPins)
+        assertEquals(OwnRelayEndpoint(url = origin, pin = pin), listed[0].ownRelay)
+
+        // 2. 401 / 403 -> KeyRefused；404 / 501 -> Unsupported；500 / 非法 JSON -> Unreachable
+        for (status in listOf(401, 403)) {
+            val res = Discovery.ownRelayHosts(OwnRelay.Link(url = origin, key = accessKey, pin = pin)) { _, _, _ ->
+                status to ByteArray(0)
+            }
+            assertEquals(OwnRelayHosts.KeyRefused, res, "HTTP $status 应映射为 KeyRefused")
+        }
+        for (status in listOf(404, 501)) {
+            val res = Discovery.ownRelayHosts(OwnRelay.Link(url = origin, key = accessKey, pin = pin)) { _, _, _ ->
+                status to ByteArray(0)
+            }
+            assertEquals(OwnRelayHosts.Unsupported, res, "HTTP $status 应映射为 Unsupported")
+        }
+        assertEquals(
+            OwnRelayHosts.Unreachable,
+            Discovery.ownRelayHosts(OwnRelay.Link(url = origin, key = accessKey)) { _, _, _ -> 500 to ByteArray(0) },
+        )
+        assertEquals(
+            OwnRelayHosts.Unreachable,
+            Discovery.ownRelayHosts(OwnRelay.Link(url = origin, key = accessKey)) { _, _, _ ->
+                200 to "not-json".toByteArray(Charsets.UTF_8)
+            },
+        )
+
+        // 3. 安全不变量：官方域名、非回环明文 HTTP、缺失/非法密钥、非 HTTPS 带 Pin 均不得发起任何网络请求
+        val fetchCalls = AtomicInteger(0)
+        val rejectedLinks = listOf(
+            OwnRelay.Link(url = "https://relay.kettu.sh", key = accessKey),
+            OwnRelay.Link(url = "https://hk.kettu.page", key = accessKey),
+            OwnRelay.Link(url = "http://203.0.113.10:7443", key = accessKey),
+            OwnRelay.Link(url = origin, key = null),
+            OwnRelay.Link(url = origin, key = "short"),
+            OwnRelay.Link(url = "http://127.0.0.1:7443", key = accessKey, pin = pin),
+        )
+        for (bad in rejectedLinks) {
+            val res = Discovery.ownRelayHosts(bad) { _, _, _ ->
+                fetchCalls.incrementAndGet()
+                200 to body.toByteArray(Charsets.UTF_8)
+            }
+            assertEquals(OwnRelayHosts.Unreachable, res, "非法自建中继链接应被拦截: $bad")
+        }
+        assertEquals(0, fetchCalls.get(), "非法/官方中继链接绝不可发出 HTTP 请求泄露 accessKey")
+    }
+
+    @Test
+    fun `Discovery 默认 HTTP 客户端严格禁用重定向防止泄露 accessKey 且应用证书 Pin`() = runBlocking {
+        val pin = Base64Url.encode(ByteArray(32) { 0x6b })
+        val plainClient = Discovery.buildHttpClient(null)
+        val pinnedClient = Discovery.buildHttpClient(pin)
+        assertFalse(plainClient.followRedirects)
+        assertFalse(plainClient.followSslRedirects)
+        assertFalse(pinnedClient.followRedirects)
+        assertFalse(pinnedClient.followSslRedirects)
+        assertNotEquals(plainClient.hostnameVerifier, pinnedClient.hostnameVerifier)
+
+        // 启动两个本机回环 HTTP 服务：A 返回 302 指向 B，验证默认客户端绝不跟随重定向
+        val accessKey = "krk_secret_access_key_no_redirect"
+        val receivedAuth = AtomicReference<String?>(null)
+        val redirectTargetHit = AtomicBoolean(false)
+
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { serverA ->
+            ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { serverB ->
+                val threadB = thread(isDaemon = true) {
+                    runCatching {
+                        serverB.soTimeout = 2_000
+                        serverB.accept().use { sock ->
+                            redirectTargetHit.set(true)
+                            sock.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".toByteArray())
+                        }
+                    }
+                }
+                val threadA = thread(isDaemon = true) {
+                    runCatching {
+                        serverA.soTimeout = 3_000
+                        serverA.accept().use { sock ->
+                            val reader = sock.getInputStream().bufferedReader(Charsets.US_ASCII)
+                            while (true) {
+                                val line = reader.readLine() ?: break
+                                if (line.isEmpty()) break
+                                if (line.startsWith("Authorization:", ignoreCase = true)) {
+                                    receivedAuth.set(line.substringAfter(':').trim())
+                                }
+                            }
+                            val resp = "HTTP/1.1 302 Found\r\n" +
+                                "Location: http://127.0.0.1:${serverB.localPort}/steal\r\n" +
+                                "Content-Length: 0\r\n" +
+                                "Connection: close\r\n\r\n"
+                            sock.getOutputStream().write(resp.toByteArray(Charsets.US_ASCII))
+                            sock.getOutputStream().flush()
+                        }
+                    }
+                }
+
+                val res = Discovery.ownRelayHosts(
+                    link = OwnRelay.Link(url = "http://127.0.0.1:${serverA.localPort}", key = accessKey),
+                )
+                threadA.join(3_000)
+                assertEquals(OwnRelayHosts.Unreachable, res)
+                assertEquals("Bearer $accessKey", receivedAuth.get())
+                assertFalse(redirectTargetHit.get(), "302 重定向目标绝不可收到请求")
+                serverB.close()
+                threadB.join(500)
+            }
+        }
+    }
+
+    @Test
+    fun `AccountPairing viaOwnRelay 免账号无令牌拨号且 welcome 缺 relay 时保留 own 与 pin 且 accountId 为 null`() = runBlocking {
+        val dir = Files.createTempDirectory("kettu-own-relay-pair").toFile()
+        val storeFile = File(dir, "known-hosts.json")
+        try {
+            val hostKey = NoiseKeyPair.generate()
+            val deviceKey = NoiseKeyPair.generate()
+            val ownOrigin = "https://203.0.113.88:7443"
+            val ownPin = Base64Url.encode(ByteArray(32) { 0x4c })
+            val relayId = Relay.hostId(hostKey.publicKey)
+            val (deviceEnd, hostEnd) = MemoryTransport.pair()
+
+            val openedUrl = AtomicReference<String?>(null)
+            val openedPin = AtomicReference<String?>(null)
+            val connectText = AtomicReference<String?>(null)
+
+            val hostJob = launch {
+                val hs = NoiseHandshake(
+                    pattern = NoisePattern.IK,
+                    role = NoiseHandshake.Role.Responder { true },
+                    staticKey = hostKey,
+                    prologue = Discovery.PROLOGUE,
+                )
+                hs.readMessage(hostEnd.receive())
+                hostEnd.send(hs.writeMessage())
+                val ch = NoiseChannel(hs.split())
+                suspend fun nextJson(): JsonObject {
+                    while (true) {
+                        val msg = ch.open(hostEnd.receive())
+                        if (msg is NoiseChannel.Message.Json) return msg.value.jsonObject
+                    }
+                }
+                fun sendJson(obj: JsonObject) {
+                    for (f in ch.seal(NoiseChannel.Message.Json(obj))) hostEnd.send(f)
+                }
+
+                nextJson() // pair-commit
+                sendJson(jsonObj("type" to "pair-nonce", "nonce" to Base64Url.encode(ByteArray(32) { 0x33 })))
+                nextJson() // pair-reveal
+                nextJson() // hello
+                nextJson() // pair-confirm
+                // 刻意不携带 welcome.relay，验证 fallback 构造是否完整保留自建中继与证书 Pin
+                sendJson(
+                    jsonObj(
+                        "type" to "welcome",
+                        "protocol" to 4,
+                        "host" to jsonObj("name" to "OwnRelayBox", "platform" to "linux", "version" to "0.3.0"),
+                        "features" to emptyList<String>(),
+                        "terminal" to false,
+                        "addresses" to emptyList<JsonObject>(),
+                        "device" to jsonObj("id" to "dev-own-1", "name" to "Pixel"),
+                    ),
+                )
+            }
+
+            val discoveredHost = AccountHost(
+                relayId = relayId,
+                publicKey = hostKey.publicKey,
+                name = "OwnRelayBox",
+                platform = "linux",
+                relays = listOf(ownOrigin),
+                relayPins = mapOf(ownOrigin to ownPin),
+                ownRelay = OwnRelayEndpoint(url = ownOrigin, pin = ownPin),
+            )
+
+            // 通过 viaRelay 传入含 ownRelay 的主机，验证自动走 viaOwnRelay 并完全跳过官方 allowed()/token()
+            val forbiddenRelayAccess = RemoteChannel.RelayAccess(
+                main = Relay.MAIN,
+                token = { error("自建中继配对绝不可请求官方账号 token") },
+                allowed = { false },
+                isSignedIn = { false },
+                open = { url, pin ->
+                    openedUrl.set(url)
+                    openedPin.set(pin)
+                    object : RelaySocket {
+                        private var joinedSent = false
+                        override suspend fun open() = Unit
+                        override fun send(message: RelaySocketMessage) {
+                            when (message) {
+                                is RelaySocketMessage.Text -> connectText.set(message.text)
+                                is RelaySocketMessage.Data -> deviceEnd.send(message.data)
+                            }
+                        }
+                        override suspend fun receive(): RelaySocketMessage {
+                            if (!joinedSent) {
+                                joinedSent = true
+                                return RelaySocketMessage.Text("""{"type":"joined"}""")
+                            }
+                            return RelaySocketMessage.Data(deviceEnd.receive())
+                        }
+                        override suspend fun drained(below: Int) = deviceEnd.drained(below)
+                        override fun close() = deviceEnd.close()
+                    }
+                },
+            )
+
+            val pairing = AccountPairing.viaRelay(
+                host = discoveredHost,
+                device = PairingDevice("Pixel", "Pixel 9"),
+                client = ClientInfo(version = "0.1.0", platform = "android"),
+                deviceKey = { deviceKey },
+                store = KnownHostStore(storeFile),
+                accountId = "acc-must-be-cleared",
+                relayAccess = forbiddenRelayAccess,
+            )
+
+            val steps = ArrayList<AccountPairing.Step>()
+            val collectJob = launch {
+                pairing.steps().collect { step ->
+                    steps.add(step)
+                    if (step is AccountPairing.Step.Compare && !step.matched) {
+                        pairing.match(true)
+                    }
+                    if (step is AccountPairing.Step.Added || step is AccountPairing.Step.Failed) {
+                        throw kotlinx.coroutines.CancellationException("done")
+                    }
+                }
+            }
+            hostJob.join()
+            collectJob.join()
+
+            assertEquals("wss://203.0.113.88:7443/v1/hosts/$relayId/connect", openedUrl.get())
+            assertEquals(ownPin, openedPin.get())
+            assertEquals(Relay.connectMessage(null), connectText.get())
+            assertFalse(connectText.get()!!.contains("\"token\""), "自建中继 connect 帧绝不可携带 token 字段")
+
+            val added = steps.last() as AccountPairing.Step.Added
+            assertNull(added.host.accountId, "自建中继配对保存的主机 accountId 必须为 null")
+            assertEquals(ownOrigin, added.host.lastRelay)
+            assertEquals(
+                HostRelay(
+                    id = relayId,
+                    urls = emptyList(),
+                    pin = null,
+                    own = OwnRelayEndpoint(url = ownOrigin, pin = ownPin),
+                ),
+                added.host.relay,
+            )
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 }

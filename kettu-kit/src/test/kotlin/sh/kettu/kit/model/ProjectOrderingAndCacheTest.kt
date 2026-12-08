@@ -271,4 +271,210 @@ class ProjectOrderingAndCacheTest {
         assertTrue(cache2.tasks.containsKey("t2"))
         assertTrue(cache2.summaries.containsKey("step2"))
     }
+
+    @Test
+    fun `HostCache loadTasks and TaskChanged settle stale running workflow step sessions while keeping active steps`() {
+        val cache = HostCache()
+
+        // 模拟运行中的 5 步 workflow，缓存中积累了 3 个仍卡在 RUNNING/AWAITING_PERMISSION 的步骤会话
+        val step1Stale = SessionSummary(
+            id = "sess-step-1",
+            agentId = "claude-code",
+            projectPath = "/work/alpha",
+            title = "Step 1",
+            status = SessionStatus.RUNNING,
+            origin = SessionOrigin.TASK,
+            task = SessionTaskRef(taskId = "wf-task-1", stepId = "step-1", roundId = "r1"),
+            turnStartedAt = 10_000.0,
+            updatedAt = 10_500.0,
+        )
+        val step2StaleWaiting = SessionSummary(
+            id = "sess-step-2",
+            agentId = "claude-code",
+            projectPath = "/work/alpha",
+            title = "Step 2",
+            status = SessionStatus.AWAITING_PERMISSION,
+            attention = SessionAttention.PERMISSION,
+            permissionCount = 1,
+            origin = SessionOrigin.TASK,
+            task = SessionTaskRef(taskId = "wf-task-1", stepId = "step-2", roundId = "r1"),
+            turnStartedAt = 20_000.0,
+            updatedAt = 20_500.0,
+        )
+        val step3StillRunning = SessionSummary(
+            id = "sess-step-3",
+            agentId = "claude-code",
+            projectPath = "/work/alpha",
+            title = "Step 3",
+            status = SessionStatus.RUNNING,
+            origin = SessionOrigin.TASK,
+            task = SessionTaskRef(taskId = "wf-task-1", stepId = "step-3", roundId = "r1"),
+            turnStartedAt = 30_000.0,
+            updatedAt = 30_500.0,
+        )
+        cache.addSessions(listOf(step1Stale, step2StaleWaiting, step3StillRunning))
+
+        // 1. 当任务仍在跑第 3 步（第 1、2 步已完成，第 3 步仍在运行）：仅收口第 1、2 步，绝不误伤第 3 步！
+        val inProgressTask = TaskSummary(
+            id = "wf-task-1",
+            projectPath = "/work/alpha",
+            title = "5-step workflow",
+            workflowId = "wf-1",
+            workflowName = "Ship",
+            status = TaskStatus.RUNNING,
+            running = true,
+            needsYou = false,
+            steps = listOf(
+                TaskStepSummary(id = "step-1", name = "Plan", state = StepState.DONE, sessionId = "sess-step-1", endedAt = 15_000.0),
+                TaskStepSummary(id = "step-2", name = "Code", state = StepState.DONE, sessionId = "sess-step-2", endedAt = 25_000.0),
+                TaskStepSummary(id = "step-3", name = "Test", state = StepState.RUNNING, sessionId = "sess-step-3"),
+            ),
+            updatedAt = 31_000.0,
+        )
+        cache.loadTasks(listOf(inProgressTask))
+
+        assertEquals(SessionStatus.READY, cache.summaries["sess-step-1"]?.status)
+        assertNull(cache.summaries["sess-step-1"]?.turnStartedAt)
+        assertEquals(LastTurn.Reason.END_TURN, cache.summaries["sess-step-1"]?.lastTurn?.reason)
+        assertEquals(15_000.0, cache.summaries["sess-step-1"]?.lastTurn?.endedAt)
+
+        assertEquals(SessionStatus.READY, cache.summaries["sess-step-2"]?.status)
+        assertEquals(0, cache.summaries["sess-step-2"]?.permissionCount)
+        assertEquals(SessionAttention.NONE, cache.summaries["sess-step-2"]?.attention)
+
+        // 正在执行的第 3 步必须保持原样 RUNNING，绝不误取消
+        assertEquals(SessionStatus.RUNNING, cache.summaries["sess-step-3"]?.status)
+        assertEquals(30_000.0, cache.summaries["sess-step-3"]?.turnStartedAt)
+
+        // 2. 即使后续 sessions.list 全量同步保留了 origin == TASK，只要收到任务完结（5/5 步 DONE），第 3 步也立即收口
+        cache.loadSessions(emptyList())
+        assertEquals(SessionStatus.RUNNING, cache.summaries["sess-step-3"]?.status)
+
+        val finishedTask = inProgressTask.copy(
+            status = TaskStatus.DONE,
+            running = false,
+            needsYou = false,
+            steps = listOf(
+                TaskStepSummary(id = "step-1", name = "Plan", state = StepState.DONE, sessionId = "sess-step-1", endedAt = 15_000.0),
+                TaskStepSummary(id = "step-2", name = "Code", state = StepState.DONE, sessionId = "sess-step-2", endedAt = 25_000.0),
+                TaskStepSummary(id = "step-3", name = "Test", state = StepState.DONE, sessionId = "sess-step-3", endedAt = 40_000.0),
+            ),
+            endedAt = 40_000.0,
+            updatedAt = 40_000.0,
+        )
+        cache.apply(HostEventMessage.TaskChanged(finishedTask))
+
+        assertEquals(SessionStatus.READY, cache.summaries["sess-step-3"]?.status)
+        assertNull(cache.summaries["sess-step-3"]?.turnStartedAt)
+        assertEquals(LastTurn.Reason.END_TURN, cache.summaries["sess-step-3"]?.lastTurn?.reason)
+        assertEquals(40_000.0, cache.summaries["sess-step-3"]?.lastTurn?.endedAt)
+    }
+
+    @Test
+    fun `HostCache loadTasks settles failed, replaced, archived, and orphan task step sessions`() {
+        val cache = HostCache()
+
+        val failedStep = SessionSummary(
+            id = "sess-err",
+            agentId = "claude-code",
+            projectPath = "/work/alpha",
+            status = SessionStatus.RUNNING,
+            origin = SessionOrigin.TASK,
+            task = SessionTaskRef(taskId = "t-err", stepId = "build", roundId = "r1"),
+            turnStartedAt = 5_000.0,
+        )
+        val supersededStep = SessionSummary(
+            id = "sess-old-round",
+            agentId = "claude-code",
+            projectPath = "/work/alpha",
+            status = SessionStatus.RUNNING,
+            origin = SessionOrigin.TASK,
+            task = SessionTaskRef(taskId = "t-active", stepId = "review", roundId = "r1"),
+            turnStartedAt = 6_000.0,
+        )
+        val archivedTaskStep = SessionSummary(
+            id = "sess-arch-task",
+            agentId = "claude-code",
+            projectPath = "/work/alpha",
+            status = SessionStatus.RUNNING,
+            origin = SessionOrigin.TASK,
+            task = SessionTaskRef(taskId = "t-arch", stepId = "ship", roundId = "r1"),
+            turnStartedAt = 7_000.0,
+        )
+        val orphanStep = SessionSummary(
+            id = "sess-orphan",
+            agentId = "claude-code",
+            projectPath = "/work/alpha",
+            status = SessionStatus.RUNNING,
+            origin = SessionOrigin.TASK,
+            task = null,
+            turnStartedAt = 8_000.0,
+            updatedAt = 8_500.0,
+        )
+        cache.addSessions(listOf(failedStep, supersededStep, archivedTaskStep, orphanStep))
+
+        cache.loadTasks(
+            listOf(
+                TaskSummary(
+                    id = "t-err",
+                    projectPath = "/work/alpha",
+                    title = "Err task",
+                    workflowId = "wf",
+                    workflowName = "Build",
+                    status = TaskStatus.RUNNING,
+                    running = false,
+                    needsYou = true,
+                    steps = listOf(TaskStepSummary(id = "build", name = "Build", state = StepState.ERROR, endedAt = 9_000.0)),
+                    updatedAt = 9_000.0,
+                ),
+                TaskSummary(
+                    id = "t-active",
+                    projectPath = "/work/alpha",
+                    title = "Active task",
+                    workflowId = "wf",
+                    workflowName = "Review",
+                    status = TaskStatus.RUNNING,
+                    running = true,
+                    steps = listOf(
+                        TaskStepSummary(id = "review", name = "Review", state = StepState.RUNNING, sessionId = "sess-new-round"),
+                    ),
+                    updatedAt = 10_000.0,
+                ),
+                TaskSummary(
+                    id = "t-arch",
+                    projectPath = "/work/alpha",
+                    title = "Archived task",
+                    workflowId = "wf",
+                    workflowName = "Ship",
+                    status = TaskStatus.DONE,
+                    archivedAt = 11_000.0,
+                    updatedAt = 11_000.0,
+                ),
+            ),
+        )
+
+        assertEquals(SessionStatus.FAILED, cache.summaries["sess-err"]?.status)
+        assertEquals(LastTurn.Reason.FAILED, cache.summaries["sess-err"]?.lastTurn?.reason)
+        assertEquals(SessionStatus.READY, cache.summaries["sess-old-round"]?.status)
+        assertEquals(SessionStatus.READY, cache.summaries["sess-arch-task"]?.status)
+        assertEquals(11_000.0, cache.summaries["sess-arch-task"]?.archivedAt)
+        // t-active 仍在运行，所以无 ref 孤儿步骤此时先保守不误动；待所有任务均结束后应被收口
+        assertEquals(SessionStatus.RUNNING, cache.summaries["sess-orphan"]?.status)
+
+        cache.loadTasks(
+            listOf(
+                TaskSummary(
+                    id = "t-active",
+                    projectPath = "/work/alpha",
+                    title = "Active task",
+                    workflowId = "wf",
+                    workflowName = "Review",
+                    status = TaskStatus.DONE,
+                    running = false,
+                    updatedAt = 12_000.0,
+                ),
+            ),
+        )
+        assertEquals(SessionStatus.READY, cache.summaries["sess-orphan"]?.status)
+    }
 }

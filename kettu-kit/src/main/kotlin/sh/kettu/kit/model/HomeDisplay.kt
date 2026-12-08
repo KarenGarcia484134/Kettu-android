@@ -66,8 +66,27 @@ object HomeDisplayStorageKeys {
     const val PROJECT_STYLE = "homeProjectStyle"
     const val PROJECT_SORT = "homeProjectSort"
     const val SHOW_EMPTY_PROJECTS = "homeShowEmptyProjects"
+    const val SHOW_BOTS = "homeShowBots"
     const val FLAT_PROJECT_ORDER = "homeFlatProjectOrder"
 }
+
+/**
+ * 解析首页展示配置菜单中 `Show Bots` 开关的当前生效态（方案 A1，三端严格对齐）：
+ * - 若用户曾显式切换（[preference] 非空），始终遵循用户选择；
+ * - 若未手动设置（[preference] 为 `null`），当前视野下有 Bot 时默认开启，0 个 Bot 时默认关闭。
+ */
+fun resolveHomeShowBots(preference: Boolean?, hasBots: Boolean): Boolean =
+    preference ?: hasBots
+
+/**
+ * 判定首页是否实际渲染顶部 Bots 区块：
+ * 在 [resolveHomeShowBots] 为 `true` 且当前至少存在一个 Bot 或一台在线主机可新建时渲染，否则彻底 0 占位隐藏。
+ */
+fun shouldShowHomeBotsSection(
+    preference: Boolean?,
+    hasBots: Boolean,
+    hasOnlineHost: Boolean,
+): Boolean = resolveHomeShowBots(preference = preference, hasBots = hasBots) && (hasBots || hasOnlineHost)
 
 /** 展开树每个项目默认展示的根会话/任务条数上限（与桌面端侧边栏 `ROWS_SHOWN = 5` 一致）。 */
 const val HOME_TREE_ROWS_SHOWN: Int = 5

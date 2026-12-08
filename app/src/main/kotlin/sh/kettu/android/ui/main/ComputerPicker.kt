@@ -73,9 +73,10 @@ import sh.kettu.android.ui.common.HostLinkVisual
 import sh.kettu.android.ui.common.KettuCard
 import sh.kettu.android.ui.common.KettuGlassStyle
 import sh.kettu.android.ui.common.ModalBottomSheet
+import sh.kettu.android.ui.common.collectSliceAsState
 import sh.kettu.android.ui.common.kettuGlass
 import sh.kettu.android.ui.common.kettuPressScale
-import sh.kettu.android.ui.home.buildHostHomeTree
+import sh.kettu.android.ui.home.hostHomeDerivedCache
 import sh.kettu.kit.remote.ClosingReason
 import sh.kettu.kit.remote.HostReach
 import sh.kettu.kit.remote.Relay
@@ -85,6 +86,7 @@ import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Formats how this device reaches the computer for [ComputerPickerSheet] and quick menu:
@@ -112,6 +114,7 @@ fun HostUiState.pickerConnection(
                         snapshot = regionSnapshot,
                         main = main,
                         regionHint = r.region,
+                        regionNames = r.regionNames,
                     )
                     KettuStrings.tf("Kettu relay · %@", region)
                 }
@@ -154,6 +157,14 @@ private fun closingReasonNotice(reason: ClosingReason?): String? = when (reason)
     null -> null
 }
 
+private class OfflineSeenFormatters(locale: Locale) {
+    val time: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm", locale)
+    val sameYear: DateTimeFormatter = DateTimeFormatter.ofPattern("MMM d, HH:mm", locale)
+    val otherYear: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy/MM/dd HH:mm", locale)
+}
+
+private val offlineSeenFormatterCache = ConcurrentHashMap<Locale, OfflineSeenFormatters>()
+
 internal fun formatOfflineSeen(
     epochMs: Long,
     nowMs: Long = System.currentTimeMillis(),
@@ -163,13 +174,14 @@ internal fun formatOfflineSeen(
     val dt = Instant.ofEpochMilli(epochMs).atZone(zoneId)
     val nowDate = Instant.ofEpochMilli(nowMs).atZone(zoneId).toLocalDate()
     val date: LocalDate = dt.toLocalDate()
-    val timeText = DateTimeFormatter.ofPattern("HH:mm", locale).format(dt)
+    val formatters = offlineSeenFormatterCache.computeIfAbsent(locale) { OfflineSeenFormatters(it) }
+    val timeText = formatters.time.format(dt)
     return when {
         date == nowDate -> timeText
         date == nowDate.minusDays(1) -> "${KettuStrings.t("yesterday")}, $timeText"
         else -> {
-            val pattern = if (date.year == nowDate.year) "MMM d, HH:mm" else "yyyy/MM/dd HH:mm"
-            DateTimeFormatter.ofPattern(pattern, locale).format(dt)
+            val fmt = if (date.year == nowDate.year) formatters.sameYear else formatters.otherYear
+            fmt.format(dt)
         }
     }
 }
@@ -235,23 +247,18 @@ fun ComputerScopeCapsule(
 ) {
     val colors = Palette.colors
     val haptic = LocalHapticFeedback.current
-    val appState by app.state.collectAsState()
-    val regionSnapshot by app.regionSnapshot.collectAsState()
-    val hosts = appState.hosts
-    val hostStates = hosts.associate { it.id to it.state.collectAsState().value }
-    val pickedId = appState.hostFilter?.takeIf { id -> hosts.any { it.id == id } }
-    val pickedState = pickedId?.let { hostStates[it] }
+    // 胶囊本体仅订阅 hostFilter 与 hosts 引用，不订阅全主机状态与中继快照，
+    // 彻底避免未打开弹窗时每次流式刷新都在顶栏重算全主机树和计数。
+    val scopeSlice by app.state.collectSliceAsState { it.hostFilter to it.hosts }
+    val hosts = scopeSlice.second
+    val pickedHost = remember(hosts, scopeSlice.first) {
+        scopeSlice.first?.let { id -> hosts.firstOrNull { it.id == id } }
+    }
+    val pickedId = pickedHost?.id
 
     var sheetOpen by remember { mutableStateOf(false) }
     var quickMenuOpen by remember { mutableStateOf(false) }
-
-    val countsByHost = remember(hosts, hostStates) {
-        hosts.associate { h ->
-            val st = hostStates[h.id]
-            val counts = if (st != null) computeHostHomeCounts(h, st) else HostHomeCounts(0, 0)
-            h.id to counts
-        }
-    }
+    var quickMenuEverOpened by remember { mutableStateOf(false) }
 
     Box(modifier = modifier) {
         Box(
@@ -266,6 +273,7 @@ fun ComputerScopeCapsule(
                     onClick = { sheetOpen = true },
                     onLongClick = {
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        quickMenuEverOpened = true
                         quickMenuOpen = true
                     },
                 ),
@@ -277,7 +285,7 @@ fun ComputerScopeCapsule(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                if (pickedState == null) {
+                if (pickedHost == null) {
                     KettuIconView(icon = KettuIcon.Layers, size = 16.dp, tint = colors.ink)
                     Text(
                         text = KettuStrings.t("All"),
@@ -286,122 +294,30 @@ fun ComputerScopeCapsule(
                         maxLines = 1,
                     )
                 } else {
-                    HostSystemIcon(system = pickedState.platform, size = 15.dp, tint = colors.ink)
-                    Text(
-                        text = pickedState.name,
-                        style = KettuType.buttonSmall.copy(fontSize = 14.5.sp),
-                        color = colors.ink,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.widthIn(max = 132.dp),
-                    )
-                    ComputerDot(hostState = pickedState, size = 7.dp)
+                    PickedComputerCapsuleContent(host = pickedHost)
                 }
                 KettuIconView(icon = KettuIcon.ChevronDown, size = 13.dp, tint = colors.ink3)
             }
         }
 
-        // Long-press quick switch DropdownMenu (ComputerMenuItems)
-        DropdownMenu(
-            expanded = quickMenuOpen,
-            onDismissRequest = { quickMenuOpen = false },
-        ) {
-            if (hosts.isNotEmpty()) {
-                val allStates = hosts.mapNotNull { hostStates[it.id] }
-                val totalNeeds = countsByHost.values.sumOf { it.needs }
-                DropdownMenuItem(
-                    text = {
-                        Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                            Text(
-                                text = KettuStrings.t("All"),
-                                style = KettuType.rowTitle.copy(fontSize = 14.5.sp),
-                                color = colors.ink,
-                            )
-                            Text(
-                                text = ComputerLines.all(allStates, needs = totalNeeds),
-                                style = KettuType.facts,
-                                color = colors.ink3,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    },
-                    leadingIcon = { KettuIconView(icon = KettuIcon.Layers, size = 16.dp, tint = colors.ink) },
-                    trailingIcon = if (pickedId == null) {
-                        { KettuIconView(icon = KettuIcon.Check, size = 16.dp, tint = colors.control) }
-                    } else null,
-                    onClick = {
-                        quickMenuOpen = false
-                        app.pickComputer(null)
-                    },
-                )
-                hosts.forEach { host ->
-                    val st = hostStates[host.id] ?: return@forEach
-                    val c = countsByHost[host.id] ?: HostHomeCounts(0, 0)
-                    DropdownMenuItem(
-                        text = {
-                            Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                                Text(
-                                    text = st.name,
-                                    style = KettuType.rowTitle.copy(fontSize = 14.5.sp),
-                                    color = colors.ink,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    text = ComputerLines.host(
-                                        hostState = st,
-                                        running = c.running,
-                                        needs = c.needs,
-                                        regionSnapshot = regionSnapshot,
-                                        main = app.regions.main,
-                                    ),
-                                    style = KettuType.facts,
-                                    color = if (st.needsKettuUpdate) colors.warning else colors.ink3,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        },
-                        leadingIcon = { HostSystemIcon(system = st.platform, size = 16.dp, tint = colors.ink) },
-                        trailingIcon = if (pickedId == host.id) {
-                            { KettuIconView(icon = KettuIcon.Check, size = 16.dp, tint = colors.control) }
-                        } else null,
-                        onClick = {
-                            quickMenuOpen = false
-                            app.pickComputer(host.id)
-                        },
-                    )
-                }
-                HorizontalDivider(thickness = 0.5.dp, color = colors.line)
-            }
-            DropdownMenuItem(
-                text = { Text(KettuStrings.t("Add a computer…"), style = KettuType.rowTitle.copy(fontSize = 14.5.sp), color = colors.ink) },
-                leadingIcon = { KettuIconView(icon = KettuIcon.Plus, size = 16.dp, tint = colors.ink) },
-                onClick = {
-                    quickMenuOpen = false
-                    onNavigate(AppRoute.AddComputer)
-                },
-            )
-            DropdownMenuItem(
-                text = { Text(KettuStrings.t("Manage computers…"), style = KettuType.rowTitle.copy(fontSize = 14.5.sp), color = colors.ink) },
-                leadingIcon = { KettuIconView(icon = KettuIcon.Computer, size = 16.dp, tint = colors.ink) },
-                onClick = {
-                    quickMenuOpen = false
-                    onNavigate(AppRoute.Hosts)
-                },
+        // 长按快捷菜单采用懒挂载：用户未长按前不创建 DropdownMenu 及全主机计数订阅
+        if (quickMenuEverOpened || quickMenuOpen) {
+            ComputerQuickMenuHost(
+                app = app,
+                hosts = hosts,
+                pickedId = pickedId,
+                expanded = quickMenuOpen,
+                onDismiss = { quickMenuOpen = false },
+                onNavigate = onNavigate,
             )
         }
     }
 
     if (sheetOpen) {
-        ComputerPickerSheet(
+        ComputerPickerSheetHost(
             app = app,
             hosts = hosts,
-            hostStates = hostStates,
-            countsByHost = countsByHost,
             pickedId = pickedId,
-            regionSnapshot = regionSnapshot,
             onDismiss = { sheetOpen = false },
             onNavigate = { route ->
                 sheetOpen = false
@@ -411,16 +327,185 @@ fun ComputerScopeCapsule(
     }
 }
 
+/** 仅在选中单台电脑时订阅该单台主机的状态，用于渲染胶囊内 OS 图标、主机名与状态点。 */
+@Composable
+private fun PickedComputerCapsuleContent(host: HostModel) {
+    val colors = Palette.colors
+    val pickedState by host.state.collectAsState()
+    HostSystemIcon(system = pickedState.platform, size = 15.dp, tint = colors.ink)
+    Text(
+        text = pickedState.name,
+        style = KettuType.buttonSmall.copy(fontSize = 14.5.sp),
+        color = colors.ink,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        modifier = Modifier.widthIn(max = 132.dp),
+    )
+    ComputerDot(hostState = pickedState, size = 7.dp)
+}
+
+/** 懒挂载的长按快捷切机菜单宿主：仅在菜单真正打开过才订阅全主机状态、中继快照与计数。 */
+@Composable
+private fun ComputerQuickMenuHost(
+    app: AppModel,
+    hosts: List<HostModel>,
+    pickedId: String?,
+    expanded: Boolean,
+    onDismiss: () -> Unit,
+    onNavigate: (AppRoute) -> Unit,
+) {
+    val colors = Palette.colors
+    // 仅在菜单展开时订阅中继与主机状态流，关闭后自动退订并复用上次快照以保证淡出动画平滑
+    var cachedRegionSnapshot by remember(app) { mutableStateOf(RelayRegionService.Snapshot()) }
+    var cachedHostStates by remember(app) { mutableStateOf<Map<String, HostUiState>>(emptyMap()) }
+    val regionSnapshot = if (expanded) {
+        app.regionSnapshot.collectAsState().value.also { cachedRegionSnapshot = it }
+    } else {
+        cachedRegionSnapshot
+    }
+    val hostStates = if (expanded) {
+        hosts.associate { it.id to it.state.collectAsState().value }.also { cachedHostStates = it }
+    } else {
+        cachedHostStates
+    }
+    val countsByHost = remember(hosts, hostStates) {
+        hosts.associate { h ->
+            val st = hostStates[h.id]
+            val counts = if (st != null) computeHostHomeCounts(h, st) else HostHomeCounts(0, 0)
+            h.id to counts
+        }
+    }
+
+    DropdownMenu(
+        expanded = expanded,
+        onDismissRequest = onDismiss,
+    ) {
+        if (hosts.isNotEmpty()) {
+            val allStates = hosts.mapNotNull { hostStates[it.id] }
+            val totalNeeds = countsByHost.values.sumOf { it.needs }
+            DropdownMenuItem(
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                        Text(
+                            text = KettuStrings.t("All"),
+                            style = KettuType.rowTitle.copy(fontSize = 14.5.sp),
+                            color = colors.ink,
+                        )
+                        Text(
+                            text = ComputerLines.all(allStates, needs = totalNeeds),
+                            style = KettuType.facts,
+                            color = colors.ink3,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                },
+                leadingIcon = { KettuIconView(icon = KettuIcon.Layers, size = 16.dp, tint = colors.ink) },
+                trailingIcon = if (pickedId == null) {
+                    { KettuIconView(icon = KettuIcon.Check, size = 16.dp, tint = colors.control) }
+                } else null,
+                onClick = {
+                    onDismiss()
+                    app.pickComputer(null)
+                },
+            )
+            hosts.forEach { host ->
+                val st = hostStates[host.id] ?: return@forEach
+                val c = countsByHost[host.id] ?: HostHomeCounts(0, 0)
+                DropdownMenuItem(
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                            Text(
+                                text = st.name,
+                                style = KettuType.rowTitle.copy(fontSize = 14.5.sp),
+                                color = colors.ink,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = ComputerLines.host(
+                                    hostState = st,
+                                    running = c.running,
+                                    needs = c.needs,
+                                    regionSnapshot = regionSnapshot,
+                                    main = app.regions.main,
+                                ),
+                                style = KettuType.facts,
+                                color = if (st.needsKettuUpdate) colors.warning else colors.ink3,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    },
+                    leadingIcon = { HostSystemIcon(system = st.platform, size = 16.dp, tint = colors.ink) },
+                    trailingIcon = if (pickedId == host.id) {
+                        { KettuIconView(icon = KettuIcon.Check, size = 16.dp, tint = colors.control) }
+                    } else null,
+                    onClick = {
+                        onDismiss()
+                        app.pickComputer(host.id)
+                    },
+                )
+            }
+            HorizontalDivider(thickness = 0.5.dp, color = colors.line)
+        }
+        DropdownMenuItem(
+            text = { Text(KettuStrings.t("Add a computer…"), style = KettuType.rowTitle.copy(fontSize = 14.5.sp), color = colors.ink) },
+            leadingIcon = { KettuIconView(icon = KettuIcon.Plus, size = 16.dp, tint = colors.ink) },
+            onClick = {
+                onDismiss()
+                onNavigate(AppRoute.AddComputer)
+            },
+        )
+        DropdownMenuItem(
+            text = { Text(KettuStrings.t("Manage computers…"), style = KettuType.rowTitle.copy(fontSize = 14.5.sp), color = colors.ink) },
+            leadingIcon = { KettuIconView(icon = KettuIcon.Computer, size = 16.dp, tint = colors.ink) },
+            onClick = {
+                onDismiss()
+                onNavigate(AppRoute.Hosts)
+            },
+        )
+    }
+}
+
+/** 电脑选择底部弹窗宿主：仅在弹窗打开时挂载并订阅全主机状态与中继快照。 */
+@Composable
+private fun ComputerPickerSheetHost(
+    app: AppModel,
+    hosts: List<HostModel>,
+    pickedId: String?,
+    onDismiss: () -> Unit,
+    onNavigate: (AppRoute) -> Unit,
+) {
+    val regionSnapshot by app.regionSnapshot.collectAsState()
+    val hostStates = hosts.associate { it.id to it.state.collectAsState().value }
+    val countsByHost = remember(hosts, hostStates) {
+        hosts.associate { h ->
+            val st = hostStates[h.id]
+            val counts = if (st != null) computeHostHomeCounts(h, st) else HostHomeCounts(0, 0)
+            h.id to counts
+        }
+    }
+    ComputerPickerSheet(
+        app = app,
+        hosts = hosts,
+        hostStates = hostStates,
+        countsByHost = countsByHost,
+        pickedId = pickedId,
+        regionSnapshot = regionSnapshot,
+        onDismiss = onDismiss,
+        onNavigate = onNavigate,
+    )
+}
+
 internal data class HostHomeCounts(
     val running: Int,
     val needs: Int,
 )
 
 internal fun computeHostHomeCounts(host: HostModel, st: HostUiState): HostHomeCounts {
-    val nodes = buildHostHomeTree(host, st)
-    val needs = nodes.sumOf { it.requestsCount } + st.waitingBotWorkSessions.size
-    val running = nodes.count { it.running && !it.needsYou }
-    return HostHomeCounts(running = running, needs = needs)
+    val cached = hostHomeDerivedCache(host, st)
+    return HostHomeCounts(running = cached.runningCount, needs = cached.needsCount)
 }
 
 /**

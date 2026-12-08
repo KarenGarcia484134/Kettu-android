@@ -126,6 +126,7 @@ import sh.kettu.android.ui.composer.buildPromptCacheFooterIndicator
 import sh.kettu.android.ui.composer.nextPromptCacheTickDelayMs
 import sh.kettu.android.ui.composer.resolveComposerActionControls
 import sh.kettu.android.ui.composer.resolveComposerFooterTierPlan
+import sh.kettu.android.ui.composer.resolveComposerTightestLimitWindow
 import sh.kettu.kit.model.BotChat
 import sh.kettu.kit.model.BotChatKind
 import sh.kettu.kit.model.BotGrantLevel
@@ -133,9 +134,7 @@ import sh.kettu.kit.model.BotHostProjectMode
 import sh.kettu.kit.model.BotPermissionMode
 import sh.kettu.kit.model.BotTargetMode
 import sh.kettu.kit.model.ComposerTrayFoldPolicy
-import sh.kettu.kit.model.holding
 import sh.kettu.kit.model.resolvePromptCacheSnapshot
-import sh.kettu.kit.model.tightest
 import java.util.UUID
 import sh.kettu.android.theme.KettuIcon
 import sh.kettu.android.theme.KettuIconView
@@ -655,9 +654,6 @@ fun BotChatScreen(
     val activeModelOption = remember(resolvedModelOptions) {
         resolvedModelOptions.firstOrNull { it.category == ConfigOption.Category.MODEL && !it.isBoolean }
     }
-    val activeModelForLimits = remember(activeModelOption, sessionState?.summary?.model) {
-        activeModelOption ?: ConfigOption.modelOption(null, sessionState?.summary?.model)
-    }
     val promptCacheSnapshot = remember(sessionState?.sessionView, sessionState?.summary, activeAgent?.account) {
         resolvePromptCacheSnapshot(
             session = sessionState?.sessionView,
@@ -677,10 +673,24 @@ fun BotChatScreen(
             delay(waitMs)
         }
     }
-    val tightestLimitWindow = remember(activeAgent, activeModelForLimits, cacheNowMs) {
-        activeAgent?.limits
-            ?.holding(activeModelForLimits)
-            ?.tightest(cacheNowMs.toDouble())
+    val tightestLimitWindow = remember(
+        activeAgentId,
+        sessionState?.pendingSwitchAgentId,
+        hostState.agents,
+        activeModelOption,
+        sessionState?.summary?.model,
+        hostState.agentOptions,
+        cacheNowMs,
+    ) {
+        resolveComposerTightestLimitWindow(
+            sessionAgentId = activeAgentId,
+            pendingSwitchAgentId = sessionState?.pendingSwitchAgentId,
+            agents = hostState.agents,
+            sessionModelOption = activeModelOption,
+            summaryModel = sessionState?.summary?.model,
+            agentOptions = hostState.agentOptions,
+            nowMs = cacheNowMs.toDouble(),
+        )
     }
     val promptCacheIndicator = remember(
         promptCacheSnapshot,
@@ -1042,6 +1052,9 @@ fun BotChatScreen(
                                             onOpenFile = {},
                                             onOpenImage = openImage,
                                             onLinkClick = ::handleBotLink,
+                                            onOpenSession = { targetSid ->
+                                                onNavigate(AppRoute.Session(SessionRef(host.id, targetSid)))
+                                            },
                                             onCopied = { app.showToast(KettuStrings.t("Copied")) },
                                         )
 

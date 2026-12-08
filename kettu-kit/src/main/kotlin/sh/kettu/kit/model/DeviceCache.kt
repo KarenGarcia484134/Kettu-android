@@ -295,6 +295,7 @@ class HostCache {
             val taskId = s.task?.taskId ?: return@removeAll false
             taskId !in live
         }
+        reconcileTaskStepSessions(checkOrphansWithoutRef = true)
     }
 
     /** Loads Bots, dispatch requests, and installed plugin Bot channels from bots.list. */
@@ -395,6 +396,7 @@ class HostCache {
                     holding.task = event.task
                 }
                 _tasks[event.task.id] = event.task
+                reconcileTaskStepSessionsForTask(event.task)
             }
             is HostEventMessage.TaskRemoved -> {
                 val holding = pendingTaskDeletes[event.taskId]
@@ -759,6 +761,137 @@ class HostCache {
                 emptyList()
             }
         }
+
+    /**
+     * 按权威 Workflow 任务摘要核对并收口本地残留的步骤会话摘要：
+     * 由于 `sessions.list` 不返回 `origin == TASK` 的步骤会话，一旦错过实时终态事件或恢复旧离线缓存，
+     * 步骤会话可能永久滞留在 `RUNNING` / `AWAITING_PERMISSION`，因此需在全量拉取任务与收到 `task.changed` 时即时对齐。
+     */
+    private fun reconcileTaskStepSessions(checkOrphansWithoutRef: Boolean) {
+        if (_summaries.isEmpty()) return
+        val anyTaskActive = _tasks.values.any { task ->
+            task.archivedAt == null &&
+                task.status == TaskStatus.RUNNING &&
+                (task.running || task.needsYou || task.steps.any {
+                    it.state == StepState.RUNNING || it.state == StepState.NEEDS_YOU
+                })
+        }
+        val updates = ArrayList<Pair<String, SessionSummary>>()
+        for ((id, summary) in _summaries) {
+            val taskRef = summary.task
+            if (taskRef != null) {
+                val task = _tasks[taskRef.taskId] ?: continue
+                reconcileSingleStepSession(summary, task)?.let { updates.add(id to it) }
+            } else if (checkOrphansWithoutRef &&
+                summary.origin == SessionOrigin.TASK &&
+                !anyTaskActive &&
+                (summary.status.isRunning || summary.permissionCount > 0 || summary.attention == SessionAttention.PERMISSION)
+            ) {
+                updates.add(
+                    id to summary.copy(
+                        status = SessionStatus.READY,
+                        permissionCount = 0,
+                        attention = if (summary.attention == SessionAttention.PERMISSION) SessionAttention.NONE else summary.attention,
+                        turnStartedAt = null,
+                        lastTurn = summary.lastTurn ?: LastTurn(
+                            reason = LastTurn.Reason.END_TURN,
+                            endedAt = summary.updatedAt,
+                        ),
+                    ),
+                )
+            }
+        }
+        for ((id, updated) in updates) {
+            _summaries[id] = updated
+        }
+    }
+
+    /** 针对单个发生状态变更的 Workflow 任务，即时收口其已完结或已切轮的陈旧步骤会话摘要。 */
+    private fun reconcileTaskStepSessionsForTask(task: TaskSummary) {
+        if (_summaries.isEmpty()) return
+        val updates = ArrayList<Pair<String, SessionSummary>>()
+        for ((id, summary) in _summaries) {
+            if (summary.task?.taskId != task.id) continue
+            reconcileSingleStepSession(summary, task)?.let { updates.add(id to it) }
+        }
+        for ((id, updated) in updates) {
+            _summaries[id] = updated
+        }
+    }
+
+    private fun reconcileSingleStepSession(
+        summary: SessionSummary,
+        task: TaskSummary,
+    ): SessionSummary? {
+        val taskRef = summary.task ?: return null
+        val inheritedArchivedAt = summary.archivedAt ?: task.archivedAt
+        val isActiveSummary = summary.status.isRunning ||
+            summary.permissionCount > 0 ||
+            summary.attention == SessionAttention.PERMISSION
+
+        if (!isActiveSummary) {
+            return if (inheritedArchivedAt != summary.archivedAt) {
+                summary.copy(archivedAt = inheritedArchivedAt)
+            } else {
+                null
+            }
+        }
+
+        val step = task.steps.firstOrNull { it.id == taskRef.stepId }
+        val taskFinished = task.status == TaskStatus.DONE ||
+            task.status == TaskStatus.DROPPED ||
+            task.status == TaskStatus.CANCELLED ||
+            task.archivedAt != null
+        val taskIdleWithSteps = task.steps.isNotEmpty() && !task.running && !task.needsYou
+        val stepReplacedByNewerSession = step?.sessionId != null && step.sessionId != summary.id
+        val stepNotActive = step != null &&
+            step.state != StepState.RUNNING &&
+            step.state != StepState.NEEDS_YOU
+
+        if (taskFinished || taskIdleWithSteps || stepReplacedByNewerSession || stepNotActive) {
+            val stepFailed = step?.state == StepState.ERROR
+            val settledStatus = if (stepFailed) SessionStatus.FAILED else SessionStatus.READY
+            val settledReason = when {
+                stepFailed -> LastTurn.Reason.FAILED
+                task.status == TaskStatus.CANCELLED || task.status == TaskStatus.DROPPED -> LastTurn.Reason.CANCELLED
+                else -> LastTurn.Reason.END_TURN
+            }
+            val settledEndedAt = step?.endedAt ?: task.endedAt ?: task.updatedAt
+            val settledAttention = if (summary.attention == SessionAttention.PERMISSION) {
+                SessionAttention.NONE
+            } else {
+                summary.attention
+            }
+            return summary.copy(
+                status = settledStatus,
+                permissionCount = 0,
+                attention = settledAttention,
+                turnStartedAt = null,
+                archivedAt = inheritedArchivedAt,
+                lastTurn = summary.lastTurn ?: LastTurn(reason = settledReason, endedAt = settledEndedAt),
+            )
+        }
+
+        // 任务与步骤仍在运行但已不再等待审批时，清除步骤会话上陈旧的权限待审批状态
+        if (step?.state == StepState.RUNNING && !task.needsYou &&
+            (summary.status == SessionStatus.AWAITING_PERMISSION ||
+                summary.permissionCount > 0 ||
+                summary.attention == SessionAttention.PERMISSION)
+        ) {
+            return summary.copy(
+                status = SessionStatus.RUNNING,
+                permissionCount = 0,
+                attention = if (summary.attention == SessionAttention.PERMISSION) SessionAttention.NONE else summary.attention,
+                archivedAt = inheritedArchivedAt,
+            )
+        }
+
+        return if (inheritedArchivedAt != summary.archivedAt) {
+            summary.copy(archivedAt = inheritedArchivedAt)
+        } else {
+            null
+        }
+    }
 }
 
 /** 磁盘序列化的主机列表缓存。 */

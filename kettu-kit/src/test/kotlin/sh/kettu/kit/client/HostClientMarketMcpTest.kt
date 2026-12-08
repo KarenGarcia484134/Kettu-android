@@ -14,6 +14,8 @@ import org.junit.jupiter.api.Test
 import sh.kettu.kit.core.HostRpcException
 import sh.kettu.kit.core.bool
 import sh.kettu.kit.core.str
+import sh.kettu.kit.model.ExternalSkillConflictStrategy
+import sh.kettu.kit.model.ExternalSkillImportResult
 import sh.kettu.kit.model.MarketAgents
 import sh.kettu.kit.model.MarketDirectorySort
 import sh.kettu.kit.model.MarketServer
@@ -259,5 +261,113 @@ class HostClientMarketMcpTest {
 
         val wf = client.setWorkflowEnabled("wf-1", false)
         assertEquals(false, wf.enabled)
+    }
+
+    @Test
+    fun `skill files, updates, external import, terminal sync, commands and roles, and local bundle RPCs match host schema`() = runTest {
+        var conflictMode = true
+        val channel = FixtureChannel()
+            .respondJson(
+                "market.skillFiles",
+                """{"name":"frontend-design","description":"Design interfaces","skillMd":"# Frontend Design\nUse clear typography.","files":[{"path":"SKILL.md","size":128},{"path":"tokens.json","size":64}],"truncated":false}""",
+            )
+            .respondJson(
+                "market.reloadSkill",
+                """{"id":"local:abc","name":"my-skill","description":"Reloaded","source":"local","origin":"/tmp/my-skill","version":null,"agents":"all","on":true}""",
+            )
+            .respondJson(
+                "market.previewLocalSkill",
+                """{"path":"/tmp/my-skill","name":"my-skill","description":"Local skill","license":"MIT","allowedTools":["Read","Glob"],"skillMd":"# My skill","files":[{"path":"SKILL.md","size":42}],"conflict":{"id":"local:old","name":"my-skill","origin":"/tmp/old","description":"Old","skillMd":"# Old"}}""",
+            )
+            .handle("market.importExternalSkill") { params ->
+                val raw = if (conflictMode && params.str("conflict") == "check") {
+                    """{"status":"conflict","existing":{"id":"local:1","name":"pdf","origin":"catalog","description":"Existing","skillMd":"# Old"},"incoming":{"name":"pdf","description":"New","path":"~/.claude/skills/pdf","skillMd":"# New"}}"""
+                } else {
+                    """{"status":"imported","skill":{"id":"local:2","name":"pdf-imported","description":"New","source":"local","origin":"~/.claude/skills/pdf","version":null,"agents":"all","on":true},"replacedId":"local:1"}"""
+                }
+                sh.kettu.kit.core.KettuJson.parseToJsonElement(raw)
+            }
+            .respondJson(
+                "market.checkSkillUpdates",
+                """{"updates":{"anthropics/skills:frontend-design":{"id":"anthropics/skills:frontend-design","current":"a1f3c92","latest":"b2e4d01","hasUpdate":true}}}""",
+            )
+            .respondJson(
+                "market.builtinSkills",
+                """{"skills":[{"name":"kettu-artifacts","description":"Artifacts skill","enabled":true,"group":"artifacts","disabledByGroup":false,"skillMd":"# Artifacts","files":[{"path":"SKILL.md","size":90}]}]}""",
+            )
+            .respondJson(
+                "market.skillTerminal",
+                """[{"agentId":"claude-code","dir":"~/.claude/skills","on":true,"syncedCount":3,"conflicts":["legacy"],"error":null}]""",
+            )
+            .respondJson(
+                "market.setSkillTerminal",
+                """[{"agentId":"claude-code","dir":"~/.claude/skills","on":false,"syncedCount":0,"conflicts":[],"error":null}]""",
+            )
+            .respondJson(
+                "market.commandsAndRoles",
+                """{"commands":[{"name":"ship","description":"Create PR and merge","inputHint":"[branch]","origin":"plugin","pluginId":"p1","file":"/plugins/p1/commands/ship.md"}],"roles":[{"name":"reviewer","title":"Reviewer","description":"Reviews diffs","suggests":"claude-code","origin":"plugin","pluginId":"p1","file":"/plugins/p1/roles/reviewer.md"}],"commandsDir":"~/.kettu/commands","rolesDir":"~/.kettu/roles"}""",
+            )
+            .respondJson(
+                "market.bundlePrepareLocal",
+                """{"token":"tok-local","name":"Local MCP","version":"0.1.0","type":"node","runs":"node index.js","inputs":[],"blocked":null,"previous":null}""",
+            )
+
+        val client = HostClient(channel)
+
+        val files = client.skillFiles("anthropics/skills:frontend-design", kind = "installed")
+        assertEquals("frontend-design", files.name)
+        assertEquals(2, files.files.size)
+        assertEquals("installed", channel.lastRequest?.params?.str("kind"))
+
+        val reloaded = client.reloadSkill("local:abc")
+        assertEquals("Reloaded", reloaded.description)
+
+        val preview = client.previewLocalSkill("/tmp/my-skill")
+        assertEquals("MIT", preview.license)
+        assertEquals(listOf("Read", "Glob"), preview.allowedTools)
+        assertEquals("local:old", preview.conflict?.id)
+
+        val conflictRes = client.importExternalSkill(
+            path = "~/.claude/skills/pdf",
+            agents = MarketAgents.All,
+            conflict = ExternalSkillConflictStrategy.CHECK,
+        )
+        assertTrue(conflictRes is ExternalSkillImportResult.Conflict)
+        assertEquals("local:1", (conflictRes as ExternalSkillImportResult.Conflict).existing.id)
+
+        conflictMode = false
+        val importedRes = client.importExternalSkill(
+            path = "~/.claude/skills/pdf",
+            agents = MarketAgents.Some(listOf("claude-code")),
+            conflict = ExternalSkillConflictStrategy.RENAME,
+            newName = "pdf-imported",
+        )
+        assertTrue(importedRes is ExternalSkillImportResult.Imported)
+        assertEquals("pdf-imported", (importedRes as ExternalSkillImportResult.Imported).skill.name)
+        assertEquals("pdf-imported", channel.lastRequest?.params?.str("newName"))
+
+        val updates = client.checkSkillUpdates(listOf("anthropics/skills:frontend-design"))
+        assertTrue(updates.updates["anthropics/skills:frontend-design"]?.hasUpdate == true)
+
+        val builtins = client.builtinSkills()
+        assertEquals(1, builtins.skills.size)
+        assertEquals("artifacts", builtins.skills.first().group)
+
+        val termRows = client.skillTerminal()
+        assertEquals(3, termRows.first().syncedCount)
+
+        val toggledTerm = client.setSkillTerminal("claude-code", false)
+        assertEquals(false, toggledTerm.first().on)
+        assertEquals(false, channel.lastRequest?.params?.bool("on"))
+
+        val cr = client.commandsAndRoles()
+        assertEquals(1, cr.commands.size)
+        assertEquals("p1", cr.commands.first().pluginId)
+        assertEquals(1, cr.roles.size)
+        assertEquals("Reviewer", cr.roles.first().title)
+
+        val bundle = client.bundlePrepareLocal("/tmp/local.mcpb")
+        assertEquals("tok-local", bundle.token)
+        assertEquals("/tmp/local.mcpb", channel.lastRequest?.params?.str("path"))
     }
 }

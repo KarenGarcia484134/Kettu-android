@@ -85,6 +85,7 @@ data class RelayUse(
             kettuRelayOn: Boolean,
             hosts: List<RelayHostSnapshot>,
             main: String = Relay.MAIN,
+            isOfficialOrigin: (String) -> Boolean = { false },
         ): RelayUse {
             val kettuOrigins = LinkedHashSet<String>()
             val ownOrigins = LinkedHashSet<String>()
@@ -100,7 +101,14 @@ data class RelayUse(
                 val reach = host.reach
                 if (reach is HostReach.Relay && host.state is ConnectionState.Online) {
                     val origin = Relay.origin(reach.origin) ?: reach.origin
-                    if (isOwnReach(origin = origin, region = reach.region, main = main)) {
+                    val isOwn = when {
+                        reach.own != null -> reach.own
+                        isOfficialOrigin(origin) || Relay.isTrusted(origin, main) || !reach.region.isNullOrEmpty() -> false
+                        hostOwn != null -> hostOwn == origin
+                        host.usesKettuRelay == false && Relay.isOwn(origin, main) -> true
+                        else -> false
+                    }
+                    if (isOwn) {
                         ownOrigins.add(origin)
                         configuredOwn.add(origin)
                     } else {

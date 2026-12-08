@@ -1,5 +1,6 @@
 package sh.kettu.android.ui.home
 
+import androidx.compose.runtime.Immutable
 import sh.kettu.android.app.HostModel
 import sh.kettu.android.app.HostUiState
 import sh.kettu.android.app.KettuStrings
@@ -23,6 +24,7 @@ import java.util.Locale
 // ============================================================================
 
 /** A child row beneath a top-level session or workflow task: a sub-session or a started step. */
+@Immutable
 internal data class HomeChild(
     val session: SessionSummary? = null,
     val step: TaskStepSummary? = null,
@@ -45,23 +47,24 @@ internal data class HomeChild(
     val agentId: String?
         get() = session?.agentId ?: step?.agentId
 
-    val asking: SessionSummary?
-        get() {
-            if (session != null && session.isWaitingUser) return session
-            return subagents.firstOrNull { it.isWaitingUser }
+    val asking: SessionSummary? by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        if (session != null && session.isWaitingUser) {
+            session
+        } else {
+            subagents.firstOrNull { it.isWaitingUser }
         }
+    }
 
     val waits: Boolean get() = asking != null
 
-    val running: Boolean
-        get() {
-            val own = when {
-                step != null -> step.state == StepState.RUNNING
-                session != null -> session.isWorking
-                else -> false
-            }
-            return own || subagents.any { it.isWorking }
+    val running: Boolean by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        val own = when {
+            step != null -> step.state == StepState.RUNNING
+            session != null -> session.isWorking
+            else -> false
         }
+        own || subagents.any { it.isWorking }
+    }
 
     val hasBackgroundWork: Boolean
         get() = (session?.hasBackgroundWork == true) ||
@@ -81,6 +84,7 @@ internal data class HomeChild(
 internal enum class HomeGroup { NeedsYou, Running, Recent }
 
 /** Top-level tree node: a user session or workflow task with its child rows and sub-agents. */
+@Immutable
 internal data class HomeNode(
     val host: HostModel,
     val hostState: HostUiState,
@@ -112,17 +116,16 @@ internal data class HomeNode(
             else -> 0.0
         }
 
-    override val updatedAt: Double
-        get() {
-            val own = when {
-                session != null -> session.lastExecutedAt
-                task != null -> task.updatedAt
-                else -> 0.0
-            }
-            val subMax = maxOf(nestedSubagentLastExecutedAt, subagents.maxOfOrNull { it.lastExecutedAt } ?: 0.0)
-            val childMax = children.maxOfOrNull { it.lastExecutedAt } ?: 0.0
-            return maxOf(own, subMax, childMax)
+    override val updatedAt: Double by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        val own = when {
+            session != null -> session.lastExecutedAt
+            task != null -> maxOf(task.updatedAt, children.firstOrNull { it.startedHere }?.session?.lastExecutedAt ?: 0.0)
+            else -> 0.0
         }
+        val subMax = maxOf(nestedSubagentLastExecutedAt, subagents.maxOfOrNull { it.lastExecutedAt } ?: 0.0)
+        val childMax = children.maxOfOrNull { it.lastExecutedAt } ?: 0.0
+        maxOf(own, subMax, childMax)
+    }
 
     override val pinnedAt: Double?
         get() = session?.pinnedAt ?: task?.pinnedAt
@@ -147,26 +150,34 @@ internal data class HomeNode(
             else -> false
         }
 
-    val askingSubagent: SessionSummary? get() = subagents.firstOrNull { it.isWaitingUser }
+    val askingSubagent: SessionSummary? by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        subagents.firstOrNull { it.isWaitingUser }
+    }
 
-    val needsYou: Boolean get() = ownWaits || askingSubagent != null || children.any { it.waits }
+    val needsYou: Boolean by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        ownWaits || askingSubagent != null || children.any { it.waits }
+    }
 
-    val running: Boolean get() = ownRuns || subagents.any { it.isWorking } || children.any { it.running }
+    val running: Boolean by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        ownRuns || subagents.any { it.isWorking } || children.any { it.running }
+    }
 
-    val hasBackgroundWork: Boolean
-        get() = (session?.hasBackgroundWork == true) ||
+    val hasBackgroundWork: Boolean by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        (session?.hasBackgroundWork == true) ||
             nestedSubagentBackground ||
             subagents.any { it.hasBackgroundWork } ||
             children.any { it.hasBackgroundWork }
+    }
 
     /** 是否属于首页顶部「正在运行」分类（包含运行中、启动中、等待审批与后台运行中的会话/任务）。 */
     val isActiveRunning: Boolean
         get() = needsYou || running || task?.status == TaskStatus.RUNNING || hasBackgroundWork
 
-    val isUnread: Boolean
-        get() = (session?.attention == SessionAttention.UNREAD) ||
+    val isUnread: Boolean by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        (session?.attention == SessionAttention.UNREAD) ||
             (task?.unread == true) ||
             children.any { it.session?.attention == SessionAttention.UNREAD }
+    }
 
     val stoppedReason: LastTurn.Reason?
         get() = when {
@@ -177,29 +188,36 @@ internal data class HomeNode(
             else -> null
         }
 
-    val group: HomeGroup
-        get() = when {
+    val group: HomeGroup by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        when {
             needsYou -> HomeGroup.NeedsYou
             running || task?.status == TaskStatus.RUNNING -> HomeGroup.Running
             else -> HomeGroup.Recent
         }
+    }
 
     /** Total count of waiting user requests across this node and its descendants. */
-    val requestsCount: Int
-        get() {
-            var count = children.count { child ->
-                if (child.step != null) child.session?.isWaitingUser == false && child.waits
-                else child.waits
+    val requestsCount: Int by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        var count = 0
+        for (child in children) {
+            val childWaits = if (child.step != null) {
+                child.session?.isWaitingUser == false && child.waits
+            } else {
+                child.waits
             }
-            count += subagents.count { it.isWaitingUser }
-            when {
-                session != null && session.isWaitingUser -> count += 1
-                task != null && task.status == TaskStatus.RUNNING && task.needsYou -> {
-                    count += maxOf(1, task.steps.count { it.state == StepState.NEEDS_YOU })
-                }
-            }
-            return count
+            if (childWaits) count++
         }
+        for (sub in subagents) {
+            if (sub.isWaitingUser) count++
+        }
+        when {
+            session != null && session.isWaitingUser -> count += 1
+            task != null && task.status == TaskStatus.RUNNING && task.needsYou -> {
+                count += maxOf(1, task.steps.count { it.state == StepState.NEEDS_YOU })
+            }
+        }
+        count
+    }
 
     val requestAgents: List<String>
         get() = buildList {
@@ -222,8 +240,9 @@ internal data class HomeNode(
         }
 
     /** Sessions expand automatically when a sub-session is running or waiting; tasks default collapsed. */
-    val defaultOpen: Boolean
-        get() = !isTask && children.any { it.running || it.waits }
+    val defaultOpen: Boolean by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        !isTask && children.any { it.running || it.waits }
+    }
 
     /** True when this node's title, branch, or any child row contains [query] (case-insensitive). */
     fun matches(query: String): Boolean {
@@ -255,8 +274,61 @@ internal val SessionSummary.lastExecutedAt: Double
 internal val SessionSummary.displayTitle: String
     get() = title?.takeIf { it.isNotBlank() } ?: KettuStrings.t("Untitled session")
 
+/**
+ * 单台主机在某一 [HostUiState] 引用下的不可变派生缓存：
+ * 首页列表、总览角标、电脑切换胶囊与项目详情共享同一棵树与项目行快照，
+ * 将单次主机刷新引起的 5~6 遍重复全量建树归并为 1 次。
+ */
+internal class HostHomeDerivedCache(
+    val host: HostModel,
+    val state: HostUiState,
+    val tree: List<HomeNode>,
+) {
+    val projects: List<HomeProject> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        HomeProject.computeRowsForHost(host = host, state = state, tree = tree)
+    }
+
+    val overviewAttentionCount: Int by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        tree.count { it.needsYou }
+    }
+
+    val overviewReadyCount: Int by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        tree.count { sh.kettu.android.ui.overview.classifyOverviewBucket(it) == sh.kettu.android.ui.overview.OverviewBucket.Ready }
+    }
+
+    val runningCount: Int by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        tree.count { it.running && !it.needsYou }
+    }
+
+    val needsCount: Int by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        var total = state.waitingBotWorkSessions.size
+        for (node in tree) {
+            total += node.requestsCount
+        }
+        total
+    }
+}
+
+/** 读取或构建与 `(host, state)` 精确绑定的单槽首页派生缓存（按引用相等 `===` 命中）。 */
+internal fun hostHomeDerivedCache(host: HostModel, state: HostUiState): HostHomeDerivedCache {
+    val existing = host.homeDerivedCache as? HostHomeDerivedCache
+    if (existing != null && existing.state === state) {
+        return existing
+    }
+    val fresh = HostHomeDerivedCache(
+        host = host,
+        state = state,
+        tree = computeHostHomeTree(host, state),
+    )
+    host.homeDerivedCache = fresh
+    return fresh
+}
+
 /** Builds the Home/Project tree for one host (excluding archived, prepared, and Bot sessions). */
-internal fun buildHostHomeTree(host: HostModel, state: HostUiState): List<HomeNode> {
+internal fun buildHostHomeTree(host: HostModel, state: HostUiState): List<HomeNode> =
+    hostHomeDerivedCache(host, state).tree
+
+private fun computeHostHomeTree(host: HostModel, state: HostUiState): List<HomeNode> {
     val liveSessions = state.sessions.filter {
         it.prepared == null && !state.isSessionArchived(it.id) && !it.isHiddenFromNormalProjectList
     }
@@ -405,6 +477,7 @@ internal fun HostUiState.projectDisplayName(path: String): String {
 }
 
 /** Grouped project rows on Home: non-archived projects in desktop sidebar order plus No project. */
+@Immutable
 internal data class HomeProjectGroup(
     val path: String,
     val scratch: Boolean,

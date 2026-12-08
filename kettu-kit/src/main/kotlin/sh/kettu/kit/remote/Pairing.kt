@@ -611,6 +611,62 @@ object Discovery {
         fetch = fetch,
     )
 
+    /**
+     * 通过自建中继的 `GET /v1/hosts` 免账号发现同一自建中继下的在线电脑：
+     * - 严格校验 `OwnRelay.problem(url) == null`（拦截官方域名与非回环明文 HTTP）且 `key` 合法；
+     * - 禁用自动重定向并强制应用 `RelayPin.applyPin`，防止访问密钥经 3xx 重定向或错误证书泄露；
+     * - 映射 401/403 -> [OwnRelayHosts.KeyRefused]、404/501 -> [OwnRelayHosts.Unsupported]、
+     *   其他状态/非法载荷/网络或证书异常 -> [OwnRelayHosts.Unreachable]；
+     * - 过滤已配对主机公钥，并在每条 [AccountHost] 上标记 `ownRelay`。
+     */
+    suspend fun ownRelayHosts(
+        link: OwnRelay.Link,
+        pairedPublicKeys: Set<String> = emptySet(),
+        fetch: suspend (endpoint: RelayEndpoint, url: String, accessKey: String) -> Pair<Int, ByteArray> = ::defaultPinnedFetch,
+    ): OwnRelayHosts {
+        val origin = Relay.origin(link.url) ?: return OwnRelayHosts.Unreachable
+        if (OwnRelay.problem(origin) != null) return OwnRelayHosts.Unreachable
+        val accessKey = link.key?.takeIf { OwnRelay.isAccessKey(it) } ?: return OwnRelayHosts.Unreachable
+        val pin = link.pin
+        if (pin != null && (!origin.startsWith("https:") || !HostRelay.isPin(pin))) {
+            return OwnRelayHosts.Unreachable
+        }
+        val endpoint = RelayEndpoint(origin = origin, pin = pin, sendsToken = false)
+        val (status, body) = try {
+            fetch(endpoint, origin + HOSTS_PATH, accessKey)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            return OwnRelayHosts.Unreachable
+        }
+        return when (status) {
+            200 -> {
+                val parsed = listed(body) ?: return OwnRelayHosts.Unreachable
+                val ownEndpoint = OwnRelayEndpoint(url = origin, pin = pin)
+                val byId = LinkedHashMap<String, AccountHost>()
+                for (host in parsed) {
+                    val keyHex = HexCodec.encode(host.publicKey)
+                    if (keyHex in pairedPublicKeys) continue
+                    if (byId.containsKey(host.id)) continue
+                    byId[host.id] = AccountHost(
+                        relayId = host.id,
+                        publicKey = host.publicKey,
+                        name = host.name,
+                        platform = host.platform,
+                        relays = listOf(origin),
+                        clientId = host.clientId,
+                        relayPins = if (pin != null) mapOf(origin to pin) else emptyMap(),
+                        ownRelay = ownEndpoint,
+                    )
+                }
+                OwnRelayHosts.Listed(byId.values.toList())
+            }
+            401, 403 -> OwnRelayHosts.KeyRefused
+            404, 501 -> OwnRelayHosts.Unsupported
+            else -> OwnRelayHosts.Unreachable
+        }
+    }
+
     private fun isProfileName(name: String): Boolean {
         if (name.isEmpty() || name.length > 64) return false
         if (name != name.trim { it == ' ' || it == '\t' }) return false
@@ -644,11 +700,17 @@ object Discovery {
 
     private val defaultHttpClient: OkHttpClient by lazy {
         defaultHttpClientInitialized = true
+        // 严格禁用自动重定向，防止 Authorization: Bearer 令牌或自建中继 accessKey 经 3xx 泄露。
         OkHttpClient.Builder()
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(10, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
             .build()
     }
+
+    /** 构造用于主机列表发现请求的 OkHttpClient（禁重定向并按需强制启用 SPKI 证书 Pin）。 */
+    internal fun buildHttpClient(pin: String?): OkHttpClient = RelayPin.applyPin(defaultHttpClient, pin)
 
     /** Evicts idle pooled discovery connections after a network transition. */
     fun evictConnections() {
@@ -665,7 +727,7 @@ object Discovery {
         url: String,
         token: String,
     ): Pair<Int, ByteArray> {
-        val client = RelayPin.applyPin(defaultHttpClient, endpoint.pin)
+        val client = buildHttpClient(endpoint.pin)
         val req = Request.Builder()
             .url(url)
             .header("Authorization", "Bearer $token")
@@ -778,7 +840,7 @@ data class PairGroup(
     }
 }
 
-/** An online computer of the same account available for discovery pairing. */
+/** An online computer available for discovery pairing (from the official account relay or an owner-hosted relay). */
 data class AccountHost(
     val relayId: String,
     val publicKey: ByteArray,
@@ -789,6 +851,8 @@ data class AccountHost(
     val clientId: String? = null,
     /** Verified SPKI certificate pins keyed by relay origin for bare-IP regional nodes. */
     val relayPins: Map<String, String> = emptyMap(),
+    /** 当该主机通过自建中继发现时携带其端点与可选证书 Pin；官方账号发现时为 null。 */
+    val ownRelay: OwnRelayEndpoint? = null,
 ) {
     val id: String
         get() = relayId
@@ -801,7 +865,8 @@ data class AccountHost(
             platform == other.platform &&
             relays == other.relays &&
             clientId == other.clientId &&
-            relayPins == other.relayPins)
+            relayPins == other.relayPins &&
+            ownRelay == other.ownRelay)
 
     override fun hashCode(): Int {
         var r = relayId.hashCode()
@@ -811,6 +876,7 @@ data class AccountHost(
         r = 31 * r + relays.hashCode()
         r = 31 * r + (clientId?.hashCode() ?: 0)
         r = 31 * r + relayPins.hashCode()
+        r = 31 * r + (ownRelay?.hashCode() ?: 0)
         return r
     }
 }
@@ -820,6 +886,21 @@ sealed class AccountHosts {
     data class Listed(val hosts: List<AccountHost>) : AccountHosts()
     data object SignedOut : AccountHosts()
     data object Unavailable : AccountHosts()
+}
+
+/** 查询自建中继在线电脑列表（`GET /v1/hosts`）的结果。 */
+sealed class OwnRelayHosts {
+    /** 成功拉取并过滤已配对主机后的在线电脑列表。 */
+    data class Listed(val hosts: List<AccountHost>) : OwnRelayHosts()
+
+    /** 中继拒绝密钥（HTTP 401/403），表示访问密钥无效或已被重置。 */
+    data object KeyRefused : OwnRelayHosts()
+
+    /** 旧版中继不支持发现接口（HTTP 404/501）。 */
+    data object Unsupported : OwnRelayHosts()
+
+    /** 地址/密钥非法、网络不可达、证书 Pin 校验失败、发生重定向或返回体无效。 */
+    data object Unreachable : OwnRelayHosts()
 }
 
 /** 同账号发现配对失败原因枚举。 */
@@ -866,6 +947,7 @@ class AccountPairing(
     private val store: KnownHostStore? = null,
     private val accountId: String? = null,
     private val group: PairGroup? = null,
+    private val main: String = Relay.MAIN,
     private val connect: suspend () -> Pair<Transport, String>,
 ) {
     /** 同账号发现配对交互步骤。 */
@@ -1077,6 +1159,25 @@ class AccountPairing(
     }
 
     private suspend fun added(welcome: Welcome, origin: String) {
+        val own = host.ownRelay
+        // 自建中继发现配对在 welcome.relay 缺失时必须保留自建端点与证书 Pin，且不混入官方中继 URL、不绑定官方 accountId。
+        val fallbackRelay = if (own != null) {
+            HostRelay(
+                id = host.relayId,
+                urls = emptyList(),
+                own = OwnRelayEndpoint(url = own.url, pin = own.pin),
+            )
+        } else {
+            val normalizedMain = Relay.origin(main) ?: main
+            val fallbackUrls = (
+                host.relays
+                    .mapNotNull { Relay.origin(it) }
+                    .filter { Relay.isTrusted(it, normalizedMain) } + normalizedMain
+                )
+                .distinct()
+                .take(Relay.MAX_REGIONS)
+            HostRelay(id = host.relayId, urls = fallbackUrls)
+        }
         val known = KnownHost(
             name = welcome.name,
             publicKey = host.publicKey,
@@ -1084,9 +1185,9 @@ class AccountPairing(
             platform = welcome.platform,
             version = welcome.hostVersion,
             deviceName = welcome.deviceName,
-            relay = welcome.relay ?: HostRelay(id = host.relayId, urls = host.relays),
+            relay = welcome.relay ?: fallbackRelay,
             lastRelay = origin,
-            accountId = accountId,
+            accountId = if (own != null) null else accountId,
         )
         try {
             store?.save(known)
@@ -1115,6 +1216,63 @@ class AccountPairing(
     }
 
     companion object {
+        /**
+         * 通过自建中继进行免账号发现配对：
+         * - 跳过官方中继策略检查、官方账号令牌与官方区域过滤；
+         * - 使用 `sendsToken = false` 且保留 `pin` 的 [RelayEndpoint] 拨号（`token = null`）；
+         * - 强制 `accountId = null`，确保免账号主机不受官方账号切换或登出影响。
+         */
+        fun viaOwnRelay(
+            host: AccountHost,
+            device: PairingDevice,
+            client: ClientInfo,
+            deviceKey: () -> NoiseKeyPair,
+            store: KnownHostStore? = null,
+            group: PairGroup? = null,
+            timeoutMs: Long = 15_000L,
+            staggerMs: Long = Relay.STAGGER_MS,
+            open: (url: String, pin: String?) -> RelaySocket = { url, pin -> OkHttpRelaySocket(url, pin) },
+        ): AccountPairing {
+            val id = host.relayId
+            return AccountPairing(
+                host = host,
+                device = device,
+                client = client,
+                deviceKey = deviceKey,
+                store = store,
+                accountId = null,
+                group = group,
+            ) {
+                val own = host.ownRelay ?: throw UnreachedException(AccountPairingFailure.UNREACHABLE)
+                val origin = Relay.origin(own.url) ?: throw UnreachedException(AccountPairingFailure.UNREACHABLE)
+                if (OwnRelay.problem(origin) != null) {
+                    throw UnreachedException(AccountPairingFailure.UNREACHABLE)
+                }
+                val pin = own.pin
+                if (pin != null && (!origin.startsWith("https:") || !HostRelay.isPin(pin))) {
+                    throw UnreachedException(AccountPairingFailure.UNREACHABLE)
+                }
+                val endpoint = RelayEndpoint(origin = origin, pin = pin, sendsToken = false)
+                val result = RelayDial.dial(
+                    relays = listOf(endpoint),
+                    id = id,
+                    token = null,
+                    timeoutMs = timeoutMs,
+                    staggerMs = staggerMs,
+                    open = open,
+                )
+                when (result) {
+                    is RelayDialResult.Joined -> RelayTransport(result.socket) to result.relay
+                    RelayDialResult.Offline -> throw UnreachedException(AccountPairingFailure.HOST_OFFLINE)
+                    RelayDialResult.Forbidden,
+                    is RelayDialResult.Refused,
+                    RelayDialResult.PinMismatch,
+                    RelayDialResult.Unreachable,
+                    -> throw UnreachedException(AccountPairingFailure.UNREACHABLE)
+                }
+            }
+        }
+
         /** Factory that dials the discovered host's relays through [RemoteChannel.RelayAccess], honoring verified SPKI pins. */
         fun viaRelay(
             host: AccountHost,
@@ -1127,6 +1285,20 @@ class AccountPairing(
             relayAccess: RemoteChannel.RelayAccess,
             timeoutMs: Long = 15_000L,
         ): AccountPairing {
+            // 若发现来源为自建中继，强制走免账号自建中继路径，严禁向自建中继发送官方账号令牌。
+            if (host.ownRelay != null) {
+                return viaOwnRelay(
+                    host = host,
+                    device = device,
+                    client = client,
+                    deviceKey = deviceKey,
+                    store = store,
+                    group = group,
+                    timeoutMs = timeoutMs,
+                    staggerMs = relayAccess.staggerMs,
+                    open = relayAccess.open,
+                )
+            }
             val id = host.relayId
             return AccountPairing(
                 host = host,
@@ -1136,6 +1308,7 @@ class AccountPairing(
                 store = store,
                 accountId = accountId,
                 group = group,
+                main = relayAccess.main,
             ) {
                 if (!relayAccess.allowed()) throw UnreachedException(AccountPairingFailure.UNREACHABLE)
                 val firstToken = relayAccess.token(null) ?: throw UnreachedException(AccountPairingFailure.SIGNED_OUT)

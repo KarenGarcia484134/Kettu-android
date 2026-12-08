@@ -1,7 +1,9 @@
 package sh.kettu.android.app
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -114,11 +116,22 @@ class RequestAnswerer(
         request: ThreadRequest,
         decision: String,
         payload: Map<String, Any?> = emptyMap(),
+        skipVerification: Boolean = false,
         onFailed: (String) -> Unit = {},
+        onSettled: () -> Unit = {},
         onAnswered: (Any?) -> Unit = {},
     ): Boolean {
         val call = answerCall(sessionId, request, decision, payload) ?: return false
-        return send(sessionId, request.answerKey, answerAllows(request, decision, payload), call, onFailed, onAnswered)
+        return send(
+            sessionId = sessionId,
+            requestId = request.answerKey,
+            allows = answerAllows(request, decision, payload),
+            call = call,
+            skipVerification = skipVerification,
+            onFailed = onFailed,
+            onSettled = onSettled,
+            onAnswered = onAnswered,
+        )
     }
 
     /** Sends [call] as the answer to the request [requestId] names, its [answerKey]. */
@@ -127,14 +140,16 @@ class RequestAnswerer(
         requestId: String,
         allows: Boolean,
         call: suspend (HostClient) -> Any?,
+        skipVerification: Boolean = false,
         onFailed: (String) -> Unit = {},
+        onSettled: () -> Unit = {},
         onAnswered: (Any?) -> Unit = {},
     ): Boolean {
         val key = sessionId to requestId
         if (!sending.add(key)) return false
         scope.launch {
             try {
-                if (allows && !mayAllow()) return@launch
+                if (allows && !skipVerification && !mayAllow()) return@launch
                 edit(sessionId) { it.copy(hidden = it.hidden + requestId, failures = it.failures - requestId) }
                 val result = try {
                     call(client)
@@ -153,6 +168,7 @@ class RequestAnswerer(
                 onAnswered(result)
             } finally {
                 sending.remove(key)
+                onSettled()
             }
         }
         return true
@@ -541,6 +557,92 @@ internal fun routineChangeDecision(decision: String): RoutineChangeEntry.Decisio
     } else {
         RoutineChangeEntry.Decision.DECLINE
     }
+
+/**
+ * Builds the exact decision and payload a permission card's Allow once or Deny button sends.
+ */
+internal fun batchPermissionAnswerSpec(
+    permission: PendingPermission,
+    allow: Boolean,
+): Pair<String, Map<String, Any?>> {
+    val options = permission.options
+    if (allow) {
+        val opt = options.firstOrNull { it.kind == PermissionKind.ALLOW_ONCE }
+            ?: options.firstOrNull { it.kind.allows }
+        val decision = opt?.kind?.rawValue ?: "allow_once"
+        val payload = if (opt != null) mapOf<String, Any?>("optionId" to opt.id) else emptyMap()
+        return decision to payload
+    }
+    val opt = options.firstOrNull { it.kind == PermissionKind.REJECT_ONCE }
+        ?: options.firstOrNull { !it.kind.allows }
+    val decision = opt?.kind?.rawValue ?: "reject_once"
+    val payload = if (opt != null) mapOf<String, Any?>("optionId" to opt.id) else emptyMap()
+    return decision to payload
+}
+
+/** One selected safe permission targeted by an Overview Inbox batch action. */
+internal data class BatchPermissionTarget(
+    val entryId: String,
+    val sessionId: String,
+    val request: ThreadRequest.Permission,
+    val answerer: RequestAnswerer,
+    val onAnswered: () -> Unit = {},
+)
+
+/** Outcome of dispatching a batch Allow once / Deny across selected permissions. */
+internal data class BatchPermissionDispatch(
+    val verified: Boolean,
+    val dispatchedIds: List<String>,
+    val failedIds: Map<String, String> = emptyMap(),
+)
+
+/**
+ * Dispatches Allow once or Deny for every target in [targets] and awaits settlement.
+ * When [allow] is true, [verifyBatchAllow] runs once before any request is sent and covers the
+ * entire batch; denying never prompts. Each target uses its own host's [RequestAnswerer] so
+ * failures stay in the list with their per-request error message.
+ */
+internal suspend fun executeBatchPermissionAnswers(
+    targets: List<BatchPermissionTarget>,
+    allow: Boolean,
+    verifyBatchAllow: suspend () -> Boolean,
+    onItemFailed: (entryId: String, reason: String) -> Unit = { _, _ -> },
+): BatchPermissionDispatch {
+    if (targets.isEmpty()) return BatchPermissionDispatch(verified = true, dispatchedIds = emptyList())
+    if (allow && !verifyBatchAllow()) {
+        return BatchPermissionDispatch(verified = false, dispatchedIds = emptyList())
+    }
+    val dispatched = mutableListOf<String>()
+    val failed = java.util.concurrent.ConcurrentHashMap<String, String>()
+    val pending = mutableListOf<CompletableDeferred<Unit>>()
+    for (target in targets) {
+        val (decision, payload) = batchPermissionAnswerSpec(target.request.permission, allow = allow)
+        val done = CompletableDeferred<Unit>()
+        val started = target.answerer.answer(
+            sessionId = target.sessionId,
+            request = target.request,
+            decision = decision,
+            payload = payload,
+            skipVerification = allow,
+            onFailed = { reason ->
+                failed[target.entryId] = reason
+                onItemFailed(target.entryId, reason)
+            },
+            onAnswered = { target.onAnswered() },
+            onSettled = { done.complete(Unit) },
+        )
+        if (started) {
+            dispatched += target.entryId
+            pending += done
+        }
+    }
+    pending.awaitAll()
+    return BatchPermissionDispatch(
+        verified = true,
+        dispatchedIds = dispatched,
+        failedIds = failed.toMap(),
+    )
+}
 
 internal fun mcpChangeDecision(decision: String): McpChangeEntry.Decision =
     if (decision == "confirm" || decision == "allow") {

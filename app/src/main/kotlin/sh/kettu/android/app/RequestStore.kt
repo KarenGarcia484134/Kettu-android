@@ -16,6 +16,7 @@ import sh.kettu.android.ui.home.buildHostHomeTree
 import sh.kettu.android.ui.home.displayTitle
 import sh.kettu.android.ui.home.isWaitingUser
 import sh.kettu.kit.client.routines
+import sh.kettu.kit.client.sessionOutputs
 import sh.kettu.kit.client.task
 import sh.kettu.kit.core.KettuJson
 import sh.kettu.kit.core.obj
@@ -148,8 +149,143 @@ internal data class NeedItem(
 }
 
 /**
+ * One individual waiting request fanned out from [RequestStore]: one row in Overview Inbox, one
+ * page in the shared request sheet, and one unit counted by the request bar and Overview badge.
+ */
+internal data class WaitingRequestEntry(
+    val id: String,
+    val needItem: NeedItem,
+    val request: ThreadRequest? = null,
+    val suggestion: WorkflowSuggestion? = null,
+    val askedAt: Double,
+) {
+    val host: HostModel get() = needItem.host
+    val hostState: HostUiState get() = needItem.hostState
+    val sessionId: String? get() = needItem.sessionId
+}
+
+/**
+ * Expands session/task/run [NeedItem]s into one [WaitingRequestEntry] per individual waiting
+ * request using the `sessions.requests` snapshot and local optimistic answers.
+ */
+internal fun expandWaitingRequestEntries(
+    needItems: List<NeedItem>,
+    answersByHost: Map<String, Map<String, SessionAnswers>>,
+    snapshot: RequestStore.Snapshot,
+): List<WaitingRequestEntry> {
+    val out = mutableListOf<WaitingRequestEntry>()
+    val seenIds = HashSet<String>()
+
+    for (item in needItems) {
+        val sid = item.sessionId
+        if (sid == null) {
+            // Workflow task need (review / stuck / person / blocked / end_merge).
+            val id = "${item.id}::task"
+            if (seenIds.add(id)) {
+                out.add(
+                    WaitingRequestEntry(
+                        id = id,
+                        needItem = item,
+                        request = null,
+                        suggestion = null,
+                        askedAt = item.askedAt,
+                    ),
+                )
+            }
+            continue
+        }
+
+        val hostKey = "${item.host.id}/$sid"
+        val open = snapshot.asksByKey[hostKey]
+        val sessionAnswers = answersByHost[item.host.id]?.get(sid) ?: SessionAnswers()
+
+        if (open == null) {
+            // `sessions.requests` has not returned yet; keep one placeholder row until it arrives.
+            val id = "${item.id}::pending"
+            if (seenIds.add(id)) {
+                out.add(
+                    WaitingRequestEntry(
+                        id = id,
+                        needItem = item,
+                        request = null,
+                        suggestion = null,
+                        askedAt = item.askedAt,
+                    ),
+                )
+            }
+            continue
+        }
+
+        val waiting = snapshot.waitingRequestsFor(item.host.id, sid, sessionAnswers)
+        val waitingSuggestions = open.suggestions
+            ?.filter { it.answer is WorkflowSuggestion.Answer.Waiting }
+            .orEmpty()
+        val requestSuggestionIds = waiting
+            .filterIsInstance<ThreadRequest.WorkflowProposal>()
+            .mapTo(HashSet()) { it.suggestion.id }
+
+        var addedAny = false
+        for (req in waiting) {
+            val id = "${item.id}::req::${req.answerKey}"
+            if (seenIds.add(id)) {
+                val ts = open.askedAt?.get(req.id)
+                    ?: open.askedAt?.get(req.answerKey)
+                    ?: item.askedAt
+                out.add(
+                    WaitingRequestEntry(
+                        id = id,
+                        needItem = item,
+                        request = req,
+                        suggestion = null,
+                        askedAt = ts,
+                    ),
+                )
+                addedAny = true
+            }
+        }
+        for (sug in waitingSuggestions) {
+            if (sug.id in requestSuggestionIds) continue
+            val id = "${item.id}::sug::${sug.id}"
+            if (seenIds.add(id)) {
+                val ts = open.askedAt?.get(sug.id) ?: item.askedAt
+                out.add(
+                    WaitingRequestEntry(
+                        id = id,
+                        needItem = item,
+                        request = null,
+                        suggestion = sug,
+                        askedAt = ts,
+                    ),
+                )
+                addedAny = true
+            }
+        }
+
+        if (!addedAny && !snapshot.allAnsweredHere(item.host.id, sid, sessionAnswers)) {
+            val rawWaiting = waitingRequests(open.entries.map { ThreadEntry.fromJson(it) })
+            if (rawWaiting.isEmpty() && waitingSuggestions.isEmpty()) {
+                val id = "${item.id}::pending"
+                if (seenIds.add(id)) {
+                    out.add(
+                        WaitingRequestEntry(
+                            id = id,
+                            needItem = item,
+                            request = null,
+                            suggestion = null,
+                            askedAt = item.askedAt,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    return out.sortedByDescending { it.askedAt }
+}
+
+/**
  * App-wide store of pending requests across ALL paired computers (regardless of active computer
- * filter), backing the floating [RequestBar], swipeable [RequestSheet], Home counts, and Project
+ * filter), backing the floating [RequestBar], swipeable [RequestSheet], Overview Inbox, and Project
  * page waiting-row previews.
  */
 class RequestStore(
@@ -159,7 +295,11 @@ class RequestStore(
         val asksByKey: Map<String, OpenRequests> = emptyMap(),
         val taskViewsByKey: Map<String, TaskView> = emptyMap(),
         val routinesByHost: Map<String, List<Routine>> = emptyMap(),
+        val lastAgentByKey: Map<String, String> = emptyMap(),
         val sheetOpen: Boolean = false,
+        val sheetTargetEntryId: String? = null,
+        val sheetOrderIds: List<String>? = null,
+        val sheetOpenNonce: Int = 0,
         val barHeightDp: Float = 0f,
     ) {
         fun waitingRequestsFor(
@@ -184,6 +324,9 @@ class RequestStore(
         fun taskViewFor(hostId: String, taskId: String): TaskView? =
             taskViewsByKey["$hostId/$taskId"]
 
+        fun lastAgentTextFor(hostId: String, sessionId: String): String? =
+            lastAgentByKey["$hostId/$sessionId"]?.takeIf { it.isNotBlank() }
+
         /**
          * True when we have already read this session's requests and every waiting request on it
          * was optimistically answered from this device.
@@ -204,14 +347,66 @@ class RequestStore(
     private val inFlightAsks = ConcurrentHashMap.newKeySet<String>()
     private val fetchedTaskStamp = ConcurrentHashMap<String, Double>()
     private val inFlightTasks = ConcurrentHashMap.newKeySet<String>()
+    private val fetchedLastAgentStamp = ConcurrentHashMap<String, Double>()
+    private val inFlightLastAgent = ConcurrentHashMap.newKeySet<String>()
     private val routineFollowJobs = HashMap<String, Job>()
 
-    fun openSheet() {
-        _state.update { it.copy(sheetOpen = true) }
+    fun openSheet(entryId: String? = null, orderedIds: List<String>? = null) {
+        _state.update {
+            it.copy(
+                sheetOpen = true,
+                sheetTargetEntryId = entryId,
+                sheetOrderIds = orderedIds,
+                sheetOpenNonce = it.sheetOpenNonce + 1,
+            )
+        }
     }
 
     fun closeSheet() {
-        _state.update { it.copy(sheetOpen = false) }
+        _state.update {
+            it.copy(
+                sheetOpen = false,
+                sheetTargetEntryId = null,
+                sheetOrderIds = null,
+            )
+        }
+    }
+
+    /** Records a known last agent reply for `(hostId, sessionId)` so permission sheets can show it immediately. */
+    fun recordLastAgentText(hostId: String, sessionId: String, text: String?) {
+        val trimmed = text?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        val key = "$hostId/$sessionId"
+        if (_state.value.lastAgentByKey[key] == trimmed) return
+        _state.update { cur -> cur.copy(lastAgentByKey = cur.lastAgentByKey + (key to trimmed)) }
+    }
+
+    /** Loads the session's last agent message on demand when a permission sheet opens without cached text. */
+    fun ensureLastAgentText(host: HostModel, sessionId: String, stamp: Double) {
+        val key = "${host.id}/$sessionId"
+        host.cachedLastAgentMessage(sessionId)?.let { local ->
+            recordLastAgentText(host.id, sessionId, local)
+            fetchedLastAgentStamp[key] = stamp
+            return
+        }
+        if (!host.isOnline) return
+        if (fetchedLastAgentStamp[key] == stamp) return
+        if (!inFlightLastAgent.add(key)) return
+        scope.launch {
+            try {
+                val outputs = host.client.sessionOutputs(sessionId)
+                fetchedLastAgentStamp[key] = stamp
+                val reply = outputs.reply?.trim()?.takeIf { it.isNotEmpty() }
+                if (reply != null) {
+                    _state.update { cur -> cur.copy(lastAgentByKey = cur.lastAgentByKey + (key to reply)) }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                // Leave omitted when unavailable.
+            } finally {
+                inFlightLastAgent.remove(key)
+            }
+        }
     }
 
     fun setBarHeightDp(heightDp: Float) {
@@ -350,10 +545,12 @@ class RequestStore(
         val prefix = "$hostId/"
         fetchedAskStamp.keys.removeAll { it.startsWith(prefix) }
         fetchedTaskStamp.keys.removeAll { it.startsWith(prefix) }
+        fetchedLastAgentStamp.keys.removeAll { it.startsWith(prefix) }
         _state.update { cur ->
             cur.copy(
                 asksByKey = cur.asksByKey.filterKeys { !it.startsWith(prefix) },
                 taskViewsByKey = cur.taskViewsByKey.filterKeys { !it.startsWith(prefix) },
+                lastAgentByKey = cur.lastAgentByKey.filterKeys { !it.startsWith(prefix) },
                 routinesByHost = cur.routinesByHost - hostId,
             )
         }
@@ -373,6 +570,18 @@ class RequestStore(
             !snapshot.allAnsweredHere(item.host.id, sid, ans)
         }
     }
+
+    /** Builds the expanded list of individual waiting requests across [hosts] (one per request). */
+    internal fun collectEntries(
+        hosts: List<HostModel>,
+        hostStates: Map<String, HostUiState>,
+        answersByHost: Map<String, Map<String, SessionAnswers>>,
+        snapshot: Snapshot = _state.value,
+    ): List<WaitingRequestEntry> = expandWaitingRequestEntries(
+        needItems = collectItems(hosts, hostStates, answersByHost, snapshot),
+        answersByHost = answersByHost,
+        snapshot = snapshot,
+    )
 
     /** Returns every `(host, sessionId, updatedAt)` source whose open requests should be fetched. */
     internal fun collectAskTargets(

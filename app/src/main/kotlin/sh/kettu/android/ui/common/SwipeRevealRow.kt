@@ -19,11 +19,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -44,12 +47,26 @@ import sh.kettu.android.theme.KettuType
 import sh.kettu.android.theme.Palette
 
 /** 列表行侧滑后露出的单个操作按钮定义。 */
+@Immutable
 data class SwipeRowAction(
     val icon: KettuIcon,
     val label: String,
     val backgroundColor: Color,
     val contentColor: Color = Color.White,
     val onClick: () -> Unit,
+)
+
+private val EmptySwipeClose: () -> Unit = {}
+
+private val SwipeActionLabelStyle = KettuType.tag.copy(
+    fontSize = 11.sp,
+    fontWeight = FontWeight.Medium,
+    lineHeight = 13.sp,
+)
+
+private val SwipeSettleSpring = spring<Float>(
+    dampingRatio = Spring.DampingRatioNoBouncy,
+    stiffness = Spring.StiffnessMedium,
 )
 
 /**
@@ -72,6 +89,14 @@ fun SwipeRevealRow(
     modifier: Modifier = Modifier,
     content: @Composable (isRevealed: Boolean, close: () -> Unit) -> Unit,
 ) {
+    // 无任何侧滑动作时走零状态、零协程、零手势直通路径，降低首页大列表组合与滚动开销
+    if (leadingActions.isEmpty() && trailingActions.isEmpty()) {
+        Box(modifier = modifier.fillMaxWidth()) {
+            content(false, EmptySwipeClose)
+        }
+        return
+    }
+
     val density = LocalDensity.current
     val haptics = rememberKettuHaptics()
     val scope = rememberCoroutineScope()
@@ -81,26 +106,25 @@ fun SwipeRevealRow(
 
     val offsetX = remember(itemKey) { Animatable(0f) }
     var thresholdCrossedSide by remember(itemKey) { mutableIntStateOf(0) }
-    val settleSpring = remember {
-        spring<Float>(
-            dampingRatio = Spring.DampingRatioNoBouncy,
-            stiffness = Spring.StiffnessMedium,
-        )
-    }
+    val latestOpenedKey by rememberUpdatedState(openedKey)
+    val latestOnOpenedKeyChange by rememberUpdatedState(onOpenedKeyChange)
+    val isOtherOrNoneOpened = openedKey != itemKey
 
-    // 其他行展开或外部触发收起时，平滑弹回关闭态
-    LaunchedEffect(openedKey, itemKey) {
-        if (openedKey != itemKey && offsetX.value != 0f) {
-            offsetX.animateTo(0f, animationSpec = settleSpring)
+    // 仅当本行不是当前展开行且存在非零位移时才平滑弹回关闭，避免切换展开行时无关行反复重启协程
+    LaunchedEffect(isOtherOrNoneOpened, itemKey) {
+        if (isOtherOrNoneOpened && offsetX.value != 0f) {
+            offsetX.animateTo(0f, animationSpec = SwipeSettleSpring)
         }
     }
 
-    fun closeSelf() {
-        if (openedKey == itemKey) {
-            onOpenedKeyChange(null)
-        }
-        scope.launch {
-            offsetX.animateTo(0f, animationSpec = settleSpring)
+    val closeSelf: () -> Unit = remember(itemKey, scope, offsetX) {
+        {
+            if (latestOpenedKey == itemKey) {
+                latestOnOpenedKeyChange(null)
+            }
+            scope.launch {
+                offsetX.animateTo(0f, animationSpec = SwipeSettleSpring)
+            }
         }
     }
 
@@ -142,7 +166,13 @@ fun SwipeRevealRow(
         }
     }
 
-    val isRevealed = openedKey == itemKey || kotlin.math.abs(offsetX.value) > 1f
+    // 用 derivedStateOf 隔离布尔阈值切换，确保 120Hz 水平拖拽仅走布局阶段 offset 而不每帧重组 content
+    val showLeading by remember(offsetX) { derivedStateOf { offsetX.value > 0.5f } }
+    val showTrailing by remember(offsetX) { derivedStateOf { offsetX.value < -0.5f } }
+    val isOffsetActive by remember(offsetX) { derivedStateOf { kotlin.math.abs(offsetX.value) > 0.5f } }
+    val isRevealed by remember(openedKey, itemKey, offsetX) {
+        derivedStateOf { openedKey == itemKey || kotlin.math.abs(offsetX.value) > 1f }
+    }
 
     Box(
         modifier = modifier
@@ -150,7 +180,7 @@ fun SwipeRevealRow(
             .clipToBounds(),
     ) {
         // 左侧露出的按钮组（右滑显示）
-        if (leadingActions.isNotEmpty() && offsetX.value > 0.5f) {
+        if (leadingActions.isNotEmpty() && showLeading) {
             Row(
                 modifier = Modifier
                     .matchParentSize(),
@@ -171,7 +201,7 @@ fun SwipeRevealRow(
         }
 
         // 右侧露出的按钮组（左滑显示）
-        if (trailingActions.isNotEmpty() && offsetX.value < -0.5f) {
+        if (trailingActions.isNotEmpty() && showTrailing) {
             Row(
                 modifier = Modifier
                     .matchParentSize(),
@@ -192,7 +222,7 @@ fun SwipeRevealRow(
         }
 
         // 前景内容层：静止时使用 idleBackground（可透出树线），滑动时使用不透明 contentBackground 遮盖底层按钮
-        val activeBg = if (kotlin.math.abs(offsetX.value) > 0.5f) contentBackground else idleBackground
+        val activeBg = if (isOffsetActive) contentBackground else idleBackground
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -208,8 +238,8 @@ fun SwipeRevealRow(
                             else -> 0
                         }
                         // 开始拖拽当前行时，立即收起列表中之前展开的其他行
-                        if (openedKey != null && openedKey != itemKey) {
-                            onOpenedKeyChange(null)
+                        if (latestOpenedKey != null && latestOpenedKey != itemKey) {
+                            latestOnOpenedKeyChange(null)
                         }
                     },
                     onDragStopped = { velocity ->
@@ -230,17 +260,17 @@ fun SwipeRevealRow(
                             else -> 0f
                         }
                         if (target != 0f) {
-                            onOpenedKeyChange(itemKey)
-                        } else if (openedKey == itemKey) {
-                            onOpenedKeyChange(null)
+                            latestOnOpenedKeyChange(itemKey)
+                        } else if (latestOpenedKey == itemKey) {
+                            latestOnOpenedKeyChange(null)
                         }
                         scope.launch {
-                            offsetX.animateTo(target, animationSpec = settleSpring)
+                            offsetX.animateTo(target, animationSpec = SwipeSettleSpring)
                         }
                     },
                 ),
         ) {
-            content(isRevealed, ::closeSelf)
+            content(isRevealed, closeSelf)
         }
     }
 }
@@ -271,11 +301,7 @@ private fun SwipeActionButton(
             )
             Text(
                 text = action.label,
-                style = KettuType.tag.copy(
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Medium,
-                    lineHeight = 13.sp,
-                ),
+                style = SwipeActionLabelStyle,
                 color = action.contentColor,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,

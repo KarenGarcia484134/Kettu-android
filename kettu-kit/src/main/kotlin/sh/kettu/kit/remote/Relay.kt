@@ -333,20 +333,29 @@ data class HostRelay(
     val pin: String? = null,
     val own: OwnRelayEndpoint? = null,
 ) {
-    /** Whether this host exclusively uses an owner-run relay (no trusted Kettu relay URL under [main]). */
-    fun isOwn(main: String): Boolean =
-        if (urls.isEmpty()) own != null else urls.none { Relay.isTrusted(it, main) }
+    /** Whether this host exclusively uses an owner-run relay (no official Kettu relay URL). */
+    fun isOwn(
+        main: String,
+        isOfficial: (String) -> Boolean = { Relay.isTrusted(it, main) },
+    ): Boolean =
+        if (urls.isEmpty()) own != null else urls.none { isOfficial(it) }
 
     /** Returns the configured owner-hosted relay endpoint from `own` or legacy own-only `urls`. */
-    fun ownEndpoint(main: String): OwnRelayEndpoint? {
+    fun ownEndpoint(
+        main: String,
+        isOfficial: (String) -> Boolean = { Relay.isTrusted(it, main) },
+    ): OwnRelayEndpoint? {
         if (own != null) return own
         val first = urls.firstOrNull() ?: return null
-        return if (isOwn(main)) OwnRelayEndpoint(url = first, pin = pin) else null
+        return if (isOwn(main, isOfficial)) OwnRelayEndpoint(url = first, pin = pin) else null
     }
 
-    /** Trusted Kettu relay origins advertised by this host. */
-    fun officialUrls(main: String): List<String> =
-        urls.filter { Relay.isTrusted(it, main) }
+    /** Official Kettu relay origins advertised by this host. */
+    fun officialUrls(
+        main: String,
+        isOfficial: (String) -> Boolean = { Relay.isTrusted(it, main) },
+    ): List<String> =
+        urls.filter { isOfficial(it) }
 
     companion object {
         /** Parses a `relay` object from welcome/pairing payloads, including dual-relay `own`. */
@@ -398,8 +407,17 @@ sealed class HostReach {
     /** 通过局域网或 VPN 直连地址连通。 */
     data class Direct(val address: DirectAddress) : HostReach()
 
-    /** 通过中继连通；[region] 为非主中继区域名或标识。 */
-    data class Relay(val origin: String, val region: String?) : HostReach()
+    /**
+     * Connected through a relay; [region] holds the fallback region label, [regionNames] holds
+     * localized labels from the verified region list, and [own] explicitly distinguishes
+     * owner-hosted (`true`) from official Kettu (`false`) relays.
+     */
+    data class Relay(
+        val origin: String,
+        val region: String?,
+        val regionNames: Map<String, String> = emptyMap(),
+        val own: Boolean? = null,
+    ) : HostReach()
 
     /** 本轮所有路径均未能触达主机。 */
     data class Missed(val relay: RelayProblem?) : HostReach()

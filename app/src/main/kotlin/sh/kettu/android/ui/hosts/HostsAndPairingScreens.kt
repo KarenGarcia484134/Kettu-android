@@ -124,7 +124,10 @@ import sh.kettu.android.app.AppRoute
 import sh.kettu.android.app.HostModel
 import sh.kettu.android.app.HostUpdateBadge
 import sh.kettu.android.app.KettuStrings
+import sh.kettu.android.app.OwnRelayDiscoveryInputError
+import sh.kettu.android.app.OwnRelayDiscoverySummary
 import sh.kettu.android.app.RelayDisplay
+import sh.kettu.android.app.SaveOwnRelayDiscoveryResult
 import sh.kettu.android.system.AppUpdateState
 import sh.kettu.android.theme.HostSystemIcon
 import sh.kettu.android.theme.KettuIcon
@@ -161,6 +164,8 @@ import sh.kettu.kit.remote.DiscoveryTranscript
 import sh.kettu.kit.remote.HostReach
 import sh.kettu.kit.remote.KnownHost
 import sh.kettu.kit.remote.OwnRelay
+import sh.kettu.kit.remote.OwnRelayEndpoint
+import sh.kettu.kit.remote.OwnRelayHosts
 import sh.kettu.kit.remote.PairGroup
 import sh.kettu.kit.remote.PairingCode
 import sh.kettu.kit.remote.ShortPairingCode
@@ -630,6 +635,10 @@ fun HostsListScreen(
     var activeAccountPair by remember { mutableStateOf<AccountHost?>(null) }
     var activeGroupPair by remember { mutableStateOf<List<AccountHost>?>(null) }
     var accountPairError by remember { mutableStateOf<String?>(null) }
+    var ownRelayResult by remember { mutableStateOf<OwnRelayHosts?>(null) }
+    var ownRelayLoading by remember { mutableStateOf(false) }
+    var ownRelayPairError by remember { mutableStateOf<String?>(null) }
+    var showOwnRelaySetupSheet by remember { mutableStateOf(false) }
     var pairedSuccessHost by remember { mutableStateOf<KnownHost?>(null) }
 
     val pairedHostIds = remember(knownHosts) { knownHosts.mapTo(HashSet()) { it.id } }
@@ -643,6 +652,13 @@ fun HostsListScreen(
     }
     val connectableOtherComputers = remember(otherAccountComputers) {
         otherAccountComputers.mapNotNull { it.host }
+    }
+    val ownRelayHosts = remember(ownRelayResult, pairedHostIds, pairedRelayIds) {
+        filterUndiscoveredOwnRelayHosts(
+            hosts = (ownRelayResult as? OwnRelayHosts.Listed)?.hosts.orEmpty(),
+            pairedHostIds = pairedHostIds,
+            pairedRelayIds = pairedRelayIds,
+        )
     }
 
     suspend fun loadAccountComputers() {
@@ -664,12 +680,27 @@ fun HostsListScreen(
         discoveryLoading = false
     }
 
+    suspend fun loadOwnRelayHosts() {
+        if (ui.ownRelayDiscovery == null) {
+            ownRelayResult = null
+            ownRelayLoading = false
+            return
+        }
+        ownRelayLoading = true
+        ownRelayResult = app.ownRelayDiscoveryHosts()
+        ownRelayLoading = false
+    }
+
     LaunchedEffect(ui.hosts) {
         app.fleetUpdates.bind(ui.hosts)
     }
 
     LaunchedEffect(isSignedIn, ui.relayEnabled, ui.localMode, ui.hosts.size) {
         loadAccountComputers()
+    }
+
+    LaunchedEffect(ui.ownRelayDiscovery, knownHosts.size) {
+        loadOwnRelayHosts()
     }
 
     // 分别拆分在线/连接中主机与离线/失败主机，对齐 iOS HostsView
@@ -982,6 +1013,37 @@ fun HostsListScreen(
                 }
             }
 
+            // 自建中继免账号发现区：只要本机保存了自建中继发现链接，未登录官方账号也可查看并一键配对
+            val savedOwnRelay = ui.ownRelayDiscovery
+            if (savedOwnRelay != null) {
+                item(key = "own_relay_discovery_section") {
+                    OwnRelayDiscoveryCardSection(
+                        summary = savedOwnRelay,
+                        result = ownRelayResult,
+                        hosts = ownRelayHosts,
+                        loading = ownRelayLoading,
+                        pairError = ownRelayPairError,
+                        onDismissPairError = { ownRelayPairError = null },
+                        onRefresh = { scope.launch { loadOwnRelayHosts() } },
+                        onChangeRelay = { showOwnRelaySetupSheet = true },
+                        onClearRelay = {
+                            app.clearOwnRelayDiscovery()
+                            ownRelayResult = null
+                            ownRelayPairError = null
+                        },
+                        onPair = { host ->
+                            ownRelayPairError = null
+                            activeAccountPair = host
+                        },
+                        onPairAll = { hosts ->
+                            ownRelayPairError = null
+                            activeGroupPair = hosts
+                        },
+                        horizontalPadding = 16.dp,
+                    )
+                }
+            }
+
             // Add computer entry card.
             if (ui.hosts.isNotEmpty()) {
                 item {
@@ -1158,7 +1220,10 @@ fun HostsListScreen(
         ModalBottomSheet(
             onDismissRequest = {
                 activeAccountPair = null
-                scope.launch { loadAccountComputers() }
+                scope.launch {
+                    loadAccountComputers()
+                    loadOwnRelayHosts()
+                }
             },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
             containerColor = colors.card,
@@ -1166,18 +1231,29 @@ fun HostsListScreen(
             AccountPairingModalContent(
                 app = app,
                 target = targetHost,
-                accountId = currentAccountId,
+                accountId = if (targetHost.ownRelay != null) null else currentAccountId,
                 onPaired = { known ->
                     activeAccountPair = null
                     pairedSuccessHost = known
-                    scope.launch { loadAccountComputers() }
+                    scope.launch {
+                        loadAccountComputers()
+                        loadOwnRelayHosts()
+                    }
                 },
                 onFailed = { failure ->
                     activeAccountPair = null
                     if (failure != null) {
-                        accountPairError = describeAccountPairFailure(targetHost.name, failure)
+                        val message = describeAccountPairFailure(targetHost.name, failure, targetHost.ownRelay)
+                        if (targetHost.ownRelay != null) {
+                            ownRelayPairError = message
+                        } else {
+                            accountPairError = message
+                        }
                     }
-                    scope.launch { loadAccountComputers() }
+                    scope.launch {
+                        loadAccountComputers()
+                        loadOwnRelayHosts()
+                    }
                 },
             )
         }
@@ -1187,7 +1263,10 @@ fun HostsListScreen(
         ModalBottomSheet(
             onDismissRequest = {
                 activeGroupPair = null
-                scope.launch { loadAccountComputers() }
+                scope.launch {
+                    loadAccountComputers()
+                    loadOwnRelayHosts()
+                }
             },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
             containerColor = colors.card,
@@ -1195,13 +1274,34 @@ fun HostsListScreen(
             GroupAccountPairingModalContent(
                 app = app,
                 targets = targets,
-                accountId = currentAccountId,
+                accountId = if (targets.any { it.ownRelay != null }) null else currentAccountId,
                 onDismiss = {
                     activeGroupPair = null
-                    scope.launch { loadAccountComputers() }
+                    scope.launch {
+                        loadAccountComputers()
+                        loadOwnRelayHosts()
+                    }
                 },
             )
         }
+    }
+
+    if (showOwnRelaySetupSheet) {
+        OwnRelayDiscoverySetupSheet(
+            summary = ui.ownRelayDiscovery,
+            onSave = { link -> app.saveOwnRelayDiscovery(link) },
+            onClear = {
+                app.clearOwnRelayDiscovery()
+                ownRelayResult = null
+                ownRelayPairError = null
+            },
+            onSaved = {
+                showOwnRelaySetupSheet = false
+                ownRelayPairError = null
+                scope.launch { loadOwnRelayHosts() }
+            },
+            onDismiss = { showOwnRelaySetupSheet = false },
+        )
     }
 
     pairedSuccessHost?.let { paired ->
@@ -1236,6 +1336,19 @@ internal fun filterUndiscoveredAccountComputers(
         if (derivedId in pairedHostIds) return@filter false
     }
     true
+}
+
+/**
+ * 过滤自建中继发现的在线主机列表，排除当前设备已配对的电脑（按公钥派生 ID 或 relayId 匹配）。
+ */
+internal fun filterUndiscoveredOwnRelayHosts(
+    hosts: List<AccountHost>,
+    pairedHostIds: Set<String>,
+    pairedRelayIds: Set<String>,
+): List<AccountHost> = hosts.filter { host ->
+    if (host.relayId in pairedRelayIds) return@filter false
+    val derivedId = KnownHost(name = "", publicKey = host.publicKey).id
+    derivedId !in pairedHostIds
 }
 
 @Composable
@@ -1540,6 +1653,7 @@ fun AddComputerScreen(
     val _recomposeGuard = langVersion
     val ui by app.state.collectAsState()
     val accountStatus by app.account.status.collectAsState()
+    val knownHosts by app.knownHostStore.hostsFlow.collectAsState()
     val regionSnapshot by app.regionSnapshot.collectAsState()
     val colors = Palette.colors
     val scope = rememberCoroutineScope()
@@ -1555,11 +1669,28 @@ fun AddComputerScreen(
     var computersFailed by remember { mutableStateOf(false) }
     var loadingDiscovery by remember { mutableStateOf(false) }
 
+    // 自建中继免账号发现状态（无论是否登录官方账号均可使用）
+    var ownRelayResult by remember { mutableStateOf<OwnRelayHosts?>(null) }
+    var loadingOwnRelay by remember { mutableStateOf(false) }
+    var ownRelayPairError by remember { mutableStateOf<String?>(null) }
+    var showOwnRelaySetupSheet by remember { mutableStateOf(false) }
+    var ownRelaySetupPrefill by remember { mutableStateOf<String?>(null) }
+
     // Active 6-digit account pairing modal and post-pairing D4 one-way success sheet state.
     var activeAccountPair by remember { mutableStateOf<AccountHost?>(null) }
     var activeGroupPair by remember { mutableStateOf<List<AccountHost>?>(null) }
     var accountPairError by remember { mutableStateOf<String?>(null) }
     var pairedSuccessHost by remember { mutableStateOf<KnownHost?>(null) }
+
+    val pairedHostIds = remember(knownHosts) { knownHosts.mapTo(HashSet()) { it.id } }
+    val pairedRelayIds = remember(knownHosts) { knownHosts.mapNotNullTo(HashSet()) { it.relay?.id } }
+    val ownRelayHosts = remember(ownRelayResult, pairedHostIds, pairedRelayIds) {
+        filterUndiscoveredOwnRelayHosts(
+            hosts = (ownRelayResult as? OwnRelayHosts.Listed)?.hosts.orEmpty(),
+            pairedHostIds = pairedHostIds,
+            pairedRelayIds = pairedRelayIds,
+        )
+    }
 
     // Inline paste-link pairing panel state
     var showPasteInline by remember { mutableStateOf(false) }
@@ -1587,8 +1718,23 @@ fun AddComputerScreen(
         loadingDiscovery = false
     }
 
+    suspend fun loadOwnRelayHosts() {
+        if (ui.ownRelayDiscovery == null) {
+            ownRelayResult = null
+            loadingOwnRelay = false
+            return
+        }
+        loadingOwnRelay = true
+        ownRelayResult = app.ownRelayDiscoveryHosts()
+        loadingOwnRelay = false
+    }
+
     LaunchedEffect(isSignedIn, ui.hosts.size) {
         if (isSignedIn) loadAccountComputers()
+    }
+
+    LaunchedEffect(ui.ownRelayDiscovery, knownHosts.size) {
+        loadOwnRelayHosts()
     }
 
     Column(
@@ -1600,12 +1746,17 @@ fun AddComputerScreen(
         HostPageTopBar(
             title = KettuStrings.t("Add a computer"),
             onBack = onBack,
-            trailing = if (isSignedIn) {
+            trailing = if (isSignedIn || ui.ownRelayDiscovery != null) {
                 {
                     HostTopBarIconButton(
                         icon = KettuIcon.Refresh,
-                        enabled = !loadingDiscovery,
-                        onClick = { scope.launch { loadAccountComputers() } },
+                        enabled = !loadingDiscovery && !loadingOwnRelay,
+                        onClick = {
+                            scope.launch {
+                                if (isSignedIn) loadAccountComputers()
+                                if (ui.ownRelayDiscovery != null) loadOwnRelayHosts()
+                            }
+                        },
                     )
                 }
             } else null,
@@ -1708,6 +1859,56 @@ fun AddComputerScreen(
                 }
             }
 
+            // 自建中继免账号发现区域（无论是否登录官方账号均展示）
+            item(key = "add_computer_own_relay_discovery") {
+                val savedOwnRelay = ui.ownRelayDiscovery
+                if (savedOwnRelay == null) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        KettuSectionHeader(title = KettuStrings.t("On your own relay"))
+                        KettuCard(modifier = Modifier.fillMaxWidth(), padding = PaddingValues(0.dp)) {
+                            HostNavRow(
+                                title = KettuStrings.t("Find on your own relay"),
+                                subtitle = KettuStrings.t("Save your kettu-relay link to discover online computers without a Kettu account."),
+                                icon = KettuIcon.Relay,
+                                iconTint = colors.primaryInk,
+                                onClick = {
+                                    ownRelaySetupPrefill = null
+                                    showOwnRelaySetupSheet = true
+                                },
+                            )
+                        }
+                    }
+                } else {
+                    OwnRelayDiscoveryCardSection(
+                        summary = savedOwnRelay,
+                        result = ownRelayResult,
+                        hosts = ownRelayHosts,
+                        loading = loadingOwnRelay,
+                        pairError = ownRelayPairError,
+                        onDismissPairError = { ownRelayPairError = null },
+                        onRefresh = { scope.launch { loadOwnRelayHosts() } },
+                        onChangeRelay = {
+                            ownRelaySetupPrefill = null
+                            showOwnRelaySetupSheet = true
+                        },
+                        onClearRelay = {
+                            app.clearOwnRelayDiscovery()
+                            ownRelayResult = null
+                            ownRelayPairError = null
+                        },
+                        onPair = { host ->
+                            ownRelayPairError = null
+                            activeAccountPair = host
+                        },
+                        onPairAll = { hosts ->
+                            ownRelayPairError = null
+                            activeGroupPair = hosts
+                        },
+                        horizontalPadding = 0.dp,
+                    )
+                }
+            }
+
             // 扫码与粘贴配对入口
             item {
                 KettuSectionHeader(title = KettuStrings.t("Pair with a code"))
@@ -1768,6 +1969,24 @@ fun AddComputerScreen(
                                 HostBanner(
                                     text = ownRelayLinkInPairingHint(),
                                     tone = "warn",
+                                    actionLabel = KettuStrings.t("Use for discovery"),
+                                    onAction = {
+                                        val candidate = pasteText.trim()
+                                        when (app.saveOwnRelayDiscovery(candidate)) {
+                                            is SaveOwnRelayDiscoveryResult.Saved -> {
+                                                pasteText = ""
+                                                pasteError = null
+                                                pasteFailure = null
+                                                showPasteInline = false
+                                                app.showToast(KettuStrings.t("Self-hosted relay saved"))
+                                                scope.launch { loadOwnRelayHosts() }
+                                            }
+                                            is SaveOwnRelayDiscoveryResult.Failed -> {
+                                                ownRelaySetupPrefill = candidate
+                                                showOwnRelaySetupSheet = true
+                                            }
+                                        }
+                                    },
                                 )
                             } else if (pasteText.isNotBlank() && parsedPreview == null && shortCodePreview == null) {
                                 SelectionContainer {
@@ -2020,26 +2239,44 @@ fun AddComputerScreen(
         }
     }
 
-    // Same-account 6-digit verification code pairing sheet.
+    // Same-account / own-relay 6-digit verification code pairing sheet.
     activeAccountPair?.let { targetHost ->
         ModalBottomSheet(
-            onDismissRequest = { activeAccountPair = null },
+            onDismissRequest = {
+                activeAccountPair = null
+                scope.launch {
+                    if (isSignedIn) loadAccountComputers()
+                    if (ui.ownRelayDiscovery != null) loadOwnRelayHosts()
+                }
+            },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
             containerColor = colors.card,
         ) {
             AccountPairingModalContent(
                 app = app,
                 target = targetHost,
-                accountId = currentAccountId,
+                accountId = if (targetHost.ownRelay != null) null else currentAccountId,
                 onPaired = { known ->
                     activeAccountPair = null
                     pairedSuccessHost = known
-                    scope.launch { loadAccountComputers() }
+                    scope.launch {
+                        if (isSignedIn) loadAccountComputers()
+                        if (ui.ownRelayDiscovery != null) loadOwnRelayHosts()
+                    }
                 },
                 onFailed = { failure ->
                     activeAccountPair = null
                     if (failure != null) {
-                        accountPairError = describeAccountPairFailure(targetHost.name, failure)
+                        val message = describeAccountPairFailure(targetHost.name, failure, targetHost.ownRelay)
+                        if (targetHost.ownRelay != null) {
+                            ownRelayPairError = message
+                        } else {
+                            accountPairError = message
+                        }
+                    }
+                    scope.launch {
+                        if (isSignedIn) loadAccountComputers()
+                        if (ui.ownRelayDiscovery != null) loadOwnRelayHosts()
                     }
                 },
             )
@@ -2050,7 +2287,10 @@ fun AddComputerScreen(
         ModalBottomSheet(
             onDismissRequest = {
                 activeGroupPair = null
-                scope.launch { loadAccountComputers() }
+                scope.launch {
+                    if (isSignedIn) loadAccountComputers()
+                    if (ui.ownRelayDiscovery != null) loadOwnRelayHosts()
+                }
             },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
             containerColor = colors.card,
@@ -2058,13 +2298,39 @@ fun AddComputerScreen(
             GroupAccountPairingModalContent(
                 app = app,
                 targets = targets,
-                accountId = currentAccountId,
+                accountId = if (targets.any { it.ownRelay != null }) null else currentAccountId,
                 onDismiss = {
                     activeGroupPair = null
-                    scope.launch { loadAccountComputers() }
+                    scope.launch {
+                        if (isSignedIn) loadAccountComputers()
+                        if (ui.ownRelayDiscovery != null) loadOwnRelayHosts()
+                    }
                 },
             )
         }
+    }
+
+    if (showOwnRelaySetupSheet) {
+        OwnRelayDiscoverySetupSheet(
+            summary = ui.ownRelayDiscovery,
+            initialLink = ownRelaySetupPrefill,
+            onSave = { link -> app.saveOwnRelayDiscovery(link) },
+            onClear = {
+                app.clearOwnRelayDiscovery()
+                ownRelayResult = null
+                ownRelayPairError = null
+            },
+            onSaved = {
+                showOwnRelaySetupSheet = false
+                ownRelaySetupPrefill = null
+                ownRelayPairError = null
+                scope.launch { loadOwnRelayHosts() }
+            },
+            onDismiss = {
+                showOwnRelaySetupSheet = false
+                ownRelaySetupPrefill = null
+            },
+        )
     }
 
     pairedSuccessHost?.let { paired ->
@@ -2245,17 +2511,29 @@ internal fun AccountPairingModalContent(
     var step by remember { mutableStateOf<AccountPairing.Step>(AccountPairing.Step.Connecting) }
     var session by remember { mutableStateOf<AccountPairing?>(null) }
 
-    LaunchedEffect(target.relayId) {
+    val ownRelay = target.ownRelay
+
+    LaunchedEffect(target.relayId, ownRelay) {
         val deviceName = ui.chosenDeviceName ?: (Build.MODEL ?: "Android")
-        val pairing = AccountPairing.viaRelay(
-            host = target,
-            device = PairingDevice(name = deviceName, model = Build.MODEL ?: "Android"),
-            client = app.clientInfo,
-            deviceKey = { app.deviceKeyStore.key() },
-            store = app.knownHostStore,
-            accountId = accountId,
-            relayAccess = app.buildRelayAccess(),
-        )
+        val pairing = if (ownRelay != null) {
+            AccountPairing.viaOwnRelay(
+                host = target,
+                device = PairingDevice(name = deviceName, model = Build.MODEL ?: "Android"),
+                client = app.clientInfo,
+                deviceKey = { app.deviceKeyStore.key() },
+                store = app.knownHostStore,
+            )
+        } else {
+            AccountPairing.viaRelay(
+                host = target,
+                device = PairingDevice(name = deviceName, model = Build.MODEL ?: "Android"),
+                client = app.clientInfo,
+                deviceKey = { app.deviceKeyStore.key() },
+                store = app.knownHostStore,
+                accountId = accountId,
+                relayAccess = app.buildRelayAccess(),
+            )
+        }
         session = pairing
         pairing.steps().collect { next ->
             step = next
@@ -2299,8 +2577,10 @@ internal fun AccountPairingModalContent(
             color = colors.ink,
             textAlign = TextAlign.Center,
         )
+        val viaRelayText = ownRelay?.let { KettuStrings.tf("through %@", OwnRelay.name(it.url)) }
+            ?: KettuStrings.t("through the Kettu relay")
         Text(
-            text = "${platformDisplayName(target.platform)} · ${KettuStrings.t("through the Kettu relay")}",
+            text = "${platformDisplayName(target.platform)} · $viaRelayText",
             style = KettuType.facts,
             color = colors.ink3,
         )
@@ -2464,7 +2744,11 @@ internal fun offlineStatus(state: AccountComputer.State.Offline): String =
     state.lastSeenMs?.let { KettuStrings.tf("Offline · last seen %@", formatRelativeMs(it.toDouble())) }
         ?: KettuStrings.t("Offline")
 
-internal fun describeAccountPairFailure(name: String, failure: AccountPairingFailure): String = when (failure) {
+internal fun describeAccountPairFailure(
+    name: String,
+    failure: AccountPairingFailure,
+    ownRelay: OwnRelayEndpoint? = null,
+): String = when (failure) {
     AccountPairingFailure.REJECTED -> KettuStrings.tf("%@ declined this device.", name)
     AccountPairingFailure.VOID -> KettuStrings.tf("The request ended before %@ added this device.", name)
     AccountPairingFailure.SIGNED_OUT -> KettuStrings.tf("Sign in to your Kettu account to pair with %@.", name)
@@ -2473,8 +2757,57 @@ internal fun describeAccountPairFailure(name: String, failure: AccountPairingFai
     AccountPairingFailure.UPDATE_CLIENT -> KettuStrings.tf("Update Kettu on this device to pair with %@.", name)
     AccountPairingFailure.UPDATE_HOST -> KettuStrings.tf("Update Kettu on %@ to pair with this device.", name)
     AccountPairingFailure.WRONG_ACCOUNT -> KettuStrings.t("This computer belongs to a different Kettu account.")
-    AccountPairingFailure.HOST_OFFLINE, AccountPairingFailure.UNREACHABLE ->
+    AccountPairingFailure.HOST_OFFLINE, AccountPairingFailure.UNREACHABLE -> if (ownRelay != null) {
+        KettuStrings.tf("Couldn't reach %@ through %@.", name, OwnRelay.name(ownRelay.url))
+    } else {
         KettuStrings.tf("Couldn't reach %@ through the Kettu relay.", name)
+    }
+}
+
+/** 将自建中继发现链接输入错误映射为双语提示文案。 */
+internal fun describeOwnRelayDiscoveryInputError(error: OwnRelayDiscoveryInputError): String = when (error) {
+    OwnRelayDiscoveryInputError.INVALID_LINK -> KettuStrings.t(
+        "Not a valid self-hosted relay link. Paste the full link printed by kettu-relay (including #key=...).",
+    )
+    OwnRelayDiscoveryInputError.MISSING_KEY -> KettuStrings.t(
+        "This relay link is missing #key=.... Copy the full link printed by kettu-relay.",
+    )
+    OwnRelayDiscoveryInputError.KETTU_DOMAIN -> KettuStrings.t(
+        "That address belongs to Kettu's official relay. Enter your own kettu-relay address instead.",
+    )
+    OwnRelayDiscoveryInputError.INSECURE_HTTP -> KettuStrings.t(
+        "Self-hosted relay discovery requires https:// (plain http:// is only allowed for localhost).",
+    )
+    OwnRelayDiscoveryInputError.INVALID_PIN -> KettuStrings.t(
+        "Certificate pin is only valid with an https:// relay address.",
+    )
+    OwnRelayDiscoveryInputError.STORAGE_FAILED -> KettuStrings.t(
+        "Couldn't save the relay link securely on this device.",
+    )
+}
+
+/** 将自建中继发现请求错误状态映射为双语提示文案，正常返回列表时为 null。 */
+internal fun describeOwnRelayHostsProblem(result: OwnRelayHosts?): String? = when (result) {
+    OwnRelayHosts.KeyRefused -> KettuStrings.t(
+        "Relay access key was rejected or reset. Update your relay link.",
+    )
+    OwnRelayHosts.Unsupported -> KettuStrings.t(
+        "This kettu-relay version doesn't support computer discovery. Update kettu-relay and try again.",
+    )
+    OwnRelayHosts.Unreachable -> KettuStrings.t(
+        "Couldn't reach your own relay. Check the address, certificate pin, and network.",
+    )
+    is OwnRelayHosts.Listed, null -> null
+}
+
+/** 格式化已保存自建中继发现配置的脱敏副标题（仅含密钥尾号与证书 Pin 状态）。 */
+internal fun formatOwnRelayDiscoverySummary(summary: OwnRelayDiscoverySummary): String {
+    val maskedKey = "••••${summary.keyEnd}"
+    return if (summary.pinned) {
+        "$maskedKey · ${KettuStrings.t("Certificate pinned")}"
+    } else {
+        maskedKey
+    }
 }
 
 /** Describes the pairing code's route summary (LAN, official Kettu relay, own relay, or dual relay). */
@@ -2508,12 +2841,10 @@ internal fun describePairingCodeRoute(code: PairingCode, main: String = Relay.MA
     }
 }
 
-/** 用户误把 kettu-relay 打印的中继分享链接（含 `#key=`）粘贴到配对框时的引导文案。 */
-internal fun ownRelayLinkInPairingHint(): String = if (KettuStrings.isChinese()) {
-    "这是自建中继链接，不是电脑配对码。请先在电脑的「远程访问 › 自己的中继」中填入此链接，再扫码或粘贴电脑生成的配对码。"
-} else {
-    "That's a kettu-relay setup link, not a pairing code. Enter it in your computer's Remote access › Your own relay first, then paste the pairing code from the computer."
-}
+/** 用户将 kettu-relay 打印的中继分享链接（含 `#key=`）粘贴到配对框时的引导文案。 */
+internal fun ownRelayLinkInPairingHint(): String = KettuStrings.t(
+    "This is a self-hosted relay link, not a pairing code. You can save it for self-hosted relay discovery on this device, or configure it on your computer under Remote access › Your own relay.",
+)
 
 internal fun describePairingError(error: Throwable): String = when (error) {
     is PairingException.CodeNotValid -> KettuStrings.t("This pairing code expired or was replaced. Show a new code on the computer.")
@@ -3098,7 +3429,22 @@ fun PairingScreen(
                         }
                         if (isOwnRelayLink) {
                             Spacer(Modifier.height(8.dp))
-                            HostBanner(text = ownRelayLinkInPairingHint(), tone = "warn")
+                            HostBanner(
+                                text = ownRelayLinkInPairingHint(),
+                                tone = "warn",
+                                actionLabel = KettuStrings.t("Use for discovery"),
+                                onAction = {
+                                    when (val res = app.saveOwnRelayDiscovery(rawCode.trim())) {
+                                        is SaveOwnRelayDiscoveryResult.Saved -> {
+                                            app.showToast(KettuStrings.t("Self-hosted relay saved"))
+                                            onNavigate(AppRoute.AddComputer)
+                                        }
+                                        is SaveOwnRelayDiscoveryResult.Failed -> {
+                                            errorText = describeOwnRelayDiscoveryInputError(res.error)
+                                        }
+                                    }
+                                },
+                            )
                         }
                     }
                 }
@@ -3278,6 +3624,9 @@ internal fun PairedHostSuccessSheet(
         (liveHostState?.effectiveVersion ?: host.version)?.takeIf { it.isNotBlank() }?.let {
             parts.add("Kettu $it")
         }
+        val isOfficial: (String) -> Boolean = { origin ->
+            Relay.isTrusted(origin, relayMain) || regionSnapshot.isKnownOrigin(origin)
+        }
         if (liveHostState != null && liveHostState.linkVisual == HostLinkVisual.Online) {
             parts.add(
                 RelayDisplay.formatHostDetailCurrentRoute(
@@ -3286,9 +3635,11 @@ internal fun PairedHostSuccessSheet(
                     main = relayMain,
                 ),
             )
-        } else if (host.relay?.ownEndpoint(relayMain) != null && host.relay?.officialUrls(relayMain).orEmpty().isNotEmpty()) {
+        } else if (host.relay?.ownEndpoint(relayMain, isOfficial) != null &&
+            host.relay?.officialUrls(relayMain, isOfficial).orEmpty().isNotEmpty()
+        ) {
             parts.add(KettuStrings.t("Dual relay"))
-        } else if (host.relay?.ownEndpoint(relayMain) != null) {
+        } else if (host.relay?.ownEndpoint(relayMain, isOfficial) != null) {
             parts.add(KettuStrings.t("Own relay"))
         } else if (host.relay != null) {
             parts.add(KettuStrings.t("Official relay"))
@@ -3442,16 +3793,27 @@ internal fun GroupAccountPairingModalContent(
             orderedHosts.map { target ->
                 GroupPairingMemberState(
                     host = target,
-                    pairing = AccountPairing.viaRelay(
-                        host = target,
-                        device = PairingDevice(name = deviceName, model = Build.MODEL ?: "Android"),
-                        client = app.clientInfo,
-                        deviceKey = { app.deviceKeyStore.key() },
-                        store = app.knownHostStore,
-                        accountId = accountId,
-                        group = group,
-                        relayAccess = app.buildRelayAccess(),
-                    ),
+                    pairing = if (target.ownRelay != null) {
+                        AccountPairing.viaOwnRelay(
+                            host = target,
+                            device = PairingDevice(name = deviceName, model = Build.MODEL ?: "Android"),
+                            client = app.clientInfo,
+                            deviceKey = { app.deviceKeyStore.key() },
+                            store = app.knownHostStore,
+                            group = group,
+                        )
+                    } else {
+                        AccountPairing.viaRelay(
+                            host = target,
+                            device = PairingDevice(name = deviceName, model = Build.MODEL ?: "Android"),
+                            client = app.clientInfo,
+                            deviceKey = { app.deviceKeyStore.key() },
+                            store = app.knownHostStore,
+                            accountId = accountId,
+                            group = group,
+                            relayAccess = app.buildRelayAccess(),
+                        )
+                    },
                 )
             },
         )
@@ -3516,6 +3878,18 @@ internal fun GroupAccountPairingModalContent(
             color = colors.ink,
             textAlign = TextAlign.Center,
         )
+        val groupOwnRelayUrl = remember(members) {
+            val urls = members.mapNotNull { it.host.ownRelay?.url }.distinct()
+            if (urls.size == 1 && members.all { it.host.ownRelay != null }) urls.first() else null
+        }
+        if (groupOwnRelayUrl != null) {
+            Text(
+                text = KettuStrings.tf("through %@", OwnRelay.name(groupOwnRelayUrl)),
+                style = KettuType.facts,
+                color = colors.ink3,
+                textAlign = TextAlign.Center,
+            )
+        }
 
         VerificationCodeBox(
             code = groupCode ?: "------",
@@ -3587,7 +3961,8 @@ internal fun GroupAccountPairingModalContent(
                                 is AccountPairing.Step.Compare ->
                                     KettuStrings.t("Waiting to be added there or on another of your devices")
                                 is AccountPairing.Step.Added -> KettuStrings.t("Added")
-                                is AccountPairing.Step.Failed -> describeAccountPairFailure(member.host.name, st.failure)
+                                is AccountPairing.Step.Failed ->
+                                    describeAccountPairFailure(member.host.name, st.failure, member.host.ownRelay)
                             }
                             val statusColor = when (member.step) {
                                 is AccountPairing.Step.Added -> colors.success
@@ -3935,6 +4310,457 @@ private fun ScannerReticleOverlay(
                 topLeft = Offset(left + 12.dp.toPx(), lineY),
                 size = Size(frameSize - 24.dp.toPx(), 2.5.dp.toPx()),
             )
+        }
+    }
+}
+
+// ============================================================================
+// 自建中继免账号发现区块、在线电脑行与安全链接配置弹窗
+// ============================================================================
+
+/**
+ * 自建中继免账号发现区：展示已加密保存的自建中继摘要（域名、密钥尾号、Pin 状态）、
+ * 刷新/更换/清除操作、分错误态提示（KeyRefused / Unsupported / Unreachable）以及在线未配对电脑列表。
+ */
+@Composable
+internal fun OwnRelayDiscoveryCardSection(
+    summary: OwnRelayDiscoverySummary,
+    result: OwnRelayHosts?,
+    hosts: List<AccountHost>,
+    loading: Boolean,
+    pairError: String?,
+    onDismissPairError: () -> Unit,
+    onRefresh: () -> Unit,
+    onChangeRelay: () -> Unit,
+    onClearRelay: () -> Unit,
+    onPair: (AccountHost) -> Unit,
+    onPairAll: (List<AccountHost>) -> Unit,
+    horizontalPadding: Dp = 0.dp,
+) {
+    val colors = Palette.colors
+    val problemText = describeOwnRelayHostsProblem(result)
+
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        KettuSectionHeader(
+            title = KettuStrings.t("On your own relay"),
+            count = if (result is OwnRelayHosts.Listed) hosts.size else null,
+            trailing = {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(enabled = !loading, onClick = onRefresh)
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    if (loading) {
+                        DotMatrix(size = 12.dp, color = colors.ink3, animated = true)
+                    } else {
+                        KettuIconView(icon = KettuIcon.Refresh, size = 13.dp, tint = colors.ink3)
+                    }
+                    Text(
+                        text = KettuStrings.t("Refresh"),
+                        style = KettuType.facts,
+                        color = colors.ink3,
+                    )
+                }
+            },
+        )
+
+        if (!pairError.isNullOrBlank()) {
+            HostBanner(
+                text = pairError,
+                tone = "danger",
+                onDismiss = onDismissPairError,
+                modifier = Modifier.padding(horizontal = horizontalPadding),
+            )
+        }
+
+        KettuCard(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = horizontalPadding),
+            padding = PaddingValues(0.dp),
+        ) {
+            // 顶部摘要栏：展示当前自建中继域名、密钥尾号与证书 Pin 状态，提供快捷更换与清除入口
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 11.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(colors.subtle),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    KettuIconView(icon = KettuIcon.Relay, size = 17.dp, tint = colors.primaryInk)
+                }
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = summary.displayName,
+                        style = KettuType.rowTitle,
+                        color = colors.ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = formatOwnRelayDiscoverySummary(summary),
+                        style = KettuType.facts,
+                        color = colors.ink3,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                KettuButton(
+                    text = KettuStrings.t("Change"),
+                    style = KettuButtonStyle.Subtle,
+                    compact = true,
+                    onClick = onChangeRelay,
+                )
+                KettuButton(
+                    text = KettuStrings.t("Clear"),
+                    style = KettuButtonStyle.Ghost,
+                    compact = true,
+                    onClick = onClearRelay,
+                )
+            }
+
+            HostCardDivider(startIndent = 0.dp)
+
+            when {
+                loading && result == null -> {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        DotMatrix(size = 14.dp, color = colors.ink3, animated = true)
+                        Text(
+                            text = KettuStrings.t("Looking for computers on your own relay…"),
+                            style = KettuType.facts,
+                            color = colors.ink3,
+                        )
+                    }
+                }
+                problemText != null -> {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        KettuIconView(
+                            icon = KettuIcon.AlertCircle,
+                            size = 18.dp,
+                            tint = if (result == OwnRelayHosts.KeyRefused) colors.dangerStrong else colors.warning,
+                        )
+                        SelectionContainer(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = problemText,
+                                style = KettuType.facts,
+                                color = if (result == OwnRelayHosts.KeyRefused) colors.dangerStrong else colors.ink2,
+                            )
+                        }
+                        if (result == OwnRelayHosts.KeyRefused) {
+                            KettuButton(
+                                text = KettuStrings.t("Update link"),
+                                style = KettuButtonStyle.Subtle,
+                                compact = true,
+                                onClick = onChangeRelay,
+                            )
+                        } else {
+                            KettuButton(
+                                text = KettuStrings.t("Try again"),
+                                style = KettuButtonStyle.Subtle,
+                                compact = true,
+                                enabled = !loading,
+                                onClick = onRefresh,
+                            )
+                        }
+                    }
+                }
+                hosts.isEmpty() -> {
+                    Text(
+                        text = KettuStrings.t(
+                            "No unpaired online computers on this relay yet. Make sure your computer uses this relay and allows discovery.",
+                        ),
+                        style = KettuType.facts,
+                        color = colors.ink3,
+                        modifier = Modifier.padding(14.dp),
+                    )
+                }
+                else -> {
+                    hosts.forEachIndexed { idx, host ->
+                        if (idx > 0) HostCardDivider()
+                        OwnRelayDiscoveredHostRow(
+                            host = host,
+                            onPair = { onPair(host) },
+                        )
+                    }
+                    if (hosts.size >= 2) {
+                        HostCardDivider()
+                        HostNavRow(
+                            title = KettuStrings.tf("Connect all %lld with one code", hosts.size),
+                            icon = KettuIcon.Link,
+                            iconTint = colors.primaryInk,
+                            titleColor = colors.primaryInk,
+                            onClick = { onPairAll(hosts) },
+                        )
+                    }
+                }
+            }
+        }
+
+        Text(
+            text = KettuStrings.t(
+                "Connecting shows a 6-digit code on both devices. Confirm it on that computer or on another paired device.",
+            ),
+            style = KettuType.facts,
+            color = colors.ink3,
+            modifier = Modifier.padding(horizontal = horizontalPadding + 4.dp),
+        )
+    }
+}
+
+/** 自建中继发现列表中的单台在线电脑条目。 */
+@Composable
+private fun OwnRelayDiscoveredHostRow(
+    host: AccountHost,
+    onPair: () -> Unit,
+) {
+    val colors = Palette.colors
+    val relayLabel = host.ownRelay?.let { OwnRelay.name(it.url) }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(36.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(colors.subtle),
+            contentAlignment = Alignment.Center,
+        ) {
+            HostSystemIcon(system = host.platform, size = 19.dp, tint = colors.ink)
+        }
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = host.name,
+                style = KettuType.rowTitle,
+                color = colors.ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                ConnectionStatusDot(state = HostLinkVisual.Online, size = 6.dp)
+                val subtitle = if (!relayLabel.isNullOrBlank()) {
+                    "${platformDisplayName(host.platform)} · $relayLabel"
+                } else {
+                    "${platformDisplayName(host.platform)} · ${KettuStrings.t("Online")}"
+                }
+                Text(
+                    text = subtitle,
+                    style = KettuType.facts,
+                    color = colors.ink3,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        KettuButton(
+            text = KettuStrings.t("Connect"),
+            compact = true,
+            onClick = onPair,
+        )
+    }
+}
+
+/**
+ * 自建中继免账号发现链接的配置/更换/清除底部弹窗（绝不回显已保存的明文 accessKey）。
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun OwnRelayDiscoverySetupSheet(
+    summary: OwnRelayDiscoverySummary?,
+    initialLink: String? = null,
+    onSave: (String) -> SaveOwnRelayDiscoveryResult,
+    onClear: () -> Unit,
+    onSaved: (OwnRelayDiscoverySummary) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = Palette.colors
+    val clipboard = LocalClipboardManager.current
+    var linkText by remember(initialLink) { mutableStateOf(initialLink.orEmpty()) }
+    var inputError by remember(initialLink) { mutableStateOf<String?>(null) }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = colors.card,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(RoundedCornerShape(11.dp))
+                        .background(colors.subtle),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    KettuIconView(icon = KettuIcon.Relay, size = 20.dp, tint = colors.primaryInk)
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (summary != null) {
+                            KettuStrings.t("Update self-hosted relay")
+                        } else {
+                            KettuStrings.t("Find on your own relay")
+                        },
+                        style = KettuType.navTitle.copy(fontSize = 18.sp),
+                        color = colors.ink,
+                    )
+                    Text(
+                        text = KettuStrings.t("No Kettu account needed."),
+                        style = KettuType.facts,
+                        color = colors.ink3,
+                    )
+                }
+            }
+
+            Text(
+                text = KettuStrings.t(
+                    "Paste the sharing link printed by kettu-relay (https://...#key=...). The access key is stored encrypted on this device and never sent to Kettu.",
+                ),
+                style = KettuType.facts,
+                color = colors.ink2,
+            )
+
+            if (summary != null) {
+                KettuCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    backgroundColor = colors.subtle,
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        KettuIconView(icon = KettuIcon.ShieldCheck, size = 18.dp, tint = colors.success)
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = summary.displayName,
+                                style = KettuType.rowTitle,
+                                color = colors.ink,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = formatOwnRelayDiscoverySummary(summary),
+                                style = KettuType.facts,
+                                color = colors.ink3,
+                            )
+                        }
+                    }
+                }
+            }
+
+            HostTextField(
+                value = linkText,
+                onValueChange = {
+                    linkText = it
+                    inputError = null
+                },
+                placeholder = "https://relay.example.com#key=krk_...",
+                mono = true,
+                singleLine = false,
+                minLines = 2,
+                maxLines = 4,
+            )
+
+            if (!inputError.isNullOrBlank()) {
+                HostBanner(
+                    text = inputError!!,
+                    tone = "danger",
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                KettuButton(
+                    text = KettuStrings.t("Paste"),
+                    icon = KettuIcon.Copy,
+                    style = KettuButtonStyle.Subtle,
+                    onClick = {
+                        val clip = clipboard.getText()?.text?.trim().orEmpty()
+                        if (clip.isNotEmpty()) {
+                            linkText = clip
+                            inputError = null
+                        }
+                    },
+                )
+                KettuButton(
+                    text = if (summary != null) KettuStrings.t("Save") else KettuStrings.t("Save & find"),
+                    icon = KettuIcon.Check,
+                    enabled = linkText.trim().isNotEmpty(),
+                    modifier = Modifier.weight(1f),
+                    onClick = {
+                        when (val res = onSave(linkText)) {
+                            is SaveOwnRelayDiscoveryResult.Saved -> {
+                                inputError = null
+                                onSaved(res.summary)
+                            }
+                            is SaveOwnRelayDiscoveryResult.Failed -> {
+                                inputError = describeOwnRelayDiscoveryInputError(res.error)
+                            }
+                        }
+                    },
+                )
+            }
+
+            if (summary != null) {
+                KettuButton(
+                    text = KettuStrings.t("Remove saved relay"),
+                    icon = KettuIcon.Trash,
+                    style = KettuButtonStyle.Danger,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = {
+                        onClear()
+                        onDismiss()
+                    },
+                )
+            }
+
+            KettuButton(
+                text = KettuStrings.t("Cancel"),
+                style = KettuButtonStyle.Subtle,
+                modifier = Modifier.fillMaxWidth(),
+                onClick = onDismiss,
+            )
+            Spacer(Modifier.height(6.dp))
         }
     }
 }

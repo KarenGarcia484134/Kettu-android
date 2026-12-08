@@ -37,6 +37,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
@@ -68,6 +69,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -88,6 +90,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
@@ -119,6 +122,7 @@ import sh.kettu.android.theme.KettuIconView
 import sh.kettu.android.theme.KettuType
 import sh.kettu.android.theme.LocalLanguageVersion
 import sh.kettu.android.theme.Palette
+import sh.kettu.android.theme.tabular
 import sh.kettu.android.ui.common.AccountAvatar
 import sh.kettu.android.ui.common.AlertDialog
 import sh.kettu.android.ui.common.AppUpdateDialogHost
@@ -138,6 +142,7 @@ import sh.kettu.android.ui.common.PHONE_TOP_BAR_HEIGHT_DP
 import sh.kettu.android.ui.common.RowDustHostOverlay
 import sh.kettu.android.ui.common.TopBarRefreshActionState
 import sh.kettu.android.ui.common.bottomSafeInsetPadding
+import sh.kettu.android.ui.common.collectSliceAsState
 import sh.kettu.android.ui.common.kettuGlass
 import sh.kettu.android.ui.common.kettuHazeSource
 import sh.kettu.android.ui.common.kettuPressScale
@@ -150,10 +155,14 @@ import sh.kettu.android.ui.hosts.PairingRequestSheetHost
 import sh.kettu.android.ui.newsession.NewSessionScreen
 import sh.kettu.android.ui.overview.OverviewDetailScreen
 import sh.kettu.android.ui.overview.OverviewScreen
-import sh.kettu.android.ui.overview.computeOverviewAttentionCount
+import sh.kettu.android.ui.overview.OverviewBadgeState
+import sh.kettu.android.ui.overview.OverviewBadgeTone
+import sh.kettu.android.ui.overview.computeOverviewBadgeState
+import sh.kettu.android.ui.overview.computeOverviewReadyCount
 import sh.kettu.android.ui.requests.FloatingRequestBar
 import sh.kettu.android.ui.requests.RequestSheetHost
 import sh.kettu.android.ui.requests.RequestStoreObserver
+import sh.kettu.android.ui.requests.rememberGlobalWaitingEntries
 import sh.kettu.android.ui.search.SearchScreen
 import sh.kettu.android.ui.session.SessionScreen
 import sh.kettu.android.ui.welcome.WelcomeScreen
@@ -192,7 +201,6 @@ fun KettuAppRoot(
     val crashNotice by app.crashReports.notice.collectAsState()
     val pendingRoute by app.pendingRoute.collectAsState()
     val pendingExternalNav by app.pendingExternalNav.collectAsState()
-    val requestState by app.requests.state.collectAsState()
     val dustCoordinator = rememberDustCoordinator()
     val colors = Palette.colors
 
@@ -214,41 +222,63 @@ fun KettuAppRoot(
         app.updateActiveNavigationSnapshot(backStacks.toMap())
     }
 
-    // Observe all paired hosts for global RequestStore (routines, pending requests, waiting task views).
-    val readingRequests = ui.phase == AppPhase.Main && (
+    val routeReadsRequests = ui.phase == AppPhase.Main && (
         tabRootInFront ||
-            requestState.sheetOpen ||
             activeRoute is AppRoute.Project ||
-            activeRoute is AppRoute.NoProject
+            activeRoute is AppRoute.NoProject ||
+            activeRoute is AppRoute.Overview
         )
-    RequestStoreObserver(app = app, readingRequests = readingRequests)
+    RequestStoreObserver(
+        app = app,
+        isMainPhase = ui.phase == AppPhase.Main,
+        readingRequests = routeReadsRequests,
+    )
 
-    fun pushRoute(route: AppRoute) {
-        app.setComputerMenuOpen(false)
-        val stack = backStacks[ui.section].orEmpty()
-        if (stack.lastOrNull() == route) return
-        backStacks[ui.section] = stack + route
-    }
-
-    fun popRouteIfNonEmpty(): Boolean {
-        val stack = backStacks[ui.section].orEmpty()
-        if (stack.isEmpty()) return false
-        backStacks[ui.section] = stack.dropLast(1)
-        return true
-    }
-
-    fun popRoute() {
-        popRouteIfNonEmpty()
-    }
-
-    fun selectSection(targetSection: AppSection) {
-        app.setComputerMenuOpen(false)
-        if (ui.section == targetSection) {
-            // 再次点击当前 Tab 返回该 Tab 根目录
-            backStacks[targetSection] = emptyList()
-        } else {
-            app.setSection(targetSection)
+    // 使用 remember 稳定顶层导航回调，避免每次 AppUiState 刷新都生成新 lambda 引发子树重组
+    val pushRoute: (AppRoute) -> Unit = remember(app, backStacks) {
+        { route: AppRoute ->
+            app.setComputerMenuOpen(false)
+            val sec = app.state.value.section
+            val stack = backStacks[sec].orEmpty()
+            if (stack.lastOrNull() != route) {
+                backStacks[sec] = stack + route
+            }
         }
+    }
+
+    val popRouteIfNonEmpty: () -> Boolean = remember(app, backStacks) {
+        {
+            val sec = app.state.value.section
+            val stack = backStacks[sec].orEmpty()
+            if (stack.isEmpty()) {
+                false
+            } else {
+                backStacks[sec] = stack.dropLast(1)
+                true
+            }
+        }
+    }
+
+    val popRoute: () -> Unit = remember(popRouteIfNonEmpty) {
+        {
+            popRouteIfNonEmpty()
+        }
+    }
+
+    val selectSection: (AppSection) -> Unit = remember(app, backStacks) {
+        { targetSection: AppSection ->
+            app.setComputerMenuOpen(false)
+            if (app.state.value.section == targetSection) {
+                // 再次点击当前 Tab 返回该 Tab 根目录
+                backStacks[targetSection] = emptyList()
+            } else {
+                app.setSection(targetSection)
+            }
+        }
+    }
+
+    val selectHost: (String?) -> Unit = remember(app) {
+        { hostId: String? -> app.pickComputer(hostId) }
     }
 
     // Handle contextual external navigation stacks planned by ExternalNavigationPlanner.
@@ -378,10 +408,10 @@ fun KettuAppRoot(
                         profile = accountStatus.accountOrNull?.profile,
                         activeRoute = activeRoute,
                         wideSplit = isWideSplit,
-                        onSelectSection = ::selectSection,
-                        onSelectHost = { app.pickComputer(it) },
-                        onNavigate = ::pushRoute,
-                        onBack = ::popRoute,
+                        onSelectSection = selectSection,
+                        onSelectHost = selectHost,
+                        onNavigate = pushRoute,
+                        onBack = popRoute,
                     )
                 } else {
                     PhoneMainShell(
@@ -394,9 +424,9 @@ fun KettuAppRoot(
                         profile = accountStatus.accountOrNull?.profile,
                         currentStack = currentStack,
                         predictiveBackState = predictiveBackState,
-                        onSelectSection = ::selectSection,
-                        onNavigate = ::pushRoute,
-                        onBack = ::popRoute,
+                        onSelectSection = selectSection,
+                        onNavigate = pushRoute,
+                        onBack = popRoute,
                     )
                 }
             }
@@ -406,8 +436,8 @@ fun KettuAppRoot(
         if (ui.phase == AppPhase.Main) {
             RequestSheetHost(
                 app = app,
-                tabRootInFront = tabRootInFront,
-                onNavigate = ::pushRoute,
+                canStayOpen = tabRootInFront || activeRoute is AppRoute.Overview,
+                onNavigate = pushRoute,
             )
         }
 
@@ -435,27 +465,15 @@ fun KettuAppRoot(
             }
         }
 
-        // 崩溃报告提示横幅（自动上浮在 RequestBar 与底部胶囊栏之上，避免互相遮挡）
-        val requestBarLift = if (tabRootInFront) requestState.barHeightDp.dp else 0.dp
-        Box(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(bottom = 86.dp + requestBarLift),
-            contentAlignment = Alignment.BottomCenter,
-        ) {
-            AnimatedVisibility(
-                visible = ui.phase == AppPhase.Main && activeRoute == null && crashNotice,
-                enter = slideInVertically { it } + fadeIn(),
-                exit = slideOutVertically { it } + fadeOut(),
-            ) {
-                CrashReportBanner(
-                    onSend = { pushRoute(AppRoute.PhoneReport(includeCrash = true)) },
-                    onDismiss = { app.crashReports.closeNotice() },
-                )
-            }
-        }
+        // 崩溃报告提示横幅（隔离 barHeightDp 订阅，常态无崩溃提示时零监听、零根部重组）
+        CrashReportBannerOverlay(
+            app = app,
+            visible = ui.phase == AppPhase.Main && activeRoute == null && crashNotice,
+            tabRootInFront = tabRootInFront,
+            onSend = remember(pushRoute) { { pushRoute(AppRoute.PhoneReport(includeCrash = true)) } },
+            onDismiss = remember(app) { { app.crashReports.closeNotice() } },
+            modifier = Modifier.align(Alignment.BottomCenter),
+        )
 
         // 全局应用内在线更新对话框（支持下载进度、SHA-256 校验与系统安装权限引导）
         AppUpdateDialogHost(updater = app.updater)
@@ -473,20 +491,57 @@ fun KettuAppRoot(
 }
 
 @Composable
+private fun CrashReportBannerOverlay(
+    app: AppModel,
+    visible: Boolean,
+    tabRootInFront: Boolean,
+    onSend: () -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val barHeightDp by app.requests.state.collectSliceAsState(visible, tabRootInFront) {
+        if (visible && tabRootInFront) it.barHeightDp else 0f
+    }
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(bottom = 86.dp + barHeightDp.dp),
+        contentAlignment = Alignment.BottomCenter,
+    ) {
+        AnimatedVisibility(
+            visible = visible,
+            enter = slideInVertically { it } + fadeIn(),
+            exit = slideOutVertically { it } + fadeOut(),
+        ) {
+            CrashReportBanner(
+                onSend = onSend,
+                onDismiss = onDismiss,
+            )
+        }
+    }
+}
+
+@Composable
 private fun HostActionErrorDialogHost(hosts: List<HostModel>) {
     val colors = Palette.colors
-    val hostPairs = hosts.map { it to it.state.collectAsState().value }
-    val firstActionError = remember(hostPairs) {
-        hostPairs.firstOrNull { !it.second.actionError.isNullOrBlank() }
+    // 仅订阅每台主机的 (name, actionError) 切片，避免流式会话刷新触发此弹窗宿主重组
+    val hostErrors = hosts.map { host ->
+        val slice by host.state.collectSliceAsState { it.name to it.actionError }
+        host to slice
+    }
+    val firstActionError = remember(hostErrors) {
+        hostErrors.firstOrNull { !it.second.second.isNullOrBlank() }
     }
     if (firstActionError != null) {
-        val (errHost, errState) = firstActionError
+        val (errHost, slice) = firstActionError
+        val (errHostName, errMessage) = slice
         AlertDialog(
             onDismissRequest = { errHost.clearActionError() },
             containerColor = colors.card,
             title = {
                 Text(
-                    text = errState.name,
+                    text = errHostName,
                     style = KettuType.navTitle,
                     color = colors.ink,
                 )
@@ -494,7 +549,7 @@ private fun HostActionErrorDialogHost(hosts: List<HostModel>) {
             text = {
                 SelectionContainer {
                     Text(
-                        text = errState.actionError.orEmpty(),
+                        text = errMessage.orEmpty(),
                         style = KettuType.body,
                         color = colors.ink2,
                     )
@@ -683,14 +738,21 @@ private fun PhoneMainShell(
     }
 
     val isDark = colors.isDark
+    // 用普通 Box + onSizeChanged 取代全屏 BoxWithConstraints（SubcomposeLayout），
+    // 容器宽度仅在 graphicsLayer 阶段读取，实现零重组测量。
+    val containerWidthPxState = remember { mutableFloatStateOf(1f) }
 
-    BoxWithConstraints(
+    Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(colors.app),
+            .background(colors.app)
+            .onSizeChanged { size ->
+                val w = size.width.toFloat().coerceAtLeast(1f)
+                if (containerWidthPxState.floatValue != w) {
+                    containerWidthPxState.floatValue = w
+                }
+            },
     ) {
-        val containerWidthPx = constraints.maxWidth.toFloat().coerceAtLeast(1f)
-
         layers.forEach { layer ->
             // 在滑动覆盖层左侧边缘绘制羽化投影，显式绑定独立 key 与该层专属 visualSource。
             if (layer.role == PhoneLayerRole.Overlay) {
@@ -702,16 +764,9 @@ private fun PhoneMainShell(
                             .graphicsLayer {
                                 val v = resolvePhoneLayerVisuals(layer.visualSource, isDark)
                                 alpha = v.edgeShadowAlpha
-                                translationX = v.overlayOffsetFraction * containerWidthPx - size.width
+                                translationX = v.overlayOffsetFraction * containerWidthPxState.floatValue - size.width
                             }
-                            .background(
-                                Brush.horizontalGradient(
-                                    0f to Color.Transparent,
-                                    0.45f to Color.Black.copy(alpha = 0.14f),
-                                    0.78f to Color.Black.copy(alpha = 0.48f),
-                                    1f to Color.Black,
-                                ),
-                            ),
+                            .background(PhoneTransitionEdgeShadowBrush),
                     )
                 }
             }
@@ -797,10 +852,20 @@ private fun PhoneMainShell(
     }
 }
 
+private val PhoneTransitionEdgeShadowBrush = Brush.horizontalGradient(
+    0f to Color.Transparent,
+    0.45f to Color.Black.copy(alpha = 0.14f),
+    0.78f to Color.Black.copy(alpha = 0.48f),
+    1f to Color.Black,
+)
+
 private val TabDockPillSpring = spring<Float>(
     dampingRatio = 0.78f,
     stiffness = 430f,
 )
+
+private val TabDockSelectedLabelStyle = KettuType.tag.copy(fontWeight = FontWeight.SemiBold)
+private val TabDockUnselectedLabelStyle = KettuType.tag.copy(fontWeight = FontWeight.Medium)
 
 private fun AppSection.tabOrder(): Int = when (this) {
     AppSection.Sessions -> 0
@@ -808,6 +873,31 @@ private fun AppSection.tabOrder(): Int = when (this) {
     AppSection.Routines -> 2
     AppSection.Usage -> 3
     AppSection.Accounts -> 4
+}
+
+/**
+ * 隔离顶栏磨砂遮罩的 160ms 透明度渐变动画：列表滚过 4dp 阈值时仅重组此纯遮罩层，
+ * 不再波及 PhoneTabRootContent、AnimatedContent、列表页或底栏。
+ */
+@Composable
+private fun PhoneTopBarGlassVeil(
+    scrolled: () -> Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val topBarVeilAlpha by animateFloatAsState(
+        targetValue = if (scrolled()) 1f else 0f,
+        animationSpec = tween(durationMillis = 160),
+        label = "phoneTopBarVeil",
+    )
+    if (topBarVeilAlpha > 0.001f) {
+        Box(
+            modifier = modifier.kettuGlass(
+                shape = RectangleShape,
+                style = KettuGlassStyle.Bar,
+                alpha = topBarVeilAlpha,
+            ),
+        )
+    }
 }
 
 @Composable
@@ -826,19 +916,31 @@ private fun PhoneTabRootContent(
     val hazeState = rememberKettuHazeState()
     val usageTopBarRefresh = remember { TopBarRefreshActionState() }
     val topBarScrolledBySection = remember { mutableStateMapOf<AppSection, Boolean>() }
+    // 为每个 Tab 记忆化独立的滚动上报回调，避免每次重组新建 lambda 导致子页面 LaunchedEffect 反复取消重启
+    val scrollReportersBySection = remember(topBarScrolledBySection) {
+        AppSection.entries.associateWith { targetSection ->
+            { scrolled: Boolean ->
+                if (topBarScrolledBySection[targetSection] != scrolled) {
+                    topBarScrolledBySection[targetSection] = scrolled
+                }
+            }
+        }
+    }
+    val currentScrollReporter = scrollReportersBySection.getValue(section)
+    val onOpenYou = remember(onNavigate) { { onNavigate(AppRoute.You) } }
+    val onOpenOverview = remember(onNavigate) { { onNavigate(AppRoute.Overview) } }
+    val onOpenSearch = remember(onNavigate) { { onNavigate(AppRoute.Search) } }
+    val onNewSession = remember(onNavigate, hostFilter) {
+        { onNavigate(AppRoute.NewSession(NewSessionTarget(hostId = hostFilter))) }
+    }
 
-    val topBarVeilAlpha by animateFloatAsState(
-        targetValue = if (topBarScrolledBySection[section] == true) 1f else 0f,
-        animationSpec = tween(durationMillis = 160),
-        label = "phoneTopBarVeil",
-    )
     val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val topBarOverlayPadding = statusBarTop + PHONE_TOP_BAR_HEIGHT_DP.dp
 
     CompositionLocalProvider(
         LocalKettuHazeState provides hazeState,
         LocalTopBarOverlayPadding provides topBarOverlayPadding,
-        LocalTopBarScrollReporter provides { scrolled -> topBarScrolledBySection[section] = scrolled },
+        LocalTopBarScrollReporter provides currentScrollReporter,
         LocalUsageTopBarRefreshState provides usageTopBarRefresh,
     ) {
         Box(
@@ -874,9 +976,7 @@ private fun PhoneTabRootContent(
                     label = "primaryTabTransition",
                 ) { activeSection ->
                     CompositionLocalProvider(
-                        LocalTopBarScrollReporter provides { scrolled ->
-                            topBarScrolledBySection[activeSection] = scrolled
-                        },
+                        LocalTopBarScrollReporter provides scrollReportersBySection.getValue(activeSection),
                     ) {
                         saveableStateHolder.SaveableStateProvider("tab_content:${activeSection.name}") {
                             PrimarySectionContent(
@@ -895,25 +995,18 @@ private fun PhoneTabRootContent(
                     .align(Alignment.TopCenter)
                     .fillMaxWidth(),
             ) {
-                if (topBarVeilAlpha > 0.001f) {
-                    Box(
-                        modifier = Modifier
-                            .matchParentSize()
-                            .kettuGlass(
-                                shape = RectangleShape,
-                                style = KettuGlassStyle.Bar,
-                                alpha = topBarVeilAlpha,
-                            ),
-                    )
-                }
+                PhoneTopBarGlassVeil(
+                    scrolled = { topBarScrolledBySection[section] == true },
+                    modifier = Modifier.matchParentSize(),
+                )
                 PhoneUnifiedTopBar(
                     app = app,
                     section = section,
                     hosts = hosts,
                     profile = profile,
-                    onOpenYou = { onNavigate(AppRoute.You) },
-                    onOpenOverview = { onNavigate(AppRoute.Overview) },
-                    onOpenSearch = { onNavigate(AppRoute.Search) },
+                    onOpenYou = onOpenYou,
+                    onOpenOverview = onOpenOverview,
+                    onOpenSearch = onOpenSearch,
                     onNavigate = onNavigate,
                 )
             }
@@ -934,7 +1027,7 @@ private fun PhoneTabRootContent(
                     section = section,
                     showLabels = showTabBarLabels,
                     onSelectSection = onSelectSection,
-                    onNewSession = { onNavigate(AppRoute.NewSession(NewSessionTarget(hostId = hostFilter))) },
+                    onNewSession = onNewSession,
                     // 外层已通过 bottomSafeInsetPadding 处理导航栏与屏幕圆角避让，底部仅保留 2.dp 呼吸间距与输入托盘对齐
                     modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 2.dp),
                 )
@@ -992,6 +1085,7 @@ private fun PhoneUnifiedTopBar(
             ) { activeSection ->
                 when (activeSection) {
                     AppSection.Sessions -> OverviewGlassActionButton(
+                        app = app,
                         hosts = hosts,
                         onClick = onOpenOverview,
                     )
@@ -1028,17 +1122,29 @@ private fun PhoneUnifiedTopBar(
 
 @Composable
 private fun OverviewGlassActionButton(
+    app: AppModel,
     hosts: List<HostModel>,
     onClick: () -> Unit,
 ) {
+    val colors = Palette.colors
     val hostPairs = hosts.map { it to it.state.collectAsState().value }
-    val overviewAttention = remember(hostPairs) { computeOverviewAttentionCount(hostPairs) }
+    val (waitingEntries, _) = rememberGlobalWaitingEntries(app)
+    val readyCount = remember(hostPairs) { computeOverviewReadyCount(hostPairs) }
+    val badge = remember(waitingEntries.size, readyCount) {
+        computeOverviewBadgeState(
+            waitingRequestCount = waitingEntries.size,
+            readyItemCount = readyCount,
+        )
+    }
+    val readyBg = if (colors.isDark) colors.raised else Color(0xFFE4E4E7)
     KettuGlassIconButton(
         icon = KettuIcon.Overview,
         contentDescription = KettuStrings.t("Overview"),
         onClick = onClick,
         iconSize = 18.dp,
-        badgeCount = overviewAttention,
+        badgeCount = if (badge.visible) badge.count else 0,
+        badgeContainerColor = if (badge.tone == OverviewBadgeTone.Ready) readyBg else Color.Unspecified,
+        badgeContentColor = if (badge.tone == OverviewBadgeTone.Ready) colors.ink2 else Color.Unspecified,
     )
 }
 
@@ -1091,15 +1197,18 @@ private fun PhoneFloatingBottomBar(
     modifier: Modifier = Modifier,
 ) {
     val colors = Palette.colors
+    val langVersion = LocalLanguageVersion.current
     val haptics = rememberKettuHaptics()
     val scope = rememberCoroutineScope()
-    val tabs = listOf(
-        Triple(AppSection.Sessions, KettuStrings.t("Sessions"), KettuIcon.Sessions),
-        Triple(AppSection.Artifacts, KettuStrings.t("Artifacts"), KettuIcon.Artifacts),
-        Triple(AppSection.Routines, KettuStrings.t("Routines"), KettuIcon.Routines),
-        Triple(AppSection.Usage, KettuStrings.t("Usage"), KettuIcon.Usage),
-        Triple(AppSection.Accounts, KettuStrings.t("Accounts"), KettuIcon.Users),
-    )
+    val tabs = remember(langVersion) {
+        listOf(
+            Triple(AppSection.Sessions, KettuStrings.t("Sessions"), KettuIcon.Sessions),
+            Triple(AppSection.Artifacts, KettuStrings.t("Artifacts"), KettuIcon.Artifacts),
+            Triple(AppSection.Routines, KettuStrings.t("Routines"), KettuIcon.Routines),
+            Triple(AppSection.Usage, KettuStrings.t("Usage"), KettuIcon.Usage),
+            Triple(AppSection.Accounts, KettuStrings.t("Accounts"), KettuIcon.Users),
+        )
+    }
     val dockHeight = if (showLabels) 58.dp else 54.dp
     val selectedIndex = tabs.indexOfFirst { it.first == section }.coerceAtLeast(0)
     val currentSelectedIndex by rememberUpdatedState(selectedIndex)
@@ -1184,20 +1293,22 @@ private fun PhoneFloatingBottomBar(
                 } else {
                     colors.subtle.copy(alpha = if (isDragging) 0.96f else 0.92f)
                 }
-                val pillSpecularBorder = if (colors.isDark) {
-                    Brush.verticalGradient(
-                        listOf(
-                            Color.White.copy(alpha = if (isDragging) 0.28f else 0.18f),
-                            Color.White.copy(alpha = 0.04f),
-                        ),
-                    )
-                } else {
-                    Brush.verticalGradient(
-                        listOf(
-                            Color.White.copy(alpha = if (isDragging) 0.95f else 0.75f),
-                            Color.Black.copy(alpha = 0.07f),
-                        ),
-                    )
+                val pillSpecularBorder = remember(colors.isDark, isDragging) {
+                    if (colors.isDark) {
+                        Brush.verticalGradient(
+                            listOf(
+                                Color.White.copy(alpha = if (isDragging) 0.28f else 0.18f),
+                                Color.White.copy(alpha = 0.04f),
+                            ),
+                        )
+                    } else {
+                        Brush.verticalGradient(
+                            listOf(
+                                Color.White.copy(alpha = if (isDragging) 0.95f else 0.75f),
+                                Color.Black.copy(alpha = 0.07f),
+                            ),
+                        )
+                    }
                 }
 
                 // Sliding Liquid Glass lens positioned & stretched entirely in graphicsLayer for 120Hz fluidity.
@@ -1226,66 +1337,19 @@ private fun PhoneFloatingBottomBar(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     tabs.forEach { (tabSection, label, icon) ->
-                        val selected = section == tabSection
-                        val tabInteraction = remember { MutableInteractionSource() }
-                        val contentTint by animateColorAsState(
-                            targetValue = if (selected) colors.ink else colors.ink3,
-                            animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
-                            label = "tabItemTint",
-                        )
-                        val iconScale by animateFloatAsState(
-                            targetValue = if (selected) 1.06f else 1.0f,
-                            animationSpec = spring(dampingRatio = 0.72f, stiffness = 520f),
-                            label = "tabIconScale",
-                        )
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight()
-                                .semantics {
-                                    contentDescription = label
-                                    role = Role.Tab
-                                    this.selected = selected
+                        PhoneDockTabItem(
+                            tabSection = tabSection,
+                            label = label,
+                            icon = icon,
+                            selected = section == tabSection,
+                            showLabels = showLabels,
+                            onSelect = {
+                                if (section != tabSection) {
+                                    haptics.segmentTick()
                                 }
-                                .kettuPressScale(pressedScale = 0.90f, interactionSource = tabInteraction)
-                                .clickable(
-                                    interactionSource = tabInteraction,
-                                    indication = null,
-                                ) {
-                                    if (!selected) {
-                                        haptics.segmentTick()
-                                    }
-                                    onSelectSection(tabSection)
-                                },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.Center,
-                            ) {
-                                KettuIconView(
-                                    icon = icon,
-                                    size = if (showLabels) 19.dp else 21.dp,
-                                    tint = contentTint,
-                                    modifier = Modifier.graphicsLayer {
-                                        scaleX = iconScale
-                                        scaleY = iconScale
-                                    },
-                                )
-                                if (showLabels) {
-                                    Spacer(Modifier.height(2.dp))
-                                    Text(
-                                        text = label,
-                                        style = KettuType.tag.copy(
-                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                        ),
-                                        color = contentTint,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                            }
-                        }
+                                onSelectSection(tabSection)
+                            },
+                        )
                     }
                 }
             }
@@ -1323,6 +1387,72 @@ private fun PhoneFloatingBottomBar(
     }
 }
 
+/** 独立的底部 Dock 单个 Tab 项：将颜色与缩放动画的每帧重组严格隔离在单个图标内。 */
+@Composable
+private fun RowScope.PhoneDockTabItem(
+    tabSection: AppSection,
+    label: String,
+    icon: KettuIcon,
+    selected: Boolean,
+    showLabels: Boolean,
+    onSelect: () -> Unit,
+) {
+    val colors = Palette.colors
+    val tabInteraction = remember(tabSection) { MutableInteractionSource() }
+    val contentTint by animateColorAsState(
+        targetValue = if (selected) colors.ink else colors.ink3,
+        animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
+        label = "tabItemTint",
+    )
+    val iconScale by animateFloatAsState(
+        targetValue = if (selected) 1.06f else 1.0f,
+        animationSpec = spring(dampingRatio = 0.72f, stiffness = 520f),
+        label = "tabIconScale",
+    )
+    Box(
+        modifier = Modifier
+            .weight(1f)
+            .fillMaxHeight()
+            .semantics {
+                contentDescription = label
+                role = Role.Tab
+                this.selected = selected
+            }
+            .kettuPressScale(pressedScale = 0.90f, interactionSource = tabInteraction)
+            .clickable(
+                interactionSource = tabInteraction,
+                indication = null,
+                onClick = onSelect,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            KettuIconView(
+                icon = icon,
+                size = if (showLabels) 19.dp else 21.dp,
+                tint = contentTint,
+                modifier = Modifier.graphicsLayer {
+                    scaleX = iconScale
+                    scaleY = iconScale
+                },
+            )
+            if (showLabels) {
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = label,
+                    style = if (selected) TabDockSelectedLabelStyle else TabDockUnselectedLabelStyle,
+                    color = contentTint,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
 // ============================================================================
 // Tablet persistent sidebar + split detail shell
 // ============================================================================
@@ -1344,7 +1474,14 @@ private fun TabletMainShell(
 ) {
     val colors = Palette.colors
     val hostPairs: List<Pair<HostModel, HostUiState>> = hosts.map { it to it.state.collectAsState().value }
-    val overviewAttention = remember(hostPairs) { computeOverviewAttentionCount(hostPairs) }
+    val (waitingEntries, _) = rememberGlobalWaitingEntries(app)
+    val readyCount = remember(hostPairs) { computeOverviewReadyCount(hostPairs) }
+    val overviewBadge = remember(waitingEntries.size, readyCount) {
+        computeOverviewBadgeState(
+            waitingRequestCount = waitingEntries.size,
+            readyItemCount = readyCount,
+        )
+    }
     val isDetailRoute = activeRoute is AppRoute.Session ||
         activeRoute is AppRoute.RoutineRun ||
         activeRoute is AppRoute.BotPage ||
@@ -1430,7 +1567,8 @@ private fun TabletMainShell(
                 label = KettuStrings.t("Overview"),
                 icon = KettuIcon.Overview,
                 selected = activeRoute is AppRoute.Overview,
-                badge = overviewAttention,
+                badge = 0,
+                overviewBadge = overviewBadge,
                 onClick = { onNavigate(AppRoute.Overview) },
             )
             TabletNavRow(
@@ -1589,6 +1727,7 @@ private fun TabletNavRow(
     selected: Boolean,
     badge: Int,
     onClick: () -> Unit,
+    overviewBadge: OverviewBadgeState? = null,
 ) {
     val colors = Palette.colors
     Row(
@@ -1614,7 +1753,17 @@ private fun TabletNavRow(
             color = if (selected) colors.ink else colors.ink2,
             modifier = Modifier.weight(1f),
         )
-        if (badge > 0) {
+        if (overviewBadge != null) {
+            when (overviewBadge.tone) {
+                OverviewBadgeTone.Waiting -> AttentionCountBadge(count = overviewBadge.count)
+                OverviewBadgeTone.Ready -> Text(
+                    text = if (overviewBadge.count > 99) "99+" else overviewBadge.count.toString(),
+                    style = KettuType.tag.tabular,
+                    color = colors.ink3,
+                )
+                OverviewBadgeTone.None -> Unit
+            }
+        } else if (badge > 0) {
             AttentionCountBadge(count = badge)
         }
     }

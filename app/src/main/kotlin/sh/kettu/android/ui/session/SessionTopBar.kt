@@ -16,6 +16,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -24,6 +26,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import sh.kettu.android.app.AppModel
 import sh.kettu.android.app.HostUiState
 import sh.kettu.android.app.KettuStrings
 import sh.kettu.android.theme.KettuColors
@@ -36,10 +39,31 @@ import sh.kettu.android.ui.common.DashedFolderMark
 import sh.kettu.android.ui.common.HostLinkVisual
 import sh.kettu.android.ui.common.KettuGlassIconButton
 import sh.kettu.android.ui.common.ProjectIconMark
+import sh.kettu.android.ui.common.collectSliceAsState
 import sh.kettu.kit.model.ProjectIcon
 import sh.kettu.kit.model.PullRequest
 import sh.kettu.kit.model.PullRequestRef
 import sh.kettu.kit.model.SessionNavigationHelpers
+
+/**
+ * 计算单台主机下（排除当前正在查看会话后）其余活跃未归档会话的待审批计数。
+ * 供独立返回按钮按主机做 `distinctUntilChanged()` 整数切片订阅，避免流式内容更新触发会话页整页重组。
+ */
+internal fun computeHostOtherWaitingCount(
+    hostState: HostUiState,
+    excludedHostId: String,
+    excludedSessionId: String,
+): Int {
+    val total = hostState.waitingCount.coerceAtLeast(0)
+    if (hostState.id != excludedHostId) return total
+    val current = hostState.session(excludedSessionId)
+    val excluded = if (current != null && current.prepared == null && !hostState.isSessionArchived(current.id)) {
+        current.permissionCount.coerceAtLeast(0)
+    } else {
+        0
+    }
+    return (total - excluded).coerceAtLeast(0)
+}
 
 /**
  * Pure multi-host waiting permission counter excluding the currently open session
@@ -75,22 +99,27 @@ internal fun computeWaitingElsewhereCount(
  * 3. Git branch + colored GitHub PR `#N` badge + viewer count
  * 4. Project icon + project name + host name + viewer count
  */
+@Immutable
 internal sealed interface SessionTitleSubtitle {
+    @Immutable
     data class LinkNotice(
         val visual: HostLinkVisual,
         val label: String,
     ) : SessionTitleSubtitle
 
+    @Immutable
     data class SubSession(
         val label: String,
     ) : SessionTitleSubtitle
 
+    @Immutable
     data class GitContext(
         val branch: String?,
         val pr: PullRequestRef?,
         val openOn: Int,
     ) : SessionTitleSubtitle
 
+    @Immutable
     data class ProjectAndHost(
         val projectIcon: ProjectIcon?,
         val projectName: String?,
@@ -192,11 +221,64 @@ internal fun pullRequestLook(state: PullRequest.State?, colors: KettuColors): Pa
  */
 @Composable
 internal fun SessionTopBar(
+    app: AppModel,
+    currentHostId: String,
+    currentSessionId: String,
+    title: String,
+    subtitle: SessionTitleSubtitle,
+    isSubSession: Boolean,
+    onBack: () -> Unit,
+    onTitleClick: () -> Unit,
+    onPanelsClick: () -> Unit,
+) {
+    SessionTopBarFrame(
+        title = title,
+        subtitle = subtitle,
+        isSubSession = isSubSession,
+        backButton = {
+            SessionWaitingElsewhereBackButton(
+                app = app,
+                currentHostId = currentHostId,
+                currentSessionId = currentSessionId,
+                onClick = onBack,
+            )
+        },
+        onTitleClick = onTitleClick,
+        onPanelsClick = onPanelsClick,
+    )
+}
+
+@Composable
+internal fun SessionTopBar(
     title: String,
     subtitle: SessionTitleSubtitle,
     isSubSession: Boolean,
     otherWaitingCount: Int,
     onBack: () -> Unit,
+    onTitleClick: () -> Unit,
+    onPanelsClick: () -> Unit,
+) {
+    SessionTopBarFrame(
+        title = title,
+        subtitle = subtitle,
+        isSubSession = isSubSession,
+        backButton = {
+            SessionBackButton(
+                otherWaitingCount = otherWaitingCount,
+                onClick = onBack,
+            )
+        },
+        onTitleClick = onTitleClick,
+        onPanelsClick = onPanelsClick,
+    )
+}
+
+@Composable
+private fun SessionTopBarFrame(
+    title: String,
+    subtitle: SessionTitleSubtitle,
+    isSubSession: Boolean,
+    backButton: @Composable () -> Unit,
     onTitleClick: () -> Unit,
     onPanelsClick: () -> Unit,
 ) {
@@ -216,10 +298,7 @@ internal fun SessionTopBar(
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             // Leading 48dp slot: circular Back button with corner-anchored waiting-elsewhere badge
-            SessionBackButton(
-                otherWaitingCount = otherWaitingCount,
-                onClick = onBack,
-            )
+            backButton()
 
             // Centered stable dual-line title label
             SessionTitleLabel(
@@ -242,6 +321,37 @@ internal fun SessionTopBar(
         }
         HorizontalDivider(color = colors.lineSubtle, thickness = 0.5.dp)
     }
+}
+
+/**
+ * 独立订阅所有主机待审批计数切片的会话返回按钮：
+ * 将跨主机监听完全隔离在 48dp 返回按钮内，其他电脑流式输出不再引起整个 SessionScreen 重组。
+ */
+@Composable
+internal fun SessionWaitingElsewhereBackButton(
+    app: AppModel,
+    currentHostId: String,
+    currentSessionId: String,
+    onClick: () -> Unit,
+    badgeCutoutColor: Color = Palette.colors.app,
+) {
+    val hosts by app.state.collectSliceAsState { it.hosts }
+    var otherWaitingCount = 0
+    for (h in hosts) {
+        val count by h.state.collectSliceAsState(currentHostId, currentSessionId) { st ->
+            computeHostOtherWaitingCount(
+                hostState = st,
+                excludedHostId = currentHostId,
+                excludedSessionId = currentSessionId,
+            )
+        }
+        otherWaitingCount += count
+    }
+    SessionBackButton(
+        otherWaitingCount = otherWaitingCount,
+        onClick = onClick,
+        badgeCutoutColor = badgeCutoutColor,
+    )
 }
 
 @Composable

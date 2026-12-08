@@ -1,5 +1,6 @@
 package sh.kettu.android.app
 
+import androidx.compose.runtime.Stable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -244,6 +245,7 @@ data class SessionUiState(
  * - 实时应用流式补丁批处理，不触发无意义全量重建
  * - 支持离线队列、排队/立即插话、全量 15 种请求回答、模型/模式切换、换 Agent、侧聊与上翻加载更早历史
  */
+@Stable
 class SessionModel(
     val ref: SessionRef,
     private val host: HostModel,

@@ -41,6 +41,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -91,6 +92,7 @@ import sh.kettu.android.app.KettuStrings
 import sh.kettu.android.app.SessionRef
 import sh.kettu.android.app.TaskRef
 import sh.kettu.android.theme.AgentMark
+import sh.kettu.android.theme.KettuBrandIcon
 import sh.kettu.android.theme.KettuIcon
 import sh.kettu.android.theme.LocalLanguageVersion
 import sh.kettu.android.theme.KettuIconView
@@ -130,6 +132,7 @@ import sh.kettu.kit.model.ControlNoteEntry
 import sh.kettu.kit.model.ControlSurface
 import sh.kettu.kit.model.DeviceAccessEntry
 import sh.kettu.kit.model.FromDevice
+import sh.kettu.kit.model.FromSession
 import sh.kettu.kit.model.GitEntry
 import sh.kettu.kit.model.GitHubIssue
 import sh.kettu.kit.model.GitHubReference
@@ -183,10 +186,12 @@ import java.util.Locale
 // ============================================================================
 
 /** 对话流中的渲染单元（支持将连续的思考与工具调用合并为可折叠工作组）。 */
+@Immutable
 internal sealed interface SessionTimelineItem {
     val stableKey: String
     val contentType: String
 
+    @Immutable
     data class WorkGroup(
         val id: String,
         val steps: List<ThreadEntry>,
@@ -195,6 +200,7 @@ internal sealed interface SessionTimelineItem {
         override val contentType: String get() = "work_group"
     }
 
+    @Immutable
     data class Entry(
         val entry: ThreadEntry,
     ) : SessionTimelineItem {
@@ -202,6 +208,7 @@ internal sealed interface SessionTimelineItem {
         override val contentType: String get() = entry::class.simpleName ?: "entry"
     }
 
+    @Immutable
     data class WorkflowCard(
         val suggestion: WorkflowSuggestion,
     ) : SessionTimelineItem {
@@ -210,6 +217,7 @@ internal sealed interface SessionTimelineItem {
     }
 
     /** Per-turn file changes summary card rendered once the turn settles. */
+    @Immutable
     data class Changes(
         val id: String,
         val files: List<TurnFileChange>,
@@ -219,6 +227,7 @@ internal sealed interface SessionTimelineItem {
     }
 
     /** 整轮回复结束后的极简唯一底栏（1:1 对齐 iOS TurnFooter：用时 + 轻量复制/更多图标，绝不每条消息重复堆按钮）。 */
+    @Immutable
     data class TurnFooter(
         val id: String,
         val reply: AgentEntry,
@@ -233,6 +242,7 @@ internal sealed interface SessionTimelineItem {
 /**
  * 增量时间线分组结果，同时产出渲染时间线项目和本地兜底大纲，避免流式期间反复全表扫描。
  */
+@Immutable
 internal data class TimelineGroupResult(
     val items: List<SessionTimelineItem>,
     val localOutline: List<OutlineEntry>,
@@ -1593,6 +1603,137 @@ private fun MemoryWorkStepItem(
     }
 }
 
+/**
+ * Sender header inside a right-aligned inter-session or Kettu input card.
+ * Isolated in its own composable so only quoted cards observe host session summaries.
+ */
+@Composable
+private fun QuotedInputHeader(
+    entry: UserEntry,
+    host: HostModel,
+    onOpenSession: ((String) -> Unit)?,
+) {
+    val colors = Palette.colors
+    val from = entry.from
+    val hostState by host.state.collectAsState()
+    val sender = remember(hostState.sessions, from?.sessionId) {
+        from?.let { hostState.session(it.sessionId) }
+    }
+    val title = when {
+        entry.kettu == true -> "Kettu"
+        else -> sender?.title?.takeIf { it.isNotBlank() }
+            ?: from?.title?.takeIf { it.isNotBlank() }
+            ?: KettuStrings.t("Another session")
+    }
+    val canOpen = entry.kettu != true && from != null && sender != null && onOpenSession != null
+    Row(
+        modifier = Modifier
+            .then(
+                if (canOpen) {
+                    Modifier.clickable { onOpenSession?.invoke(from!!.sessionId) }
+                } else {
+                    Modifier
+                },
+            ),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        if (entry.kettu == true) {
+            KettuBrandIcon(size = 15.dp)
+        } else if (sender != null) {
+            AgentMark(agentId = sender.agentId, size = 14.dp)
+        }
+        Text(
+            text = title,
+            style = KettuType.tag.copy(
+                fontSize = 12.5.sp,
+                lineHeight = 17.sp,
+                fontWeight = FontWeight.Medium,
+            ),
+            color = colors.threadMuted,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false),
+        )
+        if (from != null && entry.kettu != true) {
+            KettuIconView(icon = KettuIcon.Reply, size = 12.dp, tint = colors.threadFaint)
+        }
+    }
+}
+
+/**
+ * Quiet left-aligned event line for Kettu's report that a turn another session started has ended.
+ */
+@Composable
+private fun SessionReportLine(
+    from: FromSession,
+    ended: FromSession.Ended,
+    host: HostModel,
+    onOpenSession: ((String) -> Unit)?,
+) {
+    val colors = Palette.colors
+    val hostState by host.state.collectAsState()
+    val sender = remember(hostState.sessions, from.sessionId) {
+        hostState.session(from.sessionId)
+    }
+    val title = sender?.title?.takeIf { it.isNotBlank() } ?: from.title?.takeIf { it.isNotBlank() }
+    val words = when (ended.stopReason) {
+        StopReason.END_TURN -> KettuStrings.tf("%@ finished", ended.agent)
+        StopReason.CANCELLED -> KettuStrings.tf("%@ was stopped", ended.agent)
+        null -> KettuStrings.tf("%@ failed", ended.agent)
+        StopReason.MAX_TOKENS, StopReason.MAX_TURN_REQUESTS, StopReason.REFUSAL ->
+            KettuStrings.tf("%@ stopped", ended.agent)
+    }
+    val (icon, tint) = when (ended.stopReason) {
+        StopReason.END_TURN -> KettuIcon.CheckCircle to colors.ok
+        null -> KettuIcon.AlertCircle to colors.dangerStrong
+        else -> KettuIcon.StopCircle to colors.threadFaint
+    }
+    val canOpen = sender != null && onOpenSession != null
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 4.dp)
+            .then(
+                if (canOpen) {
+                    Modifier.clickable { onOpenSession?.invoke(from.sessionId) }
+                } else {
+                    Modifier
+                },
+            ),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        KettuIconView(icon = icon, size = 14.dp, tint = tint)
+        Text(
+            text = words,
+            style = KettuType.body.copy(fontSize = 13.5.sp, lineHeight = 19.sp),
+            color = colors.threadMuted,
+            maxLines = 1,
+        )
+        if (title != null) {
+            Text(
+                text = "·",
+                style = KettuType.body.copy(fontSize = 13.5.sp, lineHeight = 19.sp),
+                color = colors.threadMuted,
+            )
+            Text(
+                text = title,
+                style = KettuType.body.copy(
+                    fontSize = 13.5.sp,
+                    lineHeight = 19.sp,
+                    fontWeight = FontWeight.Medium,
+                ),
+                color = colors.threadInk,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            KettuIconView(icon = KettuIcon.External, size = 12.dp, tint = colors.threadFaint)
+        }
+    }
+}
+
 // ============================================================================
 // 2. 用户消息气泡（1:1 对齐 iOS UserMessage：对称 20dp 圆角、零常驻按钮、长按呼出操作菜单）
 // ============================================================================
@@ -1609,7 +1750,20 @@ internal fun UserMessageBubble(
     onCopied: () -> Unit,
     onEditFromHere: (() -> Unit)? = null,
     onLinkClick: ((String) -> Unit)? = null,
+    onOpenSession: ((String) -> Unit)? = null,
 ) {
+    // Session-ended reports are quiet left-aligned event lines rather than input bubbles.
+    val reportFrom = entry.from
+    val reportEnded = reportFrom?.ended
+    if (reportFrom != null && reportEnded != null) {
+        SessionReportLine(
+            from = reportFrom,
+            ended = reportEnded,
+            host = host,
+            onOpenSession = onOpenSession,
+        )
+        return
+    }
     val colors = Palette.colors
     val clipboard = LocalClipboardManager.current
     val haptic = LocalHapticFeedback.current
@@ -1629,6 +1783,7 @@ internal fun UserMessageBubble(
         GenUiActionRow(notice = genUiNotice, onCopied = onCopied)
         return
     }
+    val isQuotedInput = entry.from != null || entry.kettu == true
     var showMenu by remember(entry.id) { mutableStateOf(false) }
     var expandedLong by rememberSaveable(entry.id) { mutableStateOf(false) }
     val isLongMessage = remember(text) { text.count { it == '\n' } >= 6 || text.length > 260 }
@@ -1639,7 +1794,7 @@ internal fun UserMessageBubble(
             showMenu = true
         }
     }
-    val bubbleShape = RoundedCornerShape(20.dp)
+    val bubbleShape = RoundedCornerShape(if (isQuotedInput) 16.dp else 20.dp)
     val showBubble = text.isNotEmpty() || otherRefs.isNotEmpty() || !entry.attached.isNullOrEmpty() || imageAttachments.isEmpty()
 
     Column(
@@ -1673,8 +1828,15 @@ internal fun UserMessageBubble(
                         onLongClick = openContextMenu,
                     )
                     .padding(horizontal = 14.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(if (isQuotedInput) 6.dp else 8.dp),
             ) {
+                if (isQuotedInput) {
+                    QuotedInputHeader(
+                        entry = entry,
+                        host = host,
+                        onOpenSession = onOpenSession,
+                    )
+                }
                 if (text.isNotEmpty()) {
                     val annotatedBubbleText = remember(text, highlightQuery, colors.searchMark, colors.control, onLinkClick) {
                         buildUserBubbleText(
@@ -1736,10 +1898,12 @@ internal fun UserMessageBubble(
             }
         }
 
-        // 来源脚注（仅在非本机发送、跨会话或 Steered 时低调展示于气泡下方，对齐 iOS）
+        // Footnote below the bubble for steered / paired-device provenance (sender header is already inside quoted cards).
         val metaParts = buildList {
             if (entry.steered == true) add(KettuStrings.t("Steered"))
-            entry.from?.let { f -> add(KettuStrings.tf("From %@", f.title ?: f.sessionId.take(8))) }
+            if (!isQuotedInput) {
+                entry.from?.let { f -> add(KettuStrings.tf("From %@", f.title ?: f.sessionId.take(8))) }
+            }
             entry.device?.let { d -> add(d.name) }
         }
         if (metaParts.isNotEmpty()) {

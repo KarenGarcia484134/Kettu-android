@@ -641,16 +641,193 @@ data class MarketSkillRepository(
     val skills: List<CatalogSkill> = emptyList(),
 )
 
-/** Kettu 内置 `kettu-*` Skill 描述。 */
+/** Kettu built-in `kettu-*` skill descriptor. */
 @Serializable
 data class BuiltInSkill(
     val name: String,
     val description: String = "",
     val enabled: Boolean? = null,
     val on: Boolean? = null,
+    val group: String? = null,
+    val disabledByGroup: Boolean? = null,
 ) {
     val isEnabled: Boolean get() = enabled ?: on ?: true
 }
+
+/** Single file entry inside a skill folder. */
+@Serializable
+data class SkillFileEntry(
+    val path: String,
+    val size: Int = 0,
+)
+
+/** Contents of a skill's SKILL.md and its file listing (`market.skillFiles`). */
+@Serializable
+data class SkillFilesResult(
+    val name: String = "",
+    val description: String = "",
+    val skillMd: String = "",
+    val files: List<SkillFileEntry> = emptyList(),
+    val truncated: Boolean? = null,
+)
+
+/** Conflict summary when previewing a local skill folder with a duplicate name. */
+@Serializable
+data class LocalSkillConflict(
+    val id: String,
+    val name: String,
+    val origin: String = "",
+    val description: String = "",
+    val skillMd: String = "",
+)
+
+/** Pre-flight preview of a local skill folder (`market.previewLocalSkill`). */
+@Serializable
+data class LocalSkillPreview(
+    val path: String,
+    val name: String,
+    val description: String = "",
+    val license: String? = null,
+    val allowedTools: List<String> = emptyList(),
+    val skillMd: String = "",
+    val files: List<SkillFileEntry> = emptyList(),
+    val conflict: LocalSkillConflict? = null,
+)
+
+/** Conflict resolution strategy when importing an external agent skill. */
+enum class ExternalSkillConflictStrategy(val rawValue: String) {
+    CHECK("check"),
+    REPLACE("replace"),
+    RENAME("rename"),
+}
+
+/** Result of importing an external agent skill (`market.importExternalSkill`). */
+@Serializable(with = ExternalSkillImportResultSerializer::class)
+sealed class ExternalSkillImportResult {
+    data class Imported(
+        val skill: MarketSkill,
+        val replacedId: String? = null,
+    ) : ExternalSkillImportResult()
+
+    data class Conflict(
+        val existing: LocalSkillConflict,
+        val incomingName: String,
+        val incomingDescription: String,
+        val incomingPath: String,
+        val incomingSkillMd: String,
+    ) : ExternalSkillImportResult()
+}
+
+private object ExternalSkillImportResultSerializer : KSerializer<ExternalSkillImportResult> {
+    override val descriptor = buildClassSerialDescriptor("ExternalSkillImportResult")
+    override fun serialize(encoder: Encoder, value: ExternalSkillImportResult) {
+        throw SerializationException("ExternalSkillImportResult is decode-only")
+    }
+
+    override fun deserialize(decoder: Decoder): ExternalSkillImportResult {
+        val jsonDecoder = decoder as? JsonDecoder
+            ?: throw SerializationException("ExternalSkillImportResult requires JSON")
+        val obj = jsonDecoder.decodeJsonElement() as? JsonObject
+            ?: throw SerializationException("ExternalSkillImportResult must be a JSON object")
+        return when (obj.str("status")) {
+            "imported" -> {
+                val skillEl = obj["skill"] ?: throw SerializationException("Missing skill")
+                ExternalSkillImportResult.Imported(
+                    skill = ModelJson.decodeFromJsonElement(skillEl),
+                    replacedId = obj.str("replacedId"),
+                )
+            }
+            else -> {
+                val existingEl = obj["existing"] ?: throw SerializationException("Missing existing")
+                val incoming = obj["incoming"] as? JsonObject ?: JsonObject(emptyMap())
+                ExternalSkillImportResult.Conflict(
+                    existing = ModelJson.decodeFromJsonElement(existingEl),
+                    incomingName = incoming.str("name") ?: "",
+                    incomingDescription = incoming.str("description") ?: "",
+                    incomingPath = incoming.str("path") ?: "",
+                    incomingSkillMd = incoming.str("skillMd") ?: "",
+                )
+            }
+        }
+    }
+}
+
+/** Upstream update status for a single installed skill. */
+@Serializable
+data class SkillUpdateInfo(
+    val id: String,
+    val current: String? = null,
+    val latest: String? = null,
+    val hasUpdate: Boolean = false,
+    val error: String? = null,
+)
+
+/** Batch update check result for installed skills (`market.checkSkillUpdates`). */
+@Serializable
+data class SkillUpdatesResult(
+    val updates: Map<String, SkillUpdateInfo> = emptyMap(),
+)
+
+/** Full metadata and SKILL.md content for a built-in skill. */
+@Serializable
+data class BuiltinSkillInfo(
+    val name: String,
+    val description: String = "",
+    val enabled: Boolean = true,
+    val group: String? = null,
+    val disabledByGroup: Boolean? = null,
+    val skillMd: String = "",
+    val files: List<SkillFileEntry> = emptyList(),
+)
+
+/** Response of `market.builtinSkills`. */
+@Serializable
+data class BuiltinSkillsResult(
+    val skills: List<BuiltinSkillInfo> = emptyList(),
+)
+
+/** Managed symlink sync status for an agent's terminal skills directory (`market.skillTerminal`). */
+@Serializable
+data class SkillTerminalRow(
+    val agentId: String,
+    val dir: String = "",
+    val on: Boolean = false,
+    val syncedCount: Int = 0,
+    val conflicts: List<String> = emptyList(),
+    val error: String? = null,
+)
+
+/** Installed command item returned by `market.commandsAndRoles`. */
+@Serializable
+data class MarketCommandItem(
+    val name: String,
+    val description: String = "",
+    val inputHint: String? = null,
+    val origin: String = "user",
+    val pluginId: String? = null,
+    val file: String = "",
+)
+
+/** Installed role item returned by `market.commandsAndRoles`. */
+@Serializable
+data class MarketRoleItem(
+    val name: String,
+    val title: String = "",
+    val description: String = "",
+    val suggests: String? = null,
+    val origin: String = "user",
+    val pluginId: String? = null,
+    val file: String = "",
+)
+
+/** Response of `market.commandsAndRoles`. */
+@Serializable
+data class CommandsAndRolesResult(
+    val commands: List<MarketCommandItem> = emptyList(),
+    val roles: List<MarketRoleItem> = emptyList(),
+    val commandsDir: String = "",
+    val rolesDir: String = "",
+)
 
 /** 全部目录与 Agent 自带 Skills 汇总。 */
 @Serializable
@@ -2038,9 +2215,13 @@ data class CommandRun(
     val sent: String,
 )
 
-/** 将文件命令与 Agent 自带斜杠命令合并，遇重名时自动为文件命令加上前缀。 */
+/** 将文件命令与 Agent 自带斜杠命令合并，遇重名时自动为文件命令加上前缀，并对 Agent 自身重复项稳定去重。 */
 fun List<SlashCommand>.mergedWithKettu(kettu: List<KettuCommand>): List<SlashCommand> {
-    val agentNames = map { it.name }.toSet()
+    val dedupedAgent = LinkedHashMap<String, SlashCommand>()
+    for (command in this) {
+        dedupedAgent.putIfAbsent(command.name, command)
+    }
+    val agentNames = dedupedAgent.keys
     val counts = kettu.groupingBy { it.name }.eachCount()
     val files = kettu.map { cmd ->
         val clash = cmd.name in agentNames || (counts[cmd.name] ?: 0) > 1
@@ -2051,7 +2232,7 @@ fun List<SlashCommand>.mergedWithKettu(kettu: List<KettuCommand>): List<SlashCom
             source = CommandSource.from(cmd.origin),
         )
     }
-    return files + this
+    return files + dedupedAgent.values
 }
 
 /** 角色对新建会话的建议配置。 */

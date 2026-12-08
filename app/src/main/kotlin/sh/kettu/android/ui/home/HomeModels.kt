@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -22,19 +23,21 @@ import sh.kettu.android.ui.common.ProjectIconMark
 import sh.kettu.android.ui.common.SegmentStepState
 import sh.kettu.android.ui.common.kettuRaised
 import sh.kettu.kit.model.BotView
+import sh.kettu.kit.model.HOME_TREE_ROWS_SHOWN
 import sh.kettu.kit.model.HomeSortableProject
 import sh.kettu.kit.model.LastTurn
 import sh.kettu.kit.model.Project
+import sh.kettu.kit.model.ProjectSessionOrder
 import sh.kettu.kit.model.SessionAttention
+import sh.kettu.kit.model.SessionSort
 import sh.kettu.kit.model.SessionSummary
 import sh.kettu.kit.model.StepState
 import sh.kettu.kit.model.TaskSummary
-import java.text.SimpleDateFormat
+import sh.kettu.kit.model.limitHomeTreeRows
 import java.time.Instant
+import java.time.LocalTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
-import java.util.Calendar
-import java.util.Date
 import java.util.Locale
 
 // ============================================================================
@@ -42,6 +45,7 @@ import java.util.Locale
 // ============================================================================
 
 /** Pair of a Bot and its home host for Home's horizontal Bots strip. */
+@Immutable
 internal data class HomeBotItem(
     val host: HostModel,
     val hostState: HostUiState,
@@ -111,6 +115,7 @@ object HomeBotOrder {
 }
 
 /** Live plan-step progress for a single running session on a Home project row. */
+@Immutable
 internal data class HomeRunPlan(
     val done: Int,
     val total: Int,
@@ -128,6 +133,7 @@ internal fun SessionSummary.activeRunPlan(): HomeRunPlan? {
  * One stable project row on Home: either a non-archived [Project] on a computer, or that
  * computer's `No project` scratch group (`project == null`).
  */
+@Immutable
 internal data class HomeProject(
     val host: HostModel,
     val hostState: HostUiState,
@@ -136,7 +142,7 @@ internal data class HomeProject(
     /** Top-level sessions & tasks ordered latest activity first. */
     val nodes: List<HomeNode>,
 ) {
-    val id: String get() = "${host.id}/${project?.path ?: ":none"}"
+    val id: String = "${host.id}/${project?.path ?: ":none"}"
 
     val displayName: String get() = project?.name ?: KettuStrings.t("No project")
 
@@ -146,51 +152,61 @@ internal data class HomeProject(
     /** 是否尚无任何会话（用于「显示/隐藏空项目」过滤）。 */
     val isEmptyProject: Boolean get() = project != null && nodes.isEmpty()
 
-    /** 构造供 `HomeProjectSorter` 使用的轻量排序描述符。 */
-    val sortable: HomeSortableProject
-        get() = HomeSortableProject(
+    /** 构造供 `HomeProjectSorter` 使用的轻量排序描述符（按需惰性缓存）。 */
+    val sortable: HomeSortableProject by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        HomeSortableProject(
             id = id,
             isNoProject = project == null,
             name = sortName,
             updatedAt = updatedAt,
         )
+    }
 
     /** 当前项目下等待用户响应的请求数量（供折叠后的主机分组头聚合摘要）。 */
-    val waitingCount: Int
-        get() {
-            val waiting = line as? Line.Waiting ?: return 0
-            return waiting.nodes.sumOf { maxOf(1, it.requestsCount) }
+    val waitingCount: Int by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        val waiting = line as? Line.Waiting ?: return@lazy 0
+        var total = 0
+        for (node in waiting.nodes) {
+            total += maxOf(1, node.requestsCount)
         }
+        total
+    }
 
     /** 当前项目下正在运行的会话/任务数量（供折叠后的主机分组头聚合摘要）。 */
-    val runningCount: Int
-        get() {
-            val running = line as? Line.Running ?: return 0
-            return running.nodes.size
-        }
+    val runningCount: Int by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        val running = line as? Line.Running ?: return@lazy 0
+        running.nodes.size
+    }
 
-    val updatedAt: Double get() = nodes.firstOrNull()?.updatedAt ?: project?.lastOpenedAt ?: 0.0
+    val updatedAt: Double by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        nodes.firstOrNull()?.updatedAt ?: project?.lastOpenedAt ?: 0.0
+    }
 
     /** Priority second line for [HomeProjectRow] (matches iOS `HomeProject.Line` 1:1). */
+    @Immutable
     sealed class Line {
+        @Immutable
         data class Waiting(val nodes: List<HomeNode>) : Line()
+        @Immutable
         data class Running(val nodes: List<HomeNode>) : Line()
+        @Immutable
         data class Stopped(val node: HomeNode, val summary: SessionSummary) : Line()
+        @Immutable
         data class Unread(val node: HomeNode) : Line()
+        @Immutable
         data class Latest(val node: HomeNode) : Line()
         data object Empty : Line()
     }
 
-    val line: Line
-        get() {
-            val waiting = nodes.filter { it.needsYou }
-            if (waiting.isNotEmpty()) return Line.Waiting(waiting)
-            val running = nodes.filter { it.group == HomeGroup.Running }
-            if (running.isNotEmpty()) return Line.Running(running)
-            stoppedEntry()?.let { (n, s) -> return Line.Stopped(n, s) }
-            nodes.firstOrNull { it.isUnread }?.let { return Line.Unread(it) }
-            return nodes.firstOrNull()?.let { Line.Latest(it) } ?: Line.Empty
-        }
+    val line: Line by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        val waiting = nodes.filter { it.needsYou }
+        if (waiting.isNotEmpty()) return@lazy Line.Waiting(waiting)
+        val running = nodes.filter { it.group == HomeGroup.Running }
+        if (running.isNotEmpty()) return@lazy Line.Running(running)
+        stoppedEntry()?.let { (n, s) -> return@lazy Line.Stopped(n, s) }
+        nodes.firstOrNull { it.isUnread }?.let { return@lazy Line.Unread(it) }
+        nodes.firstOrNull()?.let { Line.Latest(it) } ?: Line.Empty
+    }
 
     private fun stoppedEntry(): Pair<HomeNode, SessionSummary>? {
         nodes.forEachIndexed { idx, node ->
@@ -206,30 +222,81 @@ internal data class HomeProject(
     }
 
     val unreadSessions: List<SessionSummary>
-        get() = nodes.flatMap { node ->
-            (listOfNotNull(node.session) + node.children.mapNotNull { it.session })
-                .filter { it.attention == SessionAttention.UNREAD }
+        get() = buildList {
+            for (node in nodes) {
+                val main = node.session
+                if (main != null && main.attention == SessionAttention.UNREAD) add(main)
+                for (child in node.children) {
+                    val childSession = child.session
+                    if (childSession != null && childSession.attention == SessionAttention.UNREAD) add(childSession)
+                }
+            }
         }
 
     val unreadTasks: List<TaskSummary>
-        get() = nodes.mapNotNull { it.task }.filter { it.unread }
+        get() = buildList {
+            for (node in nodes) {
+                val task = node.task
+                if (task != null && task.unread) add(task)
+            }
+        }
 
-    val hasUnread: Boolean
-        get() = unreadSessions.isNotEmpty() || unreadTasks.isNotEmpty()
+    /** 零分配短路判断该项目是否存在未读会话或任务，避免触发临时列表分配。 */
+    val hasUnread: Boolean by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        for (node in nodes) {
+            if (node.isUnread) return@lazy true
+        }
+        false
+    }
 
     /** Latest session working in the project's primary folder (for opening Files/Changes/Artifacts). */
-    val panelSession: SessionSummary?
-        get() {
-            val sessions = nodes.mapNotNull { it.session }
-            return sessions.firstOrNull { it.worktree == null } ?: sessions.firstOrNull()
+    val panelSession: SessionSummary? by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        var firstSession: SessionSummary? = null
+        for (node in nodes) {
+            val s = node.session ?: continue
+            if (s.worktree == null) return@lazy s
+            if (firstSession == null) firstSession = s
         }
+        firstSession
+    }
+
+    /** 展开树模式按桌面端 `ProjectSessionOrder` 排好的完整根会话列表（惰性缓存，零重复排序）。 */
+    val orderedTreeNodes: List<HomeNode> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        if (nodes.isEmpty()) return@lazy emptyList()
+        val sort = (if (project == null) hostState.noProject?.sessionSort else project.sessionSort)
+            ?: SessionSort.ACTIVITY
+        val order = if (project == null) hostState.noProject?.sessionOrder else project.sessionOrder
+        val pinnedSort = hostState.noProject?.pinnedSessionSort ?: SessionSort.PIN
+        val pinnedOrder = hostState.noProject?.pinnedSessionOrder
+        ProjectSessionOrder.groups(
+            items = nodes,
+            sort = sort,
+            order = order,
+            pinnedSort = pinnedSort,
+            pinnedOrder = pinnedOrder,
+        ).flatMap { it.items }
+    }
+
+    /** 展开树模式按 5 条截断 + waiting/running 保活规则筛出的可见子会话列表（惰性缓存）。 */
+    val visibleTreeNodes: List<HomeNode> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        if (orderedTreeNodes.isEmpty()) return@lazy emptyList()
+        limitHomeTreeRows(orderedTreeNodes, maxShown = HOME_TREE_ROWS_SHOWN) { node ->
+            node.needsYou || node.running
+        }
+    }
 
     companion object {
         /**
-         * 生成单台主机的项目行：若有无项目会话则将 `No project` 放在该机首位，随后按主机保存的顺序排列未归档项目。
+         * 生成单台主机的项目行（共享 [HostHomeDerivedCache]，同一状态快照下零重复建树与排序）。
          */
-        fun rowsForHost(host: HostModel, state: HostUiState): List<HomeProject> {
-            val tree = buildHostHomeTree(host, state)
+        fun rowsForHost(host: HostModel, state: HostUiState): List<HomeProject> =
+            hostHomeDerivedCache(host, state).projects
+
+        internal fun computeRowsForHost(
+            host: HostModel,
+            state: HostUiState,
+            tree: List<HomeNode>,
+        ): List<HomeProject> {
             val activeProjects = state.projects.filter { it.archivedAt == null }
             val activePaths = activeProjects.mapTo(HashSet()) { it.path }
             val folderToOwner = HashMap<String, String>()
@@ -307,6 +374,8 @@ internal val HomeNode.runningSession: SessionSummary?
 // Overview, Search, NewSession, Bots)
 // ============================================================================
 
+private val ProjectTileShape = RoundedCornerShape(10.dp)
+
 /** Leading white raised tile for a project (or dashed folder for No project). */
 @Composable
 internal fun ProjectTile(
@@ -315,13 +384,12 @@ internal fun ProjectTile(
     modifier: Modifier = Modifier,
 ) {
     val colors = Palette.colors
-    val shape = RoundedCornerShape(10.dp)
     Box(
         modifier = modifier
             .size(size)
             .kettuRaised(
                 raise = KettuRaise.Card,
-                shape = shape,
+                shape = ProjectTileShape,
                 fill = colors.card,
                 borderColor = colors.line,
             ),
@@ -354,7 +422,7 @@ internal fun SessionAgentBubble(agentId: String) {
 }
 
 internal fun greetingForNow(name: String?): String {
-    val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+    val hour = LocalTime.now().hour
     val base = when (hour) {
         in 5..11 -> KettuStrings.t("Good morning")
         in 12..17 -> KettuStrings.t("Good afternoon")
@@ -380,18 +448,28 @@ internal fun TaskSummary.toSegmentStates(): List<SegmentStepState> =
         }
     }
 
+private val RELATIVE_CLOCK_TIME_FORMATTER: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("HH:mm", Locale.US)
+private val RELATIVE_CLOCK_DATE_ZH_FORMATTER: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("M月d日", Locale.SIMPLIFIED_CHINESE)
+private val RELATIVE_CLOCK_DATE_EN_FORMATTER: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("MMM d", Locale.US)
+
 @JvmOverloads
 internal fun formatRelativeClock(epochMs: Double, nowMs: Long = System.currentTimeMillis()): String {
     if (epochMs <= 0.0) return ""
     val diffSec = ((nowMs - epochMs.toLong()) / 1000L).coerceAtLeast(0L)
     val isZh = KettuStrings.isChinese()
-    val locale = if (isZh) Locale.SIMPLIFIED_CHINESE else Locale.US
     return when {
         diffSec < 60L -> KettuStrings.t("Now")
         diffSec < 3600L -> KettuStrings.tf("%lld min", diffSec / 60L)
-        diffSec < 86_400L -> SimpleDateFormat("HH:mm", locale).format(Date(epochMs.toLong()))
+        diffSec < 86_400L -> Instant.ofEpochMilli(epochMs.toLong())
+            .atZone(ZoneId.systemDefault())
+            .format(RELATIVE_CLOCK_TIME_FORMATTER)
         diffSec < 7 * 86_400L -> KettuStrings.tf("%lld d", diffSec / 86_400L)
-        else -> SimpleDateFormat(if (isZh) "M月d日" else "MMM d", locale).format(Date(epochMs.toLong()))
+        else -> Instant.ofEpochMilli(epochMs.toLong())
+            .atZone(ZoneId.systemDefault())
+            .format(if (isZh) RELATIVE_CLOCK_DATE_ZH_FORMATTER else RELATIVE_CLOCK_DATE_EN_FORMATTER)
     }
 }
 

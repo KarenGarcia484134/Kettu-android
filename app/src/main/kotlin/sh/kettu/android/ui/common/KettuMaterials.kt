@@ -68,6 +68,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.isSpecified
 import androidx.compose.ui.unit.sp
+import dev.chrisbanes.haze.HazeInputScale
 import dev.chrisbanes.haze.HazeProgressive
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.HazeStyle
@@ -161,6 +162,8 @@ fun KettuGlassIconButton(
     iconSize: Dp = 18.dp,
     tint: Color = Color.Unspecified,
     badgeCount: Int = 0,
+    badgeContainerColor: Color = Color.Unspecified,
+    badgeContentColor: Color = Color.Unspecified,
     badgeCutoutColor: Color = Color.Unspecified,
     showActivityDot: Boolean = false,
     activityDotColor: Color = Color.Unspecified,
@@ -230,6 +233,8 @@ fun KettuGlassIconButton(
             }
 
             if (badgeText != null) {
+                val resolvedBadgeBg = if (badgeContainerColor.isSpecified) badgeContainerColor else colors.attDot
+                val resolvedBadgeFg = if (badgeContentColor.isSpecified) badgeContentColor else Color.White
                 val xShift = when {
                     badgeText.length >= 3 -> 9.dp
                     badgeText.length == 2 -> 6.dp
@@ -240,23 +245,18 @@ fun KettuGlassIconButton(
                         .align(Alignment.TopEnd)
                         .offset(x = xShift, y = (-4).dp)
                         .heightIn(min = 18.dp)
-                        .clip(RoundedCornerShape(999.dp))
+                        .clip(BadgePillShape)
                         .background(resolvedCutout)
                         .padding(2.dp)
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(colors.attDot)
+                        .clip(BadgePillShape)
+                        .background(resolvedBadgeBg)
                         .padding(horizontal = 4.5.dp, vertical = 0.5.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
                         text = badgeText,
-                        style = KettuType.tag.copy(
-                            fontSize = 10.sp,
-                            lineHeight = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                            fontFeatureSettings = "tnum",
-                        ),
-                        color = Color.White,
+                        style = GlassBadgeTextStyle,
+                        color = resolvedBadgeFg,
                         maxLines = 1,
                         softWrap = false,
                     )
@@ -316,6 +316,25 @@ enum class KettuRaise {
 }
 
 private val DarkSurfaceGlassTint = Color(0xFF242428)
+private val BadgePillShape = RoundedCornerShape(999.dp)
+private val GlassBadgeTextStyle = KettuType.tag.copy(
+    fontSize = 10.sp,
+    lineHeight = 12.sp,
+    fontWeight = FontWeight.Bold,
+    fontFeatureSettings = "tnum",
+)
+private val DarkGlassRimBrush = Brush.verticalGradient(
+    listOf(
+        Color.White.copy(alpha = 0.22f),
+        Color.White.copy(alpha = 0.07f),
+    ),
+)
+private val LightGlassRimBrush = Brush.verticalGradient(
+    listOf(
+        Color.White.copy(alpha = 0.65f),
+        Color.Black.copy(alpha = 0.09f),
+    ),
+)
 private val BarProgressiveGradient = HazeProgressive.verticalGradient(
     startIntensity = 1f,
     endIntensity = 0f,
@@ -475,6 +494,9 @@ fun Modifier.kettuGlass(
         val resolvedProgressive = progressive ?: if (style == KettuGlassStyle.Bar) BarProgressiveGradient else null
         result.hazeEffect(state = hazeState, style = hazeStyle) {
             this.alpha = clampedAlpha
+            // 开启 Haze 自动降采样：20-24dp 大半径模糊在降采样纹理上视觉一致，
+            // 同时将高分屏实时 RenderEffect 模糊的 GPU 填充开销降至原来的 1/4 ~ 1/9。
+            this.inputScale = HazeInputScale.Auto
             if (resolvedProgressive != null) {
                 this.progressive = resolvedProgressive
             }
@@ -500,7 +522,9 @@ fun Modifier.kettuGlass(
         result = if (borderColor.isSpecified) {
             result.border(borderWidth, borderColor.copy(alpha = borderColor.alpha * clampedAlpha), shape)
         } else {
-            val rimBrush = if (colors.isDark) {
+            val rimBrush = if (clampedAlpha >= 0.999f) {
+                if (colors.isDark) DarkGlassRimBrush else LightGlassRimBrush
+            } else if (colors.isDark) {
                 Brush.verticalGradient(
                     listOf(
                         Color.White.copy(alpha = 0.22f * clampedAlpha),

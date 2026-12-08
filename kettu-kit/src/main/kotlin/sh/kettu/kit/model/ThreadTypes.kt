@@ -586,7 +586,85 @@ private object ToolStatusSerializer : KSerializer<ToolEntry.Status> {
     override fun deserialize(decoder: Decoder): ToolEntry.Status = ToolEntry.Status.fromRaw(decoder.decodeString())
 }
 
-/** 待用户确认的权限 / 多步提问 / 计划审批 / MCP 表单请求。 */
+/** Three-tier permission risk level reported by the host. */
+@Serializable(with = PermissionRiskSerializer::class)
+enum class PermissionRisk(val rawValue: String) {
+    SAFE("safe"),
+    RISKY("risky"),
+    DESTRUCTIVE("destructive");
+
+    companion object {
+        fun fromRaw(raw: String?): PermissionRisk? =
+            entries.firstOrNull { it.rawValue == raw }
+    }
+}
+
+private object PermissionRiskSerializer : KSerializer<PermissionRisk> {
+    override val descriptor = PrimitiveSerialDescriptor("PermissionRisk", PrimitiveKind.STRING)
+    override fun serialize(encoder: Encoder, value: PermissionRisk) = encoder.encodeString(value.rawValue)
+    override fun deserialize(decoder: Decoder): PermissionRisk =
+        PermissionRisk.fromRaw(decoder.decodeString()) ?: PermissionRisk.RISKY
+}
+
+/** Decodes optional risk strings safely so unknown future values fall back to null instead of failing. */
+@OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+private object NullablePermissionRiskSerializer : KSerializer<PermissionRisk?> {
+    override val descriptor = PrimitiveSerialDescriptor("NullablePermissionRisk", PrimitiveKind.STRING)
+    override fun serialize(encoder: Encoder, value: PermissionRisk?) {
+        if (value != null) encoder.encodeString(value.rawValue) else encoder.encodeNull()
+    }
+
+    override fun deserialize(decoder: Decoder): PermissionRisk? {
+        val jsonDecoder = decoder as? JsonDecoder
+        if (jsonDecoder != null) {
+            val element = jsonDecoder.decodeJsonElement()
+            if (element is JsonNull) return null
+            val raw = (element as? JsonPrimitive)?.takeIf { it.isString }?.content
+            return PermissionRisk.fromRaw(raw)
+        }
+        return if (decoder.decodeNotNullMark()) {
+            PermissionRisk.fromRaw(decoder.decodeString())
+        } else {
+            decoder.decodeNull()
+        }
+    }
+}
+
+/** Local heuristic for older hosts without a `risk` field: marks only Risky, never Destructive. */
+fun isLocallyRiskyPermission(toolKind: ToolEntry.Kind): Boolean =
+    toolKind == ToolEntry.Kind.EXECUTE || toolKind == ToolEntry.Kind.DELETE
+
+/**
+ * Resolves the display risk tier for a permission request.
+ * Host `risk` wins over legacy `risky`; older hosts without either fall back to [isLocallyRiskyPermission].
+ */
+fun resolvePermissionRisk(
+    permission: PendingPermission,
+    toolKind: ToolEntry.Kind,
+): PermissionRisk {
+    permission.risk?.let { return it }
+    val legacyRisky = permission.risky
+    if (legacyRisky != null) {
+        return if (legacyRisky) PermissionRisk.RISKY else PermissionRisk.SAFE
+    }
+    return if (isLocallyRiskyPermission(toolKind)) PermissionRisk.RISKY else PermissionRisk.SAFE
+}
+
+/**
+ * Returns true when a permission is eligible for Inbox batch selection:
+ * host `risk == safe`, or from an older host without `risk`, `risky` is not true and the local
+ * check does not mark it Risky.
+ */
+fun isBatchSelectablePermission(
+    permission: PendingPermission,
+    toolKind: ToolEntry.Kind,
+): Boolean {
+    val hostRisk = permission.risk
+    if (hostRisk != null) return hostRisk == PermissionRisk.SAFE
+    return permission.risky != true && !isLocallyRiskyPermission(toolKind)
+}
+
+/** Pending permission, multi-step questions, plan approval, or MCP elicitation request. */
 @Serializable
 data class PendingPermission(
     val requestId: String,
@@ -594,6 +672,10 @@ data class PendingPermission(
     val questions: List<PendingQuestion>? = null,
     val plan: Plan? = null,
     val elicitation: PendingElicitation? = null,
+    val risky: Boolean? = null,
+    @Serializable(with = NullablePermissionRiskSerializer::class)
+    val risk: PermissionRisk? = null,
+    val reason: String? = null,
 ) {
     @Serializable
     data class Option(

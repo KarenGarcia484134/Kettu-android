@@ -3,6 +3,7 @@ package sh.kettu.kit.remote
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -206,7 +207,7 @@ class RemoteChannel private constructor(
     private data class ActiveSession(
         val transport: Transport,
         val channel: NoiseChannel,
-        val reach: HostReach,
+        var reach: HostReach,
         var version: Int = 1,
         var features: Set<String> = emptySet(),
         val handshakeMs: Long? = null,
@@ -505,9 +506,10 @@ class RemoteChannel private constructor(
         if (shouldStart) {
             val regions = relay?.regions
             if (regions != null) {
-                regionWatchJob = scope.launch {
-                    var lastPreference = regions.currentPreference()
+                var lastPreference = regions.currentPreferenceNow()
+                regionWatchJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
                     regions.changes().collect {
+                        refreshOnlineReach()
                         val nextPreference = regions.currentPreference()
                         sendPreference()
                         if (nextPreference != lastPreference) {
@@ -797,7 +799,7 @@ class RemoteChannel private constructor(
         return shouldRetry
     }
 
-    /** Handles local relay toggle changes; owner-hosted connections are left untouched. */
+    /** Handles local relay toggle and sign-out changes; owner-hosted connections are left untouched. */
     fun relayChanged() {
         var closeAsideConn: AsideConnection? = null
         var closeStandbyConn: AsideConnection? = null
@@ -805,7 +807,7 @@ class RemoteChannel private constructor(
         var rejoinStandby = false
         synchronized(lock) {
             if (stopped || ended) return
-            if (relay?.allowed() != false) {
+            if (relay?.allowed() != false && relay?.isSignedIn() != false) {
                 // Re-enabling the relay mirrors a network transition: probe active or redial.
                 if (session == null) {
                     failures = 0
@@ -1288,8 +1290,11 @@ class RemoteChannel private constructor(
             val hostRelay = _host.relay
             val relayAccess = relay
             val routePref = if (p != null) HostRelayPreference.AUTO else _host.relayRoutePreference
-            val own = if (relayAccess != null) hostRelay?.ownEndpoint(relayAccess.main) else null
-            val hasOfficialConfigured = hostRelay != null && relayAccess != null && !hostRelay.isOwn(relayAccess.main)
+            val isOfficial: (String) -> Boolean = { origin ->
+                if (relayAccess != null) isOfficialOrigin(origin, relayAccess.main) else false
+            }
+            val own = if (relayAccess != null) hostRelay?.ownEndpoint(relayAccess.main, isOfficial) else null
+            val hasOfficialConfigured = hostRelay != null && relayAccess != null && !hostRelay.isOwn(relayAccess.main, isOfficial)
             val officialEligible = hasOfficialConfigured && (routePref != HostRelayPreference.OWN || own == null)
             val relayDisabled = officialEligible && !relayAccess.allowed()
             attemptInterrupted = false
@@ -1627,8 +1632,9 @@ class RemoteChannel private constructor(
         val access = relay ?: return null
         val isPairing = pairing != null
         val routePref = if (isPairing) HostRelayPreference.AUTO else _host.relayRoutePreference
-        val own = hostRelay.ownEndpoint(access.main)
-        val hasOfficialConfigured = !hostRelay.isOwn(access.main)
+        val isOfficial: (String) -> Boolean = { isOfficialOrigin(it, access.main) }
+        val own = hostRelay.ownEndpoint(access.main, isOfficial)
+        val hasOfficialConfigured = !hostRelay.isOwn(access.main, isOfficial)
         val hasOfficial = hasOfficialConfigured &&
             access.allowed() &&
             (routePref != HostRelayPreference.OWN || own == null)
@@ -1645,7 +1651,7 @@ class RemoteChannel private constructor(
         } else {
             emptyList()
         }
-        val officialSet = hostRelay.officialUrls(access.main).toSet()
+        val officialSet = hostRelay.officialUrls(access.main, isOfficial).toSet()
 
         return {
             val token: String? = if (hasOfficial) access.token(null) else null
@@ -1696,13 +1702,15 @@ class RemoteChannel private constructor(
                 open = access.open,
                 attempted = { origin, attempt ->
                     val ep = relays.firstOrNull { it.origin == origin }
-                    if (regions != null && (ep?.sendsToken ?: regions.isOfficialOrigin(origin))) {
-                        scope.launch { regions.dialed(origin, attempt) }
+                    val isOfficialAttempt = ep?.sendsToken ?: regions?.isOfficialOrigin(origin) ?: false
+                    if (regions != null && isOfficialAttempt) {
+                        scope.launch { regions.dialed(origin, attempt, official = true) }
                     }
                 },
             )
 
             var result = dial(endpoints, token)
+            var authRefreshSignedOut = false
             if (endpoints.any { it.sendsToken } &&
                 token != null &&
                 (result is RelayDialResult.Forbidden ||
@@ -1712,6 +1720,12 @@ class RemoteChannel private constructor(
                 if (fresh != null && fresh != token) {
                     endpoints = resolveEndpoints()
                     result = dial(endpoints, fresh)
+                } else if (fresh == null &&
+                    result is RelayDialResult.Refused &&
+                    result.refusal == RelayRefusal.UNAUTHORIZED &&
+                    !access.isSignedIn()
+                ) {
+                    authRefreshSignedOut = true
                 }
             }
             when (result) {
@@ -1725,17 +1739,26 @@ class RemoteChannel private constructor(
                             regions?.isOfficialOrigin(result.relay) != true &&
                             Relay.isOwn(result.relay, access.main)
                     }
-                    val regionName = if (isOwnJoined) {
-                        null
+                    val reach = if (isOwnJoined) {
+                        HostReach.Relay(
+                            origin = result.relay,
+                            region = null,
+                            regionNames = emptyMap(),
+                            own = true,
+                        )
                     } else {
-                        regions?.name(result.relay) ?: Relay.region(result.relay, access.main)
+                        resolveOfficialRelayReach(
+                            origin = result.relay,
+                            main = access.main,
+                            regions = regions,
+                        )
                     }
                     val handoff = HandoffTransport(
                         RelayTransport(result.socket) {
                             scope.launch { onRegionDrained(result.relay) }
                         },
                     )
-                    handoff to HostReach.Relay(origin = result.relay, region = regionName)
+                    handoff to reach
                 }
                 RelayDialResult.Offline -> throw MissedException(RelayProblem.HOST_OFFLINE, null)
                 RelayDialResult.Forbidden ->
@@ -1748,7 +1771,9 @@ class RemoteChannel private constructor(
                     throw MissedException(RelayProblem.UNREACHABLE, ConnectionFailure.TLS_PIN_MISMATCH)
                 is RelayDialResult.Refused -> when (result.refusal) {
                     RelayRefusal.UNAUTHORIZED ->
-                        if (endpoints.any { it.sendsToken }) {
+                        if (authRefreshSignedOut) {
+                            throw MissedException(RelayProblem.SIGNED_OUT, null)
+                        } else if (endpoints.any { it.sendsToken }) {
                             throw MissedException(RelayProblem.WRONG_ACCOUNT, null)
                         } else {
                             throw MissedException(RelayProblem.UNREACHABLE, ConnectionFailure.RELAY_UNREACHABLE)
@@ -1765,19 +1790,121 @@ class RemoteChannel private constructor(
         }
     }
 
+    private fun isOfficialOrigin(origin: String, main: String = relay?.main ?: Relay.MAIN): Boolean {
+        val normalized = Relay.origin(origin) ?: origin
+        return Relay.isTrusted(normalized, main) || relay?.regions?.isOfficialOrigin(normalized) == true
+    }
+
+    private suspend fun resolveOfficialRelayReach(
+        origin: String,
+        main: String,
+        regions: RelayRegionService?,
+    ): HostReach.Relay {
+        val normalizedOrigin = Relay.origin(origin) ?: origin
+        val normalizedMain = Relay.origin(main) ?: main
+        if (normalizedOrigin == normalizedMain) {
+            return HostReach.Relay(
+                origin = origin,
+                region = null,
+                regionNames = emptyMap(),
+                own = false,
+            )
+        }
+        val meta = regions?.regionMeta(origin)
+        val regionName = meta?.name ?: regions?.name(origin) ?: Relay.region(origin, main)
+        val regionNames = meta?.names ?: emptyMap()
+        return HostReach.Relay(
+            origin = origin,
+            region = regionName,
+            regionNames = regionNames,
+            own = false,
+        )
+    }
+
+    private suspend fun refreshOfficialRelayReach(
+        current: HostReach.Relay,
+        main: String,
+        regions: RelayRegionService?,
+    ): HostReach.Relay {
+        val normalizedOrigin = Relay.origin(current.origin) ?: current.origin
+        val normalizedMain = Relay.origin(main) ?: main
+        if (normalizedOrigin == normalizedMain) {
+            return current.copy(region = null, regionNames = emptyMap(), own = false)
+        }
+        val meta = regions?.regionMeta(current.origin)
+        val nextRegion = meta?.name ?: current.region ?: Relay.region(current.origin, main)
+        val nextNames = meta?.names ?: current.regionNames
+        return current.copy(
+            region = nextRegion,
+            regionNames = nextNames,
+            own = false,
+        )
+    }
+
+    /**
+     * Refreshes the active session's and aside connections' official relay reach metadata whenever
+     * [RelayRegionService] learns new or higher-serial verified region names.
+     */
+    private suspend fun refreshOnlineReach() {
+        val access = relay ?: return
+        val regions = access.regions ?: return
+        val (connId, activeRelay, currentAside, currentStandby) = synchronized(lock) {
+            if (stopped || ended) return
+            val sReach = (session?.reach as? HostReach.Relay)?.takeIf { onKettuRelay(it) }
+            val aEntry = aside?.let { conn ->
+                (conn.reach as? HostReach.Relay)?.takeIf { onKettuRelay(it) }?.let { conn to it }
+            }
+            val stEntry = standby?.let { conn ->
+                (conn.reach as? HostReach.Relay)?.takeIf { onKettuRelay(it) }?.let { conn to it }
+            }
+            Quad(connectionId, sReach, aEntry, stEntry)
+        }
+
+        val updatedActive = activeRelay?.let { refreshOfficialRelayReach(it, access.main, regions) }
+        val updatedAside = currentAside?.let { (conn, r) -> conn to refreshOfficialRelayReach(r, access.main, regions) }
+        val updatedStandby = currentStandby?.let { (conn, r) -> conn to refreshOfficialRelayReach(r, access.main, regions) }
+
+        synchronized(lock) {
+            if (stopped || ended || connectionId != connId) return
+            if (activeRelay != null && updatedActive != null && updatedActive != activeRelay) {
+                val active = session
+                if (active != null && active.reach == activeRelay) {
+                    active.reach = updatedActive
+                    sayReachLocked(updatedActive)
+                }
+            }
+            if (updatedAside != null && aside === updatedAside.first && updatedAside.first.reach == currentAside.second) {
+                updatedAside.first.reach = updatedAside.second
+            }
+            if (updatedStandby != null && standby === updatedStandby.first && updatedStandby.first.reach == currentStandby.second) {
+                updatedStandby.first.reach = updatedStandby.second
+            }
+        }
+    }
+
+    private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
+
     /**
      * Classifies whether the actual [reach] uses an official Kettu relay (including bare-IP pinned
-     * official regions) rather than an owner-hosted relay. Inspects [reach] itself so disabling
-     * official Kettu relay never disconnects an active own-relay session on dual-relay hosts.
+     * official regions) rather than an owner-hosted relay. Inspects explicit [HostReach.Relay.own]
+     * first so disabling official relay or signing out disconnects bare-IP official sessions while
+     * leaving active own-relay sessions on dual-relay hosts untouched.
      */
     private fun onKettuRelay(reach: HostReach?): Boolean {
         if (reach !is HostReach.Relay) return false
+        reach.own?.let { return !it }
         val main = relay?.main ?: Relay.MAIN
         val normalizedOrigin = Relay.origin(reach.origin) ?: reach.origin
-        if (relay?.regions?.isOfficialOrigin(normalizedOrigin) == true) return true
-        val ownUrl = _host.relay?.ownEndpoint(main)?.url?.let { Relay.origin(it) ?: it }
+        if (isOfficialOrigin(normalizedOrigin, main)) return true
+        val ownUrl = _host.relay?.ownEndpoint(main) { isOfficialOrigin(it, main) }?.url
+            ?.let { Relay.origin(it) ?: it }
         if (ownUrl != null && normalizedOrigin == ownUrl) return false
-        return !RelayUse.isOwnReach(origin = normalizedOrigin, region = reach.region, main = main)
+        if (!reach.region.isNullOrEmpty()) return true
+        val hostRelay = _host.relay
+        if (hostRelay != null && hostRelay.isOwn(main) { isOfficialOrigin(it, main) }) {
+            return false
+        }
+        return true
     }
 
     private suspend fun resolvePreferredOrigin(
@@ -1798,7 +1925,7 @@ class RemoteChannel private constructor(
             )
         }
         return if (routePref == HostRelayPreference.OWN) {
-            hostRelay.ownEndpoint(main)?.url?.let { Relay.origin(it) ?: it }
+            hostRelay.ownEndpoint(main) { isOfficialOrigin(it, main) }?.url?.let { Relay.origin(it) ?: it }
         } else {
             null
         }
@@ -1852,7 +1979,7 @@ class RemoteChannel private constructor(
             val access = relay
             val mainOrigin = access?.main ?: Relay.MAIN
             val officialAllowed = access != null && access.allowed() && access.isSignedIn() &&
-                _host.relay?.isOwn(mainOrigin) != true
+                _host.relay?.isOwn(mainOrigin) { isOfficialOrigin(it, mainOrigin) } != true
             CompareSnapshot(
                 reach = active.reach,
                 hostId = _host.id,
@@ -1933,7 +2060,8 @@ class RemoteChannel private constructor(
                 val opened = ArrayList<OpenedRoute>()
                 val openedPreferredIdx = ArrayList<Int>()
                 val openedRouteAllowedIdx = ArrayList<Int>()
-                val ownUrlSnap = snap.hostRelay?.ownEndpoint(snap.main)?.url?.let { Relay.origin(it) ?: it }
+                val ownUrlSnap = snap.hostRelay?.ownEndpoint(snap.main) { isOfficialOrigin(it, snap.main) }?.url
+                    ?.let { Relay.origin(it) ?: it }
                 val currentDisallowedByRoutePref = !failing &&
                     prep.currentReach is HostReach.Relay &&
                     when (snap.routePref) {
@@ -2209,8 +2337,22 @@ class RemoteChannel private constructor(
             transport.close()
             return null
         }
+        val access = relay
+        val currentReach = kept.reach
+        val promotedReach = if (currentReach is HostReach.Relay) {
+            val isOfficial = synchronized(lock) { onKettuRelay(currentReach) }
+            if (isOfficial && access != null) {
+                refreshOfficialRelayReach(currentReach, access.main, access.regions).also {
+                    kept.reach = it
+                }
+            } else {
+                currentReach
+            }
+        } else {
+            currentReach
+        }
         return PendingMove(
-            session = ActiveSession(transport = transport, channel = welcomed.first, reach = kept.reach),
+            session = ActiveSession(transport = transport, channel = welcomed.first, reach = promotedReach),
             welcome = welcomed.second,
             resume = resume,
         )
@@ -2559,7 +2701,8 @@ class RemoteChannel private constructor(
                             "relay.own" -> {
                                 val mainOrigin = relay?.main ?: Relay.MAIN
                                 val parsed = RelayOwnMessage.fromJson(value, mainOrigin)
-                                if (parsed != null) {
+                                val isKnownOfficialOwn = parsed?.own?.url?.let { isOfficialOrigin(it, mainOrigin) } == true
+                                if (parsed != null && !isKnownOfficialOwn) {
                                     val curRelay = _host.relay
                                     if (curRelay != null && curRelay.own != parsed.own) {
                                         _host = _host.copy(relay = curRelay.copy(own = parsed.own))
@@ -2648,7 +2791,7 @@ class RemoteChannel private constructor(
             val access = relay
             val mainOrigin = access?.main ?: Relay.MAIN
             val officialAllowed = access != null && access.allowed() && access.isSignedIn() &&
-                _host.relay?.isOwn(mainOrigin) != true
+                _host.relay?.isOwn(mainOrigin) { isOfficialOrigin(it, mainOrigin) } != true
             CompareSnapshot(
                 reach = session?.reach ?: HostReach.Missed(null),
                 hostId = _host.id,
@@ -2673,7 +2816,8 @@ class RemoteChannel private constructor(
             val routeMismatch = when (snap.routePref) {
                 HostRelayPreference.AUTO -> false
                 HostRelayPreference.OWN -> {
-                    val ownUrl = snap.hostRelay?.ownEndpoint(snap.main)?.url?.let { Relay.origin(it) ?: it }
+                    val ownUrl = snap.hostRelay?.ownEndpoint(snap.main) { isOfficialOrigin(it, snap.main) }?.url
+                        ?.let { Relay.origin(it) ?: it }
                     ownUrl != null && standbyOrigin != ownUrl
                 }
                 HostRelayPreference.OFFICIAL -> {

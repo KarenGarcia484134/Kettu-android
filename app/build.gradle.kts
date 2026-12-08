@@ -16,8 +16,8 @@ android {
         applicationId = "sh.kettu.android"
         minSdk = 26
         targetSdk = 36
-        versionCode = 24
-        versionName = "0.0.24"
+        versionCode = 25
+        versionName = "0.0.25"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables.useSupportLibrary = true
@@ -67,6 +67,11 @@ android {
         abortOnError = false
         checkReleaseBuilds = false
     }
+}
+
+composeCompiler {
+    // 声明 :kettu-kit 跨模块纯不可变数据类稳定性，减少 Compose 编译器保守全量重组
+    stabilityConfigurationFiles.add(layout.projectDirectory.file("compose-stability.conf"))
 }
 
 baselineProfile {

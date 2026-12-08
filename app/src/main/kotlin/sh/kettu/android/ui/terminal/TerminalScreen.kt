@@ -26,8 +26,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -44,7 +42,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -63,16 +60,14 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.fragment.app.FragmentActivity
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
 import sh.kettu.android.app.AppModel
@@ -97,9 +92,10 @@ import sh.kettu.android.ui.main.SecondaryTopBar
 import sh.kettu.kit.core.str
 import sh.kettu.kit.model.SessionBrowserTab
 import sh.kettu.kit.model.TerminalEvent
-import sh.kettu.kit.model.TerminalFlow
 import sh.kettu.kit.model.TerminalInfo
 import sh.kettu.kit.model.TerminalTabs
+import sh.kettu.kit.terminal.TerminalEmulator
+import sh.kettu.kit.terminal.TerminalStreamCoordinator
 
 // ============================================================================
 // 主机终端面板（1:1 复刻 iOS TerminalPage / TerminalScreen / KeyBar / TerminalLock）
@@ -151,10 +147,14 @@ fun TerminalPanelScreen(
     var staleIds by remember(host.id, projectPath) { mutableStateOf<Set<String>>(emptySet()) }
     var selectedId by remember(host.id, projectPath) { mutableStateOf<String?>(null) }
 
-    // 每个终端独立的 ANSI 屏幕解析缓冲与版本号（触发 Compose 重绘）
-    val screens = remember(host.id) { HashMap<String, AnsiTerminalBuffer>() }
+    // 每个终端独立的 VT100 仿真流协调器、合批刷帧任务、滚动偏移与重绘版本号
+    val coordinators = remember(host.id) { HashMap<String, TerminalStreamCoordinator>() }
+    val flushJobs = remember(host.id) { HashMap<String, Job>() }
+    val flushDueAtMs = remember(host.id) { HashMap<String, Long>() }
     val screenRevisions = remember(host.id) { mutableStateMapOf<String, Int>() }
-    val unackedChars = remember(host.id) { HashMap<String, Int>() }
+    val scrollOffsets = remember(host.id) { mutableStateMapOf<String, Int>() }
+    var viewportGridSize by remember(host.id) { mutableStateOf<TerminalGridSize?>(null) }
+    var resizeJob by remember(host.id) { mutableStateOf<Job?>(null) }
 
     var loading by remember(host.id, projectPath) { mutableStateOf(true) }
     var errorText by remember(host.id, projectPath) { mutableStateOf<String?>(null) }
@@ -177,33 +177,135 @@ fun TerminalPanelScreen(
         }
     }
 
-    fun bufferOf(id: String): AnsiTerminalBuffer =
-        screens.getOrPut(id) { AnsiTerminalBuffer() }
+    fun isTerminalStale(id: String): Boolean {
+        val info = terminals.firstOrNull { it.id == id }
+        return info == null || info.exitCode != null || id in staleIds
+    }
+
+    fun coordinatorOf(id: String): TerminalStreamCoordinator =
+        coordinators.getOrPut(id) {
+            val size = viewportGridSize
+            TerminalStreamCoordinator(
+                initialCols = size?.cols ?: TerminalEmulator.DEFAULT_COLS,
+                initialRows = size?.rows ?: TerminalEmulator.DEFAULT_ROWS,
+            )
+        }
 
     fun bumpRevision(id: String) {
         screenRevisions[id] = (screenRevisions[id] ?: 0) + 1
     }
 
-    suspend fun attachTerminal(id: String) {
+    fun cancelFlush(id: String) {
+        flushJobs.remove(id)?.cancel()
+        flushDueAtMs.remove(id)
+    }
+
+    fun scheduleFlush(id: String, delayMs: Long = TerminalStreamCoordinator.OUTPUT_BATCH_MS) {
+        val now = System.currentTimeMillis()
+        val targetDue = now + delayMs
+        val existingJob = flushJobs[id]
+        val existingDue = flushDueAtMs[id]
+        if (existingJob?.isActive == true && existingDue != null && existingDue <= targetDue) {
+            return
+        }
+        existingJob?.cancel()
+        flushDueAtMs[id] = targetDue
+        flushJobs[id] = scope.launch {
+            delay(delayMs)
+            flushJobs.remove(id)
+            flushDueAtMs.remove(id)
+            val coord = coordinators[id] ?: return@launch
+            val result = coord.flushPending(System.currentTimeMillis())
+            if (result.ackChars > 0) {
+                scope.launch { runCatching { host.terminals.ack(id, result.ackChars) } }
+            }
+            if (result.publishFrame) {
+                if (coord.emulator.usingAltScreen && (scrollOffsets[id] ?: 0) != 0) {
+                    scrollOffsets[id] = 0
+                }
+                bumpRevision(id)
+            } else if (result.syncFallbackDelayMs > 0L) {
+                scheduleFlush(id, result.syncFallbackDelayMs)
+            }
+        }
+    }
+
+    fun syncTerminalSize(id: String, cols: Int, rows: Int, immediate: Boolean) {
+        val coord = coordinatorOf(id)
+        if (coord.resizeLocal(cols, rows)) {
+            bumpRevision(id)
+        }
+        if (isTerminalStale(id) || !coord.needsRemoteResize(cols, rows)) return
+        resizeJob?.cancel()
+        if (immediate) {
+            coord.markRemoteResizeSent(cols, rows)
+            scope.launch {
+                runCatching { host.terminals.resize(id, cols, rows) }
+                    .onFailure { coord.invalidateRemoteResize(cols, rows) }
+            }
+        } else {
+            resizeJob = scope.launch {
+                delay(TerminalStreamCoordinator.RESIZE_DEBOUNCE_MS)
+                if (selectedId != id || isTerminalStale(id)) return@launch
+                if (!coord.needsRemoteResize(cols, rows)) return@launch
+                coord.markRemoteResizeSent(cols, rows)
+                runCatching { host.terminals.resize(id, cols, rows) }
+                    .onFailure { coord.invalidateRemoteResize(cols, rows) }
+            }
+        }
+    }
+
+    suspend fun attachTerminal(id: String, forceReattach: Boolean = false) {
+        val coord = coordinatorOf(id)
+        val generation = if (forceReattach) {
+            cancelFlush(id)
+            coord.beginReattach()
+        } else {
+            coord.tryBeginAttach() ?: return
+        }
+        viewportGridSize?.let { size ->
+            coord.resizeLocal(size.cols, size.rows)
+        }
         runCatching {
             val replay = host.terminals.attach(id)
-            val buf = bufferOf(id)
-            buf.clear()
-            if (replay.isNotEmpty()) buf.feed(replay)
-            bumpRevision(id)
+            val result = coord.completeAttach(generation, replay, System.currentTimeMillis())
+            if (result.applied) {
+                if (result.ackChars > 0) {
+                    scope.launch { runCatching { host.terminals.ack(id, result.ackChars) } }
+                }
+                scrollOffsets[id] = 0
+                if (result.publishFrame) {
+                    bumpRevision(id)
+                }
+                viewportGridSize?.let { size ->
+                    if (selectedId == id) {
+                        syncTerminalSize(id, size.cols, size.rows, immediate = true)
+                    }
+                }
+            }
         }.onFailure { err ->
+            val result = coord.failAttach(generation)
+            if (result.applied && result.publishFrame) {
+                bumpRevision(id)
+            }
             errorText = err.message
         }
     }
 
     suspend fun createNewTerminal() {
         runCatching {
+            val size = viewportGridSize
+            val cols = size?.cols ?: TerminalEmulator.DEFAULT_COLS
+            val rows = size?.rows ?: TerminalEmulator.DEFAULT_ROWS
             val created = host.terminals.create(
                 projectPath = projectPath,
-                cols = 90,
-                rows = 30,
+                cols = cols,
+                rows = rows,
                 sessionId = sessionRef.sessionId,
             )
+            val coord = coordinatorOf(created.id)
+            coord.resizeLocal(cols, rows)
+            coord.markRemoteResizeSent(cols, rows)
             tabsState.upsert(created)
             publishTabs()
             selectedId = created.id
@@ -231,10 +333,15 @@ fun TerminalPanelScreen(
         loading = false
     }
 
-    // 离开终端页面时记录时间戳，供 5 分钟超时重锁机制使用
-    DisposableEffect(Unit) {
+    // 离开终端页面时记录时间戳，并取消所有待执行的帧刷入与防抖 resize 协程
+    DisposableEffect(host.id) {
         onDispose {
             app.lock.onLeaveTerminal()
+            resizeJob?.cancel()
+            resizeJob = null
+            flushJobs.values.forEach { it.cancel() }
+            flushJobs.clear()
+            flushDueAtMs.clear()
         }
     }
 
@@ -244,11 +351,12 @@ fun TerminalPanelScreen(
         loadTerminals()
     }
 
-    // 切换当前标签时自动附着流
+    // 切换当前标签时自动附着流并同步当前视口尺寸给远端 PTY
     LaunchedEffect(selectedId) {
         val id = selectedId ?: return@LaunchedEffect
-        if (id !in screens) {
-            attachTerminal(id)
+        attachTerminal(id)
+        viewportGridSize?.let { size ->
+            syncTerminalSize(id, size.cols, size.rows, immediate = true)
         }
     }
 
@@ -261,21 +369,18 @@ fun TerminalPanelScreen(
             val event = runCatching { TerminalEvent.fromJson(obj) }.getOrNull() ?: return@collect
             when (event) {
                 is TerminalEvent.Data -> {
-                    bufferOf(event.id).feed(event.data)
-                    bumpRevision(event.id)
-                    val total = (unackedChars[event.id] ?: 0) + TerminalFlow.count(event.data)
-                    if (total >= TerminalFlow.ACK_CHARS) {
-                        unackedChars[event.id] = 0
-                        scope.launch { runCatching { host.terminals.ack(event.id, total) } }
-                    } else {
-                        unackedChars[event.id] = total
+                    val coord = coordinatorOf(event.id)
+                    if (coord.enqueueData(event.data)) {
+                        scheduleFlush(event.id)
                     }
                 }
                 is TerminalEvent.Replay -> {
-                    val buf = bufferOf(event.id)
-                    buf.clear()
-                    buf.feed(event.replay)
-                    bumpRevision(event.id)
+                    cancelFlush(event.id)
+                    val coord = coordinatorOf(event.id)
+                    if (coord.applyReplay(event.replay)) {
+                        scrollOffsets[event.id] = 0
+                        bumpRevision(event.id)
+                    }
                 }
                 is TerminalEvent.Info -> {
                     if (projectPath.isBlank() || event.info.projectPath == projectPath) {
@@ -284,8 +389,11 @@ fun TerminalPanelScreen(
                     }
                 }
                 is TerminalEvent.Removed -> {
+                    cancelFlush(event.id)
                     tabsState.remove(event.id)
-                    screens.remove(event.id)
+                    coordinators.remove(event.id)
+                    scrollOffsets.remove(event.id)
+                    screenRevisions.remove(event.id)
                     publishTabs()
                 }
                 is TerminalEvent.Other -> Unit
@@ -360,7 +468,8 @@ fun TerminalPanelScreen(
                                 .border(0.5.dp, colors.line, CircleShape)
                                 .clickable {
                                     activeTerminal?.let { t ->
-                                        bufferOf(t.id).clear()
+                                        coordinatorOf(t.id).clearDisplay()
+                                        scrollOffsets[t.id] = 0
                                         bumpRevision(t.id)
                                     }
                                 },
@@ -451,8 +560,11 @@ fun TerminalPanelScreen(
                             modifier = Modifier.clickable {
                                 scope.launch {
                                     runCatching { host.terminals.kill(term.id) }
+                                    cancelFlush(term.id)
                                     tabsState.remove(term.id)
-                                    screens.remove(term.id)
+                                    coordinators.remove(term.id)
+                                    scrollOffsets.remove(term.id)
+                                    screenRevisions.remove(term.id)
                                     publishTabs()
                                 }
                             },
@@ -631,55 +743,51 @@ fun TerminalPanelScreen(
                 }
                 else -> {
                     val rev = screenRevisions[activeTerminal.id] ?: 0
-                    val lines = remember(activeTerminal.id, rev) {
-                        bufferOf(activeTerminal.id).snapshotAnnotatedLines()
-                    }
-                    val listState = rememberLazyListState()
-                    val nearBottom by remember {
-                        derivedStateOf {
-                            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-                            lastVisible >= (lines.size - 3).coerceAtLeast(0)
-                        }
+                    val activeScrollOffset = scrollOffsets[activeTerminal.id] ?: 0
+                    val snapshot = remember(activeTerminal.id, rev, activeScrollOffset) {
+                        coordinatorOf(activeTerminal.id).emulator.snapshot(activeScrollOffset)
                     }
 
-                    LaunchedEffect(lines.size, rev) {
-                        if (lines.isNotEmpty() && nearBottom) {
-                            listState.scrollToItem(lines.lastIndex)
-                        }
-                    }
-
-                    SelectionContainer(
+                    Box(
                         modifier = Modifier
                             .fillMaxSize()
                             .then(if (locked) Modifier.blur(12.dp) else Modifier),
                     ) {
-                        LazyColumn(
-                            state = listState,
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
-                            verticalArrangement = Arrangement.spacedBy(1.dp),
-                        ) {
-                            if (lines.isEmpty()) {
-                                item(key = "empty_prompt") {
-                                    Text(
-                                        text = "${activeTerminal.shell} — ${KettuStrings.t("Ready")}",
-                                        fontFamily = KettuMonoFont,
-                                        fontSize = fontSizeSp.sp,
-                                        color = TerminalMuted,
-                                    )
-                                }
-                            } else {
-                                itemsIndexed(lines, key = { idx, _ -> idx }) { _, annotatedLine ->
-                                    Text(
-                                        text = annotatedLine,
-                                        fontFamily = KettuMonoFont,
-                                        fontSize = fontSizeSp.sp,
-                                        lineHeight = (fontSizeSp * 1.38f).sp,
-                                        color = TerminalFg,
-                                    )
-                                }
-                            }
+                        TerminalCanvasView(
+                            snapshot = snapshot,
+                            fontSizeSp = fontSizeSp,
+                            defaultBg = TerminalBg,
+                            defaultFg = TerminalFg,
+                            scrollOffset = snapshot.scrollOffset,
+                            onScrollOffsetChange = { nextOffset ->
+                                scrollOffsets[activeTerminal.id] = nextOffset
+                            },
+                            onGridSizeChanged = { cols, rows ->
+                                val isFirstMeasure = viewportGridSize == null
+                                viewportGridSize = TerminalGridSize(cols, rows)
+                                syncTerminalSize(
+                                    id = activeTerminal.id,
+                                    cols = cols,
+                                    rows = rows,
+                                    immediate = isFirstMeasure,
+                                )
+                            },
+                            onCopyVisibleText = { text ->
+                                clipboard.setText(AnnotatedString(text))
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                app.showToast(KettuStrings.t("Copied"))
+                            },
+                            modifier = Modifier.fillMaxSize(),
+                        )
+
+                        if (!snapshot.hasReceivedOutput) {
+                            Text(
+                                text = "${activeTerminal.shell} — ${KettuStrings.t("Ready")}",
+                                fontFamily = KettuMonoFont,
+                                fontSize = fontSizeSp.sp,
+                                color = TerminalMuted,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            )
                         }
                     }
 
@@ -713,7 +821,7 @@ fun TerminalPanelScreen(
                                             val restarted = host.terminals.restart(activeTerminal.id)
                                             tabsState.upsert(restarted)
                                             publishTabs()
-                                            attachTerminal(restarted.id)
+                                            attachTerminal(restarted.id, forceReattach = true)
                                         }.onFailure { err ->
                                             app.showToast(err.message ?: KettuStrings.t("Restart failed"))
                                         }
@@ -813,10 +921,13 @@ fun TerminalPanelScreen(
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         altSticky = !altSticky
                     }
-                    TerminalShortcutKey("↑") { sendBytes("\u001B[A") }
-                    TerminalShortcutKey("↓") { sendBytes("\u001B[B") }
-                    TerminalShortcutKey("←") { sendBytes("\u001B[D") }
-                    TerminalShortcutKey("→") { sendBytes("\u001B[C") }
+                    val arrowKey: (Char) -> String = { dir ->
+                        activeTerminal?.let { coordinatorOf(it.id).encodeArrowKey(dir) } ?: "\u001B[$dir"
+                    }
+                    TerminalShortcutKey("↑") { sendBytes(arrowKey('A')) }
+                    TerminalShortcutKey("↓") { sendBytes(arrowKey('B')) }
+                    TerminalShortcutKey("←") { sendBytes(arrowKey('D')) }
+                    TerminalShortcutKey("→") { sendBytes(arrowKey('C')) }
                     TerminalShortcutKey("^C", danger = true) {
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                         sendBytes("\u0003")
@@ -1144,16 +1255,17 @@ private fun TerminalShortcutKey(
     }
 }
 
-private fun applyStickyModifiers(input: String, ctrl: Boolean, alt: Boolean): String {
+internal fun applyStickyModifiers(input: String, ctrl: Boolean, alt: Boolean): String {
     if (input.isEmpty() || (!ctrl && !alt)) return input
     val ch = input[0]
     val rest = input.substring(1)
     val base = if (ctrl) {
         val upper = ch.uppercaseChar()
-        if (upper in '@'..'_' || upper in 'A'..'Z') {
-            (upper.code and 0x1F).toChar().toString()
-        } else {
-            ch.toString()
+        when {
+            ch == ' ' -> "\u0000"
+            upper in '@'..'_' || upper in 'A'..'Z' -> (upper.code and 0x1F).toChar().toString()
+            ch == '?' -> "\u007F"
+            else -> ch.toString()
         }
     } else {
         ch.toString()
@@ -1168,288 +1280,4 @@ private fun Context.findFragmentActivity(): FragmentActivity? {
         cur = cur.baseContext
     }
     return cur as? FragmentActivity
-}
-
-// ============================================================================
-// ANSI / VT100 终端转义序列状态机与彩色行渲染器
-// ============================================================================
-
-/**
- * 轻量高性能终端 ANSI 字符流解析器。
- * 支持 SGR 30-37 / 90-97 / 40-47 / 100-107 / 256色 / 真彩色、粗体/斜体/下划线/反色、
- * `\r` 回车覆盖当前行、`\b` 退格、CSI 清屏/清行以及自动忽略 OSC 标题序列。
- */
-private class AnsiTerminalBuffer(private val maxLines: Int = 2500) {
-    private data class StyledCell(val ch: Char, val style: SpanStyle?)
-
-    private val lines = ArrayList<MutableList<StyledCell>>().apply { add(ArrayList()) }
-    private var curRow = 0
-    private var curCol = 0
-
-    // 当前 SGR 画笔状态
-    private var fg: Color? = null
-    private var bg: Color? = null
-    private var bold = false
-    private var dim = false
-    private var italic = false
-    private var underline = false
-    private var inverse = false
-
-    // 跨分片残余转义序列状态
-    private var parseMode = 0 // 0=normal, 1=ESC, 2=CSI, 3=OSC, 4=OSC_ESC
-    private val escBuf = StringBuilder()
-
-    @Synchronized
-    fun clear() {
-        lines.clear()
-        lines.add(ArrayList())
-        curRow = 0
-        curCol = 0
-        parseMode = 0
-        escBuf.clear()
-    }
-
-    @Synchronized
-    fun feed(chunk: String) {
-        for (ch in chunk) {
-            when (parseMode) {
-                0 -> when (ch) {
-                    '\u001B' -> {
-                        parseMode = 1
-                        escBuf.clear()
-                    }
-                    '\r' -> curCol = 0
-                    '\n' -> newLine()
-                    '\b' -> if (curCol > 0) curCol--
-                    '\t' -> {
-                        val spaces = 4 - (curCol % 4)
-                        repeat(spaces) { writeChar(' ') }
-                    }
-                    '\u0007' -> Unit // BEL 忽略
-                    else -> if (ch.code >= 0x20) writeChar(ch)
-                }
-                1 -> when (ch) {
-                    '[' -> {
-                        parseMode = 2
-                        escBuf.clear()
-                    }
-                    ']' -> {
-                        parseMode = 3
-                        escBuf.clear()
-                    }
-                    '(', ')' -> {
-                        // 字符集选择序列，直接恢复普通态
-                        parseMode = 0
-                    }
-                    else -> parseMode = 0
-                }
-                2 -> {
-                    if (ch in '@'..'~') {
-                        handleCsi(escBuf.toString(), ch)
-                        parseMode = 0
-                    } else {
-                        escBuf.append(ch)
-                    }
-                }
-                3 -> {
-                    when (ch) {
-                        '\u0007' -> parseMode = 0
-                        '\u001B' -> parseMode = 4
-                    }
-                }
-                4 -> {
-                    parseMode = if (ch == '\\') 0 else 3
-                }
-            }
-        }
-    }
-
-    private fun newLine() {
-        curRow++
-        curCol = 0
-        while (lines.size <= curRow) {
-            lines.add(ArrayList())
-        }
-        if (lines.size > maxLines) {
-            val drop = lines.size - maxLines
-            repeat(drop) { lines.removeAt(0) }
-            curRow = (curRow - drop).coerceAtLeast(0)
-        }
-    }
-
-    private fun writeChar(ch: Char) {
-        val row = lines[curRow]
-        val style = currentSpanStyle()
-        while (row.size < curCol) row.add(StyledCell(' ', null))
-        if (curCol == row.size) {
-            row.add(StyledCell(ch, style))
-        } else {
-            row[curCol] = StyledCell(ch, style)
-        }
-        curCol++
-    }
-
-    private fun handleCsi(paramsRaw: String, cmd: Char) {
-        val cleaned = paramsRaw.trimStart('?', '>', '!')
-        val params = if (cleaned.isEmpty()) {
-            emptyList()
-        } else {
-            cleaned.split(';').map { it.toIntOrNull() ?: 0 }
-        }
-        when (cmd) {
-            'm' -> applySgr(params.ifEmpty { listOf(0) })
-            'J' -> {
-                val mode = params.firstOrNull() ?: 0
-                if (mode == 2 || mode == 3) {
-                    lines.clear()
-                    lines.add(ArrayList())
-                    curRow = 0
-                    curCol = 0
-                } else if (mode == 0) {
-                    val row = lines[curRow]
-                    if (curCol < row.size) row.subList(curCol, row.size).clear()
-                    while (lines.size > curRow + 1) lines.removeAt(lines.lastIndex)
-                }
-            }
-            'K' -> {
-                val mode = params.firstOrNull() ?: 0
-                val row = lines[curRow]
-                when (mode) {
-                    0 -> if (curCol < row.size) row.subList(curCol, row.size).clear()
-                    1 -> for (i in 0 until curCol.coerceAtMost(row.size)) row[i] = StyledCell(' ', null)
-                    2 -> row.clear()
-                }
-            }
-            'H', 'f' -> {
-                val targetCol = (params.getOrNull(1) ?: 1) - 1
-                curCol = targetCol.coerceAtLeast(0)
-            }
-            'G' -> curCol = ((params.firstOrNull() ?: 1) - 1).coerceAtLeast(0)
-            'C' -> curCol += (params.firstOrNull() ?: 1).coerceAtLeast(1)
-            'D' -> curCol = (curCol - (params.firstOrNull() ?: 1).coerceAtLeast(1)).coerceAtLeast(0)
-        }
-    }
-
-    private fun applySgr(codes: List<Int>) {
-        var i = 0
-        while (i < codes.size) {
-            when (val code = codes[i]) {
-                0 -> {
-                    fg = null; bg = null; bold = false; dim = false; italic = false; underline = false; inverse = false
-                }
-                1 -> bold = true
-                2 -> dim = true
-                3 -> italic = true
-                4 -> underline = true
-                7 -> inverse = true
-                22 -> { bold = false; dim = false }
-                23 -> italic = false
-                24 -> underline = false
-                27 -> inverse = false
-                in 30..37 -> fg = ANSI_STD_COLORS[code - 30]
-                39 -> fg = null
-                in 40..47 -> bg = ANSI_STD_COLORS[code - 40]
-                49 -> bg = null
-                in 90..97 -> fg = ANSI_BRIGHT_COLORS[code - 90]
-                in 100..107 -> bg = ANSI_BRIGHT_COLORS[code - 100]
-                38, 48 -> {
-                    val isFg = code == 38
-                    val mode = codes.getOrNull(i + 1)
-                    if (mode == 5 && i + 2 < codes.size) {
-                        val c = ansi256Color(codes[i + 2])
-                        if (isFg) fg = c else bg = c
-                        i += 2
-                    } else if (mode == 2 && i + 4 < codes.size) {
-                        val c = Color(
-                            codes[i + 2].coerceIn(0, 255),
-                            codes[i + 3].coerceIn(0, 255),
-                            codes[i + 4].coerceIn(0, 255),
-                        )
-                        if (isFg) fg = c else bg = c
-                        i += 4
-                    }
-                }
-            }
-            i++
-        }
-    }
-
-    private fun currentSpanStyle(): SpanStyle? {
-        if (fg == null && bg == null && !bold && !dim && !italic && !underline && !inverse) return null
-        val resolvedFg = if (inverse) (bg ?: TerminalBg) else (fg ?: TerminalFg)
-        val resolvedBg = if (inverse) (fg ?: TerminalFg) else bg
-        return SpanStyle(
-            color = if (dim) resolvedFg.copy(alpha = 0.6f) else resolvedFg,
-            background = resolvedBg ?: Color.Unspecified,
-            fontWeight = if (bold) FontWeight.Bold else null,
-            fontStyle = if (italic) FontStyle.Italic else null,
-            textDecoration = if (underline) TextDecoration.Underline else null,
-        )
-    }
-
-    @Synchronized
-    fun snapshotAnnotatedLines(): List<AnnotatedString> {
-        return lines.map { row ->
-            if (row.isEmpty()) {
-                AnnotatedString("")
-            } else {
-                buildAnnotatedString {
-                    var runStart = 0
-                    var runStyle = row[0].style
-                    for (idx in row.indices) {
-                        append(row[idx].ch)
-                        val nextStyle = row[idx].style
-                        if (nextStyle != runStyle) {
-                            if (runStyle != null) addStyle(runStyle, runStart, idx)
-                            runStart = idx
-                            runStyle = nextStyle
-                        }
-                    }
-                    if (runStyle != null) addStyle(runStyle, runStart, row.size)
-                }
-            }
-        }
-    }
-
-    companion object {
-        private val ANSI_STD_COLORS = arrayOf(
-            Color(0xFF1F2329), // 30 黑
-            Color(0xFFF87171), // 31 红
-            Color(0xFF4ADE80), // 32 绿
-            Color(0xFFFACC15), // 33 黄
-            Color(0xFF60A5FA), // 34 蓝
-            Color(0xFFC084FC), // 35 紫
-            Color(0xFF22D3EE), // 36 青
-            Color(0xFFE5E7EB), // 37 白
-        )
-        private val ANSI_BRIGHT_COLORS = arrayOf(
-            Color(0xFF6B7280), // 90 亮黑
-            Color(0xFFFCA5A5), // 91 亮红
-            Color(0xFF86EFAC), // 92 亮绿
-            Color(0xFFFDE047), // 93 亮黄
-            Color(0xFF93C5FD), // 94 亮蓝
-            Color(0xFFD8B4FE), // 95 亮紫
-            Color(0xFF67E8F9), // 96 亮青
-            Color(0xFFFFFFFF), // 97 亮白
-        )
-
-        private fun ansi256Color(index: Int): Color {
-            val n = index.coerceIn(0, 255)
-            return when {
-                n < 8 -> ANSI_STD_COLORS[n]
-                n < 16 -> ANSI_BRIGHT_COLORS[n - 8]
-                n < 232 -> {
-                    val v = n - 16
-                    val r = (v / 36) * 51
-                    val g = ((v / 6) % 6) * 51
-                    val b = (v % 6) * 51
-                    Color(r, g, b)
-                }
-                else -> {
-                    val gray = 8 + (n - 232) * 10
-                    Color(gray, gray, gray)
-                }
-            }
-        }
-    }
 }

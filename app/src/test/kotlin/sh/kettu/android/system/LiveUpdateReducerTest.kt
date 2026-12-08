@@ -43,6 +43,9 @@ class LiveUpdateReducerTest {
         choices: NotificationChoices = NotificationChoices(),
         hostOnline: Boolean = true,
         pendingApproval: LivePendingApproval? = null,
+        hasLiveSnapshot: Boolean = true,
+        hostDisconnectedAtMs: Long? = null,
+        hostLastSyncAtMs: Long = 0L,
     ): LiveSessionSnapshot = LiveSessionSnapshot(
         hostId = hostId,
         hostName = hostName,
@@ -66,6 +69,9 @@ class LiveUpdateReducerTest {
         choices = choices,
         hostOnline = hostOnline,
         pendingApproval = pendingApproval,
+        hasLiveSnapshot = hasLiveSnapshot,
+        hostDisconnectedAtMs = hostDisconnectedAtMs,
+        hostLastSyncAtMs = hostLastSyncAtMs,
     )
 
     @Test
@@ -860,6 +866,32 @@ class LiveUpdateReducerTest {
         )
         assertNull(multiWaiting.leadAllowOnce)
         assertEquals(LiveNotificationActionsSpec.OpenOverview, resolveLiveNotificationActions(multiWaiting))
+
+        // 5. Destructive permission offers only Deny and Open (never Allow once).
+        val destructiveSnap = session(
+            sessionId = "s-destr",
+            status = SessionStatus.AWAITING_PERMISSION,
+            permissionCount = 1,
+            pendingApproval = LivePendingApproval(
+                allowOnce = HostAttention.AllowOnce(requestId = "req-d1", optionId = "opt-allow-once"),
+                summary = "Run git worktree remove --force",
+                isDestructive = true,
+                denyRequestId = "req-d1",
+            ),
+        )
+        val destructiveState = reducer.reduce(
+            sessions = listOf(destructiveSnap),
+            appInForeground = false,
+            showLockScreenDetails = true,
+            nowMs = 6_000L,
+            requireBiometricForAllow = false,
+        )
+        assertNull(destructiveState.leadAllowOnce)
+        assertTrue(destructiveState.leadApprovalIsDestructive)
+        val destructiveActions = resolveLiveNotificationActions(destructiveState) as LiveNotificationActionsSpec.Approval
+        assertEquals("req-d1", destructiveActions.requestId)
+        assertFalse(destructiveActions.allowOnceEnabled)
+        assertTrue(destructiveActions.openActionEnabled)
     }
 
     @Test
@@ -904,5 +936,366 @@ class LiveUpdateReducerTest {
             LiveNotificationActionsSpec.DismissTransient("h:s3"),
             resolveLiveNotificationActions(plainErrorState),
         )
+    }
+
+    @Test
+    fun offlineCacheSnapshotOnColdStartDoesNotResurrectStaleRunningCard() {
+        val reducer = LiveUpdateReducer()
+        val twoDaysAgo = 1_000_000L
+        val now = twoDaysAgo + 43L * 60 * 60 * 1_000L
+
+        // 冷启动仅加载了磁盘离线缓存（hasLiveSnapshot = false），即使缓存里标着 RUNNING 也绝不唤醒卡片
+        val cachedRunning = session(
+            sessionId = "wf-step-5",
+            origin = SessionOrigin.TASK,
+            status = SessionStatus.RUNNING,
+            turnStartedAtMs = twoDaysAgo,
+            updatedAtMs = twoDaysAgo,
+            hostOnline = false,
+            hasLiveSnapshot = false,
+        )
+        val coldStartState = reducer.reduce(
+            sessions = listOf(cachedRunning),
+            appInForeground = false,
+            showLockScreenDetails = true,
+            nowMs = now,
+        )
+        assertEquals(LiveUpdatePhase.IDLE, coldStartState.phase)
+        assertFalse(reducer.hasActiveTracking)
+
+        // 主机上线并同步到最新终态快照（错过运行到结束的瞬时事件）-> 直接保持 IDLE 撤卡
+        val syncedDone = cachedRunning.copy(
+            status = SessionStatus.READY,
+            turnStartedAtMs = null,
+            lastTurn = LastTurn(reason = LastTurn.Reason.END_TURN, endedAt = (twoDaysAgo + 120_000L).toDouble()),
+            hostOnline = true,
+            hasLiveSnapshot = true,
+            hostLastSyncAtMs = now,
+        )
+        val afterSync = reducer.reduce(
+            sessions = listOf(syncedDone),
+            appInForeground = false,
+            showLockScreenDetails = true,
+            nowMs = now + 1_000L,
+        )
+        assertEquals(LiveUpdatePhase.IDLE, afterSync.phase)
+    }
+
+    @Test
+    fun trackedActiveSessionArchivedOrDisappearingSettlesToDoneWithTtlAndClears() {
+        val reducer = LiveUpdateReducer()
+        val start = 10_000L
+        val running = session(
+            sessionId = "s-wf-step",
+            title = "Step 5 · Verify",
+            origin = SessionOrigin.TASK,
+            status = SessionStatus.RUNNING,
+            turnStartedAtMs = start,
+            updatedAtMs = start,
+            plan = PlanProgress(done = 4, total = 5, current = PlanProgress.Step(4, "Verify")),
+        )
+        val active = reducer.reduce(
+            sessions = listOf(running),
+            appInForeground = false,
+            showLockScreenDetails = true,
+            nowMs = start + 1_000L,
+        )
+        assertEquals(LiveUpdatePhase.RUNNING, active.phase)
+
+        // 场景 A：活跃步骤会话跑完后被归档（archived = true）-> 进入 DONE 满绿条 + 30s 自动退场
+        val archivedDone = running.copy(
+            status = SessionStatus.READY,
+            archived = true,
+            plan = PlanProgress(done = 5, total = 5, current = null),
+            lastTurn = LastTurn(reason = LastTurn.Reason.END_TURN, endedAt = (start + 5_000L).toDouble()),
+        )
+        val doneOnArchive = reducer.reduce(
+            sessions = listOf(archivedDone),
+            appInForeground = false,
+            showLockScreenDetails = true,
+            nowMs = start + 5_000L,
+        )
+        assertEquals(LiveUpdatePhase.DONE, doneOnArchive.phase)
+        assertEquals(start + 5_000L + LiveUpdateReducer.DONE_TTL_MS, doneOnArchive.expiresAtMs)
+        assertEquals(LiveTerminalBarSpec.FullSuccess, resolveTerminalProgressBarSpec(doneOnArchive))
+        assertEquals(
+            LiveNotificationActionsSpec.DismissTransient("host-1:s-wf-step"),
+            resolveLiveNotificationActions(doneOnArchive),
+        )
+        // 30s TTL 到期后归回 IDLE（触发 cancel）
+        val afterArchiveExpiry = reducer.reduce(
+            sessions = listOf(archivedDone),
+            appInForeground = false,
+            showLockScreenDetails = true,
+            nowMs = start + 5_000L + LiveUpdateReducer.DONE_TTL_MS,
+        )
+        assertEquals(LiveUpdatePhase.IDLE, afterArchiveExpiry.phase)
+
+        // 场景 B：活跃会话直接从快照列表消失（emptyList，且非 removeHost）-> 进入 DONE 30s 自动退场，不漏成僵尸卡
+        val running2 = session(
+            sessionId = "s-vanish",
+            title = "Workflow Step",
+            status = SessionStatus.RUNNING,
+            turnStartedAtMs = 100_000L,
+            updatedAtMs = 100_000L,
+        )
+        assertEquals(
+            LiveUpdatePhase.RUNNING,
+            reducer.reduce(listOf(running2), appInForeground = false, showLockScreenDetails = true, nowMs = 101_000L).phase,
+        )
+        val vanishedDone = reducer.reduce(
+            sessions = emptyList(),
+            appInForeground = false,
+            showLockScreenDetails = true,
+            nowMs = 105_000L,
+        )
+        assertEquals(LiveUpdatePhase.DONE, vanishedDone.phase)
+        assertEquals("host-1:s-vanish", vanishedDone.leadKey)
+        assertFalse(vanishedDone.canFetchDigest)
+        assertEquals(105_000L + LiveUpdateReducer.DONE_TTL_MS, vanishedDone.expiresAtMs)
+
+        // 30s 到期后自动回到 IDLE
+        val vanishedExpired = reducer.reduce(
+            sessions = emptyList(),
+            appInForeground = false,
+            showLockScreenDetails = true,
+            nowMs = 105_000L + LiveUpdateReducer.DONE_TTL_MS,
+        )
+        assertEquals(LiveUpdatePhase.IDLE, vanishedExpired.phase)
+
+        // 场景 C：用户本机主动删除会话调用 forgetSession 后列表消失 -> 直接静默回 IDLE，不误弹 DONE
+        val running3 = session(sessionId = "s-deleted", turnStartedAtMs = 200_000L, updatedAtMs = 200_000L)
+        assertEquals(
+            LiveUpdatePhase.RUNNING,
+            reducer.reduce(listOf(running3), appInForeground = false, showLockScreenDetails = true, nowMs = 201_000L).phase,
+        )
+        reducer.forgetSession("host-1:s-deleted")
+        assertEquals(
+            LiveUpdatePhase.IDLE,
+            reducer.reduce(emptyList(), appInForeground = false, showLockScreenDetails = true, nowMs = 202_000L).phase,
+        )
+    }
+
+    @Test
+    fun staleRunningHeartbeatExpiresWhileLiveMultiStepTaskRefreshesWithoutFalseCancel() {
+        val reducer = LiveUpdateReducer()
+        val t0 = 1_000_000L
+
+        // 1. 长时间没有任何新同步也没有会话变更 -> 超过 30 分钟自动退场回 IDLE，不再无限计时
+        val silentSession = session(
+            sessionId = "s-silent",
+            status = SessionStatus.RUNNING,
+            turnStartedAtMs = t0,
+            updatedAtMs = t0,
+            hostLastSyncAtMs = t0,
+        )
+        val first = reducer.reduce(listOf(silentSession), appInForeground = false, showLockScreenDetails = true, nowMs = t0)
+        assertEquals(LiveUpdatePhase.RUNNING, first.phase)
+        assertEquals(t0 + LiveUpdateReducer.ACTIVE_STALE_TIMEOUT_MS, first.expiresAtMs)
+
+        // 29 分 59 秒仍存活
+        val justBeforeStale = reducer.reduce(
+            listOf(silentSession),
+            appInForeground = false,
+            showLockScreenDetails = true,
+            nowMs = t0 + LiveUpdateReducer.ACTIVE_STALE_TIMEOUT_MS - 1_000L,
+        )
+        assertEquals(LiveUpdatePhase.RUNNING, justBeforeStale.phase)
+
+        // 满 30 分钟无新鲜快照推进 -> 自动退出活跃态（IDLE），杜绝 43 小时僵尸卡
+        val staleCleared = reducer.reduce(
+            listOf(silentSession),
+            appInForeground = false,
+            showLockScreenDetails = true,
+            nowMs = t0 + LiveUpdateReducer.ACTIVE_STALE_TIMEOUT_MS,
+        )
+        assertEquals(LiveUpdatePhase.IDLE, staleCleared.phase)
+
+        // 2. 正常多步长耗时任务：持续有主机心跳同步或步骤进度推进（总时长 50 分钟）-> 绝不被误取消且保持原计时起点
+        val multiStep = session(
+            sessionId = "s-long-multi",
+            status = SessionStatus.RUNNING,
+            turnStartedAtMs = t0,
+            updatedAtMs = t0,
+            plan = PlanProgress(done = 1, total = 5, current = PlanProgress.Step(1, "Step 2")),
+            hostLastSyncAtMs = t0,
+        )
+        assertEquals(
+            LiveUpdatePhase.RUNNING,
+            reducer.reduce(listOf(multiStep), appInForeground = false, showLockScreenDetails = true, nowMs = t0).phase,
+        )
+
+        val at15m = multiStep.copy(hostLastSyncAtMs = t0 + 15 * 60_000L)
+        val s15 = reducer.reduce(listOf(at15m), appInForeground = false, showLockScreenDetails = true, nowMs = t0 + 15 * 60_000L)
+        assertEquals(LiveUpdatePhase.RUNNING, s15.phase)
+        assertEquals(t0, s15.startedAtMs)
+        assertEquals(t0 + 15 * 60_000L + LiveUpdateReducer.ACTIVE_STALE_TIMEOUT_MS, s15.expiresAtMs)
+
+        val at35m = at15m.copy(
+            plan = PlanProgress(done = 3, total = 5, current = PlanProgress.Step(3, "Step 4")),
+            updatedAtMs = t0 + 35 * 60_000L,
+            hostLastSyncAtMs = t0 + 35 * 60_000L,
+        )
+        val s35 = reducer.reduce(listOf(at35m), appInForeground = false, showLockScreenDetails = true, nowMs = t0 + 35 * 60_000L)
+        assertEquals(LiveUpdatePhase.RUNNING, s35.phase)
+        assertEquals(t0, s35.startedAtMs)
+
+        val at50m = at35m.copy(hostLastSyncAtMs = t0 + 50 * 60_000L)
+        val s50 = reducer.reduce(listOf(at50m), appInForeground = false, showLockScreenDetails = true, nowMs = t0 + 50 * 60_000L)
+        assertEquals(LiveUpdatePhase.RUNNING, s50.phase)
+        assertEquals(t0, s50.startedAtMs)
+    }
+
+    @Test
+    fun hostDisconnectClearsRunningAfterGracePeriodAndResumesOnQuickReconnect() {
+        val reducer = LiveUpdateReducer()
+        val t0 = 500_000L
+        val onlineRunning = session(
+            sessionId = "s-net",
+            status = SessionStatus.RUNNING,
+            turnStartedAtMs = t0,
+            updatedAtMs = t0,
+            hostOnline = true,
+            hostLastSyncAtMs = t0,
+        )
+        assertEquals(
+            LiveUpdatePhase.RUNNING,
+            reducer.reduce(listOf(onlineRunning), appInForeground = false, showLockScreenDetails = true, nowMs = t0).phase,
+        )
+
+        // t0 + 10s 主机断线：在 2 分钟宽限内保留卡片，但 expiresAtMs 立刻收紧到断线后 2 分钟
+        val disconnectAt = t0 + 10_000L
+        val offlineRunning = onlineRunning.copy(
+            hostOnline = false,
+            hostDisconnectedAtMs = disconnectAt,
+        )
+        val duringGrace = reducer.reduce(
+            listOf(offlineRunning),
+            appInForeground = false,
+            showLockScreenDetails = true,
+            nowMs = disconnectAt + 60_000L,
+        )
+        assertEquals(LiveUpdatePhase.RUNNING, duringGrace.phase)
+        assertEquals(disconnectAt + LiveUpdateReducer.OFFLINE_GRACE_MS, duringGrace.expiresAtMs)
+
+        // 超过 2 分钟仍离线 -> 自动收口回 IDLE，不误弹 DONE 也不继续空跑计时
+        val afterGrace = reducer.reduce(
+            listOf(offlineRunning),
+            appInForeground = false,
+            showLockScreenDetails = true,
+            nowMs = disconnectAt + LiveUpdateReducer.OFFLINE_GRACE_MS,
+        )
+        assertEquals(LiveUpdatePhase.IDLE, afterGrace.phase)
+
+        // 若另一个会话在宽限期内快速重连恢复在线，则无缝恢复 30 分钟心跳
+        val quick = session(sessionId = "s-quick", turnStartedAtMs = t0, updatedAtMs = t0, hostLastSyncAtMs = t0)
+        reducer.reduce(listOf(quick), appInForeground = false, showLockScreenDetails = true, nowMs = t0)
+        val briefDrop = quick.copy(hostOnline = false, hostDisconnectedAtMs = t0 + 5_000L)
+        assertEquals(
+            LiveUpdatePhase.RUNNING,
+            reducer.reduce(listOf(briefDrop), appInForeground = false, showLockScreenDetails = true, nowMs = t0 + 25_000L).phase,
+        )
+        val reconnected = quick.copy(hostOnline = true, hostDisconnectedAtMs = null, hostLastSyncAtMs = t0 + 30_000L)
+        val resumed = reducer.reduce(listOf(reconnected), appInForeground = false, showLockScreenDetails = true, nowMs = t0 + 30_000L)
+        assertEquals(LiveUpdatePhase.RUNNING, resumed.phase)
+        assertEquals(t0 + 30_000L + LiveUpdateReducer.ACTIVE_STALE_TIMEOUT_MS, resumed.expiresAtMs)
+    }
+
+    @Test
+    fun staleRunningSnapshotWithEndedLastTurnSettlesImmediately() {
+        val reducer = LiveUpdateReducer()
+        val t0 = 10_000L
+        val running = session(sessionId = "s-dirty", status = SessionStatus.RUNNING, turnStartedAtMs = t0, updatedAtMs = t0)
+        assertEquals(
+            LiveUpdatePhase.RUNNING,
+            reducer.reduce(listOf(running), appInForeground = false, showLockScreenDetails = true, nowMs = t0 + 1_000L).phase,
+        )
+
+        // 脏快照：status 仍停在 RUNNING，但 lastTurn.endedAt 已不早于 turnStartedAtMs -> 立即识别为已结束并转 DONE 退场
+        val dirtyEnded = running.copy(
+            lastTurn = LastTurn(reason = LastTurn.Reason.END_TURN, endedAt = (t0 + 5_000L).toDouble()),
+        )
+        assertTrue(dirtyEnded.hasStaleEndedTurn)
+        assertFalse(dirtyEnded.isActiveRunning)
+
+        val settled = reducer.reduce(
+            sessions = listOf(dirtyEnded),
+            appInForeground = false,
+            showLockScreenDetails = true,
+            nowMs = t0 + 6_000L,
+        )
+        assertEquals(LiveUpdatePhase.DONE, settled.phase)
+        assertEquals(t0 + 6_000L + LiveUpdateReducer.DONE_TTL_MS, settled.expiresAtMs)
+    }
+
+    @Test
+    fun liveUpdateMaintenancePlanSchedulesHeartbeatLeaseRepostAndTightensOnDisconnect() {
+        val t0 = 1_000_000L
+        val activeState = LiveUpdateState(
+            phase = LiveUpdatePhase.RUNNING,
+            leadKey = "h:s1",
+            startedAtMs = t0,
+            expiresAtMs = t0 + LiveUpdateReducer.ACTIVE_STALE_TIMEOUT_MS,
+        )
+
+        // 1. 首次发布：系统租约 30m，调度 15m 后做心跳续约检查
+        assertEquals(
+            LiveUpdatesController.ACTIVE_NOTIFICATION_LEASE_MS,
+            resolveActiveNotificationTimeoutMs(activeState.expiresAtMs, t0),
+        )
+        val initialPlan = resolveLiveUpdateMaintenancePlan(
+            state = activeState,
+            lastPostedAtMs = 0L,
+            lastPostedTimeoutDeadlineMs = 0L,
+            nowMs = t0,
+        )
+        assertFalse(initialPlan.forceRepostForLease)
+        assertEquals(LiveUpdateMaintenanceAction.HEARTBEAT_CHECK, initialPlan.action)
+        assertEquals(LiveUpdatesController.ACTIVE_LEASE_RENEW_INTERVAL_MS, initialPlan.nextDelayMs)
+
+        // 2. 满 15m 心跳续约点：强制重发刷新系统 setTimeoutAfter，若过期时间未延展则紧接排 15m 后的 EXPIRE_CHECK
+        val at15m = t0 + LiveUpdatesController.ACTIVE_LEASE_RENEW_INTERVAL_MS
+        val renewPlan = resolveLiveUpdateMaintenancePlan(
+            state = activeState,
+            lastPostedAtMs = t0,
+            lastPostedTimeoutDeadlineMs = t0 + LiveUpdatesController.ACTIVE_NOTIFICATION_LEASE_MS,
+            nowMs = at15m,
+        )
+        assertTrue(renewPlan.forceRepostForLease)
+        assertEquals(LiveUpdateMaintenanceAction.EXPIRE_CHECK, renewPlan.action)
+        assertEquals(LiveUpdatesController.ACTIVE_LEASE_RENEW_INTERVAL_MS, renewPlan.nextDelayMs)
+
+        // 3. 主机断线切入 2 分钟宽限：立即强制重发把系统超时缩短到 2 分钟，并调度 EXPIRE_CHECK
+        val at5m = t0 + 5 * 60_000L
+        val offlineState = activeState.copy(expiresAtMs = at5m + LiveUpdateReducer.OFFLINE_GRACE_MS)
+        assertEquals(
+            LiveUpdateReducer.OFFLINE_GRACE_MS,
+            resolveActiveNotificationTimeoutMs(offlineState.expiresAtMs, at5m),
+        )
+        val tightenedPlan = resolveLiveUpdateMaintenancePlan(
+            state = offlineState,
+            lastPostedAtMs = t0,
+            lastPostedTimeoutDeadlineMs = t0 + LiveUpdatesController.ACTIVE_NOTIFICATION_LEASE_MS,
+            nowMs = at5m,
+        )
+        assertTrue(tightenedPlan.forceRepostForLease)
+        assertEquals(LiveUpdateMaintenanceAction.EXPIRE_CHECK, tightenedPlan.action)
+        assertEquals(LiveUpdateReducer.OFFLINE_GRACE_MS, tightenedPlan.nextDelayMs)
+
+        // 4. 瞬态 DONE：直接按 30s TTL 调度 EXPIRE_CHECK，不触发活跃续约重发
+        val doneState = LiveUpdateState(
+            phase = LiveUpdatePhase.DONE,
+            leadKey = "h:s1",
+            expiresAtMs = at5m + LiveUpdateReducer.DONE_TTL_MS,
+        )
+        val donePlan = resolveLiveUpdateMaintenancePlan(
+            state = doneState,
+            lastPostedAtMs = t0,
+            lastPostedTimeoutDeadlineMs = at5m + LiveUpdateReducer.OFFLINE_GRACE_MS,
+            nowMs = at5m,
+        )
+        assertFalse(donePlan.forceRepostForLease)
+        assertEquals(LiveUpdateMaintenanceAction.EXPIRE_CHECK, donePlan.action)
+        assertEquals(LiveUpdateReducer.DONE_TTL_MS, donePlan.nextDelayMs)
     }
 }

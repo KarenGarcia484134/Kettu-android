@@ -172,6 +172,8 @@ private data class PlanCardHostRef(
     val hostName: String,
     val platform: String?,
     val agentId: String,
+    val agentName: String,
+    val harnessName: String?,
     val isOnline: Boolean,
 )
 
@@ -187,6 +189,7 @@ private data class PlanCardItem(
     val readAt: Double?,
     val primaryHostId: String,
     val hosts: List<PlanCardHostRef>,
+    val isProvider: Boolean = false,
 ) {
     val balanceTotal: BalanceTotal? get() = balances.total
 }
@@ -209,14 +212,28 @@ private fun buildPlanCards(hosts: List<HostModel>): List<PlanCardItem> {
             resets = source.resets,
             readAt = source.readAt,
             primaryHostId = source.primaryHostId,
+            isProvider = source.cardKey.startsWith("provider:"),
             hosts = source.hostAgentRefs.mapNotNull { (hostId, agentId) ->
                 val host = hostsById[hostId] ?: return@mapNotNull null
                 val hState = host.state.value
+                val agentStatus = hState.agents.firstOrNull { it.id == agentId }
+                val harnessKey = agentStatus?.harnessId ?: agentId.substringBefore('~')
+                // 优先取该智能体自身上报的 harnessName，避免默认智能体改名后丢失原 Harness 名称。
+                val harnessName = agentStatus?.harnessName
+                    ?: hState.agents.firstOrNull { (it.harnessId ?: it.id.substringBefore('~')) == harnessKey }?.harnessName
+                    ?: hosts.firstNotNullOfOrNull { candidate ->
+                        candidate.state.value.agents.firstOrNull {
+                            (it.harnessId ?: it.id.substringBefore('~')) == harnessKey
+                        }?.harnessName
+                    }
+                    ?: hState.agents.firstOrNull { it.id == harnessKey }?.name
                 PlanCardHostRef(
                     hostId = host.id,
                     hostName = hState.name,
                     platform = hState.platform,
                     agentId = agentId,
+                    agentName = agentStatus?.name ?: agentId,
+                    harnessName = harnessName,
                     isOnline = host.isOnline,
                 )
             },
@@ -3224,6 +3241,7 @@ fun PlanLimitsDetailScreen(
     host: HostModel,
     cardKey: String,
     onBack: () -> Unit,
+    onNavigate: (AppRoute) -> Unit = {},
 ) {
     val langVersion = LocalLanguageVersion.current
     val isZh = remember(langVersion) { KettuStrings.isChinese() }
@@ -3603,35 +3621,73 @@ fun PlanLimitsDetailScreen(
                     }
                 }
 
-                // 5. 多主机分布（Used on）
+                // 5. 多主机分布（Used on）：非 OpenCode 供应商卡支持点击直达对应主机的智能体详情页
                 if (card.hosts.isNotEmpty()) {
-                    KettuSectionHeader(title = trU(isZh, "Used on", "使用该账号的电脑"))
+                    KettuSectionHeader(title = trU(isZh, "Used on", "用在"))
                     KettuCard(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 16.dp),
                     ) {
-                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             card.hosts.forEachIndexed { idx, ref ->
                                 if (idx > 0) HorizontalDivider(thickness = 0.5.dp, color = colors.lineSubtle)
+                                val canOpenAgent = !card.isProvider && app.hostById(ref.hostId) != null
+                                val agentNaming = if (!ref.harnessName.isNullOrBlank() && ref.harnessName != ref.agentName) {
+                                    "${ref.harnessName} · ${ref.agentName}"
+                                } else {
+                                    ref.harnessName?.takeIf { it.isNotBlank() } ?: ref.agentName
+                                }
                                 Row(
-                                    modifier = Modifier.fillMaxWidth(),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .then(
+                                            if (canOpenAgent) {
+                                                Modifier.clickable {
+                                                    onNavigate(AppRoute.AgentDetail(ref.hostId, ref.agentId))
+                                                }
+                                            } else {
+                                                Modifier
+                                            },
+                                        )
+                                        .padding(vertical = 6.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
                                     HostSystemIcon(system = ref.platform, size = 18.dp, tint = colors.ink2)
-                                    Text(
-                                        text = ref.hostName,
-                                        style = KettuType.rowTitle,
-                                        color = colors.ink,
+                                    Column(
                                         modifier = Modifier.weight(1f),
-                                    )
+                                        verticalArrangement = Arrangement.spacedBy(1.dp),
+                                    ) {
+                                        Text(
+                                            text = ref.hostName,
+                                            style = KettuType.rowTitle,
+                                            color = colors.ink,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = trU(isZh, "as $agentNaming", "作为 $agentNaming"),
+                                            style = KettuType.facts,
+                                            color = colors.ink3,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
                                     val dotState = if (ref.isOnline) {
                                         sh.kettu.android.ui.common.HostLinkVisual.Online
                                     } else {
                                         sh.kettu.android.ui.common.HostLinkVisual.Offline
                                     }
                                     ConnectionStatusDot(dotState, size = 7.dp)
+                                    if (canOpenAgent) {
+                                        KettuIconView(
+                                            icon = KettuIcon.ChevronRight,
+                                            size = 16.dp,
+                                            tint = colors.faint,
+                                        )
+                                    }
                                 }
                             }
                         }

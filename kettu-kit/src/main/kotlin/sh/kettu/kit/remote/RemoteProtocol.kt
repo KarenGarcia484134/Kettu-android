@@ -37,6 +37,9 @@ const val KEEPALIVE_VERSION: Int = 3
 /** 主机侧设备名称最大长度（按 Unicode 标量数计算）。 */
 const val MAX_DEVICE_NAME: Int = 64
 
+/** 智能体自定义名称最大长度（按 Unicode 码点计数，与宿主 `AGENT_NAME_CHARS` 一致）。 */
+const val MAX_AGENT_NAME: Int = 40
+
 /** hello 扩展特性：通过 `sessions.blob` 按哈希拉取线程图片，避免快照携带大块图片字节。 */
 const val IMAGE_REFS_FEATURE: String = "image-refs"
 
@@ -399,6 +402,37 @@ fun normalizedDeviceName(text: String): String? {
         sb.appendCodePoint(cp)
     }
     return sb.toString()
+}
+
+/**
+ * 校验并规整智能体名称（与宿主 `agentName` 规则 1:1 对齐）：
+ * 剔除控制字符并去除首尾 JS 空白；为空或超过最大码点数时返回 null（不静默截断）。
+ */
+fun normalizedAgentName(text: String, maxLength: Int = MAX_AGENT_NAME): String? {
+    val trimmed = trimmedNonControlCodePoints(text)
+    if (trimmed.isEmpty() || trimmed.size > maxLength) return null
+    val sb = StringBuilder(trimmed.size)
+    for (cp in trimmed) {
+        sb.appendCodePoint(cp)
+    }
+    return sb.toString()
+}
+
+/** 判断智能体名称去除控制字符和首尾空白后是否超出最大字符数上限。 */
+fun isAgentNameTooLong(text: String, maxLength: Int = MAX_AGENT_NAME): Boolean =
+    trimmedNonControlCodePoints(text).size > maxLength
+
+private fun trimmedNonControlCodePoints(text: String): List<Int> {
+    val kept = ArrayList<Int>(text.length)
+    var i = 0
+    while (i < text.length) {
+        val cp = text.codePointAt(i)
+        i += Character.charCount(cp)
+        if (cp >= 0x20 && cp != 0x7f) {
+            kept.add(cp)
+        }
+    }
+    return trimJsSpace(kept)
 }
 
 private fun trimJsSpace(codePoints: List<Int>): List<Int> {

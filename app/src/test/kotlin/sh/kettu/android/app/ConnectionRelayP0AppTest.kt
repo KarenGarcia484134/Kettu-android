@@ -34,10 +34,12 @@ import sh.kettu.kit.remote.HostRelay
 import sh.kettu.kit.remote.HostRelayPreference
 import sh.kettu.kit.remote.KnownHost
 import sh.kettu.kit.remote.KnownHostStore
+import sh.kettu.kit.remote.ListedRegion
 import sh.kettu.kit.remote.NoiseKeyPair
 import sh.kettu.kit.remote.OwnRelayEndpoint
 import sh.kettu.kit.remote.PairingCode
 import sh.kettu.kit.remote.Relay
+import sh.kettu.kit.remote.RelayRegionService
 import java.io.File
 import java.nio.file.Files
 
@@ -267,5 +269,77 @@ class ConnectionRelayP0AppTest {
             "This computer belongs to a different Kettu account.",
             describeAccountPairFailure("Mac Studio", AccountPairingFailure.WRONG_ACCOUNT),
         )
+    }
+
+    @Test
+    fun `buildAccountDiscoveryEndpoints includes active pinned knownRegions without duplicates and excludes probe or unpinned bare IPs`() {
+        val shPin = Base64Url.encode(ByteArray(32) { 0x11 })
+        val bjPin = Base64Url.encode(ByteArray(32) { 0x22 })
+        val probePin = Base64Url.encode(ByteArray(32) { 0x33 })
+        val shRegion = ListedRegion(
+            id = "sh-1",
+            name = "Shanghai",
+            origin = "https://203.0.113.80:24443",
+            pin = shPin,
+            state = ListedRegion.State.ACTIVE,
+        )
+        val bjForwarded = ListedRegion(
+            id = "bj-1",
+            name = "Beijing",
+            origin = "https://198.51.100.88:24443",
+            pin = bjPin,
+            state = ListedRegion.State.ACTIVE,
+        )
+        val probeRegion = ListedRegion(
+            id = "probe-1",
+            name = "Probe",
+            origin = "https://198.51.100.99:24443",
+            pin = probePin,
+            state = ListedRegion.State.PROBE,
+        )
+        val unpinnedBareIp = ListedRegion(
+            id = "bad-ip",
+            name = "Unpinned",
+            origin = "https://198.51.100.55:24443",
+            pin = null,
+            state = ListedRegion.State.ACTIVE,
+        )
+        val snapshot = RelayRegionService.Snapshot(
+            regions = listOf(shRegion),
+            knownRegions = listOf(shRegion, bjForwarded, probeRegion, unpinnedBareIp),
+        )
+
+        val endpoints = buildAccountDiscoveryEndpoints(snapshot, Relay.MAIN)
+        assertEquals(
+            listOf(Relay.MAIN, shRegion.origin, bjForwarded.origin),
+            endpoints.map { it.origin },
+        )
+        assertEquals(shPin, endpoints[1].pin)
+        assertEquals(bjPin, endpoints[2].pin)
+    }
+
+    @Test
+    fun `OfflineRelayAutoHeal mergeRelay does not misclassify known official bare IP as preserved own relay`() {
+        val bareIpOfficial = "https://203.0.113.80:24443"
+        val hostKey = NoiseKeyPair.generate().publicKey
+        val relayId = Relay.hostId(hostKey)
+        val legacyBareIpHostRelay = HostRelay(id = relayId, urls = listOf(bareIpOfficial))
+        val discovered = AccountHost(
+            relayId = relayId,
+            publicKey = hostKey,
+            name = "BareIpMac",
+            platform = "darwin",
+            relays = listOf(bareIpOfficial, Relay.MAIN),
+        )
+
+        val (merged, last) = OfflineRelayAutoHeal.mergeRelay(
+            existing = legacyBareIpHostRelay,
+            discovered = discovered,
+            main = Relay.MAIN,
+            isOfficialOrigin = { it == bareIpOfficial || Relay.isTrusted(it, Relay.MAIN) },
+        )
+        assertNull(merged.own, "Known official bare-IP URL must never be preserved as an own relay")
+        assertEquals(listOf(Relay.MAIN), merged.urls)
+        assertEquals(bareIpOfficial, last)
     }
 }

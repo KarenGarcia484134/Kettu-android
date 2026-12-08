@@ -1,126 +1,107 @@
 package sh.kettu.android.ui.marketplace
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.launch
+import sh.kettu.android.app.AppModel
+import sh.kettu.android.app.HostModel
 import sh.kettu.android.app.KettuStrings
 import sh.kettu.android.theme.KettuIcon
 import sh.kettu.android.theme.KettuIconView
 import sh.kettu.android.theme.KettuType
 import sh.kettu.android.theme.Palette
-import sh.kettu.android.ui.common.KettuButton
-import sh.kettu.android.ui.common.KettuButtonStyle
-import sh.kettu.android.ui.common.KettuCard
-import sh.kettu.android.ui.common.KettuSectionHeader
+import sh.kettu.android.ui.common.AlertDialog
+import sh.kettu.android.ui.common.HostFolderBrowserSheet
 import sh.kettu.android.ui.common.KettuSwitch
-import sh.kettu.android.ui.common.KettuTag
+import sh.kettu.android.ui.common.ModalBottomSheet
+import sh.kettu.kit.client.addSkill
+import sh.kettu.kit.client.bundlePrepareLocal
+import sh.kettu.kit.client.importExternalSkill
+import sh.kettu.kit.client.importMcp
+import sh.kettu.kit.client.inspectPlugin
+import sh.kettu.kit.client.previewLocalSkill
 import sh.kettu.kit.model.AgentOwnPlugins
 import sh.kettu.kit.model.BuiltInSkill
+import sh.kettu.kit.model.BundlePlan
 import sh.kettu.kit.model.CommunityIds
 import sh.kettu.kit.model.CommunityInstalled
+import sh.kettu.kit.model.CommunityItem
+import sh.kettu.kit.model.ExternalSkillConflictStrategy
+import sh.kettu.kit.model.ExternalSkillImportResult
 import sh.kettu.kit.model.InstalledKettuPlugin
-import sh.kettu.kit.model.MarketAgents
+import sh.kettu.kit.model.LocalSkillPreview
 import sh.kettu.kit.model.MarketConnection
 import sh.kettu.kit.model.MarketServer
 import sh.kettu.kit.model.MarketSettings
 import sh.kettu.kit.model.MarketSkill
 import sh.kettu.kit.model.MarketSkills
 import sh.kettu.kit.model.McpCheck
-import sh.kettu.kit.model.McpDiscovery
-import sh.kettu.kit.model.McpDiscoveryRow
+import sh.kettu.kit.model.McpImportChoice
 import sh.kettu.kit.model.McpServerInsight
 import sh.kettu.kit.model.McpStatus
-import sh.kettu.kit.model.McpTerminalApps
-import sh.kettu.kit.model.McpTerminalRow
 import sh.kettu.kit.model.McpToolChanges
+import sh.kettu.kit.model.PluginPlan
+import sh.kettu.kit.model.PluginSource
+import sh.kettu.kit.model.SkillSource
 import sh.kettu.kit.model.WorkflowApproval
 import sh.kettu.kit.model.WorkflowEntry
 
 // ============================================================================
-// Installed 空间：Needs attention + Plugins + MCP 三段平铺 + Skills + Workflows
+// Installed space: Needs attention, Updates & external discovery, category chips,
+// 4 grouped cards (Plugins / Skills / MCP servers / Workflows), Built into Kettu,
+// empty state, and unified Import from your agents sheet.
 // ============================================================================
 
-/** Installed 空间子品类筛选枚举（对齐高保真：Overview / Plugins / MCP / Skills / Workflows）。 */
-internal enum class InstalledKindFilter { Overview, Plugins, Mcp, Skills, Workflows }
-
-/** 计算 Installed 空间待办总数与摘要，仅在存在待办时渲染顶部 Needs attention 条。 */
-internal data class InstalledAttentionSummary(
-    val total: Int,
-    val text: String,
-    val primaryCategory: InstalledKindFilter,
-)
-
-internal fun computeInstalledAttention(
-    plugins: List<InstalledKettuPlugin>,
-    servers: List<MarketServer>,
-    connections: Map<String, MarketConnection>,
-    toolChanges: Map<String, McpToolChanges>,
-    discovery: McpDiscovery?,
-    terminalRows: List<McpTerminalRow>,
-    workflows: List<WorkflowEntry>,
-): InstalledAttentionSummary? {
-    val pluginsNeedAttention = plugins.count {
-        it.state == InstalledKettuPlugin.State.NEEDS_SETUP ||
-            it.state == InstalledKettuPlugin.State.ERROR ||
-            it.held != null
-    }
-    val mcpToolReviewCount = toolChanges.values.count { it.count > 0 }
-    val mcpReconnectCount = servers.count { srv ->
-        srv.on && srv.spec.oauthFlow != null && connections[srv.id] !is MarketConnection.Connected
-    }
-    val foundMcpCount = discovery?.servers?.count { it.listedAsFound } ?: 0
-    val driftCount = terminalRows.count { it.changed > 0 }
-    val workflowsNeedApproval = workflows.count {
-        it.approval == WorkflowApproval.PENDING || it.approval == WorkflowApproval.CHANGED
-    }
-
-    val total = pluginsNeedAttention + mcpToolReviewCount + mcpReconnectCount + foundMcpCount + driftCount + workflowsNeedApproval
-    if (total == 0) return null
-
-    val parts = buildList {
-        if (pluginsNeedAttention > 0) add(KettuStrings.tf("%lld plugins need setup", pluginsNeedAttention))
-        if (mcpToolReviewCount > 0) add(KettuStrings.tf("%lld MCP tool changes", mcpToolReviewCount))
-        if (mcpReconnectCount > 0) add(KettuStrings.tf("%lld MCP need sign-in", mcpReconnectCount))
-        if (foundMcpCount > 0) add(KettuStrings.tf("%lld MCP found", foundMcpCount))
-        if (driftCount > 0) add(KettuStrings.tf("%lld terminal drift", driftCount))
-        if (workflowsNeedApproval > 0) add(KettuStrings.tf("%lld workflows need approval", workflowsNeedApproval))
-    }
-    val primary = when {
-        pluginsNeedAttention > 0 -> InstalledKindFilter.Plugins
-        mcpToolReviewCount > 0 || mcpReconnectCount > 0 || foundMcpCount > 0 || driftCount > 0 -> InstalledKindFilter.Mcp
-        else -> InstalledKindFilter.Workflows
-    }
-    return InstalledAttentionSummary(
-        total = total,
-        text = parts.joinToString(" · "),
-        primaryCategory = primary,
-    )
-}
-
-/** 渲染 Installed 空间的全部内容。 */
 internal fun LazyListScope.installedSectionItems(
     locale: String,
     hostName: String,
     agentNames: Map<String, String>,
     selectedFilter: InstalledKindFilter,
     onSelectFilter: (InstalledKindFilter) -> Unit,
-    attention: InstalledAttentionSummary?,
+    attentionRows: List<InstalledAttentionRow>,
+    updates: List<InstalledUpdateCandidate>,
+    updatingAll: Boolean,
+    externalCandidates: List<ExternalImportCandidate>,
     installedPlugins: List<InstalledKettuPlugin>,
     ownPlugins: AgentOwnPlugins?,
     settings: MarketSettings,
@@ -129,94 +110,161 @@ internal fun LazyListScope.installedSectionItems(
     mcpChecks: Map<String, McpCheck>,
     mcpInsights: Map<String, McpServerInsight>,
     mcpToolChanges: Map<String, McpToolChanges>,
-    mcpDiscovery: McpDiscovery?,
-    mcpTerminalRows: List<McpTerminalRow>,
     skillsCatalog: MarketSkills?,
+    builtInSkills: List<BuiltInSkill>,
     communityInstalled: CommunityInstalled?,
     workflows: List<WorkflowEntry>,
-    onCheckPluginUpdates: () -> Unit,
+    starterEntries: List<DiscoverEntry>,
+    installingKeys: Set<String>,
+    onHandleAttention: (InstalledAttentionRow) -> Unit,
+    onUpdateAll: () -> Unit,
+    onOpenImportAgents: () -> Unit,
+    onBrowseDiscover: () -> Unit,
+    onOpenStarterItem: (DiscoverEntry) -> Unit,
+    onInstallStarter: (DiscoverEntry) -> Unit,
     onTogglePlugin: (InstalledKettuPlugin, Boolean) -> Unit,
     onOpenPluginHome: (InstalledKettuPlugin) -> Unit,
+    onToggleSkill: (MarketSkill, Boolean) -> Unit,
+    onOpenSkillDetail: (MarketSkill) -> Unit,
     onToggleServer: (MarketServer, Boolean) -> Unit,
     onOpenServerDetail: (MarketServer) -> Unit,
-    onConnectServer: (MarketServer) -> Unit,
-    onRetryBuiltinMcp: () -> Unit,
-    onImportDiscoveryRow: (McpDiscoveryRow) -> Unit,
-    onImportAllDiscovered: () -> Unit,
-    onDismissDiscoveryNotice: (String) -> Unit,
-    onToggleTerminal: (McpTerminalRow, Boolean) -> Unit,
-    onOpenTerminalDrift: (McpTerminalRow) -> Unit,
-    onOpenTerminalBackups: (McpTerminalRow) -> Unit,
-    onToggleSkill: (MarketSkill, Boolean) -> Unit,
-    onRemoveSkill: (MarketSkill) -> Unit,
-    onToggleBuiltInSkill: (BuiltInSkill, Boolean) -> Unit,
     onToggleWorkflow: (WorkflowEntry, Boolean) -> Unit,
     onOpenWorkflowDetail: (WorkflowEntry) -> Unit,
+    onOpenBuiltin: () -> Unit,
 ) {
-    // 1. 子分类筛选胶囊：Overview / Plugins / MCP / Skills / Workflows
-    item(key = "installed_filter_row") {
+    val counts = computeInstalledCounts(installedPlugins, settings, workflows)
+
+    // Empty state (matching i5-empty single-column layout)
+    if (counts.total == 0) {
+        item(key = "installed_empty_state") {
+            InstalledEmptyCard(
+                agentNames = agentNames,
+                externalCount = externalCandidates.size,
+                onImportFromAgents = onOpenImportAgents,
+                onBrowseDiscover = onBrowseDiscover,
+            )
+        }
+        if (starterEntries.isNotEmpty()) {
+            item(key = "installed_starters") {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    MarketSectionHeader(title = KettuStrings.t("People usually start with"))
+                    MarketGroupedCard {
+                        starterEntries.take(3).forEachIndexed { idx, entry ->
+                            if (idx > 0) MarketCardDivider()
+                            MarketDiscoverRow(
+                                entry = entry,
+                                omitKindInMeta = false,
+                                installing = entry.key in installingKeys,
+                                onOpen = { onOpenStarterItem(entry) },
+                                onInstallClick = { onInstallStarter(entry) },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        val builtinCount = builtInSkills.size.takeIf { it > 0 } ?: skillsCatalog?.builtIn?.size ?: 0
+        val builtinServer = mcpStatus?.servers?.firstOrNull { it.builtIn }
+        if (builtinServer != null || builtinCount > 0) {
+            item(key = "installed_builtin_empty") {
+                BuiltIntoKettuSection(
+                    builtinServer = builtinServer,
+                    builtInSkillCount = builtinCount,
+                    onClick = onOpenBuiltin,
+                )
+            }
+        }
+        return
+    }
+
+    // 1. Needs attention card (one problem per item, no left accent stripe)
+    if (attentionRows.isNotEmpty()) {
+        item(key = "installed_needs_attention") {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                MarketSectionHeader(
+                    title = KettuStrings.t("Needs attention"),
+                    count = attentionRows.size,
+                )
+                MarketGroupedCard {
+                    attentionRows.forEachIndexed { idx, row ->
+                        if (idx > 0) MarketCardDivider()
+                        AttentionCardRow(
+                            row = row,
+                            onAction = { onHandleAttention(row) },
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Combined secondary card: available updates + external items found in agents
+    if (updates.isNotEmpty() || externalCandidates.isNotEmpty()) {
+        item(key = "installed_secondary_actions") {
+            MarketGroupedCard {
+                var shownFirst = false
+                if (updates.isNotEmpty()) {
+                    shownFirst = true
+                    UpdatesSummaryRow(
+                        updates = updates,
+                        busy = updatingAll,
+                        onUpdateAll = onUpdateAll,
+                    )
+                }
+                if (externalCandidates.isNotEmpty()) {
+                    if (shownFirst) MarketCardDivider()
+                    ExternalDiscoverySummaryRow(
+                        candidates = externalCandidates,
+                        onReview = onOpenImportAgents,
+                    )
+                }
+            }
+        }
+    }
+
+    // 3. Category filter chips with counts
+    item(key = "installed_filter_chips") {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            listOf(
-                Triple(InstalledKindFilter.Overview, KettuStrings.t("Overview"), null),
-                Triple(InstalledKindFilter.Plugins, KettuStrings.t("Plugins"), installedPlugins.size),
-                Triple(InstalledKindFilter.Mcp, "MCP", settings.mcp.size + (mcpStatus?.servers?.count { it.builtIn } ?: 0)),
-                Triple(InstalledKindFilter.Skills, KettuStrings.t("Skills"), settings.skills.size),
-                Triple(InstalledKindFilter.Workflows, KettuStrings.t("Workflows"), workflows.size),
-            ).forEach { (kind, label, count) ->
+            val chips = listOf(
+                InstalledKindFilter.All to KettuStrings.t("All"),
+                InstalledKindFilter.Plugins to KettuStrings.t("Plugins"),
+                InstalledKindFilter.Skills to KettuStrings.t("Skills"),
+                InstalledKindFilter.Mcp to KettuStrings.t("MCP servers"),
+                InstalledKindFilter.Workflows to KettuStrings.t("Workflows"),
+            )
+            chips.forEach { (filter, label) ->
+                val count = counts.countFor(filter)
                 MarketFilterChip(
                     label = label,
-                    selected = selectedFilter == kind,
+                    selected = selectedFilter == filter,
                     count = count,
-                    onClick = { onSelectFilter(kind) },
+                    showZeroCount = true,
+                    enabled = filter == InstalledKindFilter.All || count > 0 || selectedFilter == filter,
+                    onClick = { onSelectFilter(filter) },
                 )
             }
         }
     }
 
-    // 2. 顶部克制的 Needs attention 待办条（仅存在待办时出现）
-    if (attention != null) {
-        item(key = "installed_attention_bar") {
-            MarketAttentionBar(
-                summary = attention.text,
-                onClick = { onSelectFilter(attention.primaryCategory) },
-            )
-        }
-    }
-
-    // 3. Plugins 板块
-    if (selectedFilter == InstalledKindFilter.Overview || selectedFilter == InstalledKindFilter.Plugins) {
-        item(key = "installed_plugins") {
-            KettuSectionHeader(
-                title = KettuStrings.t("Plugins"),
-                count = installedPlugins.size,
-                trailing = {
-                    KettuButton(
-                        text = KettuStrings.t("Check updates"),
-                        style = KettuButtonStyle.Ghost,
-                        compact = true,
-                        onClick = onCheckPluginUpdates,
-                    )
-                },
-            )
-            Spacer(Modifier.height(4.dp))
-            if (installedPlugins.isEmpty()) {
-                KettuCard(modifier = Modifier.fillMaxWidth()) {
-                    Text(
-                        text = KettuStrings.t("No Kettu plugins installed on this computer."),
-                        style = KettuType.facts,
-                        color = Palette.colors.ink3,
-                    )
-                }
-            } else {
-                KettuCard(modifier = Modifier.fillMaxWidth(), padding = PaddingValues(0.dp)) {
+    // 4. Plugins group
+    if ((selectedFilter == InstalledKindFilter.All || selectedFilter == InstalledKindFilter.Plugins) &&
+        installedPlugins.isNotEmpty()
+    ) {
+        item(key = "installed_group_plugins") {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                MarketSectionHeader(
+                    title = KettuStrings.t("Plugins"),
+                    count = installedPlugins.size,
+                )
+                MarketGroupedCard {
                     installedPlugins.forEachIndexed { idx, plugin ->
                         if (idx > 0) MarketCardDivider()
-                        InstalledPluginRow(
+                        InstalledPluginCardRow(
                             plugin = plugin,
                             locale = locale,
                             onToggle = { on -> onTogglePlugin(plugin, on) },
@@ -228,147 +276,25 @@ internal fun LazyListScope.installedSectionItems(
         }
     }
 
-    // 4. MCP 板块（三段平铺：Your servers -> Found elsewhere -> Terminal & apps）
-    if (selectedFilter == InstalledKindFilter.Overview || selectedFilter == InstalledKindFilter.Mcp) {
-        val builtinServer = mcpStatus?.servers?.firstOrNull { it.builtIn }
-        val foundRows = mcpDiscovery?.servers?.filter { it.listedAsFound }.orEmpty()
-
-        // 4A. Your servers（Kettu 内置 MCP 置顶第一行）
-        item(key = "installed_mcp_yours") {
-            KettuSectionHeader(
-                title = KettuStrings.t("Your servers"),
-                count = settings.mcp.size + if (builtinServer != null) 1 else 0,
-            )
-            Spacer(Modifier.height(4.dp))
-            if (builtinServer == null && settings.mcp.isEmpty()) {
-                KettuCard(modifier = Modifier.fillMaxWidth()) {
-                    Text(
-                        text = KettuStrings.t("No MCP servers installed yet."),
-                        style = KettuType.facts,
-                        color = Palette.colors.ink3,
-                    )
-                }
-            } else {
-                KettuCard(modifier = Modifier.fillMaxWidth(), padding = PaddingValues(0.dp)) {
-                    var idx = 0
-                    // Kettu 内置 MCP 强制置顶第一行，不可卸载
-                    if (builtinServer != null) {
-                        idx++
-                        BuiltinMcpRow(
-                            server = builtinServer,
-                            onRetry = onRetryBuiltinMcp,
-                        )
-                    }
-                    settings.mcp.forEach { srv ->
-                        if (idx++ > 0) MarketCardDivider()
-                        InstalledMcpServerRow(
-                            server = srv,
-                            connection = connections[srv.id],
-                            check = mcpChecks[srv.id],
-                            insight = mcpInsights[srv.id],
-                            toolChanges = mcpToolChanges[srv.id],
-                            onToggle = { on -> onToggleServer(srv, on) },
-                            onConnect = { onConnectServer(srv) },
-                            onClick = { onOpenServerDetail(srv) },
-                        )
-                    }
-                }
-            }
-        }
-
-        // 4B. Found elsewhere（无待导入项且无读取错误时自动隐藏）
-        val discoveryErrors = mcpDiscovery?.errors.orEmpty()
-        if (foundRows.isNotEmpty() || discoveryErrors.isNotEmpty()) {
-            item(key = "installed_mcp_found") {
-                KettuSectionHeader(
-                    title = KettuStrings.t("Found elsewhere"),
-                    count = foundRows.size,
-                    trailing = {
-                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            mcpDiscovery?.notice?.let { noticeId ->
-                                KettuButton(
-                                    text = KettuStrings.t("Dismiss"),
-                                    style = KettuButtonStyle.Ghost,
-                                    compact = true,
-                                    onClick = { onDismissDiscoveryNotice(noticeId) },
-                                )
-                            }
-                            if (foundRows.size > 1) {
-                                KettuButton(
-                                    text = KettuStrings.t("Import all"),
-                                    style = KettuButtonStyle.Ghost,
-                                    compact = true,
-                                    onClick = onImportAllDiscovered,
-                                )
-                            }
-                        }
-                    },
+    // 5. Skills group
+    if ((selectedFilter == InstalledKindFilter.All || selectedFilter == InstalledKindFilter.Skills) &&
+        settings.skills.isNotEmpty()
+    ) {
+        item(key = "installed_group_skills") {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                MarketSectionHeader(
+                    title = KettuStrings.t("Skills"),
+                    count = settings.skills.size,
                 )
-                Spacer(Modifier.height(4.dp))
-                if (foundRows.isNotEmpty()) {
-                    KettuCard(modifier = Modifier.fillMaxWidth(), padding = PaddingValues(0.dp)) {
-                        foundRows.forEachIndexed { idx, row ->
-                            if (idx > 0) MarketCardDivider()
-                            val fromSummary = row.sources.mapNotNull { src ->
-                                src.app?.let { McpTerminalApps.NAMES[it] ?: it }
-                                    ?: src.agentId?.let { agentNames[it] ?: it }
-                                    ?: src.project
-                            }.distinct().joinToString(", ").ifBlank { row.spec.runs }
-                            val warnSuffix = when {
-                                row.differentKeys.isNotEmpty() -> KettuStrings.t("Different keys")
-                                row.nameConflict -> KettuStrings.t("Name in use")
-                                else -> null
-                            }
-                            MarketRowItem(
-                                title = row.name,
-                                subtitle = listOfNotNull(fromSummary, warnSuffix).joinToString(" · "),
-                                icon = KettuIcon.Mcp,
-                                siteUrl = row.spec.url,
-                                trailing = {
-                                    KettuButton(
-                                        text = KettuStrings.t("Import"),
-                                        style = KettuButtonStyle.Subtle,
-                                        compact = true,
-                                        onClick = { onImportDiscoveryRow(row) },
-                                    )
-                                },
-                                showChevron = false,
-                                onClick = { onImportDiscoveryRow(row) },
-                            )
-                        }
-                    }
-                }
-                if (discoveryErrors.isNotEmpty()) {
-                    Spacer(Modifier.height(6.dp))
-                    MarketBanner(
-                        text = KettuStrings.tf(
-                            "Could not read %lld config files: %@",
-                            discoveryErrors.size,
-                            discoveryErrors.joinToString(", ") { "${it.source.path} (${it.reason})" },
-                        ),
-                        tone = "warn",
-                    )
-                }
-            }
-        }
-
-        // 4C. Terminal & apps（终端 CLI 与第三方应用托管开关，远程主机同样可见）
-        if (mcpTerminalRows.isNotEmpty()) {
-            item(key = "installed_mcp_terminal") {
-                KettuSectionHeader(
-                    title = KettuStrings.t("Terminal & apps"),
-                    count = mcpTerminalRows.size,
-                )
-                Spacer(Modifier.height(4.dp))
-                KettuCard(modifier = Modifier.fillMaxWidth(), padding = PaddingValues(0.dp)) {
-                    mcpTerminalRows.forEachIndexed { idx, row ->
+                MarketGroupedCard {
+                    settings.skills.forEachIndexed { idx, skill ->
                         if (idx > 0) MarketCardDivider()
-                        TerminalTakeoverRow(
-                            row = row,
+                        InstalledSkillCardRow(
+                            skill = skill,
                             agentNames = agentNames,
-                            onToggle = { on -> onToggleTerminal(row, on) },
-                            onResolveDrift = { onOpenTerminalDrift(row) },
-                            onOpenBackups = { onOpenTerminalBackups(row) },
+                            communityInstalled = communityInstalled,
+                            onToggle = { on -> onToggleSkill(skill, on) },
+                            onClick = { onOpenSkillDetail(skill) },
                         )
                     }
                 }
@@ -376,143 +302,27 @@ internal fun LazyListScope.installedSectionItems(
         }
     }
 
-    // 5. Skills 板块（托管 Skills + 内置 kettu-* Skills + 外部只读 Skills）
-    if (selectedFilter == InstalledKindFilter.Overview || selectedFilter == InstalledKindFilter.Skills) {
-        val builtInSkills = skillsCatalog?.builtIn.orEmpty()
-        val builtInOff = settings.builtInSkillsOff.orEmpty().toSet()
-        val ownSkills = skillsCatalog?.own.orEmpty()
-
-        item(key = "installed_skills") {
-            KettuSectionHeader(title = KettuStrings.t("Your skills"), count = settings.skills.size)
-            Spacer(Modifier.height(4.dp))
-            if (settings.skills.isEmpty()) {
-                KettuCard(modifier = Modifier.fillMaxWidth()) {
-                    Text(
-                        text = KettuStrings.t("No Marketplace skills installed yet."),
-                        style = KettuType.facts,
-                        color = Palette.colors.ink3,
-                    )
-                }
-            } else {
-                KettuCard(modifier = Modifier.fillMaxWidth(), padding = PaddingValues(0.dp)) {
-                    settings.skills.forEachIndexed { idx, sk ->
+    // 6. MCP servers group
+    if ((selectedFilter == InstalledKindFilter.All || selectedFilter == InstalledKindFilter.Mcp) &&
+        settings.mcp.isNotEmpty()
+    ) {
+        item(key = "installed_group_mcp") {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                MarketSectionHeader(
+                    title = KettuStrings.t("MCP servers"),
+                    count = settings.mcp.size,
+                )
+                MarketGroupedCard {
+                    settings.mcp.forEachIndexed { idx, server ->
                         if (idx > 0) MarketCardDivider()
-                        val listingId = CommunityIds.listingOf(sk.id)
-                        val updateVer = listingId?.let { communityInstalled?.standings?.get(it)?.updateFrom(sk.version) }
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 11.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            MarketIconTile(
-                                title = sk.name,
-                                fallbackIcon = KettuIcon.Sparkles,
-                                size = 34.dp,
-                                cornerRadius = 8.dp,
-                            )
-                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(
-                                    text = sk.name,
-                                    style = KettuType.rowTitle,
-                                    color = Palette.colors.ink,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                val sub = buildList {
-                                    if (sk.description.isNotBlank()) add(sk.description)
-                                    if (updateVer != null) add(KettuStrings.tf("Update v%@", updateVer))
-                                }.joinToString(" · ")
-                                if (sub.isNotBlank()) {
-                                    Text(
-                                        text = sub,
-                                        style = KettuType.facts,
-                                        color = if (updateVer != null) Palette.colors.primaryInk else Palette.colors.ink3,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                            }
-                            KettuSwitch(
-                                checked = sk.on,
-                                onCheckedChange = { on -> onToggleSkill(sk, on) },
-                            )
-                            MarketIconButton(
-                                icon = KettuIcon.Trash,
-                                tint = Palette.colors.dangerStrong,
-                                onClick = { onRemoveSkill(sk) },
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        if (builtInSkills.isNotEmpty() && selectedFilter == InstalledKindFilter.Skills) {
-            item(key = "installed_builtin_skills") {
-                KettuSectionHeader(title = KettuStrings.t("Built-in skills"), count = builtInSkills.size)
-                Spacer(Modifier.height(4.dp))
-                KettuCard(modifier = Modifier.fillMaxWidth(), padding = PaddingValues(0.dp)) {
-                    builtInSkills.forEachIndexed { idx, sk ->
-                        if (idx > 0) MarketCardDivider()
-                        val isOn = sk.name !in builtInOff && sk.isEnabled
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 11.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    Text(text = sk.name, style = KettuType.rowTitle, color = Palette.colors.ink)
-                                    KettuTag(
-                                        text = KettuStrings.t("Built-in"),
-                                        color = Palette.colors.ink3,
-                                        background = Palette.colors.subtle,
-                                    )
-                                }
-                                if (sk.description.isNotBlank()) {
-                                    Text(
-                                        text = sk.description,
-                                        style = KettuType.facts,
-                                        color = Palette.colors.ink3,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                            }
-                            KettuSwitch(
-                                checked = isOn,
-                                onCheckedChange = { on -> onToggleBuiltInSkill(sk, on) },
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        if (ownSkills.isNotEmpty() && selectedFilter == InstalledKindFilter.Skills) {
-            val deduped = ownSkills.distinctBy { it.path.ifBlank { "${it.agentId}:${it.name}" } }
-            item(key = "installed_own_skills") {
-                KettuSectionHeader(title = KettuStrings.t("Agent skills (read-only)"), count = deduped.size)
-                Spacer(Modifier.height(4.dp))
-                KettuCard(modifier = Modifier.fillMaxWidth(), padding = PaddingValues(0.dp)) {
-                    deduped.forEachIndexed { idx, sk ->
-                        if (idx > 0) MarketCardDivider()
-                        val agName = agentNames[sk.agentId] ?: sk.agentId
-                        MarketRowItem(
-                            title = sk.name,
-                            subtitle = listOfNotNull(agName, sk.description.takeIf { it.isNotBlank() }).joinToString(" · "),
-                            icon = KettuIcon.Sparkles,
-                            tag = if (sk.enabled) null else KettuStrings.t("Off"),
-                            tagTone = "muted",
-                            showChevron = false,
-                            onClick = {},
+                        InstalledMcpCardRow(
+                            server = server,
+                            connection = connections[server.id],
+                            check = mcpChecks[server.id],
+                            insight = mcpInsights[server.id],
+                            toolChanges = mcpToolChanges[server.id],
+                            onToggle = { on -> onToggleServer(server, on) },
+                            onClick = { onOpenServerDetail(server) },
                         )
                     }
                 }
@@ -520,53 +330,22 @@ internal fun LazyListScope.installedSectionItems(
         }
     }
 
-    // 6. Workflows 板块（统一归位 Installed › Workflows，含启停开关）
-    if (selectedFilter == InstalledKindFilter.Overview || selectedFilter == InstalledKindFilter.Workflows) {
-        item(key = "installed_workflows") {
-            KettuSectionHeader(title = KettuStrings.t("Workflows"), count = workflows.size)
-            Spacer(Modifier.height(4.dp))
-            if (workflows.isEmpty()) {
-                KettuCard(modifier = Modifier.fillMaxWidth()) {
-                    Text(
-                        text = KettuStrings.t("No workflows on this computer yet. Tap + to add one by URL or paste YAML."),
-                        style = KettuType.facts,
-                        color = Palette.colors.ink3,
-                    )
-                }
-            } else {
-                KettuCard(modifier = Modifier.fillMaxWidth(), padding = PaddingValues(0.dp)) {
+    // 7. Workflows group
+    if ((selectedFilter == InstalledKindFilter.All || selectedFilter == InstalledKindFilter.Workflows) &&
+        workflows.isNotEmpty()
+    ) {
+        item(key = "installed_group_workflows") {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                MarketSectionHeader(
+                    title = KettuStrings.t("Workflows"),
+                    count = workflows.size,
+                )
+                MarketGroupedCard {
                     workflows.forEachIndexed { idx, wf ->
                         if (idx > 0) MarketCardDivider()
-                        val stepCount = wf.workflow?.steps?.size ?: 0
-                        val statusTone = when {
-                            !wf.enabled -> "idle"
-                            wf.approval == WorkflowApproval.PENDING || wf.approval == WorkflowApproval.CHANGED -> "warn"
-                            wf.problems.isNotEmpty() -> "danger"
-                            else -> "ok"
-                        }
-                        val statusText = when {
-                            !wf.enabled -> KettuStrings.t("Off")
-                            wf.approval == WorkflowApproval.PENDING -> KettuStrings.t("Needs approval")
-                            wf.approval == WorkflowApproval.CHANGED -> KettuStrings.t("Changed")
-                            wf.approval == WorkflowApproval.OFFICIAL -> KettuStrings.t("Official")
-                            else -> KettuStrings.t("Approved")
-                        }
-                        val sub = buildList {
-                            add(statusText)
-                            if (stepCount > 0) add(KettuStrings.tf("%lld steps", stepCount))
-                            if (wf.problems.isNotEmpty()) add(KettuStrings.tf("%lld issues", wf.problems.size))
-                        }.joinToString(" · ")
-                        MarketRowItem(
-                            title = wf.name,
-                            subtitle = sub,
-                            icon = KettuIcon.Workflow,
-                            statusDotTone = statusTone,
-                            trailing = {
-                                KettuSwitch(
-                                    checked = wf.enabled,
-                                    onCheckedChange = { on -> onToggleWorkflow(wf, on) },
-                                )
-                            },
+                        InstalledWorkflowCardRow(
+                            workflow = wf,
+                            onToggle = { on -> onToggleWorkflow(wf, on) },
                             onClick = { onOpenWorkflowDetail(wf) },
                         )
                     }
@@ -575,33 +354,70 @@ internal fun LazyListScope.installedSectionItems(
         }
     }
 
-    // 7. 沉底只读区：Built-in & External（Claude Code / Codex 代理自带的旧式插件）
-    val externalPlugins = ownPlugins?.plugins.orEmpty()
-    if (externalPlugins.isNotEmpty() && (selectedFilter == InstalledKindFilter.Plugins || selectedFilter == InstalledKindFilter.Overview)) {
-        item(key = "installed_external_plugins") {
-            KettuSectionHeader(
-                title = KettuStrings.t("Agent's own plugins"),
-                count = externalPlugins.size,
+    // 8. Built into Kettu (always on, no toggle; opens dedicated built-in management page)
+    val builtinCount = builtInSkills.size.takeIf { it > 0 } ?: skillsCatalog?.builtIn?.size ?: 0
+    val builtinServer = mcpStatus?.servers?.firstOrNull { it.builtIn }
+    if (selectedFilter == InstalledKindFilter.All && (builtinServer != null || builtinCount > 0)) {
+        item(key = "installed_builtin_kettu") {
+            BuiltIntoKettuSection(
+                builtinServer = builtinServer,
+                builtInSkillCount = builtinCount,
+                onClick = onOpenBuiltin,
             )
-            Spacer(Modifier.height(4.dp))
-            KettuCard(modifier = Modifier.fillMaxWidth(), padding = PaddingValues(0.dp)) {
-                externalPlugins.forEachIndexed { idx, op ->
-                    if (idx > 0) MarketCardDivider()
-                    val agName = agentNames[op.agentId] ?: op.agentId
-                    val sub = listOfNotNull(
-                        agName,
-                        op.version?.let { "v$it" },
-                        KettuStrings.t("Managed by agent"),
-                    ).joinToString(" · ")
-                    MarketRowItem(
-                        title = op.name,
-                        subtitle = sub,
-                        icon = KettuIcon.Puzzle,
-                        tag = if (op.enabled) null else KettuStrings.t("Off"),
-                        tagTone = "muted",
-                        showChevron = false,
-                        onClick = {},
-                    )
+        }
+    }
+
+    // 9. Read-only native agent plugins (kept reachable at the bottom when present)
+    val externalPlugins = ownPlugins?.plugins.orEmpty()
+    if (externalPlugins.isNotEmpty() &&
+        (selectedFilter == InstalledKindFilter.All || selectedFilter == InstalledKindFilter.Plugins)
+    ) {
+        item(key = "installed_agent_own_plugins") {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                MarketSectionHeader(
+                    title = KettuStrings.t("Agent's own plugins"),
+                    count = externalPlugins.size,
+                )
+                MarketGroupedCard {
+                    externalPlugins.forEachIndexed { idx, op ->
+                        if (idx > 0) MarketCardDivider()
+                        val agName = agentNames[op.agentId] ?: op.agentId
+                        val sub = listOfNotNull(
+                            agName,
+                            op.version?.let { "v$it" },
+                            KettuStrings.t("Managed by agent"),
+                        ).joinToString(" · ")
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            MarketIconTile(
+                                title = op.name,
+                                fallbackIcon = KettuIcon.Puzzle,
+                                size = 40.dp,
+                                cornerRadius = 10.dp,
+                            )
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = op.name,
+                                    style = KettuType.rowTitle,
+                                    color = Palette.colors.ink,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = sub,
+                                    style = KettuType.facts,
+                                    color = Palette.colors.ink3,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -609,301 +425,1086 @@ internal fun LazyListScope.installedSectionItems(
 }
 
 @Composable
-private fun InstalledPluginRow(
+private fun InstalledEmptyCard(
+    agentNames: Map<String, String>,
+    externalCount: Int,
+    onImportFromAgents: () -> Unit,
+    onBrowseDiscover: () -> Unit,
+) {
+    val colors = Palette.colors
+    val agentsList = agentNames.values.distinct().take(4).joinToString(", ")
+    val body = if (agentsList.isNotBlank()) {
+        KettuStrings.tf(
+            "What you install here works in every agent on this computer: %@ share one copy.",
+            agentsList,
+        )
+    } else {
+        KettuStrings.t("What you install here works in every agent on this computer.")
+    }
+
+    MarketGroupedCard {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 26.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(48.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(colors.subtle),
+                contentAlignment = Alignment.Center,
+            ) {
+                KettuIconView(icon = KettuIcon.Marketplace, size = 24.dp, tint = colors.ink2)
+            }
+            Text(
+                text = KettuStrings.t("Nothing installed yet"),
+                style = KettuType.navTitle.copy(fontWeight = FontWeight.SemiBold),
+                color = colors.ink,
+                textAlign = TextAlign.Center,
+            )
+            Text(
+                text = body,
+                style = KettuType.facts,
+                color = colors.ink3,
+                textAlign = TextAlign.Center,
+            )
+            Spacer(Modifier.height(4.dp))
+            if (externalCount > 0) {
+                MarketPillButton(
+                    text = KettuStrings.tf("Import %lld from your agents", externalCount),
+                    variant = MarketPillButtonVariant.Primary,
+                    onClick = onImportFromAgents,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                MarketPillButton(
+                    text = KettuStrings.t("Browse Discover"),
+                    variant = MarketPillButtonVariant.Tonal,
+                    onClick = onBrowseDiscover,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            } else {
+                MarketPillButton(
+                    text = KettuStrings.t("Browse Discover"),
+                    variant = MarketPillButtonVariant.Primary,
+                    onClick = onBrowseDiscover,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AttentionCardRow(
+    row: InstalledAttentionRow,
+    onAction: () -> Unit,
+) {
+    val colors = Palette.colors
+    val icon = when (row.filterKind) {
+        InstalledKindFilter.Plugins -> KettuIcon.Puzzle
+        InstalledKindFilter.Skills -> KettuIcon.Sparkles
+        InstalledKindFilter.Mcp -> KettuIcon.Mcp
+        InstalledKindFilter.Workflows -> KettuIcon.Workflow
+        InstalledKindFilter.All -> KettuIcon.Marketplace
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onAction)
+            .padding(horizontal = 14.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        MarketIconTile(
+            title = row.title,
+            iconUrl = row.iconUrl,
+            siteUrl = row.siteUrl,
+            fallbackIcon = icon,
+            size = 44.dp,
+            cornerRadius = 11.dp,
+        )
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            Text(
+                text = row.title,
+                style = KettuType.rowTitle.copy(fontSize = 15.sp, fontWeight = FontWeight.SemiBold),
+                color = colors.ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            MarketWarningInline(text = row.warning)
+            Text(
+                text = row.explanation,
+                style = KettuType.facts.copy(fontSize = 13.sp, lineHeight = 18.sp),
+                color = colors.ink2,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        MarketTonalSmallButton(
+            text = row.actionLabel,
+            onClick = onAction,
+        )
+    }
+}
+
+@Composable
+private fun UpdatesSummaryRow(
+    updates: List<InstalledUpdateCandidate>,
+    busy: Boolean,
+    onUpdateAll: () -> Unit,
+) {
+    val colors = Palette.colors
+    val title = if (updates.size == 1) {
+        KettuStrings.t("1 update")
+    } else {
+        KettuStrings.tf("%lld updates", updates.size)
+    }
+    val names = updates.map { it.name }.take(4).joinToString(", ")
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(34.dp)
+                .clip(CircleShape)
+                .background(colors.primaryBg),
+            contentAlignment = Alignment.Center,
+        ) {
+            KettuIconView(icon = KettuIcon.Download, size = 17.dp, tint = colors.primaryInk)
+        }
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = title,
+                style = KettuType.rowTitle.copy(fontSize = 15.sp, fontWeight = FontWeight.Medium),
+                color = colors.ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = names,
+                style = KettuType.facts.copy(fontSize = 13.sp),
+                color = colors.ink3,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        MarketTonalSmallButton(
+            text = KettuStrings.t("Update all"),
+            loading = busy,
+            enabled = !busy,
+            onClick = onUpdateAll,
+        )
+    }
+}
+
+@Composable
+private fun ExternalDiscoverySummaryRow(
+    candidates: List<ExternalImportCandidate>,
+    onReview: () -> Unit,
+) {
+    val colors = Palette.colors
+    val agentSummary = formatExternalAgentsSummary(candidates)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onReview)
+            .padding(horizontal = 14.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(34.dp)
+                .clip(CircleShape)
+                .background(colors.primaryBg),
+            contentAlignment = Alignment.Center,
+        ) {
+            KettuIconView(icon = KettuIcon.Search, size = 17.dp, tint = colors.primaryInk)
+        }
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = KettuStrings.tf("%lld more in %@", candidates.size, agentSummary),
+                style = KettuType.rowTitle.copy(fontSize = 15.sp, fontWeight = FontWeight.Medium),
+                color = colors.ink,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = KettuStrings.t("They set these up themselves, so your other agents can't use them yet."),
+                style = KettuType.facts.copy(fontSize = 13.sp, lineHeight = 18.sp),
+                color = colors.ink3,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        MarketTonalSmallButton(
+            text = KettuStrings.t("Review"),
+            onClick = onReview,
+        )
+    }
+}
+
+@Composable
+private fun InstalledPluginCardRow(
     plugin: InstalledKettuPlugin,
     locale: String,
     onToggle: (Boolean) -> Unit,
     onClick: () -> Unit,
 ) {
-    val state = plugin.state
-    val subParts = buildList {
-        add(pluginStateLabel(state))
-        plugin.status?.takeIf { it.isNotBlank() }?.let { add(it) }
-            ?: run {
-                val botsCount = plugin.declaredBotChannels.size
-                if (botsCount > 0) add(KettuStrings.tf("%lld bot channels", botsCount))
-                else plugin.contents.version?.let { add("v$it") }
-            }
-        if (plugin.held != null) add(KettuStrings.t("Update waits"))
-    }
-    MarketRowItem(
-        title = plugin.contents.shownTitle(locale),
-        subtitle = subParts.joinToString(" · "),
-        icon = KettuIcon.Puzzle,
-        iconUrl = plugin.contents.icon,
-        useInitialFallback = true,
-        statusDotTone = pluginStateTone(state),
-        trailing = {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                if (state == InstalledKettuPlugin.State.NEEDS_SETUP) {
-                    KettuButton(
-                        text = KettuStrings.t("Set up (action)"),
-                        compact = true,
-                        onClick = onClick,
-                    )
-                }
-                KettuSwitch(
-                    checked = plugin.enabled,
-                    onCheckedChange = onToggle,
-                )
-            }
-        },
-        onClick = onClick,
-    )
-}
-
-@Composable
-private fun BuiltinMcpRow(
-    server: McpStatus.Server,
-    onRetry: () -> Unit,
-) {
     val colors = Palette.colors
-    val tone = when {
-        server.error != null -> "danger"
-        server.running -> "ok"
-        else -> "idle"
+    val title = plugin.contents.shownTitle(locale)
+    val needsWarning = plugin.state == InstalledKettuPlugin.State.NEEDS_SETUP ||
+        plugin.state == InstalledKettuPlugin.State.ERROR ||
+        plugin.held != null
+    val warningText = when {
+        plugin.state == InstalledKettuPlugin.State.NEEDS_SETUP -> KettuStrings.t("Needs setup")
+        plugin.state == InstalledKettuPlugin.State.ERROR -> plugin.status?.takeIf { it.isNotBlank() } ?: KettuStrings.t("Error")
+        plugin.held != null -> KettuStrings.t("Update needs approval")
+        else -> null
     }
-    val sub = server.error ?: KettuStrings.tf("%lld tools · Built-in", server.tools.size)
+    val subText = if (!plugin.enabled) {
+        KettuStrings.t("Off")
+    } else {
+        buildList {
+            plugin.status?.takeIf { it.isNotBlank() }?.let { add(it) }
+            val surfaceParts = buildList {
+                if (plugin.contents.views.any { it.pane == true }) add(KettuStrings.t("panel"))
+                if (plugin.contents.mentions.isNotEmpty()) add(KettuStrings.t("@mentions"))
+                val channels = plugin.declaredBotChannels.size
+                if (channels > 0) add(KettuStrings.tf("%lld bot channels", channels))
+            }
+            if (surfaceParts.isNotEmpty()) add(surfaceParts.joinToString(" and "))
+            if (isEmpty()) {
+                plugin.contents.version?.let { add("v$it") } ?: add(pluginStateLabel(plugin.state))
+            }
+        }.joinToString(" · ")
+    }
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 14.dp, vertical = 12.dp),
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 13.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         MarketIconTile(
-            title = server.title.ifBlank { server.name },
-            fallbackIcon = KettuIcon.Mcp,
-            accentBackground = colors.primaryBg,
-            accentTint = colors.primaryInk,
-            size = 36.dp,
-            cornerRadius = 9.dp,
+            title = title,
+            iconUrl = plugin.contents.icon,
+            fallbackIcon = KettuIcon.Puzzle,
+            useInitialFallback = true,
+            size = 44.dp,
+            cornerRadius = 11.dp,
         )
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = title,
+                style = KettuType.rowTitle.copy(fontSize = 15.sp, fontWeight = FontWeight.SemiBold),
+                color = colors.ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (needsWarning && warningText != null) {
+                MarketWarningInline(text = warningText)
+            } else {
                 Text(
-                    text = server.title.ifBlank { "Kettu" },
-                    style = KettuType.rowTitle,
-                    color = colors.ink,
-                    maxLines = 1,
+                    text = subText,
+                    style = KettuType.facts.copy(fontSize = 13.sp, lineHeight = 18.sp),
+                    color = colors.ink3,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
-                KettuTag(
-                    text = KettuStrings.t("Built-in"),
-                    color = colors.primaryInk,
-                    background = colors.primaryBg,
-                )
-            }
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-                MarketStatusDot(tone = tone, size = 6.5.dp)
-                if (server.error != null) {
-                    SelectionContainer {
-                        Text(
-                            text = sub,
-                            style = KettuType.facts,
-                            color = colors.dangerStrong,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                } else {
-                    Text(
-                        text = sub,
-                        style = KettuType.facts,
-                        color = colors.ink3,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
             }
         }
-        if (server.error != null || !server.running) {
-            KettuButton(
-                text = KettuStrings.t("Retry"),
-                style = KettuButtonStyle.Subtle,
-                compact = true,
-                onClick = onRetry,
-            )
-        }
+        KettuSwitch(
+            checked = plugin.enabled,
+            onCheckedChange = onToggle,
+        )
     }
 }
 
 @Composable
-private fun InstalledMcpServerRow(
+private fun InstalledSkillCardRow(
+    skill: MarketSkill,
+    agentNames: Map<String, String>,
+    communityInstalled: CommunityInstalled?,
+    onToggle: (Boolean) -> Unit,
+    onClick: () -> Unit,
+) {
+    val colors = Palette.colors
+    val listingId = CommunityIds.listingOf(skill.id)
+    val updateVer = listingId?.let { communityInstalled?.standings?.get(it)?.updateFrom(skill.version) }
+    val subtitle = when {
+        !skill.on -> KettuStrings.t("Off")
+        skill.source == "local" -> {
+            val slug = skill.id.removePrefix("local:").ifBlank { skill.name }
+            KettuStrings.tf("Local folder · %@", slug)
+        }
+        updateVer != null -> "${formatAgentScopeSummary(skill.agents, agentNames)} · ${KettuStrings.tf("Update v%@", updateVer)}"
+        else -> formatAgentScopeSummary(skill.agents, agentNames)
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 13.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        MarketIconTile(
+            title = skill.name,
+            fallbackIcon = KettuIcon.Sparkles,
+            size = 44.dp,
+            cornerRadius = 11.dp,
+        )
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = skill.name,
+                style = KettuType.rowTitle.copy(fontSize = 15.sp, fontWeight = FontWeight.SemiBold),
+                color = colors.ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = subtitle,
+                style = KettuType.facts.copy(fontSize = 13.sp),
+                color = if (updateVer != null && skill.on) colors.primaryInk else colors.ink3,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        KettuSwitch(
+            checked = skill.on,
+            onCheckedChange = onToggle,
+        )
+    }
+}
+
+@Composable
+private fun InstalledMcpCardRow(
     server: MarketServer,
     connection: MarketConnection?,
     check: McpCheck?,
     insight: McpServerInsight?,
     toolChanges: McpToolChanges?,
     onToggle: (Boolean) -> Unit,
-    onConnect: () -> Unit,
     onClick: () -> Unit,
 ) {
-    val shownCheck = McpCheck.shown(check = check, oauth = server.spec.oauthFlow != null, connection = connection)
+    val colors = Palette.colors
+    val title = server.title.ifBlank { server.name }
     val needsSignIn = server.on && server.spec.oauthFlow != null && connection !is MarketConnection.Connected
-    val hasChanges = (toolChanges?.count ?: 0) > 0
-    val tone = when {
-        !server.on -> "idle"
-        hasChanges -> "warn"
-        else -> mcpCheckTone(shownCheck, server.on)
-    }
-    val sub = buildList {
-        if (hasChanges) {
-            add(KettuStrings.tf("%lld tools changed", toolChanges!!.count))
-        } else if (shownCheck != null) {
-            add(mcpCheckSummary(shownCheck, server.on))
-        } else if (insight?.tools != null) {
-            add(KettuStrings.tf("%lld tools", insight.tools!!.size))
+    val changeCount = toolChanges?.count ?: 0
+    val shownCheck = McpCheck.shown(check = check, oauth = server.spec.oauthFlow != null, connection = connection)
+    val warningText = when {
+        needsSignIn -> if (connection is MarketConnection.NeedsReconnect) {
+            KettuStrings.t("Sign-in expired")
         } else {
-            add(if (server.on) KettuStrings.t("Idle") else KettuStrings.t("Off"))
+            KettuStrings.t("Needs sign-in")
         }
-        val agentSummary = when (val a = server.agents) {
-            MarketAgents.All -> KettuStrings.t("All agents")
-            is MarketAgents.Some -> KettuStrings.tf("%lld agents", a.ids.size)
+        changeCount > 0 -> if (changeCount == 1) {
+            KettuStrings.t("1 tool changed")
+        } else {
+            KettuStrings.tf("%lld tools changed", changeCount)
         }
-        add(agentSummary)
-        server.pluginTitle?.let { add(it) }
-    }.joinToString(" · ")
+        else -> null
+    }
+    val subText = when {
+        !server.on -> KettuStrings.t("Off")
+        insight?.tools != null -> KettuStrings.tf("Ready · %lld tools", insight.tools!!.size)
+        shownCheck is McpCheck.Connected -> KettuStrings.tf("Ready · %lld tools", shownCheck.tools)
+        shownCheck != null -> mcpCheckSummary(shownCheck, server.on)
+        else -> KettuStrings.t("Ready")
+    }
 
-    // 固定行尾槽位顺序：条件操作 -> 开关 -> 右箭头
-    MarketRowItem(
-        title = server.title.ifBlank { server.name },
-        subtitle = sub,
-        icon = KettuIcon.Mcp,
-        siteUrl = server.spec.url,
-        statusDotTone = tone,
-        trailing = {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                when {
-                    needsSignIn -> {
-                        KettuButton(
-                            text = KettuStrings.t("Connect"),
-                            compact = true,
-                            onClick = onConnect,
-                        )
-                    }
-                    hasChanges -> {
-                        KettuTag(
-                            text = KettuStrings.t("Review (step)"),
-                            color = Palette.colors.warning,
-                            background = Palette.colors.warningTint,
-                        )
-                    }
-                }
-                KettuSwitch(
-                    checked = server.on,
-                    onCheckedChange = onToggle,
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 13.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        MarketIconTile(
+            title = title,
+            siteUrl = server.spec.url,
+            fallbackIcon = KettuIcon.Mcp,
+            size = 44.dp,
+            cornerRadius = 11.dp,
+        )
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = title,
+                style = KettuType.rowTitle.copy(fontSize = 15.sp, fontWeight = FontWeight.SemiBold),
+                color = colors.ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (warningText != null) {
+                MarketWarningInline(text = warningText)
+            } else {
+                Text(
+                    text = subText,
+                    style = KettuType.facts.copy(fontSize = 13.sp),
+                    color = colors.ink3,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
-        },
-        onClick = onClick,
-    )
+        }
+        KettuSwitch(
+            checked = server.on,
+            onCheckedChange = onToggle,
+        )
+    }
 }
 
 @Composable
-private fun TerminalTakeoverRow(
-    row: McpTerminalRow,
-    agentNames: Map<String, String>,
+private fun InstalledWorkflowCardRow(
+    workflow: WorkflowEntry,
     onToggle: (Boolean) -> Unit,
-    onResolveDrift: () -> Unit,
-    onOpenBackups: () -> Unit,
+    onClick: () -> Unit,
 ) {
     val colors = Palette.colors
-    val title = McpTerminalApps.displayName(row.target, agentNames[row.target])
-    val tone = when {
-        row.error != null -> "danger"
-        row.changed > 0 -> "warn"
-        row.on -> "ok"
-        else -> "idle"
-    }
-    val sub = buildList {
-        when {
-            row.unsupported == "no-bridge" -> add(KettuStrings.t("Bridge unavailable"))
-            row.unsupported != null -> add(KettuStrings.t("Format not supported"))
-            row.error != null -> add(KettuStrings.tf("Cannot read config (%@)", row.error!!))
-            row.changed > 0 -> add(KettuStrings.tf("%lld entries changed outside Kettu", row.changed))
-            row.on -> add(KettuStrings.t("Using Kettu's servers"))
-            row.own > 0 -> add(KettuStrings.tf("%lld own servers", row.own))
-            else -> add(row.file)
-        }
-        row.shared?.takeIf { it.isNotEmpty() }?.let { sh ->
-            add(KettuStrings.tf("Shared with %@", sh.joinToString(", ") { McpTerminalApps.NAMES[it] ?: it }))
-        }
-    }.joinToString(" · ")
-
-    Column(
+    val needsApproval = workflow.approval == WorkflowApproval.PENDING || workflow.approval == WorkflowApproval.CHANGED
+    Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(enabled = row.backedUpAt != null || row.changed > 0) {
-                if (row.changed > 0) onResolveDrift() else if (row.backedUpAt != null) onOpenBackups()
-            }
-            .padding(horizontal = 14.dp, vertical = 11.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 13.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        MarketIconTile(
+            title = workflow.name,
+            fallbackIcon = KettuIcon.Workflow,
+            size = 44.dp,
+            cornerRadius = 11.dp,
+        )
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            MarketIconTile(
-                title = title,
-                fallbackIcon = if (McpTerminalApps.appOf(row.target) != null) KettuIcon.Apps else KettuIcon.Terminal,
-                size = 34.dp,
-                cornerRadius = 8.dp,
+            Text(
+                text = workflow.name,
+                style = KettuType.rowTitle.copy(fontSize = 15.sp, fontWeight = FontWeight.SemiBold),
+                color = colors.ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(text = title, style = KettuType.rowTitle, color = colors.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+            if (needsApproval && workflow.enabled) {
+                MarketWarningInline(
+                    text = if (workflow.approval == WorkflowApproval.CHANGED) {
+                        KettuStrings.t("Workflow changed")
+                    } else {
+                        KettuStrings.t("Needs approval")
+                    },
+                )
+            } else {
+                Text(
+                    text = if (workflow.enabled) {
+                        KettuStrings.t("In the Workflow menu")
+                    } else {
+                        KettuStrings.t("Off")
+                    },
+                    style = KettuType.facts.copy(fontSize = 13.sp),
+                    color = colors.ink3,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        KettuSwitch(
+            checked = workflow.enabled,
+            onCheckedChange = onToggle,
+        )
+    }
+}
+
+@Composable
+private fun BuiltIntoKettuSection(
+    builtinServer: McpStatus.Server?,
+    builtInSkillCount: Int,
+    onClick: () -> Unit,
+) {
+    val colors = Palette.colors
+    val subtitle = buildList {
+        val toolCount = builtinServer?.tools?.size ?: 0
+        if (toolCount > 0) add(KettuStrings.tf("%lld tools", toolCount))
+        if (builtInSkillCount > 0) add(KettuStrings.tf("%lld skills", builtInSkillCount))
+        if (builtinServer?.error != null) add(KettuStrings.t("Needs retry"))
+        else add(KettuStrings.t("always on for every agent"))
+    }.joinToString(" · ")
+
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        MarketSectionHeader(title = KettuStrings.t("Built into Kettu"))
+        MarketGroupedCard {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onClick)
+                    .padding(horizontal = 14.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                MarketKettuTile(size = 44.dp)
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    MarketStatusDot(tone = tone, size = 6.5.dp)
                     Text(
-                        text = sub,
-                        style = KettuType.facts,
-                        color = if (row.error != null) colors.dangerStrong else colors.ink3,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
+                        text = "Kettu",
+                        style = KettuType.rowTitle.copy(fontSize = 15.sp, fontWeight = FontWeight.SemiBold),
+                        color = colors.ink,
+                        maxLines = 1,
                     )
+                    if (builtinServer?.error != null) {
+                        SelectionContainer {
+                            MarketWarningInline(text = builtinServer.error!!)
+                        }
+                    } else {
+                        Text(
+                            text = subtitle,
+                            style = KettuType.facts.copy(fontSize = 13.sp, lineHeight = 18.sp),
+                            color = colors.ink3,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
+                KettuIconView(icon = KettuIcon.ChevronRight, size = 16.dp, tint = colors.ink3)
             }
-            KettuSwitch(
-                checked = row.on,
-                enabled = !row.switchDisabled,
-                onCheckedChange = onToggle,
+        }
+    }
+}
+
+// ============================================================================
+// Unified Import from your agents sheet (MCP servers + external agent Skills)
+// ============================================================================
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun ImportFromAgentsSheet(
+    app: AppModel,
+    host: HostModel,
+    candidates: List<ExternalImportCandidate>,
+    onImported: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = Palette.colors
+    val scope = rememberCoroutineScope()
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val selected = remember(candidates) {
+        mutableStateMapOf<String, Boolean>().apply {
+            candidates.forEach { put(it.key, true) }
+        }
+    }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var conflictSkill by remember { mutableStateOf<Pair<ExternalImportCandidate.ExternalSkill, ExternalSkillImportResult.Conflict>?>(null) }
+
+    val selectedList = candidates.filter { selected[it.key] == true }
+
+    ModalBottomSheet(
+        onDismissRequest = { if (!busy) onDismiss() },
+        sheetState = sheetState,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            MarketSheetHeader(
+                title = KettuStrings.t("Import from your agents"),
+                onClose = { if (!busy) onDismiss() },
             )
-        }
-        if (row.changed > 0 || row.backedUpAt != null) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (row.changed > 0) {
-                    KettuButton(
-                        text = KettuStrings.t("Resolve changes"),
-                        style = KettuButtonStyle.Subtle,
-                        compact = true,
-                        onClick = onResolveDrift,
-                    )
+            Text(
+                text = KettuStrings.t("Kettu keeps one copy of each and gives it to every agent. Your agents' own settings stay as they are."),
+                style = KettuType.facts.copy(fontSize = 14.sp, lineHeight = 20.sp),
+                color = colors.ink2,
+            )
+
+            if (!error.isNullOrBlank()) {
+                MarketBanner(text = error!!, tone = "danger")
+            }
+
+            if (candidates.isEmpty()) {
+                MarketGroupedCard {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(20.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = KettuStrings.t("Nothing else found in your agents right now."),
+                            style = KettuType.facts,
+                            color = colors.ink3,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
                 }
-                if (row.backedUpAt != null) {
-                    KettuButton(
-                        text = KettuStrings.t("Backups"),
-                        style = KettuButtonStyle.Ghost,
-                        compact = true,
-                        onClick = onOpenBackups,
+            } else {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false)
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    MarketGroupedCard {
+                        candidates.forEachIndexed { idx, candidate ->
+                            if (idx > 0) MarketCardDivider()
+                            val checked = selected[candidate.key] == true
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(enabled = !busy) { selected[candidate.key] = !checked }
+                                    .padding(horizontal = 12.dp, vertical = 11.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Checkbox(
+                                    checked = checked,
+                                    onCheckedChange = { if (!busy) selected[candidate.key] = it },
+                                    colors = CheckboxDefaults.colors(
+                                        checkedColor = colors.control,
+                                        uncheckedColor = colors.ink3,
+                                    ),
+                                )
+                                MarketIconTile(
+                                    title = candidate.name,
+                                    siteUrl = (candidate as? ExternalImportCandidate.ExternalMcp)?.row?.spec?.url,
+                                    fallbackIcon = when (candidate) {
+                                        is ExternalImportCandidate.ExternalMcp -> KettuIcon.Mcp
+                                        is ExternalImportCandidate.ExternalSkill -> KettuIcon.Sparkles
+                                    },
+                                    size = 38.dp,
+                                    cornerRadius = 9.dp,
+                                )
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(
+                                        text = candidate.name,
+                                        style = KettuType.rowTitle.copy(fontSize = 15.sp, fontWeight = FontWeight.Medium),
+                                        color = colors.ink,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    val kindText = when (candidate) {
+                                        is ExternalImportCandidate.ExternalMcp -> KettuStrings.t("MCP server")
+                                        is ExternalImportCandidate.ExternalSkill -> KettuStrings.t("Skill")
+                                    }
+                                    Text(
+                                        text = KettuStrings.tf("%@ · in %@", kindText, candidate.sourceSummary),
+                                        style = KettuType.facts.copy(fontSize = 12.5.sp),
+                                        color = colors.ink3,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = KettuStrings.tf("%lld selected", selectedList.size),
+                    style = KettuType.facts,
+                    color = colors.ink3,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(enabled = !busy, onClick = onDismiss) {
+                    Text(KettuStrings.t("Cancel"), color = colors.ink2)
+                }
+                MarketPillButton(
+                    text = if (selectedList.isEmpty()) {
+                        KettuStrings.t("Import")
+                    } else {
+                        KettuStrings.tf("Import %lld", selectedList.size)
+                    },
+                    variant = MarketPillButtonVariant.Primary,
+                    loading = busy,
+                    enabled = !busy && selectedList.isNotEmpty(),
+                    onClick = {
+                        busy = true
+                        error = null
+                        scope.launch {
+                            var importedCount = 0
+                            var pendingConflict: Pair<ExternalImportCandidate.ExternalSkill, ExternalSkillImportResult.Conflict>? = null
+                            runCatching {
+                                val mcpChoices = selectedList
+                                    .filterIsInstance<ExternalImportCandidate.ExternalMcp>()
+                                    .map { McpImportChoice(id = it.row.id, name = it.row.name) }
+                                if (mcpChoices.isNotEmpty()) {
+                                    host.client.importMcp(mcpChoices)
+                                    importedCount += mcpChoices.size
+                                }
+                                val skills = selectedList.filterIsInstance<ExternalImportCandidate.ExternalSkill>()
+                                for (sk in skills) {
+                                    val res = host.client.importExternalSkill(
+                                        path = sk.skill.path,
+                                        conflict = ExternalSkillConflictStrategy.CHECK,
+                                    )
+                                    when (res) {
+                                        is ExternalSkillImportResult.Imported -> importedCount++
+                                        is ExternalSkillImportResult.Conflict -> {
+                                            pendingConflict = sk to res
+                                            break
+                                        }
+                                    }
+                                }
+                            }.onFailure { err ->
+                                error = err.message ?: KettuStrings.t("Could not import items")
+                            }
+                            busy = false
+                            if (pendingConflict != null) {
+                                conflictSkill = pendingConflict
+                                if (importedCount > 0) onImported()
+                            } else if (error == null) {
+                                app.showToast(KettuStrings.tf("Imported %lld items", importedCount))
+                                onImported()
+                                onDismiss()
+                            }
+                        }
+                    },
+                )
+            }
+        }
+    }
+
+    val conflict = conflictSkill
+    if (conflict != null) {
+        val (cand, info) = conflict
+        val suggestedRename = "${info.incomingName.ifBlank { cand.name }}-imported"
+        AlertDialog(
+            onDismissRequest = { conflictSkill = null },
+            title = { Text(KettuStrings.tf("Skill name in use: %@", info.existing.name)) },
+            text = {
+                Text(
+                    KettuStrings.tf(
+                        "A managed skill named %@ already exists. Replace it, or keep both as %@?",
+                        info.existing.name,
+                        suggestedRename,
+                    ),
+                )
+            },
+            confirmButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(
+                        onClick = {
+                            conflictSkill = null
+                            scope.launch {
+                                runCatching {
+                                    host.client.importExternalSkill(
+                                        path = cand.skill.path,
+                                        conflict = ExternalSkillConflictStrategy.RENAME,
+                                        newName = suggestedRename,
+                                    )
+                                    app.showToast(KettuStrings.tf("Imported %@", suggestedRename))
+                                    onImported()
+                                }.onFailure { error = it.message }
+                            }
+                        },
+                    ) {
+                        Text(KettuStrings.t("Keep both"))
+                    }
+                    TextButton(
+                        onClick = {
+                            conflictSkill = null
+                            scope.launch {
+                                runCatching {
+                                    host.client.importExternalSkill(
+                                        path = cand.skill.path,
+                                        conflict = ExternalSkillConflictStrategy.REPLACE,
+                                    )
+                                    app.showToast(KettuStrings.tf("Replaced %@", cand.skill.name))
+                                    onImported()
+                                }.onFailure { error = it.message }
+                            }
+                        },
+                    ) {
+                        Text(KettuStrings.t("Replace"), color = colors.dangerStrong)
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { conflictSkill = null }) {
+                    Text(KettuStrings.t("Skip"))
+                }
+            },
+        )
+    }
+}
+
+// ============================================================================
+// AddFromFolderSheet: Add a skill, plugin, workflow, or .mcpb bundle from a
+// path on the paired computer (uses HostFolderBrowserSheet + previewLocalSkill
+// / inspectPlugin(Local) / bundlePrepareLocal).
+// ============================================================================
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun AddFromFolderSheet(
+    app: AppModel,
+    host: HostModel,
+    hostName: String,
+    onSkillAdded: () -> Unit,
+    onPluginPlanReady: (PluginPlan) -> Unit,
+    onBundlePlanReady: (CommunityItem, BundlePlan) -> Unit,
+    onOpenWorkflowManual: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = Palette.colors
+    val scope = rememberCoroutineScope()
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var kind by remember { mutableStateOf("skill") }
+    var pathDraft by remember { mutableStateOf("") }
+    var skillPreview by remember { mutableStateOf<LocalSkillPreview?>(null) }
+    var showFolderBrowser by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    ModalBottomSheet(onDismissRequest = { if (!busy) onDismiss() }, sheetState = sheetState) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 18.dp)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            MarketSheetHeader(
+                title = KettuStrings.tf("From a folder on %@", hostName),
+                onClose = { if (!busy) onDismiss() },
+            )
+            Text(
+                text = KettuStrings.t("Choose a skill folder, a Kettu plugin folder, a .mcpb bundle file, or add a workflow."),
+                style = KettuType.facts,
+                color = colors.ink2,
+            )
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                listOf(
+                    "skill" to KettuStrings.t("Skill"),
+                    "plugin" to KettuStrings.t("Plugin"),
+                    "bundle" to ".mcpb",
+                    "workflow" to KettuStrings.t("Workflow"),
+                ).forEach { (id, label) ->
+                    MarketFilterChip(
+                        label = label,
+                        selected = kind == id,
+                        onClick = {
+                            kind = id
+                            error = null
+                            skillPreview = null
+                        },
                     )
                 }
             }
+
+            if (kind == "workflow") {
+                MarketGroupedCard {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text(
+                            text = KettuStrings.t("Add a workflow from a URL or paste YAML directly."),
+                            style = KettuType.facts,
+                            color = colors.ink2,
+                        )
+                        MarketPillButton(
+                            text = KettuStrings.t("Continue"),
+                            variant = MarketPillButtonVariant.Primary,
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                onDismiss()
+                                onOpenWorkflowManual()
+                            },
+                        )
+                    }
+                }
+            } else {
+                MarketTextField(
+                    value = pathDraft,
+                    onValueChange = {
+                        pathDraft = it
+                        skillPreview = null
+                        error = null
+                    },
+                    placeholder = when (kind) {
+                        "bundle" -> "/path/to/server.mcpb"
+                        "plugin" -> "/path/to/my-plugin"
+                        else -> "/path/to/my-skill"
+                    },
+                    mono = true,
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    MarketTonalSmallButton(
+                        text = KettuStrings.t("Browse folder"),
+                        enabled = !busy,
+                        onClick = { showFolderBrowser = true },
+                    )
+                    if (kind == "skill" && pathDraft.isNotBlank()) {
+                        MarketTonalSmallButton(
+                            text = KettuStrings.t("Preview"),
+                            enabled = !busy,
+                            onClick = {
+                                busy = true
+                                error = null
+                                scope.launch {
+                                    runCatching {
+                                        skillPreview = host.client.previewLocalSkill(pathDraft.trim())
+                                    }.onFailure { error = it.message ?: KettuStrings.t("Could not read folder") }
+                                    busy = false
+                                }
+                            },
+                        )
+                    }
+                }
+
+                skillPreview?.let { preview ->
+                    MarketGroupedCard {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = preview.name.ifBlank { pathDraft.substringAfterLast('/') },
+                                style = KettuType.rowTitle.copy(fontWeight = FontWeight.SemiBold),
+                                color = colors.ink,
+                            )
+                            if (preview.description.isNotBlank()) {
+                                Text(text = preview.description, style = KettuType.facts, color = colors.ink2)
+                            }
+                            if (preview.conflict != null) {
+                                MarketWarningInline(
+                                    text = KettuStrings.tf("A skill named %@ already exists", preview.conflict!!.name),
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (!error.isNullOrBlank()) {
+                    MarketBanner(text = error!!, tone = "danger")
+                }
+
+                MarketPillButton(
+                    text = when (kind) {
+                        "plugin" -> KettuStrings.t("Inspect plugin")
+                        "bundle" -> KettuStrings.t("Prepare bundle")
+                        else -> KettuStrings.t("Add skill")
+                    },
+                    variant = MarketPillButtonVariant.Primary,
+                    loading = busy,
+                    enabled = !busy && pathDraft.trim().isNotEmpty(),
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = {
+                        val trimmed = pathDraft.trim()
+                        busy = true
+                        error = null
+                        scope.launch {
+                            runCatching {
+                                when (kind) {
+                                    "plugin" -> {
+                                        val plan = host.client.inspectPlugin(PluginSource.Local(trimmed))
+                                        onDismiss()
+                                        onPluginPlanReady(plan)
+                                    }
+                                    "bundle" -> {
+                                        val plan = host.client.bundlePrepareLocal(trimmed)
+                                        val item = CommunityItem(
+                                            id = "local-bundle",
+                                            handle = "",
+                                            slug = "local-bundle",
+                                            name = plan.name.ifBlank { trimmed.substringAfterLast('/') },
+                                            kind = "mcp-server",
+                                        )
+                                        onDismiss()
+                                        onBundlePlanReady(item, plan)
+                                    }
+                                    else -> {
+                                        val added = host.client.addSkill(SkillSource.Local(trimmed))
+                                        app.showToast(KettuStrings.tf("%@ added", added.name))
+                                        onSkillAdded()
+                                        onDismiss()
+                                    }
+                                }
+                            }.onFailure { err ->
+                                error = err.message ?: KettuStrings.t("Could not open path")
+                            }
+                            busy = false
+                        }
+                    },
+                )
+            }
         }
+    }
+
+    if (showFolderBrowser) {
+        HostFolderBrowserSheet(
+            host = host,
+            actionLabel = KettuStrings.t("Choose"),
+            verbLabel = KettuStrings.t("Chooses"),
+            onDismiss = { showFolderBrowser = false },
+            onChoose = { picked ->
+                pathDraft = picked
+                showFolderBrowser = false
+                if (kind == "skill") {
+                    runCatching { skillPreview = host.client.previewLocalSkill(picked) }
+                }
+            },
+        )
     }
 }

@@ -18,9 +18,11 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -28,6 +30,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -46,6 +49,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -55,20 +59,27 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import sh.kettu.android.app.HostModel
 import sh.kettu.android.app.KettuStrings
+import sh.kettu.android.theme.AgentMark
+import sh.kettu.android.theme.KettuBrandIcon
 import sh.kettu.android.theme.KettuIcon
 import sh.kettu.android.theme.KettuIconView
 import sh.kettu.android.theme.KettuType
 import sh.kettu.android.theme.Palette
+import sh.kettu.android.ui.common.AccountAvatar
 import sh.kettu.android.ui.common.DotMatrix
 import sh.kettu.android.ui.common.HostLinkVisual
 import sh.kettu.android.ui.common.KettuCard
 import sh.kettu.android.ui.common.KettuTag
 import sh.kettu.android.ui.common.ModalBottomSheet
 import sh.kettu.android.ui.common.SiteIconBadge
+import sh.kettu.android.ui.common.kettuPressScale
 import sh.kettu.android.ui.main.ComputerDot
 import sh.kettu.kit.model.InstalledKettuPlugin
 import sh.kettu.kit.model.ListingVisibility
 import sh.kettu.kit.model.McpCheck
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Collections
 import java.util.Locale
 import kotlin.math.abs
@@ -107,7 +118,7 @@ internal object MarketDataUrlImageCache {
     }
 }
 
-/** 市场页面顶部导航栏（支持在配对 ≥2 台主机时展示显性主机切换胶囊）。 */
+/** Marketplace navigation bar: circular back button, title, optional computer capsule, and trailing actions. */
 @Composable
 internal fun MarketTopBar(
     title: String,
@@ -115,8 +126,11 @@ internal fun MarketTopBar(
     onBack: () -> Unit,
     hostSwitcher: (@Composable () -> Unit)? = null,
     trailing: (@Composable () -> Unit)? = null,
+    alignTitleStart: Boolean = false,
+    showDivider: Boolean = true,
 ) {
     val colors = Palette.colors
+    val startAligned = alignTitleStart || hostSwitcher != null
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -144,15 +158,20 @@ internal fun MarketTopBar(
             }
             Column(
                 modifier = Modifier.weight(1f),
-                horizontalAlignment = if (hostSwitcher != null) Alignment.Start else Alignment.CenterHorizontally,
+                horizontalAlignment = if (startAligned) Alignment.Start else Alignment.CenterHorizontally,
             ) {
-                Text(
-                    text = title,
-                    style = KettuType.navTitle,
-                    color = colors.ink,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                if (title.isNotEmpty()) {
+                    Text(
+                        text = title,
+                        style = KettuType.navTitle.copy(
+                            fontSize = if (startAligned) 18.sp else 17.sp,
+                            fontWeight = FontWeight.Medium,
+                        ),
+                        color = colors.ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
                 if (hostSwitcher == null && !subtitle.isNullOrBlank()) {
                     Text(
                         text = subtitle,
@@ -168,11 +187,68 @@ internal fun MarketTopBar(
             }
             if (trailing != null) {
                 trailing()
-            } else if (hostSwitcher == null) {
+            } else if (!startAligned) {
                 Spacer(Modifier.size(38.dp))
             }
         }
-        HorizontalDivider(thickness = 0.5.dp, color = colors.lineSubtle)
+        if (showDivider) {
+            HorizontalDivider(thickness = 0.5.dp, color = colors.lineSubtle)
+        }
+    }
+}
+
+/** Top-right circular avatar button for Your page (D1), with an orange attention dot when action is needed. */
+@Composable
+internal fun MarketAvatarButton(
+    signedIn: Boolean,
+    displayName: String?,
+    avatarUrl: String?,
+    showDot: Boolean,
+    onClick: () -> Unit,
+) {
+    val colors = Palette.colors
+    Box(
+        modifier = Modifier
+            .size(38.dp)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (signedIn) {
+            AccountAvatar(
+                name = displayName,
+                avatarUrl = avatarUrl,
+                size = 38.dp,
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .size(38.dp)
+                    .clip(CircleShape)
+                    .background(colors.card)
+                    .border(0.5.dp, colors.line, CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                KettuIconView(icon = KettuIcon.User, size = 18.dp, tint = colors.ink2)
+            }
+        }
+        if (showDot) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .size(12.dp)
+                    .clip(CircleShape)
+                    .background(colors.app)
+                    .padding(2.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(colors.attDot),
+                )
+            }
+        }
     }
 }
 
@@ -290,11 +366,12 @@ internal fun MarketIconButton(
     onClick: () -> Unit,
     enabled: Boolean = true,
     tint: Color = Palette.colors.ink,
+    size: Dp = 38.dp,
 ) {
     val colors = Palette.colors
     Box(
         modifier = Modifier
-            .size(36.dp)
+            .size(size)
             .clip(CircleShape)
             .background(colors.card)
             .border(0.5.dp, colors.line, CircleShape)
@@ -302,7 +379,7 @@ internal fun MarketIconButton(
             .clickable(enabled = enabled, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        KettuIconView(icon = icon, size = 17.dp, tint = tint)
+        KettuIconView(icon = icon, size = 18.dp, tint = tint)
     }
 }
 
@@ -313,23 +390,24 @@ internal fun MarketSearchField(
     placeholder: String,
 ) {
     val colors = Palette.colors
+    val fill = if (colors.isDark) colors.subtle else Color(0xFFECECEE)
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .background(colors.card)
-            .border(0.5.dp, colors.line, RoundedCornerShape(12.dp))
-            .padding(horizontal = 12.dp, vertical = 10.dp),
+            .height(48.dp)
+            .clip(RoundedCornerShape(24.dp))
+            .background(fill)
+            .padding(horizontal = 16.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        KettuIconView(icon = KettuIcon.Search, size = 17.dp, tint = colors.ink3)
+        KettuIconView(icon = KettuIcon.Search, size = 20.dp, tint = colors.ink2)
         Box(modifier = Modifier.weight(1f)) {
             if (value.isEmpty()) {
                 Text(
                     text = placeholder,
-                    style = KettuType.body,
-                    color = colors.faint,
+                    style = KettuType.body.copy(fontSize = 15.5.sp),
+                    color = colors.ink2,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -338,7 +416,7 @@ internal fun MarketSearchField(
                 value = value,
                 onValueChange = onValueChange,
                 singleLine = true,
-                textStyle = KettuType.body.copy(color = colors.ink),
+                textStyle = KettuType.body.copy(fontSize = 15.5.sp, color = colors.ink),
                 cursorBrush = SolidColor(colors.control),
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -346,7 +424,7 @@ internal fun MarketSearchField(
         if (value.isNotEmpty()) {
             KettuIconView(
                 icon = KettuIcon.Close,
-                size = 16.dp,
+                size = 18.dp,
                 tint = colors.ink3,
                 modifier = Modifier.clickable { onValueChange("") },
             )
@@ -395,34 +473,46 @@ internal fun MarketTextField(
     }
 }
 
+/** Material 3 FilterChip styling: 8dp corners, leading check mark when selected, optional count. */
 @Composable
 internal fun MarketFilterChip(
     label: String,
     selected: Boolean,
     count: Int? = null,
+    enabled: Boolean = true,
+    showZeroCount: Boolean = false,
     onClick: () -> Unit,
 ) {
     val colors = Palette.colors
+    val shape = RoundedCornerShape(8.dp)
+    val startPad = if (selected) 8.dp else 14.dp
     Row(
         modifier = Modifier
-            .clip(RoundedCornerShape(999.dp))
+            .height(32.dp)
+            .alpha(if (enabled) 1f else 0.42f)
+            .clip(shape)
             .background(if (selected) colors.primaryBg else colors.card)
-            .border(0.5.dp, if (selected) colors.control else colors.line, RoundedCornerShape(999.dp))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 6.dp),
+            .then(
+                if (selected) Modifier else Modifier.border(1.dp, colors.line, shape),
+            )
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(start = startPad, end = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp),
     ) {
+        if (selected) {
+            KettuIconView(icon = KettuIcon.Check, size = 16.dp, tint = colors.primaryInk)
+        }
         Text(
             text = label,
-            style = KettuType.buttonSmall,
+            style = KettuType.buttonSmall.copy(fontSize = 14.sp, fontWeight = FontWeight.Medium),
             color = if (selected) colors.primaryInk else colors.ink2,
         )
-        if (count != null && count > 0) {
+        if (count != null && (count > 0 || showZeroCount)) {
             Text(
                 text = count.toString(),
-                style = KettuType.tag.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
-                color = if (selected) colors.primaryInk else colors.ink3,
+                style = KettuType.tag.copy(fontSize = 12.sp, fontWeight = FontWeight.Normal),
+                color = if (selected) colors.primaryInk else colors.faint,
             )
         }
     }
@@ -842,3 +932,592 @@ internal fun openMarketExternalUrl(context: Context, url: String) {
         context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
     }
 }
+
+// ============================================================================
+// Redesign primitives (Android Material 3 + Kettu design system)
+// ============================================================================
+
+/** Grouped white surface card matching the 16dp corner radius for Android Marketplace lists. */
+@Composable
+internal fun MarketGroupedCard(
+    modifier: Modifier = Modifier,
+    padding: PaddingValues = PaddingValues(0.dp),
+    content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit,
+) {
+    KettuCard(
+        modifier = modifier.fillMaxWidth(),
+        cornerRadius = 16.dp,
+        padding = padding,
+        content = content,
+    )
+}
+
+/** Discover section header with optional count, subtitle, and right-aligned "See all >" link. */
+@Composable
+internal fun MarketSectionHeader(
+    title: String,
+    count: Int? = null,
+    subtitle: String? = null,
+    seeAllLabel: String? = null,
+    onSeeAll: (() -> Unit)? = null,
+) {
+    val colors = Palette.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 4.dp),
+        verticalAlignment = Alignment.Bottom,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = title,
+                    style = KettuType.navTitle.copy(fontSize = 17.sp, fontWeight = FontWeight.Medium),
+                    color = colors.ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (count != null && count > 0) {
+                    Text(
+                        text = count.toString(),
+                        style = KettuType.facts.copy(fontSize = 13.sp, fontWeight = FontWeight.Medium),
+                        color = colors.faint,
+                    )
+                }
+            }
+            if (!subtitle.isNullOrBlank()) {
+                Text(
+                    text = subtitle,
+                    style = KettuType.facts.copy(fontSize = 13.sp),
+                    color = colors.ink2,
+                )
+            }
+        }
+        if (seeAllLabel != null && onSeeAll != null) {
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable(onClick = onSeeAll)
+                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = seeAllLabel,
+                    style = KettuType.buttonSmall.copy(fontSize = 14.sp, fontWeight = FontWeight.Medium),
+                    color = colors.control,
+                )
+                KettuIconView(icon = KettuIcon.ChevronRight, size = 14.dp, tint = colors.control)
+            }
+        }
+    }
+}
+
+/** Sub-section group header used inside item pages, Installed, Your page, and sheets. */
+@Composable
+internal fun MarketGroupHeader(
+    title: String,
+    countText: String? = null,
+    trailing: (@Composable () -> Unit)? = null,
+) {
+    val colors = Palette.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(
+            text = title,
+            style = KettuType.section.copy(fontSize = 13.5.sp, fontWeight = FontWeight.Medium),
+            color = colors.ink,
+        )
+        if (!countText.isNullOrBlank()) {
+            Text(
+                text = countText,
+                style = KettuType.facts.copy(fontSize = 13.sp),
+                color = colors.faint,
+            )
+        }
+        Spacer(Modifier.weight(1f))
+        if (trailing != null) {
+            trailing()
+        }
+    }
+}
+
+/** Small 34dp pill tonal button used on Discover and Needs attention rows. */
+@Composable
+internal fun MarketTonalSmallButton(
+    text: String,
+    onClick: () -> Unit,
+    enabled: Boolean = true,
+    loading: Boolean = false,
+) {
+    val colors = Palette.colors
+    val shape = RoundedCornerShape(17.dp)
+    Surface(
+        modifier = Modifier
+            .kettuPressScale(pressedScale = 0.96f, enabled = enabled && !loading)
+            .height(34.dp)
+            .clip(shape)
+            .clickable(enabled = enabled && !loading, onClick = onClick),
+        shape = shape,
+        color = colors.primaryBg,
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            if (loading) {
+                DotMatrix(size = 13.dp, color = colors.primaryInk, animated = true)
+            } else {
+                Text(
+                    text = text,
+                    style = KettuType.buttonSmall.copy(fontSize = 14.sp, fontWeight = FontWeight.Medium),
+                    color = colors.primaryInk,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+/** Large 48dp rounded pill button (Primary filled blue, Tonal blue tint, or Plain text). */
+internal enum class MarketPillButtonVariant { Primary, Tonal, Plain }
+
+@Composable
+internal fun MarketPillButton(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    variant: MarketPillButtonVariant = MarketPillButtonVariant.Primary,
+    icon: KettuIcon? = null,
+    enabled: Boolean = true,
+    loading: Boolean = false,
+) {
+    val colors = Palette.colors
+    val shape = RoundedCornerShape(24.dp)
+    val bg = when (variant) {
+        MarketPillButtonVariant.Primary -> colors.control
+        MarketPillButtonVariant.Tonal -> colors.primaryBg
+        MarketPillButtonVariant.Plain -> Color.Transparent
+    }
+    val fg = when (variant) {
+        MarketPillButtonVariant.Primary -> if (colors.isDark) Color(0xFF0A1424) else Color.White
+        MarketPillButtonVariant.Tonal -> colors.primaryInk
+        MarketPillButtonVariant.Plain -> colors.control
+    }
+    val interactive = enabled && !loading
+    Surface(
+        modifier = modifier
+            .kettuPressScale(pressedScale = 0.97f, enabled = interactive)
+            .height(48.dp)
+            .alpha(if (enabled) 1f else 0.45f)
+            .clip(shape)
+            .clickable(enabled = interactive, onClick = onClick),
+        shape = shape,
+        color = bg,
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 18.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+        ) {
+            if (loading) {
+                DotMatrix(size = 16.dp, color = fg, animated = true)
+                Spacer(Modifier.width(8.dp))
+            } else if (icon != null) {
+                KettuIconView(icon = icon, size = 18.dp, tint = fg)
+                Spacer(Modifier.width(6.dp))
+            }
+            Text(
+                text = text,
+                style = KettuType.button.copy(fontSize = 15.sp, fontWeight = FontWeight.Medium),
+                color = fg,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+/** Returns user-facing singular kind label for cards and item pages. */
+internal fun kindDisplayLabel(kind: DiscoverKindFilter): String = when (kind) {
+    DiscoverKindFilter.Plugins -> KettuStrings.t("Plugin")
+    DiscoverKindFilter.Skills -> KettuStrings.t("Skill")
+    DiscoverKindFilter.Mcp -> KettuStrings.t("MCP server")
+    DiscoverKindFilter.Workflows -> KettuStrings.t("Workflow")
+    DiscoverKindFilter.All -> ""
+}
+
+/** Fallback icon for each Marketplace item kind. */
+internal fun kindFallbackIcon(kind: DiscoverKindFilter): KettuIcon = when (kind) {
+    DiscoverKindFilter.Plugins -> KettuIcon.Puzzle
+    DiscoverKindFilter.Skills -> KettuIcon.Sparkles
+    DiscoverKindFilter.Mcp -> KettuIcon.Mcp
+    DiscoverKindFilter.Workflows -> KettuIcon.Workflow
+    DiscoverKindFilter.All -> KettuIcon.Marketplace
+}
+
+/**
+ * Unified Discover row (D2 & D3):
+ * 44dp tile, name + optional verified badge, 2-line description, publisher · kind (+ installs for
+ * community-only publishers), and a single Install or muted Installed action.
+ */
+@Composable
+internal fun MarketDiscoverRow(
+    entry: DiscoverEntry,
+    omitKindInMeta: Boolean,
+    installing: Boolean,
+    onOpen: () -> Unit,
+    onInstallClick: () -> Unit,
+) {
+    val colors = Palette.colors
+    val quietTile = entry.iconUrl.isNullOrBlank() && entry.siteUrl.isNullOrBlank()
+    val metaParts = buildList {
+        add(entry.publisher)
+        if (!omitKindInMeta) {
+            val k = kindDisplayLabel(entry.filterKind)
+            if (k.isNotEmpty()) add(k)
+        }
+        entry.communityInstalls?.let { n ->
+            add(KettuStrings.tf("%@ installs", formatCompactInstalls(n)))
+        }
+    }.joinToString(" · ")
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onOpen)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        MarketIconTile(
+            title = entry.title,
+            iconUrl = entry.iconUrl,
+            siteUrl = entry.siteUrl,
+            fallbackIcon = kindFallbackIcon(entry.filterKind),
+            size = 44.dp,
+            cornerRadius = 12.dp,
+            accentBackground = if (quietTile) colors.subtle else colors.card,
+            accentTint = if (quietTile) colors.ink2 else colors.ink,
+            useInitialFallback = false,
+        )
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Text(
+                    text = entry.title,
+                    style = KettuType.rowTitle.copy(fontSize = 16.sp, fontWeight = FontWeight.Medium),
+                    color = colors.ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (entry.verified) {
+                    MarketOfficialBadge(size = 15.dp)
+                }
+            }
+            if (entry.description.isNotBlank()) {
+                Text(
+                    text = entry.description,
+                    style = KettuType.facts.copy(fontSize = 14.sp, lineHeight = 19.sp),
+                    color = colors.ink2,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (metaParts.isNotEmpty()) {
+                Text(
+                    text = metaParts,
+                    style = KettuType.facts.copy(fontSize = 12.5.sp),
+                    color = colors.faint,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 2.dp),
+                )
+            }
+        }
+        if (entry.isInstalled) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                KettuIconView(icon = KettuIcon.Check, size = 15.dp, tint = colors.ink2)
+                Text(
+                    text = KettuStrings.t("Installed"),
+                    style = KettuType.facts.copy(fontSize = 14.sp),
+                    color = colors.ink2,
+                    maxLines = 1,
+                )
+            }
+        } else {
+            MarketTonalSmallButton(
+                text = KettuStrings.t("Install"),
+                loading = installing,
+                onClick = onInstallClick,
+            )
+        }
+    }
+}
+
+/** Inline orange warning marker (icon + short 2-3 word label). Never uses a left card stripe. */
+@Composable
+internal fun MarketWarningInline(text: String) {
+    val colors = Palette.colors
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        KettuIconView(icon = KettuIcon.Alert, size = 14.dp, tint = colors.att)
+        Text(
+            text = text,
+            style = KettuType.facts.copy(fontSize = 13.5.sp, fontWeight = FontWeight.Medium),
+            color = colors.att,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+/** Compact dot-prefixed status pill ("warn", "ok", "info", "danger", "muted"). */
+@Composable
+internal fun MarketStatusPill(
+    text: String,
+    tone: String,
+) {
+    val colors = Palette.colors
+    val fg = when (tone) {
+        "warn" -> colors.att
+        "ok" -> colors.added
+        "info" -> colors.primaryInk
+        "danger" -> colors.dangerStrong
+        else -> colors.ink2
+    }
+    val bg = when (tone) {
+        "warn" -> colors.att.copy(alpha = 0.12f)
+        "ok" -> colors.added.copy(alpha = 0.12f)
+        "info" -> colors.primaryBg
+        "danger" -> colors.dangerTint
+        else -> colors.subtle
+    }
+    Row(
+        modifier = Modifier
+            .height(22.dp)
+            .clip(RoundedCornerShape(11.dp))
+            .background(bg)
+            .padding(horizontal = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(6.dp)
+                .clip(CircleShape)
+                .background(fg),
+        )
+        Text(
+            text = text,
+            style = KettuType.tag.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
+            color = fg,
+            maxLines = 1,
+        )
+    }
+}
+
+/** Overlapping row of circular agent marks for facts strips and item rows. */
+@Composable
+internal fun MarketAgentMarksStack(
+    agentIds: List<String>,
+    maxShown: Int = 4,
+) {
+    val colors = Palette.colors
+    val shown = agentIds.take(maxShown)
+    if (shown.isEmpty()) return
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        shown.forEachIndexed { idx, agentId ->
+            Box(
+                modifier = Modifier
+                    .offset(x = (-4 * idx).dp)
+                    .size(20.dp)
+                    .clip(CircleShape)
+                    .background(colors.card)
+                    .border(1.5.dp, colors.card, CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                AgentMark(agentId = agentId, size = 14.dp)
+            }
+        }
+    }
+}
+
+/** Leading-radio choice row matching Android Material 3 sheet conventions. */
+@Composable
+internal fun MarketRadioRow(
+    selected: Boolean,
+    title: String,
+    subtitle: String? = null,
+    onClick: () -> Unit,
+) {
+    val colors = Palette.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 13.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(20.dp)
+                .clip(CircleShape)
+                .border(2.dp, if (selected) colors.control else colors.faint, CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (selected) {
+                Box(
+                    modifier = Modifier
+                        .size(10.dp)
+                        .clip(CircleShape)
+                        .background(colors.control),
+                )
+            }
+        }
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = title,
+                style = KettuType.body.copy(fontSize = 15.sp, fontWeight = FontWeight.Normal),
+                color = colors.ink,
+            )
+            if (!subtitle.isNullOrBlank()) {
+                Text(
+                    text = subtitle,
+                    style = KettuType.facts.copy(fontSize = 13.sp, lineHeight = 18.sp),
+                    color = colors.ink2,
+                )
+            }
+        }
+    }
+}
+
+/** Android ModalBottomSheet header: leading circular X close button and centered title/subtitle. */
+@Composable
+internal fun MarketSheetHeader(
+    title: String,
+    subtitleContent: (@Composable () -> Unit)? = null,
+    onClose: () -> Unit,
+) {
+    val colors = Palette.colors
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 4.dp)
+            .height(if (subtitleContent != null) 54.dp else 44.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .align(Alignment.CenterStart)
+                .size(34.dp)
+                .clip(CircleShape)
+                .background(colors.card)
+                .border(0.5.dp, colors.line, CircleShape)
+                .clickable(onClick = onClose),
+            contentAlignment = Alignment.Center,
+        ) {
+            KettuIconView(icon = KettuIcon.Close, size = 16.dp, tint = colors.ink)
+        }
+        Column(
+            modifier = Modifier
+                .align(Alignment.Center)
+                .padding(horizontal = 44.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            if (title.isNotEmpty()) {
+                Text(
+                    text = title,
+                    style = KettuType.navTitle.copy(fontSize = 17.sp, fontWeight = FontWeight.Medium),
+                    color = colors.ink,
+                    textAlign = TextAlign.Center,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            subtitleContent?.invoke()
+        }
+    }
+}
+
+/** Bottom Material 3 dark Snackbar with an optional action button (e.g. "Change"). */
+@Composable
+internal fun MarketSnackbarBar(
+    message: String,
+    actionLabel: String? = null,
+    onAction: (() -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        shape = RoundedCornerShape(4.dp),
+        color = Color(0xFF313033),
+        shadowElevation = 4.dp,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = message,
+                style = KettuType.facts.copy(fontSize = 14.sp, lineHeight = 19.sp),
+                color = Color(0xFFF4EFF4),
+                modifier = Modifier.weight(1f),
+            )
+            if (actionLabel != null && onAction != null) {
+                Text(
+                    text = actionLabel,
+                    style = KettuType.buttonSmall.copy(fontSize = 14.sp, fontWeight = FontWeight.Medium),
+                    color = Color(0xFFA8C7FA),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .clickable(onClick = onAction)
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                )
+            }
+        }
+    }
+}
+
+/** Dark Kettu brand tile for the "Built into Kettu" row. */
+@Composable
+internal fun MarketKettuTile(size: Dp = 44.dp) {
+    KettuBrandIcon(
+        size = size,
+        elevated = false,
+    )
+}
+
+/** Formats an ISO-8601 timestamp into a short date such as "Nov 28" (or null if unparseable). */
+internal fun formatIsoShortDate(iso: String?): String? {
+    if (iso.isNullOrBlank()) return null
+    return runCatching {
+        val instant = Instant.parse(iso)
+        val formatter = DateTimeFormatter.ofPattern("MMM d", Locale.US).withZone(ZoneId.systemDefault())
+        formatter.format(instant)
+    }.getOrNull()
+}
+

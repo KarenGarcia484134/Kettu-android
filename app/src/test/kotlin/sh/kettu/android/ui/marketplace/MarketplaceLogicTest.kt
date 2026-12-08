@@ -100,16 +100,17 @@ class MarketplaceLogicTest {
 
     @Test
     fun `Installed 顶部 Needs attention 仅在存在待办时出现并汇总计数`() {
-        val empty = computeInstalledAttention(
+        val empty = buildInstalledAttentionRows(
+            locale = "en",
             plugins = emptyList(),
             servers = emptyList(),
             connections = emptyMap(),
             toolChanges = emptyMap(),
-            discovery = null,
             terminalRows = emptyList(),
             workflows = emptyList(),
+            agentNames = emptyMap(),
         )
-        assertNull(empty)
+        assertTrue(empty.isEmpty())
 
         val srv = MarketServer(
             id = "srv-1",
@@ -119,30 +120,12 @@ class MarketplaceLogicTest {
             agents = MarketAgents.All,
             source = "catalog",
         )
-        val sentrySpec = httpSpec("https://mcp.sentry.dev/mcp")
-        val summary = computeInstalledAttention(
+        val rows = buildInstalledAttentionRows(
+            locale = "en",
             plugins = emptyList(),
             servers = listOf(srv),
             connections = mapOf("srv-1" to MarketConnection.NeedsReconnect("expired")),
             toolChanges = mapOf("srv-1" to McpToolChanges(serverId = "srv-1", added = listOf("create_issue"))),
-            discovery = McpDiscovery(
-                servers = listOf(
-                    McpDiscoveryRow(
-                        id = "row-sentry",
-                        name = "sentry",
-                        spec = sentrySpec,
-                        sources = listOf(
-                            McpDiscoverySource(
-                                id = "src-1",
-                                name = "sentry",
-                                path = "/tmp/claude.json",
-                                agentId = "claude",
-                                spec = sentrySpec,
-                            ),
-                        ),
-                    ),
-                ),
-            ),
             terminalRows = listOf(
                 McpTerminalRow(
                     target = "claude",
@@ -158,10 +141,11 @@ class MarketplaceLogicTest {
                     approval = WorkflowApproval.PENDING,
                 ),
             ),
+            agentNames = mapOf("claude" to "Claude Code"),
         )
-        assertNotNull(summary)
-        assertEquals(5, summary!!.total)
-        assertEquals(InstalledKindFilter.Mcp, summary.primaryCategory)
+        // One problem per MCP item (sign-in takes priority), plus 1 unapproved workflow and 1 terminal drift.
+        assertEquals(3, rows.size)
+        assertEquals(InstalledKindFilter.Mcp, rows.first().filterKind)
     }
 
     @Test

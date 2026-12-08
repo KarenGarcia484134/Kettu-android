@@ -10,8 +10,8 @@ import android.provider.Settings
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -22,19 +22,27 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.composed
-import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.GraphicsContext
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.ContentDrawScope
 import androidx.compose.ui.graphics.layer.GraphicsLayer
 import androidx.compose.ui.graphics.layer.drawLayer
-import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import sh.kettu.android.app.KettuStrings
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInRoot
-import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.node.CompositionLocalConsumerModifierNode
+import androidx.compose.ui.node.DrawModifierNode
+import androidx.compose.ui.node.LayoutAwareModifierNode
+import androidx.compose.ui.node.ModifierNodeElement
+import androidx.compose.ui.node.currentValueOf
+import androidx.compose.ui.node.invalidateDraw
+import androidx.compose.ui.platform.InspectorInfo
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalGraphicsContext
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import kotlinx.coroutines.CancellationException
@@ -75,12 +83,15 @@ enum class DustRowPhase {
 
 internal class DustAnchorEntry(
     val id: Long,
-    val layer: GraphicsLayer,
-    val part: DustPart,
-    var boundsInRoot: Rect = Rect.Zero,
+    var part: DustPart,
     var background: DustRGBA,
     var density: Float,
-)
+    var layer: GraphicsLayer? = null,
+    var boundsProvider: (() -> Rect)? = null,
+    var onPhaseChanged: ((DustRowPhase?) -> Unit)? = null,
+) {
+    fun currentBoundsInRoot(): Rect = boundsProvider?.invoke() ?: Rect.Zero
+}
 
 internal class ActiveDustBurst(
     val key: String,
@@ -93,6 +104,7 @@ internal class ActiveDustBurst(
     val bufferHeight: Int,
     val pixels: IntArray,
     val bitmap: Bitmap,
+    val imageBitmap: ImageBitmap = bitmap.asImageBitmap(),
     var startNanos: Long = -1L,
 )
 
@@ -100,6 +112,7 @@ internal class ActiveDustBurst(
  * Coordinates row anchor capture, Compose Canvas dust particle playback, haptic pulse,
  * Reduce Motion fallback, and 3-phase optimistic deletion with rollback on host failure.
  */
+@Stable
 class DustCoordinator(
     private val scope: CoroutineScope,
 ) {
@@ -111,6 +124,18 @@ class DustCoordinator(
     internal val activeBursts = mutableStateListOf<ActiveDustBurst>()
 
     fun phaseFor(key: String): DustRowPhase? = phases[key]
+
+    /** 更新指定行的消散阶段并仅精准通知该行对应的锚点节点，避免触发整页列表重组。 */
+    private fun setPhase(key: String, phase: DustRowPhase?) {
+        if (phase == null) {
+            phases.remove(key)
+        } else {
+            phases[key] = phase
+        }
+        anchors[key]?.forEach { entry ->
+            entry.onPhaseChanged?.invoke(phase)
+        }
+    }
 
     internal fun register(key: String, entry: DustAnchorEntry) {
         val list = anchors.getOrPut(key) { mutableListOf() }
@@ -247,13 +272,18 @@ class DustCoordinator(
             return
         }
 
-        phases[key] = DustRowPhase.Preparing
+        setPhase(key, DustRowPhase.Preparing)
         // Let any confirmation dialog exit cleanly before capturing row pixels.
         delay(90L)
 
-        val burst = captureBurst(key)
+        var burst = captureBurst(key)
         if (burst == null) {
-            phases.remove(key)
+            // 若在首轮等待内目标节点尚未完成录制，再等待一帧 VSync 重试抓取
+            withFrameNanos { }
+            burst = captureBurst(key)
+        }
+        if (burst == null) {
+            setPhase(key, null)
             val token = deleteImmediate()
             try {
                 performRpc()
@@ -268,7 +298,7 @@ class DustCoordinator(
         }
 
         // Hide original row and hold cache entry on the same frame the dust burst mounts.
-        phases[key] = DustRowPhase.Dissolving
+        setPhase(key, DustRowPhase.Dissolving)
         val token = hold()
         activeBursts.add(burst)
         playDustHaptic(context)
@@ -283,7 +313,7 @@ class DustCoordinator(
             commit(token)
             delay(260L)
             if (phases[key] == DustRowPhase.Dissolving) {
-                phases.remove(key)
+                setPhase(key, null)
             }
         }
 
@@ -295,20 +325,27 @@ class DustCoordinator(
             collapseJob.cancel()
             burst.simulation.stopAll()
             activeBursts.remove(burst)
-            phases.remove(key)
+            setPhase(key, null)
             settle(token, false)
             rpcResult.exceptionOrNull()?.let(onError)
         }
     }
 
     private suspend fun captureBurst(key: String): ActiveDustBurst? {
-        val entries = anchors[key]
-            ?.filter { it.boundsInRoot.width >= 2f && it.boundsInRoot.height >= 2f }
-            ?.sortedWith(compareBy<DustAnchorEntry> { it.part.order }.thenBy { it.boundsInRoot.top })
+        val measured = anchors[key]
+            ?.mapNotNull { entry ->
+                val bounds = entry.currentBoundsInRoot()
+                if (bounds.width >= 2f && bounds.height >= 2f && entry.layer != null) {
+                    entry to bounds
+                } else {
+                    null
+                }
+            }
+            ?.sortedWith(compareBy<Pair<DustAnchorEntry, Rect>> { it.first.part.order }.thenBy { it.second.top })
             .orEmpty()
-        if (entries.isEmpty()) return null
+        if (measured.isEmpty()) return null
 
-        val density = entries.first().density.coerceAtLeast(1f)
+        val density = measured.first().first.density.coerceAtLeast(1f)
         // Cap raster scale at 2.0 px/dp to keep high-DPI Android devices blazing fast at 120Hz.
         val renderScale = min(density.toDouble(), 2.0)
 
@@ -326,17 +363,18 @@ class DustCoordinator(
         var maxRightDp = Double.NEGATIVE_INFINITY
         var maxBottomDp = Double.NEGATIVE_INFINITY
 
-        for (entry in entries) {
-            val bitmap = runCatching { entry.layer.toImageBitmap() }.getOrNull() ?: continue
+        for ((entry, boundsInRoot) in measured) {
+            val layer = entry.layer ?: continue
+            val bitmap = runCatching { layer.toImageBitmap() }.getOrNull() ?: continue
             val rawW = bitmap.width
             val rawH = bitmap.height
             if (rawW <= 1 || rawH <= 1) continue
 
             val boundsDp = Rect(
-                left = entry.boundsInRoot.left / density,
-                top = entry.boundsInRoot.top / density,
-                right = entry.boundsInRoot.right / density,
-                bottom = entry.boundsInRoot.bottom / density,
+                left = boundsInRoot.left / density,
+                top = boundsInRoot.top / density,
+                right = boundsInRoot.right / density,
+                bottom = boundsInRoot.bottom / density,
             )
 
             // Downsample huge 3x/4x bitmaps to <= renderScale before sampling.
@@ -450,47 +488,195 @@ fun rememberDustCoordinator(): DustCoordinator {
 }
 
 /**
- * Registers a list row (or expanded child block) as a dust-dissolve capture anchor.
- * While [DustRowPhase.Dissolving], the row remains laid out to preserve scroll geometry while
- * drawing transparent so the dust particle overlay seamlessly takes over.
+ * 注册列表行（或展开的子块）作为尘埃消散删除的像素捕获锚点。
+ * 使用轻量 [Modifier.Node] 实现：常态零离屏 [GraphicsLayer] 录制、零每帧 `boundsInRoot` 计算、
+ * 零全局状态订阅；仅当该行进入 [DustRowPhase.Preparing] 时按需创建离屏层抓帧，
+ * 进入 [DustRowPhase.Dissolving] 后立即释放离屏层并隐藏原行，由全屏粒子覆盖层无缝接管。
  */
 fun Modifier.dustAnchor(
     key: String,
     part: DustPart = DustPart.Primary,
     background: Color,
-): Modifier = composed {
-    val coordinator = LocalDustCoordinator.current ?: return@composed this
-    val density = LocalDensity.current.density
-    val layer = rememberGraphicsLayer()
-    val bgRgba = remember(background) { background.toDustRgba() }
-    val entry = remember(key, part, layer) {
-        DustAnchorEntry(
-            id = coordinator.allocateAnchorId(),
-            layer = layer,
-            part = part,
-            background = bgRgba,
-            density = density,
-        )
-    }
-    entry.background = bgRgba
-    entry.density = density
+): Modifier = this then DustAnchorElement(
+    key = key,
+    part = part,
+    background = background,
+)
 
-    DisposableEffect(coordinator, key, entry.id) {
-        coordinator.register(key, entry)
-        onDispose { coordinator.unregister(key, entry.id) }
+private data class DustAnchorElement(
+    val key: String,
+    val part: DustPart,
+    val background: Color,
+) : ModifierNodeElement<DustAnchorNode>() {
+    override fun create(): DustAnchorNode = DustAnchorNode(
+        key = key,
+        part = part,
+        background = background,
+    )
+
+    override fun update(node: DustAnchorNode) {
+        node.updateParams(key = key, part = part, background = background)
     }
 
-    val phase = coordinator.phaseFor(key)
-    this
-        .onGloballyPositioned { coords ->
-            entry.boundsInRoot = coords.boundsInRoot()
+    override fun InspectorInfo.inspectableProperties() {
+        name = "dustAnchor"
+        properties["key"] = key
+        properties["part"] = part
+    }
+}
+
+private class DustAnchorNode(
+    private var key: String,
+    private var part: DustPart,
+    private var background: Color,
+) : Modifier.Node(),
+    CompositionLocalConsumerModifierNode,
+    DrawModifierNode,
+    LayoutAwareModifierNode {
+
+    private var coordinator: DustCoordinator? = null
+    /** 仅在懒创建离屏层时记录创建它所用的 GraphicsContext，供后续对称释放。 */
+    private var layerGraphicsContext: GraphicsContext? = null
+    private var entry: DustAnchorEntry? = null
+    private var lastCoordinates: LayoutCoordinates? = null
+    private var captureLayer: GraphicsLayer? = null
+    private var currentPhase: DustRowPhase? = null
+
+    override fun onAttach() {
+        attachCoordinator()
+    }
+
+    override fun onDetach() {
+        detachCoordinator()
+        releaseLayer()
+        lastCoordinates = null
+        currentPhase = null
+    }
+
+    fun updateParams(key: String, part: DustPart, background: Color) {
+        val keyChanged = this.key != key
+        this.part = part
+        this.background = background
+        if (!isAttached) {
+            this.key = key
+            return
         }
-        .drawWithContent {
-            layer.record { this@drawWithContent.drawContent() }
-            if (phase != DustRowPhase.Dissolving) {
-                drawLayer(layer)
+        val activeCoord = currentValueOf(LocalDustCoordinator)
+        if (activeCoord !== coordinator) {
+            detachCoordinator()
+            releaseLayer()
+            this.key = key
+            attachCoordinator()
+            return
+        }
+        if (keyChanged) {
+            val existing = entry
+            if (existing != null) {
+                coordinator?.unregister(this.key, existing.id)
+            }
+            this.key = key
+            releaseLayer()
+            if (existing != null && activeCoord != null) {
+                existing.part = part
+                existing.background = background.toDustRgba()
+                existing.density = currentValueOf(LocalDensity).density
+                activeCoord.register(key, existing)
+                onDustPhaseChanged(activeCoord.phaseFor(key))
+            }
+        } else {
+            entry?.let {
+                it.part = part
+                it.background = background.toDustRgba()
+                it.density = currentValueOf(LocalDensity).density
             }
         }
+    }
+
+    override fun onPlaced(coordinates: LayoutCoordinates) {
+        // 仅记录坐标引用，不在此处执行 boundsInRoot 矩阵换算，抓帧时再按需计算
+        lastCoordinates = coordinates
+    }
+
+    override fun ContentDrawScope.draw() {
+        when (currentPhase) {
+            null -> {
+                // 常态直通绘制，零离屏缓冲分配与拷贝
+                drawContent()
+            }
+            DustRowPhase.Preparing -> {
+                val layer = captureLayer ?: currentValueOf(LocalGraphicsContext).let { ctx ->
+                    layerGraphicsContext = ctx
+                    ctx.createGraphicsLayer().also {
+                        captureLayer = it
+                        entry?.layer = it
+                    }
+                }
+                entry?.density = density
+                layer.record { this@draw.drawContent() }
+                drawLayer(layer)
+            }
+            DustRowPhase.Dissolving -> {
+                // 保持行占位尺寸不变但跳过绘制，由粒子覆盖层承接视觉
+            }
+        }
+    }
+
+    private fun attachCoordinator() {
+        val coord = currentValueOf(LocalDustCoordinator) ?: return
+        coordinator = coord
+        val anchorEntry = DustAnchorEntry(
+            id = coord.allocateAnchorId(),
+            part = part,
+            background = background.toDustRgba(),
+            density = currentValueOf(LocalDensity).density,
+            boundsProvider = {
+                lastCoordinates?.takeIf { it.isAttached }?.boundsInRoot() ?: Rect.Zero
+            },
+            onPhaseChanged = { phase -> onDustPhaseChanged(phase) },
+        )
+        entry = anchorEntry
+        coord.register(key, anchorEntry)
+        val initialPhase = coord.phaseFor(key)
+        if (initialPhase != currentPhase) {
+            onDustPhaseChanged(initialPhase)
+        }
+    }
+
+    private fun detachCoordinator() {
+        val existing = entry
+        if (existing != null) {
+            existing.onPhaseChanged = null
+            existing.boundsProvider = null
+            existing.layer = null
+            coordinator?.unregister(key, existing.id)
+        }
+        entry = null
+        coordinator = null
+    }
+
+    private fun onDustPhaseChanged(phase: DustRowPhase?) {
+        if (phase != DustRowPhase.Preparing) {
+            // 抓帧完成进入消散态或结束恢复常态后，立刻释放离屏 GraphicsLayer
+            releaseLayer()
+        }
+        if (currentPhase != phase) {
+            currentPhase = phase
+            if (isAttached) {
+                invalidateDraw()
+            }
+        }
+    }
+
+    private fun releaseLayer() {
+        val layer = captureLayer ?: return
+        captureLayer = null
+        entry?.layer = null
+        val ctx = layerGraphicsContext
+        layerGraphicsContext = null
+        if (ctx != null) {
+            runCatching { ctx.releaseGraphicsLayer(layer) }
+        }
+    }
 }
 
 /** Full-screen touch-passthrough overlay rendering active dust particle sweeps at display refresh rate. */
@@ -537,7 +723,7 @@ fun RowDustHostOverlay(
         val tick = frameTick
         for (burst in coordinator.activeBursts) {
             drawImage(
-                image = burst.bitmap.asImageBitmap(),
+                image = burst.imageBitmap,
                 dstOffset = IntOffset(burst.originRootPxX, burst.originRootPxY),
                 dstSize = IntSize(burst.destWidthPx, burst.destHeightPx),
             )

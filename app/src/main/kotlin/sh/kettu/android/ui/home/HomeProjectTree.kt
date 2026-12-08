@@ -22,6 +22,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.DropdownMenuItem
@@ -31,6 +33,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -86,20 +89,119 @@ import sh.kettu.kit.model.limitHomeTreeRows
 /**
  * 按桌面端 `ProjectSessionOrder` 对单个项目的根会话/任务进行排序（置顶项始终排在最前，其余遵循项目自身排序偏好）。
  */
-internal fun orderedHomeTreeNodes(item: HomeProject): List<HomeNode> {
-    if (item.nodes.isEmpty()) return emptyList()
-    val sort = (if (item.project == null) item.hostState.noProject?.sessionSort else item.project.sessionSort)
-        ?: SessionSort.ACTIVITY
-    val order = if (item.project == null) item.hostState.noProject?.sessionOrder else item.project.sessionOrder
-    val pinnedSort = item.hostState.noProject?.pinnedSessionSort ?: SessionSort.PIN
-    val pinnedOrder = item.hostState.noProject?.pinnedSessionOrder
-    return ProjectSessionOrder.groups(
-        items = item.nodes,
-        sort = sort,
-        order = order,
-        pinnedSort = pinnedSort,
-        pinnedOrder = pinnedOrder,
-    ).flatMap { it.items }
+internal fun orderedHomeTreeNodes(item: HomeProject): List<HomeNode> = item.orderedTreeNodes
+
+/**
+ * 将一组展开树项目拆平输出到外层 [LazyColumn]，使项目头、单条子会话与底部脚标各自成为独立可复用槽位，
+ * 避免整棵展开项目滚入视口时在单帧内同步构建全部子行，同时保持原有 `2.dp` 区块底距与 `animateItem` 平滑过渡。
+ */
+internal fun LazyListScope.homeTreeProjectItems(
+    items: List<HomeProject>,
+    treeExpandedMap: Map<String, Boolean>,
+    foldKeyOf: (HomeProject) -> String,
+    showHostPill: Boolean,
+    nowMs: Long,
+    openedSwipeKey: String?,
+    onOpenedSwipeKeyChange: (String?) -> Unit,
+    onToggleExpand: (HomeProject, Boolean) -> Unit,
+    onOpenProject: (HomeProject) -> Unit,
+    onNewSession: (HomeProject) -> Unit,
+    onMarkAllRead: (HomeProject) -> Unit,
+    onOpenPanel: (HomeProject, SessionPanelKind) -> Unit,
+    onImportSessions: (HomeProject) -> Unit,
+    onCustomizeIcon: (HomeProject) -> Unit,
+    onRemoveProject: (HomeProject) -> Unit,
+    onOpenSession: (HomeProject, String) -> Unit,
+    onOpenTask: (HomeProject, String) -> Unit,
+    onPinSession: (HomeProject, SessionSummary) -> Unit,
+    onMarkSessionReadToggle: (HomeProject, SessionSummary) -> Unit,
+    onRenameSession: (HomeProject, SessionSummary) -> Unit,
+    onArchiveSession: (HomeProject, SessionSummary) -> Unit,
+    onDeleteSession: (HomeProject, SessionSummary) -> Unit,
+    onPinTask: (HomeProject, TaskSummary) -> Unit,
+    onArchiveTask: (HomeProject, TaskSummary) -> Unit,
+    onDeleteTask: (HomeProject, TaskSummary) -> Unit,
+) {
+    for (item in items) {
+        val projectFoldKey = foldKeyOf(item)
+        val expanded = treeExpandedMap[projectFoldKey] == true
+        val orderedNodes = item.orderedTreeNodes
+        val hasSessions = orderedNodes.isNotEmpty()
+        val isShowingChildren = expanded && hasSessions
+        val visual = item.hostState.effectiveLinkVisual(nowMs)
+        val online = visual == HostLinkVisual.Online
+        val offline = visual == HostLinkVisual.Offline
+
+        item(
+            key = "tree_hdr_${item.id}",
+            contentType = "home_tree_project_header",
+        ) {
+            HomeTreeProjectRow(
+                item = item,
+                hasSessions = hasSessions,
+                expanded = isShowingChildren,
+                showHostPill = showHostPill,
+                online = online,
+                offline = offline,
+                openedSwipeKey = openedSwipeKey,
+                onOpenedSwipeKeyChange = onOpenedSwipeKeyChange,
+                onToggleExpand = { onToggleExpand(item, expanded) },
+                onOpenProject = { onOpenProject(item) },
+                onNewSession = { onNewSession(item) },
+                onMarkAllRead = { onMarkAllRead(item) },
+                onOpenPanel = { kind -> onOpenPanel(item, kind) },
+                onImportSessions = { onImportSessions(item) },
+                onCustomizeIcon = { onCustomizeIcon(item) },
+                onRemoveProject = { onRemoveProject(item) },
+                modifier = if (isShowingChildren) Modifier else Modifier.padding(bottom = 2.dp),
+            )
+        }
+
+        if (isShowingChildren) {
+            val visibleNodes = item.visibleTreeNodes
+            items(
+                items = visibleNodes,
+                key = { node -> "tree_node_${item.id}_${node.id}" },
+                contentType = { node -> if (node.isTask) "home_tree_task_row" else "home_tree_session_row" },
+            ) { node ->
+                HomeTreeSessionRow(
+                    node = node,
+                    online = online,
+                    offline = offline,
+                    nowMs = nowMs,
+                    openedSwipeKey = openedSwipeKey,
+                    onOpenedSwipeKeyChange = onOpenedSwipeKeyChange,
+                    onOpenSession = { sid -> onOpenSession(item, sid) },
+                    onOpenTask = { tid -> onOpenTask(item, tid) },
+                    onPinSession = { s -> onPinSession(item, s) },
+                    onMarkSessionReadToggle = { s -> onMarkSessionReadToggle(item, s) },
+                    onRenameSession = { s -> onRenameSession(item, s) },
+                    onArchiveSession = { s -> onArchiveSession(item, s) },
+                    onDeleteSession = { s -> onDeleteSession(item, s) },
+                    onPinTask = { t -> onPinTask(item, t) },
+                    onArchiveTask = { t -> onArchiveTask(item, t) },
+                    onDeleteTask = { t -> onDeleteTask(item, t) },
+                    modifier = Modifier.animateItem(),
+                )
+            }
+
+            item(
+                key = "tree_ftr_${item.id}",
+                contentType = "home_tree_project_footer",
+            ) {
+                HomeTreeProjectFooterRow(
+                    totalCount = orderedNodes.size,
+                    canNewSession = online && item.project?.missing != true,
+                    offline = offline,
+                    onNewSession = { onNewSession(item) },
+                    onOpenProject = { onOpenProject(item) },
+                    modifier = Modifier
+                        .animateItem()
+                        .padding(bottom = 2.dp),
+                )
+            }
+        }
+    }
 }
 
 /**
@@ -133,14 +235,8 @@ internal fun HomeTreeProjectBlock(
     onDeleteTask: (TaskSummary) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val orderedNodes = remember(item.nodes, item.project, item.hostState.noProject) {
-        orderedHomeTreeNodes(item)
-    }
-    val visibleNodes = remember(orderedNodes) {
-        limitHomeTreeRows(orderedNodes, maxShown = HOME_TREE_ROWS_SHOWN) { node ->
-            node.needsYou || node.running
-        }
-    }
+    val orderedNodes = item.orderedTreeNodes
+    val visibleNodes = item.visibleTreeNodes
     val hasSessions = orderedNodes.isNotEmpty()
     val visual = item.hostState.effectiveLinkVisual(nowMs)
     val online = visual == HostLinkVisual.Online
@@ -220,7 +316,7 @@ internal fun HomeTreeProjectBlock(
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun HomeTreeProjectRow(
+internal fun HomeTreeProjectRow(
     item: HomeProject,
     hasSessions: Boolean,
     expanded: Boolean,
@@ -237,11 +333,13 @@ private fun HomeTreeProjectRow(
     onImportSessions: () -> Unit,
     onCustomizeIcon: () -> Unit,
     onRemoveProject: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val colors = Palette.colors
     val haptic = LocalHapticFeedback.current
     val kettuHaptics = rememberKettuHaptics()
     var contextMenuOpen by remember(item.id) { mutableStateOf(false) }
+    var contextMenuEverOpened by remember(item.id) { mutableStateOf(false) }
 
     val chevronRotation by animateFloatAsState(
         targetValue = if (expanded) 0f else -90f,
@@ -249,17 +347,21 @@ private fun HomeTreeProjectRow(
         label = "home_tree_chevron",
     )
 
-    val trailingSwipe = if (item.hasUnread) {
-        listOf(
-            SwipeRowAction(
-                icon = KettuIcon.CheckDouble,
-                label = KettuStrings.t("Mark as read"),
-                backgroundColor = colors.control,
-                onClick = onMarkAllRead,
-            ),
-        )
-    } else {
-        emptyList()
+    val latestOnMarkAllRead by rememberUpdatedState(onMarkAllRead)
+    val markAsReadLabel = if (item.hasUnread) KettuStrings.t("Mark as read") else null
+    val trailingSwipe = remember(item.hasUnread, markAsReadLabel, colors.control) {
+        if (markAsReadLabel != null) {
+            listOf(
+                SwipeRowAction(
+                    icon = KettuIcon.CheckDouble,
+                    label = markAsReadLabel,
+                    backgroundColor = colors.control,
+                    onClick = { latestOnMarkAllRead() },
+                ),
+            )
+        } else {
+            emptyList()
+        }
     }
 
     val foldStateDesc = when {
@@ -275,6 +377,7 @@ private fun HomeTreeProjectRow(
         trailingActions = trailingSwipe,
         contentBackground = colors.app,
         idleBackground = colors.app,
+        modifier = modifier,
     ) { isRevealed, close ->
         Box(modifier = Modifier.fillMaxWidth()) {
             Row(
@@ -295,6 +398,7 @@ private fun HomeTreeProjectRow(
                         },
                         onLongClick = {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            contextMenuEverOpened = true
                             contextMenuOpen = true
                         },
                     )
@@ -387,11 +491,12 @@ private fun HomeTreeProjectRow(
                 }
             }
 
-            // 长按项目行原生菜单：首项 Open project，保留既有全部项目快捷操作
-            DropdownMenu(
-                expanded = contextMenuOpen,
-                onDismissRequest = { contextMenuOpen = false },
-            ) {
+            // 长按项目行原生菜单（懒挂载，未长按前零 DropdownMenu 节点开销）
+            if (contextMenuEverOpened || contextMenuOpen) {
+                DropdownMenu(
+                    expanded = contextMenuOpen,
+                    onDismissRequest = { contextMenuOpen = false },
+                ) {
                 DropdownMenuItem(
                     text = {
                         Text(
@@ -534,6 +639,7 @@ private fun HomeTreeProjectRow(
                         },
                     )
                 }
+            }
             }
         }
     }
@@ -732,12 +838,14 @@ internal fun HomeTreeSessionRow(
     leadingPadding: Dp = 50.dp,
     subtitle: String? = null,
     swipeKeyPrefix: String = "tsess",
+    modifier: Modifier = Modifier,
 ) {
     val colors = Palette.colors
     val haptic = LocalHapticFeedback.current
     val session = node.session
     val task = node.task
     var menuOpen by remember(node.id) { mutableStateOf(false) }
+    var menuEverOpened by remember(node.id) { mutableStateOf(false) }
 
     val dustKey = when {
         session != null -> DustKey.session(node.host.id, session.id)
@@ -745,54 +853,78 @@ internal fun HomeTreeSessionRow(
         else -> node.id
     }
 
-    val leadingActions = if (session != null) {
-        listOf(
-            SwipeRowAction(
-                icon = if (session.isPinned) KettuIcon.Unpin else KettuIcon.Pin,
-                label = if (session.isPinned) KettuStrings.t("Unpin") else KettuStrings.t("Pin"),
-                backgroundColor = colors.usageOrange,
-                onClick = { onPinSession(session) },
-            ),
-            SwipeRowAction(
-                icon = KettuIcon.CheckDouble,
-                label = if (session.isUnread) KettuStrings.t("Read (mark read)") else KettuStrings.t("Unread"),
-                backgroundColor = colors.control,
-                onClick = { onMarkSessionReadToggle(session) },
-            ),
-        )
-    } else if (task != null) {
-        listOf(
-            SwipeRowAction(
-                icon = if (task.pinnedAt != null) KettuIcon.Unpin else KettuIcon.Pin,
-                label = if (task.pinnedAt != null) KettuStrings.t("Unpin") else KettuStrings.t("Pin"),
-                backgroundColor = colors.usageOrange,
-                onClick = { onPinTask(task) },
-            ),
-        )
+    val latestOnPinSession by rememberUpdatedState(onPinSession)
+    val latestOnMarkSessionReadToggle by rememberUpdatedState(onMarkSessionReadToggle)
+    val latestOnArchiveSession by rememberUpdatedState(onArchiveSession)
+    val latestOnDeleteSession by rememberUpdatedState(onDeleteSession)
+    val latestOnPinTask by rememberUpdatedState(onPinTask)
+    val latestOnArchiveTask by rememberUpdatedState(onArchiveTask)
+    val latestOnDeleteTask by rememberUpdatedState(onDeleteTask)
+
+    val pinLabel = when {
+        session != null -> if (session.isPinned) KettuStrings.t("Unpin") else KettuStrings.t("Pin")
+        task != null -> if (task.pinnedAt != null) KettuStrings.t("Unpin") else KettuStrings.t("Pin")
+        else -> ""
+    }
+    val readLabel = if (session != null) {
+        if (session.isUnread) KettuStrings.t("Read (mark read)") else KettuStrings.t("Unread")
     } else {
-        emptyList()
+        ""
+    }
+    val leadingActions = remember(session, task, pinLabel, readLabel, colors.usageOrange, colors.control) {
+        if (session != null) {
+            listOf(
+                SwipeRowAction(
+                    icon = if (session.isPinned) KettuIcon.Unpin else KettuIcon.Pin,
+                    label = pinLabel,
+                    backgroundColor = colors.usageOrange,
+                    onClick = { latestOnPinSession(session) },
+                ),
+                SwipeRowAction(
+                    icon = KettuIcon.CheckDouble,
+                    label = readLabel,
+                    backgroundColor = colors.control,
+                    onClick = { latestOnMarkSessionReadToggle(session) },
+                ),
+            )
+        } else if (task != null) {
+            listOf(
+                SwipeRowAction(
+                    icon = if (task.pinnedAt != null) KettuIcon.Unpin else KettuIcon.Pin,
+                    label = pinLabel,
+                    backgroundColor = colors.usageOrange,
+                    onClick = { latestOnPinTask(task) },
+                ),
+            )
+        } else {
+            emptyList()
+        }
     }
 
-    val trailingActions = listOf(
-        SwipeRowAction(
-            icon = KettuIcon.Archive,
-            label = KettuStrings.t("Archive"),
-            backgroundColor = colors.info,
-            onClick = {
-                if (session != null) onArchiveSession(session)
-                else if (task != null) onArchiveTask(task)
-            },
-        ),
-        SwipeRowAction(
-            icon = KettuIcon.Trash,
-            label = KettuStrings.t("Delete"),
-            backgroundColor = colors.danger,
-            onClick = {
-                if (session != null) onDeleteSession(session)
-                else if (task != null) onDeleteTask(task)
-            },
-        ),
-    )
+    val archiveLabel = KettuStrings.t("Archive")
+    val deleteLabel = KettuStrings.t("Delete")
+    val trailingActions = remember(session, task, archiveLabel, deleteLabel, colors.info, colors.danger) {
+        listOf(
+            SwipeRowAction(
+                icon = KettuIcon.Archive,
+                label = archiveLabel,
+                backgroundColor = colors.info,
+                onClick = {
+                    if (session != null) latestOnArchiveSession(session)
+                    else if (task != null) latestOnArchiveTask(task)
+                },
+            ),
+            SwipeRowAction(
+                icon = KettuIcon.Trash,
+                label = deleteLabel,
+                backgroundColor = colors.danger,
+                onClick = {
+                    if (session != null) latestOnDeleteSession(session)
+                    else if (task != null) latestOnDeleteTask(task)
+                },
+            ),
+        )
+    }
 
     SwipeRevealRow(
         itemKey = "${swipeKeyPrefix}_${node.id}",
@@ -802,7 +934,7 @@ internal fun HomeTreeSessionRow(
         trailingActions = trailingActions,
         contentBackground = colors.app,
         idleBackground = colors.app,
-        modifier = Modifier.dustAnchor(key = dustKey, part = DustPart.Primary, background = colors.app),
+        modifier = modifier.dustAnchor(key = dustKey, part = DustPart.Primary, background = colors.app),
     ) { isRevealed, close ->
         Box(modifier = Modifier.fillMaxWidth()) {
             Row(
@@ -822,6 +954,7 @@ internal fun HomeTreeSessionRow(
                         },
                         onLongClick = {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            menuEverOpened = true
                             menuOpen = true
                         },
                     )
@@ -915,11 +1048,12 @@ internal fun HomeTreeSessionRow(
                 }
             }
 
-            // 长按原生会话/任务操作菜单（与 ProjectPage 1:1 一致）
-            DropdownMenu(
-                expanded = menuOpen,
-                onDismissRequest = { menuOpen = false },
-            ) {
+            // 长按原生会话/任务操作菜单（懒挂载，未长按前零 DropdownMenu 节点开销）
+            if (menuEverOpened || menuOpen) {
+                DropdownMenu(
+                    expanded = menuOpen,
+                    onDismissRequest = { menuOpen = false },
+                ) {
                 if (session != null) {
                     DropdownMenuItem(
                         text = {
@@ -1053,6 +1187,7 @@ internal fun HomeTreeSessionRow(
                         },
                     )
                 }
+            }
             }
         }
     }
@@ -1188,12 +1323,13 @@ private fun HomeTreeSessionTrailingStatus(
  * - 右侧总根会话数 `> 5` 时显示 `All N ›`，`<= 5` 时显示 `Open project ›`，点击进入项目页。
  */
 @Composable
-private fun HomeTreeProjectFooterRow(
+internal fun HomeTreeProjectFooterRow(
     totalCount: Int,
     canNewSession: Boolean,
     offline: Boolean,
     onNewSession: () -> Unit,
     onOpenProject: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val colors = Palette.colors
     val trailingLabel = if (totalCount > HOME_TREE_ROWS_SHOWN) {
@@ -1203,7 +1339,7 @@ private fun HomeTreeProjectFooterRow(
     }
 
     Row(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .heightIn(min = 34.dp)
             .alpha(if (offline) 0.5f else 1f)

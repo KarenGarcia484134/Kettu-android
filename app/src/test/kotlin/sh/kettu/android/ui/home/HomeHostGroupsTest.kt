@@ -2,6 +2,7 @@ package sh.kettu.android.ui.home
 
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import sh.kettu.android.app.AppUiState
@@ -93,6 +94,7 @@ class HomeHostGroupsTest {
         assertEquals(HomeProjectStyle.DRILLDOWN, state.homeProjectStyle)
         assertEquals(HomeProjectSort.CUSTOM, state.homeProjectSort)
         assertTrue(state.homeShowEmptyProjects)
+        assertNull(state.homeShowBots)
         assertTrue(state.hostOrder.isEmpty())
         assertTrue(state.homeFlatProjectOrder.isEmpty())
 
@@ -128,6 +130,7 @@ class HomeHostGroupsTest {
             assertEquals("排序方式", KettuStrings.t("Sort by"))
             assertEquals("最近活跃", KettuStrings.t("Recent activity"))
             assertEquals("显示空项目", KettuStrings.t("Show empty projects"))
+            assertEquals("显示 Bots", KettuStrings.t("Show Bots"))
             assertEquals("全部展开", KettuStrings.t("Expand all"))
             assertEquals("全部折叠", KettuStrings.t("Collapse all"))
             assertEquals("与桌面同步", KettuStrings.t("Synced with desktop"))

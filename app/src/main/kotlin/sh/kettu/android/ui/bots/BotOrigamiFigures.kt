@@ -34,13 +34,19 @@ internal data class BotOrigamiPaletteColors(
     val spout: Color,
     val beak: Color,
 ) {
+    private val toneL: Color = mix(paper, 0.66f, light)
+    private val toneML: Color = mix(paper, 0.84f, warm)
+    private val toneMD: Color = mix(paper, 0.86f, ink)
+    private val toneD: Color = mix(paper, 0.72f, ink)
+    private val toneDD: Color = mix(paper, 0.58f, ink)
+
     fun color(tone: BotOrigamiFigure.Tone): Color = when (tone) {
-        BotOrigamiFigure.Tone.L -> mix(paper, 0.66f, light)
+        BotOrigamiFigure.Tone.L -> toneL
         BotOrigamiFigure.Tone.M -> paper
-        BotOrigamiFigure.Tone.ML -> mix(paper, 0.84f, warm)
-        BotOrigamiFigure.Tone.MD -> mix(paper, 0.86f, ink)
-        BotOrigamiFigure.Tone.D -> mix(paper, 0.72f, ink)
-        BotOrigamiFigure.Tone.DD -> mix(paper, 0.58f, ink)
+        BotOrigamiFigure.Tone.ML -> toneML
+        BotOrigamiFigure.Tone.MD -> toneMD
+        BotOrigamiFigure.Tone.D -> toneD
+        BotOrigamiFigure.Tone.DD -> toneDD
         BotOrigamiFigure.Tone.W -> paperWhite
         BotOrigamiFigure.Tone.W2 -> paperWhite2
         BotOrigamiFigure.Tone.INK -> ink
@@ -49,13 +55,27 @@ internal data class BotOrigamiPaletteColors(
 
     fun stroke(kind: BotOrigamiFigure.LineKind): Pair<Color, Float> = when (kind) {
         BotOrigamiFigure.LineKind.PLEAT -> paperWhite2 to 1.3f
-        BotOrigamiFigure.LineKind.CURL -> color(BotOrigamiFigure.Tone.ML) to 2.6f
-        BotOrigamiFigure.LineKind.SPIRAL -> color(BotOrigamiFigure.Tone.ML) to 4.6f
+        BotOrigamiFigure.LineKind.CURL -> toneML to 2.6f
+        BotOrigamiFigure.LineKind.SPIRAL -> toneML to 4.6f
         BotOrigamiFigure.LineKind.SPOUT -> spout to 2.6f
     }
 
+    fun strokeColor(kind: BotOrigamiFigure.LineKind): Color = when (kind) {
+        BotOrigamiFigure.LineKind.PLEAT -> paperWhite2
+        BotOrigamiFigure.LineKind.CURL -> toneML
+        BotOrigamiFigure.LineKind.SPIRAL -> toneML
+        BotOrigamiFigure.LineKind.SPOUT -> spout
+    }
+
     companion object {
-        fun forPalette(palette: BotAvatarPalette): BotOrigamiPaletteColors {
+        /** 预缓存 8 套固定折纸调色板及其混色表，避免头像绘制阶段重复分配和混色。 */
+        private val paletteCache: Map<BotAvatarPalette, BotOrigamiPaletteColors> =
+            BotAvatarPalette.entries.associateWith { createPalette(it) }
+
+        fun forPalette(palette: BotAvatarPalette): BotOrigamiPaletteColors =
+            paletteCache[palette] ?: createPalette(palette)
+
+        private fun createPalette(palette: BotAvatarPalette): BotOrigamiPaletteColors {
             val paperHex = when (palette) {
                 BotAvatarPalette.FOX -> 0xFFFA5615
                 BotAvatarPalette.SLATE -> 0xFF5D6E84
@@ -162,11 +182,49 @@ internal data class BotOrigamiFigure(
     enum class LineKind { PLEAT, CURL, SPIRAL, SPOUT }
 
     sealed class Node {
-        data class Poly(val tone: Tone, val points: List<Offset>) : Node()
-        data class Line(val kind: LineKind, val d: String) : Node()
+        data class Poly(val tone: Tone, val points: List<Offset>) : Node() {
+            /** 惰性缓存多边形原生路径，避免每个折纸头像每帧重绘都重建十余个 Path。 */
+            internal val cachedPath: Path by lazy(LazyThreadSafetyMode.PUBLICATION) {
+                Path().apply {
+                    if (points.size >= 2) {
+                        moveTo(points[0].x, points[0].y)
+                        for (i in 1 until points.size) {
+                            lineTo(points[i].x, points[i].y)
+                        }
+                        close()
+                    }
+                }
+            }
+        }
+
+        data class Line(val kind: LineKind, val d: String) : Node() {
+            /** 惰性缓存解析后的折痕/喷水 SVG 路径，避免每帧重复分词解析。 */
+            internal val cachedPath: Path by lazy(LazyThreadSafetyMode.PUBLICATION) {
+                parseOrigamiSvgPath(d)
+            }
+        }
+
         data class Drop(val center: Offset, val radius: Float) : Node()
         data class Part(val name: String, val pivot: Offset, val kids: List<Node>) : Node()
-        data class Eyes(val points: List<Offset>, val radius: Float) : Node()
+        data class Eyes(val points: List<Offset>, val radius: Float) : Node() {
+            internal val sleepingPaths: List<Path> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+                points.map { pt ->
+                    Path().apply {
+                        moveTo(pt.x - radius * 1.1f, pt.y)
+                        quadraticTo(pt.x, pt.y + radius * 0.9f, pt.x + radius * 1.1f, pt.y)
+                    }
+                }
+            }
+
+            internal val happyPaths: List<Path> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+                points.map { pt ->
+                    Path().apply {
+                        moveTo(pt.x - radius * 1.15f, pt.y + radius * 0.25f)
+                        quadraticTo(pt.x, pt.y - radius * 1.05f, pt.x + radius * 1.15f, pt.y + radius * 0.25f)
+                    }
+                }
+            }
+        }
     }
 
     companion object {
@@ -633,6 +691,21 @@ internal fun resolveEyeStyle(status: BotStatus?, unread: Boolean): BotOrigamiEye
     BotStatus.IDLE, null -> if (unread) BotOrigamiEyeStyle.HAPPY else BotOrigamiEyeStyle.NORMAL
 }
 
+private val OrigamiPolySeamStroke = Stroke(width = 0.55f, join = StrokeJoin.Round)
+private val OrigamiPleatStroke = Stroke(width = 1.3f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+private val OrigamiCurlStroke = Stroke(width = 2.6f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+private val OrigamiSpiralStroke = Stroke(width = 4.6f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+private val OrigamiSpoutStroke = Stroke(width = 2.6f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+private val OrigamiSleepingEyeStroke = Stroke(width = 1.5f, cap = StrokeCap.Round)
+private val OrigamiHappyEyeStroke = Stroke(width = 1.6f, cap = StrokeCap.Round)
+
+private fun origamiLineStroke(kind: BotOrigamiFigure.LineKind): Stroke = when (kind) {
+    BotOrigamiFigure.LineKind.PLEAT -> OrigamiPleatStroke
+    BotOrigamiFigure.LineKind.CURL -> OrigamiCurlStroke
+    BotOrigamiFigure.LineKind.SPIRAL -> OrigamiSpiralStroke
+    BotOrigamiFigure.LineKind.SPOUT -> OrigamiSpoutStroke
+}
+
 private fun DrawScope.drawOrigamiNode(
     node: BotOrigamiFigure.Node,
     colors: BotOrigamiPaletteColors,
@@ -643,13 +716,7 @@ private fun DrawScope.drawOrigamiNode(
     when (node) {
         is BotOrigamiFigure.Node.Poly -> {
             if (node.points.size < 2) return
-            val path = Path().apply {
-                moveTo(node.points[0].x, node.points[0].y)
-                for (i in 1 until node.points.size) {
-                    lineTo(node.points[i].x, node.points[i].y)
-                }
-                close()
-            }
+            val path = node.cachedPath
             val color = colors.color(node.tone)
             drawPath(path = path, color = color, alpha = alpha, style = Fill)
             // Same-color 0.55px stroke eliminates hairline anti-aliasing seams between facets.
@@ -657,18 +724,16 @@ private fun DrawScope.drawOrigamiNode(
                 path = path,
                 color = color,
                 alpha = alpha,
-                style = Stroke(width = 0.55f, join = StrokeJoin.Round),
+                style = OrigamiPolySeamStroke,
             )
         }
 
         is BotOrigamiFigure.Node.Line -> {
-            val path = parseOrigamiSvgPath(node.d)
-            val (color, width) = colors.stroke(node.kind)
             drawPath(
-                path = path,
-                color = color,
+                path = node.cachedPath,
+                color = colors.strokeColor(node.kind),
                 alpha = alpha,
-                style = Stroke(width = width, cap = StrokeCap.Round, join = StrokeJoin.Round),
+                style = origamiLineStroke(node.kind),
             )
         }
 
@@ -691,35 +756,31 @@ private fun DrawScope.drawOrigamiNode(
         is BotOrigamiFigure.Node.Eyes -> {
             val ink = colors.ink
             val r = node.radius
-            node.points.forEach { pt ->
-                when (eyeStyle) {
-                    BotOrigamiEyeStyle.SLEEPING -> {
-                        val arc = Path().apply {
-                            moveTo(pt.x - r * 1.1f, pt.y)
-                            quadraticTo(pt.x, pt.y + r * 0.9f, pt.x + r * 1.1f, pt.y)
-                        }
+            when (eyeStyle) {
+                BotOrigamiEyeStyle.SLEEPING -> {
+                    for (arc in node.sleepingPaths) {
                         drawPath(
                             path = arc,
                             color = ink,
                             alpha = alpha,
-                            style = Stroke(width = 1.5f, cap = StrokeCap.Round),
+                            style = OrigamiSleepingEyeStroke,
                         )
                     }
+                }
 
-                    BotOrigamiEyeStyle.HAPPY -> {
-                        val arc = Path().apply {
-                            moveTo(pt.x - r * 1.15f, pt.y + r * 0.25f)
-                            quadraticTo(pt.x, pt.y - r * 1.05f, pt.x + r * 1.15f, pt.y + r * 0.25f)
-                        }
+                BotOrigamiEyeStyle.HAPPY -> {
+                    for (arc in node.happyPaths) {
                         drawPath(
                             path = arc,
                             color = ink,
                             alpha = alpha,
-                            style = Stroke(width = 1.6f, cap = StrokeCap.Round),
+                            style = OrigamiHappyEyeStroke,
                         )
                     }
+                }
 
-                    BotOrigamiEyeStyle.FOCUSED -> {
+                BotOrigamiEyeStyle.FOCUSED -> {
+                    for (pt in node.points) {
                         drawOval(
                             color = ink,
                             topLeft = Offset(pt.x - r, pt.y - r * 0.72f),
@@ -727,18 +788,24 @@ private fun DrawScope.drawOrigamiNode(
                             alpha = alpha,
                         )
                     }
+                }
 
-                    BotOrigamiEyeStyle.ALERT -> {
-                        val big = r * 1.24f
+                BotOrigamiEyeStyle.ALERT -> {
+                    val big = r * 1.24f
+                    val diameter = big * 2f
+                    val ovalSize = Size(diameter, diameter)
+                    for (pt in node.points) {
                         drawOval(
                             color = ink,
                             topLeft = Offset(pt.x - big, pt.y - big),
-                            size = Size(big * 2f, big * 2f),
+                            size = ovalSize,
                             alpha = alpha,
                         )
                     }
+                }
 
-                    BotOrigamiEyeStyle.NORMAL -> {
+                BotOrigamiEyeStyle.NORMAL -> {
+                    for (pt in node.points) {
                         drawCircle(
                             color = ink,
                             radius = r,

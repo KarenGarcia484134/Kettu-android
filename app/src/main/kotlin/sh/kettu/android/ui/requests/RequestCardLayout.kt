@@ -2,6 +2,7 @@ package sh.kettu.android.ui.requests
 
 import sh.kettu.kit.model.PendingPermission
 import sh.kettu.kit.model.PermissionKind
+import sh.kettu.kit.model.PermissionRisk
 import sh.kettu.kit.model.ToolEntry
 import kotlin.math.ceil
 import kotlin.math.floor
@@ -13,6 +14,7 @@ internal enum class PermissionActionRole {
     Primary,
     Secondary,
     Destructive,
+    DestructiveAllow,
 }
 
 /** Ordered permission option paired with its semantic action role. */
@@ -31,27 +33,44 @@ internal data class PermissionRequestPresentation(
 
 /**
  * Orders protocol-provided permission options so the preferred/primary allow action comes first,
- * followed by any additional allow scopes, and finally destructive reject options.
- * Relative ordering within each group is preserved.
+ * followed by any additional allow scopes, and finally reject options.
+ * For destructive permissions, Always allow options are removed and Allow once uses the
+ * subdued hairline danger style ([PermissionActionRole.DestructiveAllow]).
  */
 internal fun orderPermissionOptions(
     options: List<PendingPermission.Option>,
+    risk: PermissionRisk = PermissionRisk.SAFE,
 ): List<OrderedPermissionOption> {
     if (options.isEmpty()) return emptyList()
-    val primary = options.firstOrNull { it.preferred == true }
-        ?: options.firstOrNull { it.kind == PermissionKind.ALLOW_ONCE }
-        ?: options.firstOrNull { it.kind.allows }
+    val destructive = risk == PermissionRisk.DESTRUCTIVE
+    val filtered = if (destructive) {
+        options.filterNot { it.kind == PermissionKind.ALLOW_ALWAYS }
+    } else {
+        options
+    }
+    if (filtered.isEmpty()) return emptyList()
+
+    val primary = if (destructive) {
+        filtered.firstOrNull { it.kind == PermissionKind.ALLOW_ONCE }
+            ?: filtered.firstOrNull { it.kind.allows }
+    } else {
+        filtered.firstOrNull { it.preferred == true }
+            ?: filtered.firstOrNull { it.kind == PermissionKind.ALLOW_ONCE }
+            ?: filtered.firstOrNull { it.kind.allows }
+    }
 
     val ordered = mutableListOf<OrderedPermissionOption>()
     if (primary != null) {
-        ordered += OrderedPermissionOption(primary, PermissionActionRole.Primary)
+        val role = if (destructive) PermissionActionRole.DestructiveAllow else PermissionActionRole.Primary
+        ordered += OrderedPermissionOption(primary, role)
     }
-    options.forEach { opt ->
+    filtered.forEach { opt ->
         if (opt.id != primary?.id && opt.kind.allows) {
-            ordered += OrderedPermissionOption(opt, PermissionActionRole.Secondary)
+            val role = if (destructive) PermissionActionRole.DestructiveAllow else PermissionActionRole.Secondary
+            ordered += OrderedPermissionOption(opt, role)
         }
     }
-    options.forEach { opt ->
+    filtered.forEach { opt ->
         if (opt.id != primary?.id && !opt.kind.allows) {
             ordered += OrderedPermissionOption(opt, PermissionActionRole.Destructive)
         }

@@ -10,6 +10,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
 import androidx.browser.customtabs.CustomTabsIntent
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.Stable
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ProcessLifecycleOwner
 import kotlinx.coroutines.CancellationException
@@ -91,6 +93,7 @@ import sh.kettu.kit.model.HomeSequenceOrder
 import sh.kettu.kit.model.homeProjectFoldKey
 import sh.kettu.kit.model.HostAdminEvent
 import sh.kettu.kit.model.KettuLink
+import sh.kettu.kit.model.PermissionRisk
 import sh.kettu.kit.model.PlanLimit
 import sh.kettu.kit.model.PlanLimitDisplayMode
 import sh.kettu.kit.model.RunningSendMode
@@ -99,6 +102,8 @@ import sh.kettu.kit.model.SessionOrigin
 import sh.kettu.kit.model.SessionStatus
 import sh.kettu.kit.model.SessionView
 import sh.kettu.kit.model.SiteIconStore
+import sh.kettu.kit.model.ThreadRequest
+import sh.kettu.kit.model.resolvePermissionRisk
 import sh.kettu.kit.push.HostAttention
 import sh.kettu.kit.remote.ACCOUNT_ATTACH_FEATURE
 import sh.kettu.kit.remote.AccountComputer
@@ -108,11 +113,14 @@ import sh.kettu.kit.remote.ClosingReason
 import sh.kettu.kit.remote.DeviceKeyStore
 import sh.kettu.kit.remote.DirectAddress
 import sh.kettu.kit.remote.Discovery
+import sh.kettu.kit.remote.HexCodec
 import sh.kettu.kit.remote.KnownHost
 import sh.kettu.kit.remote.KnownHostStore
+import sh.kettu.kit.remote.ListedRegion
 import sh.kettu.kit.remote.NoiseKeyPair
 import sh.kettu.kit.remote.OkHttpRelaySocket
 import sh.kettu.kit.remote.OwnRelayEndpoint
+import sh.kettu.kit.remote.OwnRelayHosts
 import sh.kettu.kit.remote.PairingCode
 import sh.kettu.kit.remote.ShortPairingCode
 import sh.kettu.kit.remote.PairingDevice
@@ -121,6 +129,7 @@ import sh.kettu.kit.remote.Relay
 import sh.kettu.kit.remote.RelayEndpoint
 import sh.kettu.kit.remote.RelayPreference
 import sh.kettu.kit.remote.RelayRegionService
+import sh.kettu.kit.remote.RelayRegions
 import sh.kettu.kit.remote.RemoteChannel
 import sh.kettu.kit.remote.SecretStore
 import sh.kettu.kit.remote.Welcome
@@ -137,6 +146,7 @@ enum class HomeGroupMode { Status, Project }
 enum class UsageLimitView { Used, Left }
 
 /** 跨应用全局状态快照。 */
+@Immutable
 data class AppUiState(
     val phase: AppPhase = AppPhase.Welcome,
     val section: AppSection = AppSection.Sessions,
@@ -157,6 +167,8 @@ data class AppUiState(
     val homeProjectSort: HomeProjectSort = HomeProjectSort.CUSTOM,
     /** 首页是否显示尚无任何会话的空项目（默认开启）。 */
     val homeShowEmptyProjects: Boolean = true,
+    /** 首页是否显示顶部 Bots 区块的显式偏好：`null` 为默认自动态（有 Bot 显示、0 个 Bot 不占位）。 */
+    val homeShowBots: Boolean? = null,
     /** 平铺模式下本机保存的跨主机项目自定义拖拽顺序（key 为 `hostId/projectPath` 或 `hostId/:none`）。 */
     val homeFlatProjectOrder: List<String> = emptyList(),
     val pinnedBots: Set<String> = emptySet(),
@@ -166,6 +178,8 @@ data class AppUiState(
     val localMode: Boolean = false,
     val relayEnabled: Boolean = true,
     val preferredRelay: RelayPreference = RelayPreference.Automatic,
+    /** 本机加密保存的自建中继发现配置非敏感摘要（免登录可用，绝不含完整密钥）。 */
+    val ownRelayDiscovery: OwnRelayDiscoverySummary? = null,
     val appearance: AppearanceMode = AppearanceMode.System,
     val textSizeStep: TextSizeStep? = null,
     val showTabBarLabels: Boolean = false,
@@ -226,6 +240,7 @@ private class KeyStoreSecretBridge(private val vault: AndroidSecureStore) : Secr
  * Kettu Android 全局根状态管理器（1:1 复刻 iOS AppModel.swift）。
  * 统一管理多台主机连接、账号与中继、本地离线缓存、生物识别锁、通知/小组件联动与所有持久化设置。
  */
+@Stable
 class AppModel(val context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val prefs = context.getSharedPreferences("kettu_app_prefs", Context.MODE_PRIVATE)
@@ -258,6 +273,7 @@ class AppModel(val context: Context) {
 
     val secureStore = AndroidSecureStore(context)
     private val secretBridge = KeyStoreSecretBridge(secureStore)
+    val ownRelayDiscoveryStore = OwnRelayDiscoveryStore(secretBridge)
     val deviceKeyStore = DeviceKeyStore(secretBridge)
     val knownHostStore = KnownHostStore(File(context.filesDir, "known_hosts.json"))
     val deviceCache = DeviceCache(File(context.cacheDir, "kettu_device_cache"))
@@ -284,6 +300,7 @@ class AppModel(val context: Context) {
         context = context,
         scope = scope,
         onTransientExpired = { syncWidgetsAndLiveNotifications() },
+        onActiveHeartbeatCheck = { refreshActiveHostsForLiveUpdates() },
     )
     val crashReports = CrashReports(context)
     val updater = AppUpdateController(context)
@@ -379,6 +396,8 @@ class AppModel(val context: Context) {
     init {
         KettuStrings.currentLocale = _state.value.language
         SiteIconRegistry.attach(siteIcons)
+        // 启动阶段异步预热会话草稿到内存，避免点击会话转场首帧在主线程同步读盘
+        drafts.warmUpAsync()
         crashReports.install()
         notifications.ensureChannels()
         wireNotificationQuickAnswer()
@@ -424,6 +443,11 @@ class AppModel(val context: Context) {
                 prefs.getString(HomeDisplayStorageKeys.PROJECT_SORT, null),
             ),
             homeShowEmptyProjects = prefs.getBoolean(HomeDisplayStorageKeys.SHOW_EMPTY_PROJECTS, true),
+            homeShowBots = if (prefs.contains(HomeDisplayStorageKeys.SHOW_BOTS)) {
+                prefs.getBoolean(HomeDisplayStorageKeys.SHOW_BOTS, false)
+            } else {
+                null
+            },
             homeFlatProjectOrder = readStringListPref(HomeDisplayStorageKeys.FLAT_PROJECT_ORDER),
             pinnedBots = botPrefsStore.pinnedBots(),
             botSortMode = botPrefsStore.sortMode(),
@@ -431,6 +455,7 @@ class AppModel(val context: Context) {
             localMode = prefs.getBoolean("localMode", false),
             relayEnabled = prefs.getBoolean("relayEnabled", true),
             preferredRelay = loadNormalizedOfficialPreference(),
+            ownRelayDiscovery = ownRelayDiscoveryStore.summary(),
             appearance = AppearanceMode.fromKey(prefs.getString("appearance", "system")),
             textSizeStep = if (prefs.contains("textSizeStep")) TextSizeStep.fromIndex(prefs.getInt("textSizeStep", 3)) else null,
             showTabBarLabels = prefs.getBoolean(KEY_SHOW_TAB_BAR_LABELS, false),
@@ -456,6 +481,10 @@ class AppModel(val context: Context) {
     }
 
     private fun wireLiveUpdatesHooks() {
+        // 冷启动先撤销上一已终止进程可能遗留在系统通知栏的孤儿流体云与旧版等待通知，
+        // 待拿到远端在线权威快照后再按真实活跃任务重建，杜绝已结束任务继续挂卡计时。
+        liveUpdates.cancel()
+        notifications.cancelLegacyLiveWaiting()
         notifications.onCancelLiveUpdates = {
             liveUpdateReducer.reset()
             clearAllLiveDigests()
@@ -503,13 +532,23 @@ class AppModel(val context: Context) {
             }
             val hostName = host.state.value.name
             if (attention.kind == HostAttention.Kind.PERMISSION) {
-                // 缓存主会话最新待审批摘要与 allowOnce 载荷，以便流体云展开卡同步挂载快捷「拒绝 / 允许一次」按钮
+                val cachedDestructiveReq = requests.state.value
+                    .waitingRequestsFor(host.id, attention.sessionId, host.answers.of(attention.sessionId))
+                    .filterIsInstance<ThreadRequest.Permission>()
+                    .firstOrNull { resolvePermissionRisk(it.permission, it.tool.toolKind) == PermissionRisk.DESTRUCTIVE }
+                val isDestructive = attention.isDestructive || cachedDestructiveReq != null
+                val denyRequestId = attention.denyRequestId
+                    ?: attention.allowOnce?.requestId
+                    ?: cachedDestructiveReq?.permission?.requestId
+                val effectiveAllowOnce = if (isDestructive) null else attention.allowOnce
                 val approvalKey = "${host.id}:${attention.sessionId}"
                 val cleanBody = attention.body.trim().takeIf { it.isNotEmpty() }
-                if (attention.allowOnce != null || cleanBody != null) {
+                if (effectiveAllowOnce != null || isDestructive || cleanBody != null) {
                     livePendingApprovalsByKey[approvalKey] = LivePendingApproval(
-                        allowOnce = attention.allowOnce,
+                        allowOnce = effectiveAllowOnce,
                         summary = cleanBody,
+                        isDestructive = isDestructive,
+                        denyRequestId = denyRequestId,
                     )
                     syncWidgetsAndLiveNotifications()
                 }
@@ -519,9 +558,11 @@ class AppModel(val context: Context) {
                     sessionId = attention.sessionId,
                     sessionTitle = attention.title,
                     summary = attention.body,
-                    allowOnce = attention.allowOnce,
+                    allowOnce = effectiveAllowOnce,
                     details = choices.details,
                     requireBiometricForAllow = lock.confirmApprovals.value,
+                    isDestructive = isDestructive,
+                    denyRequestId = denyRequestId,
                 )
             } else {
                 notifications.showSessionNotification(
@@ -565,8 +606,12 @@ class AppModel(val context: Context) {
                 // dials never observe active == false on cold start or sign-in.
                 applyRegionsActive()
                 rebuildVisibleHosts()
-                // Retry offline/failed hosts immediately once the user signs in or switches accounts.
-                if (signedIn && newAccountId != lastAccountId) {
+                // Disconnect remaining channels from official Kettu relays on sign-out while
+                // leaving direct LAN and owner-hosted relay sessions intact.
+                if (!signedIn) {
+                    hostModels.values.toList().forEach { it.remote?.relayChanged() }
+                } else if (newAccountId != lastAccountId) {
+                    // Retry offline/failed hosts immediately once the user signs in or switches accounts.
                     hostModels.values.toList().forEach { it.remote?.retry() }
                 }
                 // 应用启动恢复登录态、完成登录或切换账号后，按快照去重同步本机最新客户端元数据。
@@ -595,10 +640,13 @@ class AppModel(val context: Context) {
         }
     }
 
-    private fun syncRegionsActive() {
+    private fun syncRegionsActive(notifyChannels: Boolean = false) {
         regionsSyncJob?.cancel()
         regionsSyncJob = scope.launch {
             applyRegionsActive()
+            if (notifyChannels) {
+                hostModels.values.toList().forEach { it.remote?.relayChanged() }
+            }
         }
     }
 
@@ -733,10 +781,14 @@ class AppModel(val context: Context) {
         }
     }
 
-    /** 仅用于本地 Debug 演示/自动化截图验证：载入完整演示主机数据而不触碰用户真实主机列表。 */
+    /** Loads an offline demo host in debug/benchmark builds without touching real paired hosts. */
     fun loadDemoHostIfEmpty(bench: Boolean = false) {
         if (hostModels.isNotEmpty()) return
-        val demoChannel = FixtureChannel.demo(nowMs = System.currentTimeMillis().toDouble(), bench = bench)
+        val demoChannel = FixtureChannel.demo(
+            nowMs = System.currentTimeMillis().toDouble(),
+            bench = bench,
+            includeInboxSamples = !bench,
+        )
         this.demoChannel = demoChannel
         val demoKnown = KnownHost(
             name = "MacBook Pro",
@@ -885,6 +937,13 @@ class AppModel(val context: Context) {
         _state.update { it.copy(homeShowEmptyProjects = show) }
     }
 
+    /** 持久化并更新首页是否显示顶部 Bots 区块开关。 */
+    fun setHomeShowBots(show: Boolean) {
+        if (_state.value.homeShowBots == show) return
+        prefs.edit().putBoolean(HomeDisplayStorageKeys.SHOW_BOTS, show).apply()
+        _state.update { it.copy(homeShowBots = show) }
+    }
+
     /** 在首页编辑电脑顺序时重排当前可见主机，保留隐藏或其他账号主机的原槽位并同步联动全 App。 */
     fun moveHost(fromIndex: Int, toIndex: Int) {
         val current = _state.value
@@ -996,15 +1055,13 @@ class AppModel(val context: Context) {
     fun setLocalMode(on: Boolean) {
         prefs.edit().putBoolean("localMode", on).apply()
         _state.update { it.copy(localMode = on) }
-        syncRegionsActive()
-        hostModels.values.forEach { it.remote?.relayChanged() }
+        syncRegionsActive(notifyChannels = true)
     }
 
     fun setRelayEnabled(on: Boolean) {
         prefs.edit().putBoolean("relayEnabled", on).apply()
         _state.update { it.copy(relayEnabled = on) }
-        syncRegionsActive()
-        hostModels.values.forEach { it.remote?.relayChanged() }
+        syncRegionsActive(notifyChannels = true)
     }
 
     /** Persists the user's global official relay preference, normalizing any legacy own selection. */
@@ -1790,13 +1847,8 @@ class AppModel(val context: Context) {
         if (_state.value.localMode || !_state.value.relayEnabled) return AccountHosts.Unavailable
         val snapshot = regions.snapshot()
         val mainOrigin = Relay.origin(regions.main) ?: regions.main
-        val endpointsByOrigin = LinkedHashMap<String, RelayEndpoint>()
-        val mainRegion = snapshot.findRegionByOrigin(mainOrigin)
-        endpointsByOrigin[mainOrigin] = RelayEndpoint(origin = mainOrigin, pin = mainRegion?.pin)
-        for (region in snapshot.regions) {
-            val origin = Relay.origin(region.origin) ?: region.origin
-            endpointsByOrigin.putIfAbsent(origin, RelayEndpoint(origin = origin, pin = region.pin))
-        }
+        val endpointsByOrigin = buildAccountDiscoveryEndpoints(snapshot, mainOrigin)
+            .associateByTo(LinkedHashMap()) { it.origin }
         val token = regions.token()
         // A region relay never gets the account's own token, only a relay token.
         val allowedOrigins = regions.allowed(endpointsByOrigin.keys.toList())
@@ -1820,6 +1872,36 @@ class AppModel(val context: Context) {
             )
         }
         return result
+    }
+
+    /**
+     * 解析并加密持久化自建中继发现链接（免登录可用）；
+     * 访问密钥通过 [AndroidSecureStore] 硬件加密落盘，UI 状态仅更新非敏感摘要。
+     */
+    fun saveOwnRelayDiscovery(rawLink: String): SaveOwnRelayDiscoveryResult {
+        val result = ownRelayDiscoveryStore.save(rawLink)
+        if (result is SaveOwnRelayDiscoveryResult.Saved) {
+            _state.update { it.copy(ownRelayDiscovery = result.summary) }
+        }
+        return result
+    }
+
+    /** 清除本机保存的自建中继发现配置。 */
+    fun clearOwnRelayDiscovery() {
+        ownRelayDiscoveryStore.clear()
+        _state.update { it.copy(ownRelayDiscovery = null) }
+    }
+
+    /**
+     * 通过已加密保存的自建中继配置查询在线电脑列表：
+     * - 完全免登录，不受 `localMode` 或 `relayEnabled` 官方中继开关限制；
+     * - 结合 [knownHostStore] 过滤已配对主机；
+     * - 严禁将自建中继发现结果传入 [OfflineRelayAutoHeal]。
+     */
+    suspend fun ownRelayDiscoveryHosts(): OwnRelayHosts? {
+        val link = ownRelayDiscoveryStore.read() ?: return null
+        val pairedPublicKeys = knownHostStore.hosts.mapTo(HashSet()) { HexCodec.encode(it.publicKey) }
+        return Discovery.ownRelayHosts(link = link, pairedPublicKeys = pairedPublicKeys)
     }
 
     private fun healOfflineHostsIfNeeded() {
@@ -1883,7 +1965,14 @@ class AppModel(val context: Context) {
         pairingRequests.expire()
         syncOwnRelays()
         scope.launch { regions.setForeground(true) }
-        hostModels.values.forEach { it.onEnterForeground() }
+        // 若当前挂有活跃流体云卡片或跟踪中的运行会话，回到前台强制拉取增量列表以立即核销已结束任务
+        val shouldReconcileLive = liveUpdates.hasActiveNotification() ||
+            liveUpdateReducer.hasActiveTracking ||
+            hostModels.values.any { h ->
+                h.state.value.sessions.any { it.status.isRunning || it.permissionCount > 0 }
+            }
+        hostModels.values.forEach { it.onEnterForeground(forceRefresh = shouldReconcileLive) }
+        syncWidgetsAndLiveNotifications()
         if (account.status.value is AccountStatus.SignedIn) {
             scope.launch { account.check() }
             healOfflineHostsIfNeeded()
@@ -1910,17 +1999,41 @@ class AppModel(val context: Context) {
 
         val waitingSessions = allHosts.flatMap { h ->
             val hostState = h.state.value
+            val archivedTaskIds = hostState.tasks.filter { it.archivedAt != null }.mapTo(HashSet()) { it.id }
             hostState.sessions
-                .filter { it.permissionCount > 0 && it.prepared == null && !hostState.isSessionArchived(it.id) }
+                .filter {
+                    it.permissionCount > 0 &&
+                        it.prepared == null &&
+                        !hostState.isSessionArchived(it.id) &&
+                        it.task?.taskId !in archivedTaskIds
+                }
                 .map { h to it }
         }
         val runningSessions = allHosts.flatMap { h ->
             val hostState = h.state.value
+            val archivedTaskIds = hostState.tasks.filter { it.archivedAt != null }.mapTo(HashSet()) { it.id }
             hostState.sessions
-                .filter { it.status.isRunning && it.prepared == null && !hostState.isSessionArchived(it.id) }
+                .filter {
+                    it.status.isRunning &&
+                        it.prepared == null &&
+                        !hostState.isSessionArchived(it.id) &&
+                        it.task?.taskId !in archivedTaskIds
+                }
                 .map { h to it }
         }
         val totalWaiting = waitingSessions.sumOf { it.second.permissionCount }
+
+        // 仅允许已完成在线实时同步且未超断线宽限期的主机驱动后台保活与旧版等待横幅，防止冷启动离线缓存复活僵尸通知
+        fun isHostEligibleForLiveBackground(h: HostModel): Boolean {
+            if (!h.hasLiveListsSnapshot) return false
+            if (h.isOnline) return true
+            val disconnectedAt = h.state.value.disconnectedAtMs ?: return false
+            return nowMs - disconnectedAt < LiveUpdateReducer.OFFLINE_GRACE_MS
+        }
+
+        val liveEligibleWaitingSessions = waitingSessions.filter { (h, _) -> isHostEligibleForLiveBackground(h) }
+        val liveEligibleRunningSessions = runningSessions.filter { (h, _) -> isHostEligibleForLiveBackground(h) }
+        val liveEligibleTotalWaiting = liveEligibleWaitingSessions.sumOf { it.second.permissionCount }
 
         val snapshots = ArrayList<LiveSessionSnapshot>()
         val presentKeys = LinkedHashSet<String>()
@@ -1929,6 +2042,10 @@ class AppModel(val context: Context) {
             val hostState = h.state.value
             val choices = h.cachedNotificationChoices
             val agentNames = hostState.agents.associate { it.id to it.name }
+            val archivedTaskIds = hostState.tasks.filter { it.archivedAt != null }.mapTo(HashSet()) { it.id }
+            val hostHasLive = h.hasLiveListsSnapshot
+            val hostDisconnectedAt = hostState.disconnectedAtMs
+            val hostLastSyncAt = h.lastLiveSyncTimestampMs
             for (s in hostState.sessions) {
                 val key = "${h.id}:${s.id}"
                 val isSessionWaiting = s.permissionCount > 0 || s.status == SessionStatus.AWAITING_PERMISSION
@@ -1936,6 +2053,26 @@ class AppModel(val context: Context) {
                     waitingKeys.add(key)
                 } else {
                     livePendingApprovalsByKey.remove(key)
+                }
+                val isTaskArchived = s.task?.taskId?.let { it in archivedTaskIds } == true
+                val pendingApproval = if (isSessionWaiting) {
+                    val base = livePendingApprovalsByKey[key]
+                    val cachedDestructive = requests.state.value
+                        .waitingRequestsFor(h.id, s.id, h.answers.of(s.id))
+                        .filterIsInstance<ThreadRequest.Permission>()
+                        .firstOrNull { resolvePermissionRisk(it.permission, it.tool.toolKind) == PermissionRisk.DESTRUCTIVE }
+                    if (cachedDestructive != null) {
+                        LivePendingApproval(
+                            allowOnce = null,
+                            summary = base?.summary,
+                            isDestructive = true,
+                            denyRequestId = base?.denyRequestId ?: cachedDestructive.permission.requestId,
+                        )
+                    } else {
+                        base
+                    }
+                } else {
+                    null
                 }
                 val snap = LiveSessionSnapshot(
                     hostId = h.id,
@@ -1950,7 +2087,7 @@ class AppModel(val context: Context) {
                     permissionCount = s.permissionCount,
                     origin = s.origin,
                     missing = s.missing,
-                    archived = hostState.isSessionArchived(s.id),
+                    archived = hostState.isSessionArchived(s.id) || isTaskArchived,
                     prepared = s.prepared != null,
                     updatedAtMs = s.updatedAt.toLong(),
                     turnStartedAtMs = s.turnStartedAt?.toLong(),
@@ -1959,7 +2096,10 @@ class AppModel(val context: Context) {
                     isShowingInForeground = h.isShowing(s.id),
                     choices = choices,
                     hostOnline = h.isOnline,
-                    pendingApproval = if (isSessionWaiting) livePendingApprovalsByKey[key] else null,
+                    pendingApproval = pendingApproval,
+                    hasLiveSnapshot = hostHasLive,
+                    hostDisconnectedAtMs = hostDisconnectedAt,
+                    hostLastSyncAtMs = hostLastSyncAt,
                 )
                 snapshots.add(snap)
                 presentKeys.add(snap.key)
@@ -1996,7 +2136,7 @@ class AppModel(val context: Context) {
                 maybeFetchLeadDigest(reduced)
             }
         } else {
-            val eligibleWaiting = waitingSessions.filter { (h, s) ->
+            val eligibleWaiting = liveEligibleWaitingSessions.filter { (h, s) ->
                 val choices = h.cachedNotificationChoices
                 choices.permission &&
                     s.id !in choices.muted &&
@@ -2026,8 +2166,8 @@ class AppModel(val context: Context) {
             hasNotificationPermission = notifications.hasPermission(),
             inBackground = inBackground,
             allowStart = allowKeepAliveStart,
-            runningSessions = runningSessions.size,
-            waitingRequests = totalWaiting,
+            runningSessions = liveEligibleRunningSessions.size,
+            waitingRequests = liveEligibleTotalWaiting,
         )
 
         val waitingTasks = allHosts.flatMap { h ->
@@ -2227,6 +2367,30 @@ class AppModel(val context: Context) {
         liveOutlineFetchedTurnByKey.keys.retainAll(presentKeys)
         liveOutputsFetchedPlanByKey.keys.retainAll(presentKeys)
         liveOutputsFetchedTerminalByKey.keys.retainAll(presentKeys)
+    }
+
+    /** 用户在本机主动删除会话或任务时静默遗忘对应流体云跟踪态，避免误弹完成态卡片。 */
+    internal fun onLiveSessionForgotten(hostId: String, sessionId: String) {
+        val key = "$hostId:$sessionId"
+        liveUpdateReducer.forgetSession(key)
+        liveDigestsByKey.remove(key)
+        liveOutlineFetchedTurnByKey.remove(key)
+        liveOutputsFetchedPlanByKey.remove(key)
+        liveOutputsFetchedTerminalByKey.remove(key)
+        livePendingApprovalsByKey.remove(key)
+    }
+
+    /**
+     * 活跃态流体云心跳续约核验：对当前在线且仍持有运行/待审批会话的主机触发增量列表刷新以确认真实存活；
+     * 若全部主机均离线或刷新后已无活跃任务，则立即同步评估退场。
+     */
+    private fun refreshActiveHostsForLiveUpdates() {
+        val activeOnlineHosts = hostModels.values.filter { host ->
+            host.isOnline && host.state.value.sessions.any { it.status.isRunning || it.permissionCount > 0 }
+        }
+        activeOnlineHosts.forEach { it.scheduleRefresh() }
+        // 无论异步刷新是否成功返回，立即同步重算并衔接下一阶段过期检查，防止刷新失败导致定时器悬空
+        syncWidgetsAndLiveNotifications()
     }
 
     private fun clearLiveUpdateStateForHost(hostId: String) {
@@ -2429,3 +2593,35 @@ internal fun buildAccountClientInfo(
     arch = supportedAbis?.firstOrNull()?.trim()?.takeIf { it.isNotEmpty() } ?: "arm64-v8a",
     version = versionName?.trim()?.takeIf { it.isNotEmpty() },
 )
+
+/**
+ * Builds the deduplicated official relay endpoints queried during same-account host discovery:
+ * main relay first, then active local regions, then active verified regions from `knownRegions`
+ * (requiring a valid SPKI pin for bare-IP origins).
+ */
+internal fun buildAccountDiscoveryEndpoints(
+    snapshot: RelayRegionService.Snapshot,
+    main: String = Relay.MAIN,
+): List<RelayEndpoint> {
+    val mainOrigin = Relay.origin(main) ?: main
+    val endpointsByOrigin = LinkedHashMap<String, RelayEndpoint>()
+    val mainRegion = snapshot.findRegionByOrigin(mainOrigin)
+    endpointsByOrigin[mainOrigin] = RelayEndpoint(origin = mainOrigin, pin = mainRegion?.pin)
+    for (region in snapshot.regions) {
+        if (region.state != ListedRegion.State.ACTIVE) continue
+        val origin = Relay.origin(region.origin) ?: region.origin
+        val validPin = region.pin?.takeIf { RelayRegions.isPin(it) }
+        if (Relay.isTrusted(origin, mainOrigin) || validPin != null) {
+            endpointsByOrigin.putIfAbsent(origin, RelayEndpoint(origin = origin, pin = validPin))
+        }
+    }
+    for (region in snapshot.knownRegions) {
+        if (region.state != ListedRegion.State.ACTIVE) continue
+        val origin = Relay.origin(region.origin) ?: region.origin
+        val validPin = region.pin?.takeIf { RelayRegions.isPin(it) }
+        if (Relay.isTrusted(origin, mainOrigin) || validPin != null) {
+            endpointsByOrigin.putIfAbsent(origin, RelayEndpoint(origin = origin, pin = validPin))
+        }
+    }
+    return endpointsByOrigin.values.toList()
+}

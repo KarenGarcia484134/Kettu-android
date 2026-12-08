@@ -171,4 +171,50 @@ class DraftStoreTest {
         assertNull(store.read("host-a", "broken"))
         assertNull(store.read("host-a", "newer"))
     }
+
+    @Test
+    fun `warmUpAsync preloads drafts into memory so subsequent reads need no disk I_O`(@TempDir dir: File) {
+        val writer = DraftStore(dir, delayMillis = 10L)
+        val draftA = SessionDraft(text = "cached draft A")
+        val draftB = SessionDraft(text = "cached draft B")
+        writer.save("host-a", "s-1", draftA)
+        writer.save("host-b", "s-2", draftB)
+        writer.flushNow()
+
+        val reader = DraftStore(dir, delayMillis = 10L)
+        reader.warmUpAsync().get()
+
+        // 删除底层磁盘目录以验证后续 read 完全走内存缓存而非回落读盘
+        dir.listFiles()?.forEach { it.deleteRecursively() }
+
+        assertEquals(draftA, reader.read("host-a", "s-1"))
+        assertEquals(draftB, reader.read("host-b", "s-2"))
+        assertNull(reader.read("host-a", "missing-session"))
+    }
+
+    @Test
+    fun `save and remove keep memory cache coherent after warmUpAsync`(@TempDir dir: File) {
+        val seed = DraftStore(dir, delayMillis = 10L)
+        seed.save("host-a", "s-1", SessionDraft(text = "initial"))
+        seed.save("host-b", "s-1", SessionDraft(text = "keep-b"))
+        seed.flushNow()
+
+        val store = DraftStore(dir, delayMillis = 60_000L)
+        store.warmUpAsync().get()
+        assertEquals(SessionDraft(text = "initial"), store.read("host-a", "s-1"))
+
+        // 更新已有草稿与清空草稿均须立即反映到内存缓存
+        val updated = SessionDraft(text = "updated in memory")
+        store.save("host-a", "s-1", updated)
+        assertEquals(updated, store.read("host-a", "s-1"))
+
+        store.save("host-a", "s-1", SessionDraft())
+        assertNull(store.read("host-a", "s-1"))
+
+        // 移除整台主机后，仅清理该主机缓存而保留其他主机缓存
+        store.save("host-a", "s-2", SessionDraft(text = "to be removed"))
+        store.remove("host-a")
+        assertNull(store.read("host-a", "s-2"))
+        assertEquals(SessionDraft(text = "keep-b"), store.read("host-b", "s-1"))
+    }
 }

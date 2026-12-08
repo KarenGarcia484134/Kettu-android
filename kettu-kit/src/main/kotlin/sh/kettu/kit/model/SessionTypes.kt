@@ -933,11 +933,13 @@ data class PlanProgress(
     )
 }
 
-/** 预热会话（Prepared Session）携带的初始选项信息。 */
+/** 预热会话（Prepared Session）携带的初始选项与可用斜杠命令信息。 */
 @Serializable
 data class PreparedInfo(
     val config: List<ConfigOption> = emptyList(),
     val openedAt: Double,
+    /** 预热会话已上报的 Agent 可用斜杠命令与 Skill 列表（旧宿主省略时默认为空）。 */
+    val commands: List<SlashCommand> = emptyList(),
 )
 
 /** Background work currently running for a session (commands, subagents, monitors, or schedules). */
@@ -2093,7 +2095,13 @@ data class SlashCommand(
     val description: String,
     val inputHint: String? = null,
     val source: CommandSource? = null,
-)
+    /** 命令类别：`"skill"` 表示可堆叠的内联 Skill，`"command"` 或省略表示独占前导命令。 */
+    val kind: String? = null,
+) {
+    /** 当前条目是否为可内联插入并堆叠的 Skill。 */
+    val isSkill: Boolean
+        get() = kind.equals("skill", ignoreCase = true)
+}
 
 /** 用户发送消息的一段内容（纯文本、展开的斜杠命令或引用）。 */
 @Serializable(with = UserContentSerializer::class)

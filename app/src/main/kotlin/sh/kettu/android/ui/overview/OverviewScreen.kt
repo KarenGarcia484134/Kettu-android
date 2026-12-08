@@ -2,6 +2,7 @@ package sh.kettu.android.ui.overview
 
 import android.content.Context
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Canvas
@@ -18,6 +19,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -30,18 +32,24 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Snackbar
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
@@ -53,14 +61,23 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import sh.kettu.android.app.AppModel
 import sh.kettu.android.app.AppRoute
+import sh.kettu.android.app.BatchPermissionTarget
+import sh.kettu.android.app.HostUiState
 import sh.kettu.android.app.KettuStrings
+import sh.kettu.android.app.RequestStore
+import sh.kettu.android.app.SessionAnswers
 import sh.kettu.android.app.SessionRef
 import sh.kettu.android.app.TaskRef
+import sh.kettu.android.app.WaitingRequestEntry
+import sh.kettu.android.app.executeBatchPermissionAnswers
 import sh.kettu.android.theme.AgentMark
 import sh.kettu.android.theme.HostSystemIcon
 import sh.kettu.android.theme.KettuIcon
@@ -68,6 +85,7 @@ import sh.kettu.android.theme.KettuIconView
 import sh.kettu.android.theme.KettuType
 import sh.kettu.android.theme.LocalLanguageVersion
 import sh.kettu.android.theme.Palette
+import sh.kettu.android.theme.tabular
 import sh.kettu.android.ui.common.AttentionDot
 import sh.kettu.android.ui.common.DropdownMenu
 import sh.kettu.android.ui.common.HostLinkVisual
@@ -89,11 +107,15 @@ import sh.kettu.android.ui.home.displayTitle
 import sh.kettu.android.ui.home.formatElapsedSince
 import sh.kettu.android.ui.home.formatRelativeClock
 import sh.kettu.android.ui.home.formatShortAgo
+import sh.kettu.android.ui.home.hostHomeDerivedCache
 import sh.kettu.android.ui.home.isWaitingUser
 import sh.kettu.android.ui.home.isWorking
 import sh.kettu.android.ui.home.projectDisplayName
 import sh.kettu.android.ui.home.toSegmentStates
 import sh.kettu.android.ui.main.SecondaryTopBar
+import sh.kettu.android.ui.requests.NeedItemMark
+import sh.kettu.android.ui.requests.formatCompactRelativeMs
+import sh.kettu.android.ui.requests.rememberGlobalWaitingEntries
 import sh.kettu.kit.client.sessionOutputs
 import sh.kettu.kit.client.task
 import sh.kettu.kit.model.BlockedReason
@@ -106,6 +128,7 @@ import sh.kettu.kit.model.TaskDeliveryEntry
 import sh.kettu.kit.model.TaskNeed
 import sh.kettu.kit.model.TaskStatus
 import sh.kettu.kit.model.TaskView
+import sh.kettu.kit.model.ThreadRequest
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -208,12 +231,11 @@ internal fun classifyOverviewBucket(
     }
 }
 
-/** 计算主顶栏 Overview 按钮待处理角标数（所有主机 NeedsYou 总和）。 */
+/** 计算主顶栏 Overview 按钮待处理角标数（所有主机 NeedsYou 总和，复用单槽建树缓存）。 */
 internal fun computeOverviewAttentionCount(hosts: List<Pair<sh.kettu.android.app.HostModel, sh.kettu.android.app.HostUiState>>): Int {
     var count = 0
     for ((host, state) in hosts) {
-        val nodes = buildHostHomeTree(host, state)
-        count += nodes.count { it.needsYou }
+        count += hostHomeDerivedCache(host, state).overviewAttentionCount
     }
     return count
 }
@@ -231,17 +253,25 @@ fun OverviewScreen(
     val langVersion = LocalLanguageVersion.current
     val _langGuard = langVersion
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val prefs = remember { context.getSharedPreferences("kettu_overview_prefs", Context.MODE_PRIVATE) }
     val ui by app.state.collectAsState()
+    val requestSnapshot by app.requests.state.collectAsState()
+    val (globalWaitingEntries, allHostStates) = rememberGlobalWaitingEntries(app)
     val colors = Palette.colors
 
     var mode by remember { mutableStateOf(OverviewMode.fromKey(prefs.getString("mode", "inbox"))) }
     var grouping by remember { mutableStateOf(OverviewGrouping.ByState) }
     var flowBucketFilter by remember { mutableStateOf<OverviewBucket?>(null) }
+    var inboxFilter by remember { mutableStateOf(InboxRequestFilter.All) }
+    var selecting by remember { mutableStateOf(false) }
+    var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var batchBusy by remember { mutableStateOf(false) }
     var menuExpanded by remember { mutableStateOf(false) }
     var refreshNonce by remember { mutableStateOf(0) }
+    val snackbarHostState = remember { SnackbarHostState() }
 
-    // 展开状态：Inbox 中 Running / Stopped 默认折叠
+    // Fold state: Running and Stopped stay folded in Inbox by default.
     var inboxRunningExpanded by remember { mutableStateOf(false) }
     var inboxStoppedExpanded by remember { mutableStateOf(false) }
     val expandedFlowCards = remember { mutableStateMapOf<String, Boolean>() }
@@ -252,7 +282,52 @@ fun OverviewScreen(
         if (chosen != null) listOf(chosen) else ui.hosts
     }
     val hostStates = scopedHosts.associate { it.id to it.state.collectAsState().value }
+    val answersByHost = scopedHosts.associate { it.id to it.answers.state.collectAsState().value }
     val multipleHosts = scopedHosts.size > 1
+    val showHostInInboxRows = ui.hostFilter == null && ui.hosts.size > 1
+
+    val scopedWaitingEntries = remember(globalWaitingEntries, ui.hostFilter) {
+        val filter = ui.hostFilter
+        if (filter == null) globalWaitingEntries else globalWaitingEntries.filter { it.host.id == filter }
+    }
+    val filteredWaitingEntries = remember(scopedWaitingEntries, inboxFilter) {
+        filterInboxEntries(scopedWaitingEntries, inboxFilter)
+    }
+    val filterCounts = remember(scopedWaitingEntries) {
+        countInboxFilters(scopedWaitingEntries)
+    }
+    val visibleSafeIds = remember(filteredWaitingEntries) {
+        filteredWaitingEntries.filter(::isInboxEntryBatchEligible).map { it.id }.toSet()
+    }
+    val activeSelectedEntries = remember(filteredWaitingEntries, selectedIds) {
+        filteredWaitingEntries.filter { it.id in selectedIds && isInboxEntryBatchEligible(it) }
+    }
+
+    // Drop stale selections and exit Select mode when leaving Inbox or when nothing waits.
+    LaunchedEffect(mode, scopedWaitingEntries, visibleSafeIds) {
+        if (mode != OverviewMode.Inbox || scopedWaitingEntries.isEmpty()) {
+            selecting = false
+            selectedIds = emptySet()
+        } else if (selectedIds.isNotEmpty()) {
+            val cleaned = selectedIds.intersect(visibleSafeIds)
+            if (cleaned != selectedIds) selectedIds = cleaned
+        }
+    }
+
+    // Predictive back exits Select mode first before popping Overview.
+    BackHandler(enabled = selecting) {
+        selecting = false
+        selectedIds = emptySet()
+    }
+
+    // Periodically tick relative wait durations while Overview is on screen.
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(30_000L)
+            nowMs = System.currentTimeMillis()
+        }
+    }
 
     val allNodes = remember(scopedHosts, hostStates) {
         scopedHosts.flatMap { host ->
@@ -261,7 +336,7 @@ fun OverviewScreen(
         }.sortedByDescending { it.updatedAt }
     }
 
-    // 异步并发拉取最近 24 个在线节点的 SessionOutputs / TaskView
+    // Concurrently fetch outputs/task views for the 24 most recent online nodes.
     val outputsCache = remember { mutableStateMapOf<String, SessionOutputs>() }
     val taskViewCache = remember { mutableStateMapOf<String, TaskView>() }
     val fetchSignature = remember(allNodes, refreshNonce) {
@@ -278,7 +353,10 @@ fun OverviewScreen(
                     val t = node.task
                     if (s != null) {
                         runCatching { node.host.client.sessionOutputs(s.id) }
-                            .onSuccess { outputsCache[node.id] = it }
+                            .onSuccess { out ->
+                                outputsCache[node.id] = out
+                                app.requests.recordLastAgentText(node.host.id, s.id, out.reply)
+                            }
                     } else if (t != null) {
                         runCatching { node.host.client.task(t.id) }
                             .onSuccess { taskViewCache[node.id] = it }
@@ -306,6 +384,54 @@ fun OverviewScreen(
     val runningItems = remember(items) { items.filter { it.bucket == OverviewBucket.Running } }
     val stoppedItems = remember(items) { items.filter { it.bucket == OverviewBucket.Stopped } }
 
+    fun runBatchAction(allow: Boolean) {
+        if (batchBusy || activeSelectedEntries.isEmpty()) return
+        val targets = activeSelectedEntries.mapNotNull { entry ->
+            val sid = entry.sessionId ?: return@mapNotNull null
+            val permReq = entry.request as? ThreadRequest.Permission ?: return@mapNotNull null
+            BatchPermissionTarget(
+                entryId = entry.id,
+                sessionId = sid,
+                request = permReq,
+                answerer = entry.host.answers,
+                onAnswered = {
+                    app.requests.invalidateSession(entry.host.id, sid)
+                    entry.host.scheduleRefresh()
+                },
+            )
+        }
+        if (targets.isEmpty()) return
+        batchBusy = true
+        scope.launch {
+            val dispatch = try {
+                executeBatchPermissionAnswers(
+                    targets = targets,
+                    allow = allow,
+                    verifyBatchAllow = { app.lock.mayAllow() },
+                )
+            } finally {
+                batchBusy = false
+            }
+            if (!dispatch.verified) return@launch
+            selectedIds = emptySet()
+            selecting = false
+            val count = dispatch.dispatchedIds.size
+            if (count > 0) {
+                val msg = if (dispatch.failedIds.isNotEmpty()) {
+                    KettuStrings.t("Some answers failed")
+                } else if (allow) {
+                    KettuStrings.tf("Allowed %lld permissions", count.toLong())
+                } else {
+                    KettuStrings.tf("Denied %lld permissions", count.toLong())
+                }
+                snackbarHostState.showSnackbar(msg)
+            }
+        }
+    }
+
+    val showBatchBar = mode == OverviewMode.Inbox && selecting && activeSelectedEntries.isNotEmpty()
+    val showInboxSelectAction = mode == OverviewMode.Inbox && scopedWaitingEntries.isNotEmpty()
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -319,84 +445,110 @@ fun OverviewScreen(
                 } else {
                     null
                 },
-                onBack = onBack,
+                onBack = {
+                    if (selecting) {
+                        selecting = false
+                        selectedIds = emptySet()
+                    } else {
+                        onBack()
+                    }
+                },
                 trailing = {
-                    Box {
-                        Box(
+                    if (showInboxSelectAction) {
+                        Text(
+                            text = if (selecting) KettuStrings.t("Done") else KettuStrings.t("Select"),
+                            style = KettuType.buttonSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = colors.primaryInk,
                             modifier = Modifier
-                                .size(38.dp)
-                                .clip(CircleShape)
-                                .background(colors.card)
-                                .border(0.5.dp, colors.line, CircleShape)
-                                .clickable { menuExpanded = true },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            KettuIconView(icon = KettuIcon.More, size = 18.dp, tint = colors.ink)
-                        }
-                        DropdownMenu(
-                            expanded = menuExpanded,
-                            onDismissRequest = { menuExpanded = false },
-                            modifier = Modifier.background(colors.card),
-                        ) {
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        text = KettuStrings.t("Group by state"),
-                                        style = KettuType.buttonSmall,
-                                        color = colors.ink,
-                                    )
-                                },
-                                leadingIcon = {
-                                    if (grouping == OverviewGrouping.ByState) {
-                                        KettuIconView(icon = KettuIcon.Check, size = 16.dp, tint = colors.control)
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable {
+                                    if (selecting) {
+                                        selecting = false
+                                        selectedIds = emptySet()
+                                    } else {
+                                        selecting = true
                                     }
-                                },
-                                onClick = {
-                                    grouping = OverviewGrouping.ByState
-                                    menuExpanded = false
-                                },
-                            )
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        text = KettuStrings.t("Group by project"),
-                                        style = KettuType.buttonSmall,
-                                        color = colors.ink,
-                                    )
-                                },
-                                leadingIcon = {
-                                    if (grouping == OverviewGrouping.ByProject) {
-                                        KettuIconView(icon = KettuIcon.Check, size = 16.dp, tint = colors.control)
-                                    }
-                                },
-                                onClick = {
-                                    grouping = OverviewGrouping.ByProject
-                                    menuExpanded = false
-                                },
-                            )
-                            HorizontalDivider(thickness = 0.5.dp, color = colors.line)
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        text = KettuStrings.t("Refresh"),
-                                        style = KettuType.buttonSmall,
-                                        color = colors.ink,
-                                    )
-                                },
-                                leadingIcon = {
-                                    KettuIconView(icon = KettuIcon.Refresh, size = 16.dp, tint = colors.ink2)
-                                },
-                                onClick = {
-                                    refreshNonce++
-                                    menuExpanded = false
-                                },
-                            )
+                                }
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                        )
+                    } else {
+                        Box {
+                            Box(
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .clip(CircleShape)
+                                    .background(colors.card)
+                                    .border(0.5.dp, colors.line, CircleShape)
+                                    .clickable { menuExpanded = true },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                KettuIconView(icon = KettuIcon.More, size = 18.dp, tint = colors.ink)
+                            }
+                            DropdownMenu(
+                                expanded = menuExpanded,
+                                onDismissRequest = { menuExpanded = false },
+                                modifier = Modifier.background(colors.card),
+                            ) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = KettuStrings.t("Group by state"),
+                                            style = KettuType.buttonSmall,
+                                            color = colors.ink,
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        if (grouping == OverviewGrouping.ByState) {
+                                            KettuIconView(icon = KettuIcon.Check, size = 16.dp, tint = colors.control)
+                                        }
+                                    },
+                                    onClick = {
+                                        grouping = OverviewGrouping.ByState
+                                        menuExpanded = false
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = KettuStrings.t("Group by project"),
+                                            style = KettuType.buttonSmall,
+                                            color = colors.ink,
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        if (grouping == OverviewGrouping.ByProject) {
+                                            KettuIconView(icon = KettuIcon.Check, size = 16.dp, tint = colors.control)
+                                        }
+                                    },
+                                    onClick = {
+                                        grouping = OverviewGrouping.ByProject
+                                        menuExpanded = false
+                                    },
+                                )
+                                HorizontalDivider(thickness = 0.5.dp, color = colors.line)
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = KettuStrings.t("Refresh"),
+                                            style = KettuType.buttonSmall,
+                                            color = colors.ink,
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        KettuIconView(icon = KettuIcon.Refresh, size = 16.dp, tint = colors.ink2)
+                                    },
+                                    onClick = {
+                                        refreshNonce++
+                                        menuExpanded = false
+                                    },
+                                )
+                            }
                         }
                     }
                 },
             )
 
-            if (items.isEmpty()) {
+            if (items.isEmpty() && scopedWaitingEntries.isEmpty()) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -424,7 +576,32 @@ fun OverviewScreen(
             } else {
                 when (mode) {
                     OverviewMode.Inbox -> OverviewInboxContent(
-                        needsYou = needsYouItems,
+                        allWaitingEntries = scopedWaitingEntries,
+                        visibleEntries = filteredWaitingEntries,
+                        filter = inboxFilter,
+                        filterCounts = filterCounts,
+                        onSelectFilter = { inboxFilter = it },
+                        selecting = selecting,
+                        selectedIds = selectedIds,
+                        visibleSafeIds = visibleSafeIds,
+                        onToggleSelectEntry = { entryId ->
+                            selectedIds = if (entryId in selectedIds) selectedIds - entryId else selectedIds + entryId
+                        },
+                        onToggleSelectAllSafe = {
+                            val allSelected = visibleSafeIds.isNotEmpty() && visibleSafeIds.all { it in selectedIds }
+                            selectedIds = if (allSelected) selectedIds - visibleSafeIds else selectedIds + visibleSafeIds
+                        },
+                        onOpenRequest = { entry ->
+                            app.requests.openSheet(
+                                entryId = entry.id,
+                                orderedIds = filteredWaitingEntries.map { it.id },
+                            )
+                        },
+                        hostStates = allHostStates,
+                        answersByHost = answersByHost,
+                        requestSnapshot = requestSnapshot,
+                        showHostInRows = showHostInInboxRows,
+                        nowMs = nowMs,
                         ready = readyItems,
                         running = runningItems,
                         stopped = stoppedItems,
@@ -470,29 +647,71 @@ fun OverviewScreen(
             }
         }
 
-        // 底部三态浮动胶囊（Inbox / Flow / Timeline）
-        OverviewBottomModeCapsule(
-            mode = mode,
-            needsBadge = needsYouItems.size,
-            onSelect = { next ->
-                mode = next
-                prefs.edit().putString("mode", next.key).apply()
-            },
+        // Bottom snackbar above the floating capsule / batch action bar.
+        SnackbarHost(
+            hostState = snackbarHostState,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
-                .padding(bottom = 14.dp),
-        )
+                .padding(start = 16.dp, end = 16.dp, bottom = 80.dp),
+        ) { data ->
+            Snackbar(
+                snackbarData = data,
+                containerColor = colors.toast,
+                contentColor = colors.toastInk,
+                shape = RoundedCornerShape(12.dp),
+            )
+        }
+
+        if (showBatchBar) {
+            OverviewBatchActionBar(
+                selectedCount = activeSelectedEntries.size,
+                busy = batchBusy,
+                onDenyAll = { runBatchAction(allow = false) },
+                onAllowAllOnce = { runBatchAction(allow = true) },
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth(),
+            )
+        } else {
+            OverviewBottomModeCapsule(
+                mode = mode,
+                needsBadge = scopedWaitingEntries.size,
+                onSelect = { next ->
+                    mode = next
+                    prefs.edit().putString("mode", next.key).apply()
+                },
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(bottom = 14.dp),
+            )
+        }
     }
 }
 
 // ============================================================================
-// Inbox 视图
+// Inbox view (one row per waiting request + Ready to deliver + folded Running/Stopped)
 // ============================================================================
 
 @Composable
 private fun OverviewInboxContent(
-    needsYou: List<OverviewWorkItem>,
+    allWaitingEntries: List<WaitingRequestEntry>,
+    visibleEntries: List<WaitingRequestEntry>,
+    filter: InboxRequestFilter,
+    filterCounts: InboxFilterCounts,
+    onSelectFilter: (InboxRequestFilter) -> Unit,
+    selecting: Boolean,
+    selectedIds: Set<String>,
+    visibleSafeIds: Set<String>,
+    onToggleSelectEntry: (String) -> Unit,
+    onToggleSelectAllSafe: () -> Unit,
+    onOpenRequest: (WaitingRequestEntry) -> Unit,
+    hostStates: Map<String, HostUiState>,
+    answersByHost: Map<String, Map<String, SessionAnswers>>,
+    requestSnapshot: RequestStore.Snapshot,
+    showHostInRows: Boolean,
+    nowMs: Long,
     ready: List<OverviewWorkItem>,
     running: List<OverviewWorkItem>,
     stopped: List<OverviewWorkItem>,
@@ -505,98 +724,173 @@ private fun OverviewInboxContent(
     onOpenWork: (OverviewWorkItem) -> Unit,
 ) {
     val colors = Palette.colors
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 104.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        if (needsYou.isEmpty() && ready.isEmpty()) {
-            item(key = "inbox_clear") {
-                KettuCard(modifier = Modifier.fillMaxWidth()) {
+    val allSafeSelected = visibleSafeIds.isNotEmpty() && visibleSafeIds.all { it in selectedIds }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        if (allWaitingEntries.isNotEmpty()) {
+            val chips = listOf(
+                InboxRequestFilter.All to KettuStrings.t("All"),
+                InboxRequestFilter.Permissions to KettuStrings.t("Permissions (inbox)"),
+                InboxRequestFilter.Questions to KettuStrings.t("Questions (inbox)"),
+                InboxRequestFilter.Plans to KettuStrings.t("Plans"),
+            )
+            LazyRow(
+                modifier = Modifier.fillMaxWidth(),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(chips, key = { it.first.name }) { (chipFilter, label) ->
+                    val selected = filter == chipFilter
+                    val count = filterCounts.countFor(chipFilter)
                     Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(if (selected) colors.inkFill else colors.card)
+                            .border(0.5.dp, if (selected) colors.inkFill else colors.line, RoundedCornerShape(999.dp))
+                            .clickable { onSelectFilter(chipFilter) }
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(38.dp)
-                                .clip(CircleShape)
-                                .background(colors.successTint),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            KettuIconView(icon = KettuIcon.Check, size = 18.dp, tint = colors.success)
-                        }
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = KettuStrings.t("All caught up"),
-                                style = KettuType.rowTitle,
-                                color = colors.ink,
-                            )
-                            Text(
-                                text = KettuStrings.t("No pending questions or deliveries waiting for review."),
-                                style = KettuType.facts,
-                                color = colors.ink3,
-                            )
-                        }
+                        Text(
+                            text = label,
+                            style = KettuType.pill,
+                            color = if (selected) colors.onFill else colors.ink,
+                        )
+                        Text(
+                            text = count.toString(),
+                            style = KettuType.tag.tabular,
+                            color = if (selected) colors.onFill.copy(alpha = 0.78f) else colors.ink3,
+                        )
                     }
                 }
             }
         }
 
-        if (needsYou.isNotEmpty()) {
-            item(key = "hdr_needs") {
-                KettuSectionHeader(
-                    title = KettuStrings.t("Needs you"),
-                    count = needsYou.size,
-                    modifier = Modifier.padding(horizontal = 0.dp),
-                )
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(
+                start = 16.dp,
+                end = 16.dp,
+                top = if (allWaitingEntries.isNotEmpty()) 2.dp else 12.dp,
+                bottom = 112.dp,
+            ),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            if (allWaitingEntries.isEmpty() && ready.isEmpty()) {
+                item(key = "inbox_clear", contentType = "overview_inbox_clear") {
+                    KettuCard(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .clip(CircleShape)
+                                    .background(colors.successTint),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                KettuIconView(icon = KettuIcon.Check, size = 18.dp, tint = colors.success)
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = KettuStrings.t("All caught up"),
+                                    style = KettuType.rowTitle,
+                                    color = colors.ink,
+                                )
+                                Text(
+                                    text = KettuStrings.t("No pending questions or deliveries waiting for review."),
+                                    style = KettuType.facts,
+                                    color = colors.ink3,
+                                )
+                            }
+                        }
+                    }
+                }
             }
-            items(needsYou, key = { "needs/${it.id}" }) { item ->
-                OverviewWorkCard(
-                    item = item,
-                    multipleHosts = multipleHosts,
-                    expandedChildren = false,
-                    onToggleChildren = null,
-                    onOpenDetail = { onOpenDetail(item) },
-                    onOpenWork = { onOpenWork(item) },
-                    onNavigate = {},
-                )
-            }
-        }
 
-        if (ready.isNotEmpty()) {
-            item(key = "hdr_ready") {
-                KettuSectionHeader(
-                    title = KettuStrings.t("Ready to deliver"),
-                    count = ready.size,
-                    modifier = Modifier.padding(horizontal = 0.dp),
-                )
-            }
-            items(ready, key = { "ready/${it.id}" }) { item ->
-                OverviewWorkCard(
-                    item = item,
-                    multipleHosts = multipleHosts,
-                    expandedChildren = false,
-                    onToggleChildren = null,
-                    onOpenDetail = { onOpenDetail(item) },
-                    onOpenWork = { onOpenWork(item) },
-                    onNavigate = {},
-                )
-            }
-        }
+            if (allWaitingEntries.isNotEmpty()) {
+                item(key = "hdr_needs", contentType = "overview_section_header") {
+                    KettuSectionHeader(
+                        title = KettuStrings.t("Needs you"),
+                        count = if (filter == InboxRequestFilter.All) allWaitingEntries.size else visibleEntries.size,
+                        trailing = if (selecting && visibleSafeIds.isNotEmpty()) {
+                            {
+                                Text(
+                                    text = if (allSafeSelected) {
+                                        KettuStrings.t("Deselect all")
+                                    } else {
+                                        KettuStrings.t("Select all safe permissions")
+                                    },
+                                    style = KettuType.facts.copy(fontWeight = FontWeight.Medium),
+                                    color = colors.primaryInk,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable(onClick = onToggleSelectAllSafe)
+                                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                                )
+                            }
+                        } else {
+                            null
+                        },
+                    )
+                }
 
-        if (running.isNotEmpty()) {
-            item(key = "fold_running") {
-                OverviewFoldRow(
-                    title = KettuStrings.t("Running"),
-                    count = running.size,
-                    accent = colors.fox,
-                    expanded = runningExpanded,
-                    onClick = onToggleRunning,
-                )
+                if (visibleEntries.isEmpty()) {
+                    item(key = "inbox_filter_empty", contentType = "overview_inbox_empty_filter") {
+                        KettuCard(
+                            modifier = Modifier.fillMaxWidth(),
+                            padding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
+                        ) {
+                            Text(
+                                text = KettuStrings.t("No matching requests"),
+                                style = KettuType.facts,
+                                color = colors.ink3,
+                            )
+                        }
+                    }
+                } else {
+                    items(visibleEntries, key = { "req/${it.id}" }, contentType = { "overview_inbox_request_row" }) { entry ->
+                        val sessionAnswers = entry.sessionId
+                            ?.let { sid -> answersByHost[entry.host.id]?.get(sid) }
+                            ?: SessionAnswers()
+                        val row = buildInboxRowModel(
+                            entry = entry,
+                            hostStates = hostStates,
+                            snapshot = requestSnapshot,
+                            sessionAnswers = sessionAnswers,
+                            showHost = showHostInRows,
+                        )
+                        val checked = entry.id in selectedIds
+                        OverviewInboxRequestRow(
+                            entry = entry,
+                            row = row,
+                            hostStates = hostStates,
+                            selecting = selecting,
+                            checked = checked,
+                            nowMs = nowMs,
+                            onClick = {
+                                if (selecting) {
+                                    if (row.batchEligible) onToggleSelectEntry(entry.id)
+                                } else {
+                                    onOpenRequest(entry)
+                                }
+                            },
+                        )
+                    }
+                }
             }
-            if (runningExpanded) {
-                items(running, key = { "run/${it.id}" }) { item ->
+
+            if (ready.isNotEmpty()) {
+                item(key = "hdr_ready", contentType = "overview_section_header") {
+                    KettuSectionHeader(
+                        title = KettuStrings.t("Ready to deliver"),
+                        count = ready.size,
+                        modifier = Modifier.padding(horizontal = 0.dp),
+                    )
+                }
+                items(ready, key = { "ready/${it.id}" }, contentType = { "overview_work_card" }) { item ->
                     OverviewWorkCard(
                         item = item,
                         multipleHosts = multipleHosts,
@@ -608,30 +902,261 @@ private fun OverviewInboxContent(
                     )
                 }
             }
-        }
 
-        if (stopped.isNotEmpty()) {
-            item(key = "fold_stopped") {
-                OverviewFoldRow(
-                    title = KettuStrings.t("Stopped"),
-                    count = stopped.size,
-                    accent = colors.ink3,
-                    expanded = stoppedExpanded,
-                    onClick = onToggleStopped,
-                )
-            }
-            if (stoppedExpanded) {
-                items(stopped, key = { "stop/${it.id}" }) { item ->
-                    OverviewWorkCard(
-                        item = item,
-                        multipleHosts = multipleHosts,
-                        expandedChildren = false,
-                        onToggleChildren = null,
-                        onOpenDetail = { onOpenDetail(item) },
-                        onOpenWork = { onOpenWork(item) },
-                        onNavigate = {},
+            if (running.isNotEmpty()) {
+                item(key = "fold_running", contentType = "overview_fold_row") {
+                    OverviewFoldRow(
+                        title = KettuStrings.t("Running"),
+                        count = running.size,
+                        accent = colors.fox,
+                        expanded = runningExpanded,
+                        onClick = onToggleRunning,
                     )
                 }
+                if (runningExpanded) {
+                    items(running, key = { "run/${it.id}" }, contentType = { "overview_work_card" }) { item ->
+                        OverviewWorkCard(
+                            item = item,
+                            multipleHosts = multipleHosts,
+                            expandedChildren = false,
+                            onToggleChildren = null,
+                            onOpenDetail = { onOpenDetail(item) },
+                            onOpenWork = { onOpenWork(item) },
+                            onNavigate = {},
+                        )
+                    }
+                }
+            }
+
+            if (stopped.isNotEmpty()) {
+                item(key = "fold_stopped", contentType = "overview_fold_row") {
+                    OverviewFoldRow(
+                        title = KettuStrings.t("Stopped"),
+                        count = stopped.size,
+                        accent = colors.ink3,
+                        expanded = stoppedExpanded,
+                        onClick = onToggleStopped,
+                    )
+                }
+                if (stoppedExpanded) {
+                    items(stopped, key = { "stop/${it.id}" }, contentType = { "overview_work_card" }) { item ->
+                        OverviewWorkCard(
+                            item = item,
+                            multipleHosts = multipleHosts,
+                            expandedChildren = false,
+                            onToggleChildren = null,
+                            onOpenDetail = { onOpenDetail(item) },
+                            onOpenWork = { onOpenWork(item) },
+                            onNavigate = {},
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OverviewInboxRequestRow(
+    entry: WaitingRequestEntry,
+    row: OverviewInboxRowModel,
+    hostStates: Map<String, HostUiState>,
+    selecting: Boolean,
+    checked: Boolean,
+    nowMs: Long,
+    onClick: () -> Unit,
+) {
+    val colors = Palette.colors
+    val rowEnabled = !selecting || row.batchEligible
+    val kindColor = when (row.kindTone) {
+        InboxKindTone.Destructive -> colors.dangerStrong
+        InboxKindTone.Risky -> colors.att
+        InboxKindTone.Normal -> colors.ink3
+    }
+
+    KettuCard(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(enabled = rowEnabled, onClick = onClick),
+        backgroundColor = if (selecting && checked) colors.controlTint else colors.card,
+        borderColor = if (selecting && checked) colors.control else colors.line,
+        padding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            if (selecting) {
+                InboxSelectionCircle(
+                    checked = checked,
+                    enabled = row.batchEligible,
+                )
+            }
+            NeedItemMark(
+                item = entry.needItem,
+                bot = entry.needItem.bot(hostStates),
+                size = if (selecting) 28.dp else 30.dp,
+            )
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .alpha(if (selecting && !row.batchEligible) 0.55f else 1f),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                Text(
+                    text = row.title,
+                    style = if (row.isTitleMono) {
+                        KettuType.code.copy(fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
+                    } else {
+                        KettuType.rowTitle
+                    },
+                    color = colors.ink,
+                    maxLines = if (row.isTitleMono) 1 else 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = row.kindLabel,
+                        style = KettuType.facts.copy(
+                            fontWeight = if (row.kindTone == InboxKindTone.Destructive) FontWeight.Medium else FontWeight.Normal,
+                        ),
+                        color = kindColor,
+                        maxLines = 1,
+                    )
+                    Text(
+                        text = "·",
+                        style = KettuType.facts,
+                        color = colors.faint,
+                    )
+                    Text(
+                        text = row.sessionName,
+                        style = KettuType.facts,
+                        color = colors.ink3,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (row.showHost) {
+                        Text(
+                            text = "·",
+                            style = KettuType.facts,
+                            color = colors.faint,
+                        )
+                        HostSystemIcon(
+                            system = row.hostPlatform,
+                            size = 11.dp,
+                            tint = colors.ink3,
+                        )
+                        Text(
+                            text = row.hostName,
+                            style = KettuType.facts,
+                            color = colors.ink3,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                if (!row.failureMessage.isNullOrBlank()) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        KettuIconView(icon = KettuIcon.AlertCircle, size = 12.dp, tint = colors.dangerStrong)
+                        Text(
+                            text = row.failureMessage,
+                            style = KettuType.tag,
+                            color = colors.dangerStrong,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+            Text(
+                text = formatCompactRelativeMs(row.askedAt.toLong(), nowMs),
+                style = KettuType.tag.tabular,
+                color = colors.faint,
+            )
+        }
+    }
+}
+
+@Composable
+private fun InboxSelectionCircle(
+    checked: Boolean,
+    enabled: Boolean,
+) {
+    val colors = Palette.colors
+    when {
+        !enabled -> Box(
+            modifier = Modifier
+                .size(20.dp)
+                .alpha(0.38f)
+                .clip(CircleShape)
+                .background(colors.subtle)
+                .border(1.25.dp, colors.lineStrong, CircleShape),
+        )
+        checked -> Box(
+            modifier = Modifier
+                .size(20.dp)
+                .clip(CircleShape)
+                .background(colors.control),
+            contentAlignment = Alignment.Center,
+        ) {
+            KettuIconView(icon = KettuIcon.Check, size = 12.dp, tint = Color.White)
+        }
+        else -> Box(
+            modifier = Modifier
+                .size(20.dp)
+                .clip(CircleShape)
+                .border(1.5.dp, colors.lineStrong, CircleShape),
+        )
+    }
+}
+
+@Composable
+private fun OverviewBatchActionBar(
+    selectedCount: Int,
+    busy: Boolean,
+    onDenyAll: () -> Unit,
+    onAllowAllOnce: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = Palette.colors
+    Surface(
+        modifier = modifier
+            .shadow(elevation = 10.dp),
+        color = colors.card,
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            HorizontalDivider(thickness = 0.5.dp, color = colors.line)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                KettuButton(
+                    text = KettuStrings.tf("Deny all (%lld)", selectedCount.toLong()),
+                    style = KettuButtonStyle.Subtle,
+                    enabled = !busy,
+                    onClick = onDenyAll,
+                    modifier = Modifier.weight(1f),
+                )
+                KettuButton(
+                    text = KettuStrings.tf("Allow all once (%lld)", selectedCount.toLong()),
+                    style = KettuButtonStyle.Primary,
+                    enabled = !busy,
+                    onClick = onAllowAllOnce,
+                    modifier = Modifier.weight(1.2f),
+                )
             }
         }
     }
@@ -758,7 +1283,7 @@ private fun OverviewFlowContent(
                     } else {
                         sampleNode.hostState.projectIcon(sampleNode.projectPath)
                     }
-                    item(key = "proj_hdr/$project") {
+                    item(key = "proj_hdr/$project", contentType = "overview_project_header") {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -790,7 +1315,7 @@ private fun OverviewFlowContent(
                             )
                         }
                     }
-                    items(groupItems, key = { "flow/${it.id}" }) { item ->
+                    items(groupItems, key = { "flow/${it.id}" }, contentType = { "overview_work_card" }) { item ->
                         OverviewWorkCard(
                             item = item,
                             multipleHosts = multipleHosts,
@@ -816,14 +1341,14 @@ private fun OverviewFlowContent(
                 bucketsOrder.forEach { (bucket, title) ->
                     val list = filtered.filter { it.bucket == bucket }
                     if (list.isNotEmpty()) {
-                        item(key = "bucket_hdr/${bucket.name}") {
+                        item(key = "bucket_hdr/${bucket.name}", contentType = "overview_section_header") {
                             KettuSectionHeader(
                                 title = title,
                                 count = list.size,
                                 modifier = Modifier.padding(horizontal = 0.dp),
                             )
                         }
-                        items(list, key = { "flow/${it.id}" }) { item ->
+                        items(list, key = { "flow/${it.id}" }, contentType = { "overview_work_card" }) { item ->
                             OverviewWorkCard(
                                 item = item,
                                 multipleHosts = multipleHosts,
@@ -1134,7 +1659,7 @@ private fun OverviewTimelineContent(
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         // 顶部 2 小时时间刻度轴头
-        item(key = "tl_axis") {
+        item(key = "tl_axis", contentType = "overview_timeline_axis") {
             KettuCard(padding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -1158,7 +1683,7 @@ private fun OverviewTimelineContent(
             }
         }
 
-        items(sorted, key = { "tl/${it.id}" }) { item ->
+        items(sorted, key = { "tl/${it.id}" }, contentType = { "overview_timeline_row" }) { item ->
             val selected = selectedId == item.id
             val barColor = when (item.bucket) {
                 OverviewBucket.Running -> colors.fox
@@ -1370,8 +1895,8 @@ private fun OverviewBottomModeCapsule(
                                 .padding(horizontal = 5.dp, vertical = 1.dp),
                         ) {
                             Text(
-                                text = needsBadge.toString(),
-                                style = KettuType.tag,
+                                text = if (needsBadge > 99) "99+" else needsBadge.toString(),
+                                style = KettuType.tag.tabular,
                                 color = if (selected) Color.White else colors.att,
                             )
                         }

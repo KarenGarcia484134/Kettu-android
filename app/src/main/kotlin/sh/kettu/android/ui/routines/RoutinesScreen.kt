@@ -691,7 +691,7 @@ fun RoutinesTabScreen(
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
                     if (onBack == null) {
-                        item(key = "routines_tab_header") {
+                        item(key = "routines_tab_header", contentType = "routines_tab_header") {
                             headerBlock()
                         }
                     }
@@ -704,7 +704,7 @@ fun RoutinesTabScreen(
                         val showGroup = ordered.isNotEmpty() || snap?.error != null || snap?.list?.problem != null || !host.isOnline
 
                         if (showGroup) {
-                            item(key = "header_${host.id}") {
+                            item(key = "header_${host.id}", contentType = "routine_host_header") {
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -735,7 +735,7 @@ fun RoutinesTabScreen(
                             // 主机存储问题警告条（例如 routines.json 损坏自动备份）
                             val problem = snap?.list?.problem
                             if (problem != null) {
-                                item(key = "problem_${host.id}") {
+                                item(key = "problem_${host.id}", contentType = "routine_notice_card") {
                                     KettuCard(
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -763,7 +763,7 @@ fun RoutinesTabScreen(
                             // 主机拉取错误提示条
                             val errMsg = snap?.error
                             if (errMsg != null) {
-                                item(key = "err_${host.id}") {
+                                item(key = "err_${host.id}", contentType = "routine_notice_card") {
                                     KettuCard(
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -797,7 +797,7 @@ fun RoutinesTabScreen(
                             }
 
                             if (!host.isOnline && ordered.isEmpty()) {
-                                item(key = "offline_${host.id}") {
+                                item(key = "offline_${host.id}", contentType = "routine_notice_card") {
                                     KettuCard(
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -820,6 +820,7 @@ fun RoutinesTabScreen(
                             items(
                                 items = ordered,
                                 key = { r -> "${host.id}:${r.id}" },
+                                contentType = { "routine_row_card" },
                             ) { routine ->
                                 RoutineRowCard(
                                     host = host,

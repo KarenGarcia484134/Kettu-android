@@ -102,6 +102,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
@@ -185,15 +186,14 @@ import sh.kettu.kit.model.ThreadEntry
 import sh.kettu.kit.model.UnsentMessage
 import sh.kettu.kit.model.UserContent
 import sh.kettu.kit.model.activeSpeed
-import sh.kettu.kit.model.holding
 import sh.kettu.kit.model.lengthMs
+import sh.kettu.kit.model.mergedWithKettu
 import sh.kettu.kit.model.model
 import sh.kettu.kit.model.plainText
 import sh.kettu.kit.model.resolvePromptCacheSnapshot
 import sh.kettu.kit.model.scope
 import sh.kettu.kit.model.shownEffortLabel
 import sh.kettu.kit.model.switches
-import sh.kettu.kit.model.tightest
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -489,29 +489,33 @@ fun ComposerTray(
     }
     val draft = effectiveTextFieldValue.text
 
-    fun applyProgrammaticDraft(nextText: String, requestFocus: Boolean = false) {
-        textFieldValue = programmaticDraftValue(nextText)
-        sessionModel.updateDraft(nextText)
+    fun applyProgrammaticDraftValue(nextValue: TextFieldValue, requestFocus: Boolean = false) {
+        textFieldValue = nextValue
+        sessionModel.updateDraft(nextValue.text)
         if (requestFocus) {
             runCatching { editorFocusRequester.requestFocus() }
         }
     }
 
-    // 解析当前草稿是否触发内联斜杠命令或 @ 提及补全
-    val inlineCommandQuery = remember(draft) {
-        if (draft.startsWith("/") && !draft.contains(' ') && !draft.contains('\n')) {
-            draft.removePrefix("/")
-        } else {
-            null
+    fun applyProgrammaticDraft(nextText: String, requestFocus: Boolean = false) {
+        applyProgrammaticDraftValue(programmaticDraftValue(nextText), requestFocus = requestFocus)
+    }
+
+    // 合并 Agent 自带命令与主机 Kettu 命令，并按当前光标位置解析活跃的 `/` 触发段
+    val availableCommands = remember(view?.commands, hostState.kettuCommands) {
+        view?.commands.orEmpty().mergedWithKettu(hostState.kettuCommands)
+    }
+    val activeSlashTrigger = remember(effectiveTextFieldValue, availableCommands) {
+        findActiveSlashTrigger(effectiveTextFieldValue, availableCommands)
+    }
+    LaunchedEffect(activeSlashTrigger != null, isOnline, host.id) {
+        if (activeSlashTrigger != null && isOnline) {
+            host.refreshKettuCommands()
         }
     }
-    val inlineCommands = remember(inlineCommandQuery, view?.commands) {
-        val q = inlineCommandQuery ?: return@remember emptyList()
-        val cmds = view?.commands.orEmpty()
-        if (q.isEmpty()) cmds.take(8)
-        else cmds.filter {
-            it.name.contains(q, ignoreCase = true) || it.description.contains(q, ignoreCase = true)
-        }.take(8)
+    val inlineCommands = remember(activeSlashTrigger, availableCommands) {
+        val trigger = activeSlashTrigger ?: return@remember emptyList()
+        filterSlashCommands(availableCommands, trigger.query, limit = 8)
     }
 
     val inlineAtToken = remember(draft) { extractTrailingAtQuery(draft) }
@@ -637,17 +641,16 @@ fun ComposerTray(
         }
     }
 
-    // Resolve the tightest plan-limit window isolated to the active model pool
+    // 当前会话原智能体（上下文、流式插话与 Prompt 缓存归属始终保持原智能体）
     val currentAgent = remember(agentId, hostState.agents) {
         hostState.agents.firstOrNull { it.id == agentId }
     }
-    val activeModelForLimits = remember(modelOption, sessionState.pendingSwitchAgentId, summary?.model) {
-        modelOption
-            ?: if (sessionState.pendingSwitchAgentId == null) {
-                ConfigOption.modelOption(null, summary?.model)
-            } else {
-                null
-            }
+    // 待切换智能体时若本地尚未缓存目标智能体的启动配置，在线静默拉取一次以准确匹配其模型限额池
+    LaunchedEffect(sessionState.pendingSwitchAgentId, isOnline) {
+        val targetId = sessionState.pendingSwitchAgentId?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
+        if (isOnline && hostState.agentOptions.none { it.agentId == targetId }) {
+            host.refreshAgentOptions()
+        }
     }
     val usage = sessionState.sessionUsage
 
@@ -788,7 +791,14 @@ fun ComposerTray(
             InlineSlashCommandPopup(
                 commands = inlineCommands,
                 onPick = { cmd ->
-                    applyProgrammaticDraft(slashCommandDraftText(cmd.name))
+                    applyProgrammaticDraftValue(
+                        applySlashCommandSelection(
+                            current = effectiveTextFieldValue,
+                            chosen = cmd,
+                            availableCommands = availableCommands,
+                            trigger = activeSlashTrigger,
+                        ),
+                    )
                     haptics.contextClick()
                 },
             )
@@ -853,10 +863,25 @@ fun ComposerTray(
                 delay(waitMs)
             }
         }
-        val tightestLimitWindow = remember(currentAgent, activeModelForLimits, cacheNowMs) {
-            currentAgent?.limits
-                ?.holding(activeModelForLimits)
-                ?.tightest(cacheNowMs.toDouble())
+        // 底栏限额胶囊：待切换智能体时跟随目标智能体及其模型池，避免与旧智能体限额错配
+        val tightestLimitWindow = remember(
+            agentId,
+            sessionState.pendingSwitchAgentId,
+            hostState.agents,
+            modelOption,
+            summary?.model,
+            hostState.agentOptions,
+            cacheNowMs,
+        ) {
+            resolveComposerTightestLimitWindow(
+                sessionAgentId = agentId,
+                pendingSwitchAgentId = sessionState.pendingSwitchAgentId,
+                agents = hostState.agents,
+                sessionModelOption = modelOption,
+                summaryModel = summary?.model,
+                agentOptions = hostState.agentOptions,
+                nowMs = cacheNowMs.toDouble(),
+            )
         }
         val promptCacheIndicator = remember(
             promptCacheSnapshot,
@@ -1317,7 +1342,7 @@ fun ComposerTray(
 
     if (showPlusSheet) {
         ComposerPlusSheet(
-            hasCommands = !view?.commands.isNullOrEmpty(),
+            hasCommands = availableCommands.isNotEmpty(),
             hasHistory = combinedHistory.isNotEmpty(),
             hasProjectFolder = projectFolder.isNotBlank(),
             onPickImage = {
@@ -1335,6 +1360,9 @@ fun ComposerTray(
             },
             onOpenCommands = {
                 showPlusSheet = false
+                if (isOnline) {
+                    scope.launch { host.refreshKettuCommands() }
+                }
                 showCommandsSheet = true
             },
             onOpenHistory = {
@@ -1364,9 +1392,16 @@ fun ComposerTray(
 
     if (showCommandsSheet) {
         SlashCommandsSheet(
-            commands = view?.commands.orEmpty(),
+            commands = availableCommands,
             onPick = { cmd ->
-                applyProgrammaticDraft(slashCommandDraftText(cmd.name))
+                applyProgrammaticDraftValue(
+                    applySlashCommandSelection(
+                        current = effectiveTextFieldValue,
+                        chosen = cmd,
+                        availableCommands = availableCommands,
+                    ),
+                    requestFocus = true,
+                )
                 showCommandsSheet = false
             },
             onDismiss = { showCommandsSheet = false },
@@ -1634,7 +1669,7 @@ private fun SwitchAgentBanner(
 // ============================================================================
 
 @Composable
-private fun InlineSlashCommandPopup(
+internal fun InlineSlashCommandPopup(
     commands: List<SlashCommand>,
     onPick: (SlashCommand) -> Unit,
 ) {
@@ -3687,7 +3722,7 @@ private fun MentionFilePickerSheet(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SlashCommandsSheet(
+internal fun SlashCommandsSheet(
     commands: List<SlashCommand>,
     onPick: (SlashCommand) -> Unit,
     onDismiss: () -> Unit,
@@ -3696,10 +3731,7 @@ private fun SlashCommandsSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var query by remember { mutableStateOf("") }
     val filtered = remember(query, commands) {
-        if (query.isBlank()) commands
-        else commands.filter {
-            it.name.contains(query, ignoreCase = true) || it.description.contains(query, ignoreCase = true)
-        }
+        filterSlashCommands(commands, query)
     }
 
     ModalBottomSheet(

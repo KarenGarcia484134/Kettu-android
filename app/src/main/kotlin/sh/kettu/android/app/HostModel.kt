@@ -1,5 +1,7 @@
 package sh.kettu.android.app
 
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.Stable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -88,6 +90,7 @@ import sh.kettu.kit.client.deleteTask as rpcDeleteTask
 import sh.kettu.kit.client.hostDetails
 import sh.kettu.kit.client.hostSettings
 import sh.kettu.kit.client.issue
+import sh.kettu.kit.client.kettuCommands
 import sh.kettu.kit.client.moveProject as rpcMoveProject
 import sh.kettu.kit.client.noProject as rpcNoProject
 import sh.kettu.kit.client.pluginRefs
@@ -160,6 +163,7 @@ import sh.kettu.kit.model.HostLoad
 import sh.kettu.kit.model.HostLoadProtocol
 import sh.kettu.kit.model.HostUpdateStatus
 import sh.kettu.kit.model.HostUpdateTracker
+import sh.kettu.kit.model.KettuCommand
 import sh.kettu.kit.model.LiveLoad
 import sh.kettu.kit.model.NoProject
 import sh.kettu.kit.model.OpenRequests
@@ -209,6 +213,7 @@ data class HostUpdateBadge(
 }
 
 /** 单台已配对电脑的响应式 UI 状态快照。 */
+@Immutable
 data class HostUiState(
     val id: String,
     val name: String,
@@ -279,6 +284,8 @@ data class HostUiState(
     val planLimits: List<PlanLimit> = emptyList(),
     /** Installed plugin `@` mention & link-card sources returned by `plugins.refs`. */
     val pluginRefSources: List<PluginRefSource> = emptyList(),
+    /** 主机插件与用户目录提供的 Kettu 斜杠命令（来自 `commands.list`）。 */
+    val kettuCommands: List<KettuCommand> = emptyList(),
     /** Open desktop browser tabs attached to each session (from `browser.tabs` RPC and events). */
     val browserTabsBySession: Map<String, List<SessionBrowserTab>> = emptyMap(),
     /** Other connected windows/devices currently viewing each session (from `session.viewers` events). */
@@ -333,13 +340,14 @@ data class HostUiState(
         get() = closingReason == ClosingReason.UPDATE_HOST && linkVisual != HostLinkVisual.Online
 
     /** Active non-archived Bot work sessions waiting for user approval or input. */
-    val waitingBotWorkSessions: List<SessionSummary>
-        get() = sessions.filter {
+    val waitingBotWorkSessions: List<SessionSummary> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        sessions.filter {
             it.isBotWork &&
                 it.prepared == null &&
                 !isSessionArchived(it.id) &&
                 (it.permissionCount > 0 || it.attention == SessionAttention.PERMISSION)
         }
+    }
 
     /** Number of active waiting Bot work sessions owned by [botId] on this host. */
     fun waitingBotWorkCount(botId: String): Int =
@@ -435,35 +443,53 @@ data class HostUiState(
         }
     }
     /** 当前快照下的会话 ID 索引表，用于高效递归检测祖先归档状态。 */
-    private val sessionsById: Map<String, SessionSummary> by lazy(LazyThreadSafetyMode.NONE) {
+    private val sessionsById: Map<String, SessionSummary> by lazy(LazyThreadSafetyMode.PUBLICATION) {
         sessions.associateBy { it.id }
     }
+
+    /** 按 ID 以 O(1) 查找当前快照内的会话摘要。 */
+    fun session(sessionId: String): SessionSummary? = sessionsById[sessionId]
 
     /** 判断指定会话自身或其任一祖先是否已归档（桌面端整树归档仅在父会话记录 `archivedAt`）。 */
     fun isSessionArchived(sessionId: String): Boolean =
         isSessionArchived(sessionsById, sessionId)
 
     /** 默认会话列表展示的顶层未归档会话（排除已归档、祖先已归档、预热会话及 Routine/Task）。 */
-    val visibleSessions: List<SessionSummary>
-        get() = filterVisibleSessions(sessionsById)
+    val visibleSessions: List<SessionSummary> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        filterVisibleSessions(sessionsById)
+    }
 
     /** 全部活跃的用户发起会话（包含未随父归档的子会话，排除预热会话与 Subagent/Routine/Task）。 */
-    val activeUserSessions: List<SessionSummary>
-        get() = filterActiveUserSessions(sessionsById)
+    val activeUserSessions: List<SessionSummary> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        filterActiveUserSessions(sessionsById)
+    }
 
     /** 归档会话页展示的会话列表（按归档时间降序，排除 Subagent 与随父一并隐藏的子会话）。 */
-    val archivedSessions: List<SessionSummary>
-        get() = filterArchivedSessions(sessionsById)
+    val archivedSessions: List<SessionSummary> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        filterArchivedSessions(sessionsById)
+    }
 
     /** 处于活跃等待用户回答的请求总数（排除自身或祖先已归档及预热会话）。 */
-    val waitingCount: Int
-        get() = sessions.filter { it.prepared == null && !isSessionArchived(it.id) }.sumOf { it.permissionCount }
+    val waitingCount: Int by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        var total = 0
+        for (s in sessions) {
+            if (s.prepared == null && !isSessionArchived(s.id)) {
+                total += s.permissionCount
+            }
+        }
+        total
+    }
 
     /** 正在运行（且不含等你的）活跃会话数（排除自身或祖先已归档及预热会话）。 */
-    val runningCount: Int
-        get() = sessions.count {
-            it.status.isRunning && it.permissionCount == 0 && it.prepared == null && !isSessionArchived(it.id)
+    val runningCount: Int by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        var count = 0
+        for (s in sessions) {
+            if (s.status.isRunning && s.permissionCount == 0 && s.prepared == null && !isSessionArchived(s.id)) {
+                count++
+            }
         }
+        count
+    }
 
     /** 当前是否正在经由直连接入。 */
     val isDirectReach: Boolean
@@ -571,6 +597,7 @@ data class HostUiState(
  * 单台 Kettu 主机的运行时控制器（1:1 复刻 iOS HostModel.swift）。
  * 封装加密通道 `RemoteChannel`（或测试 `FixtureChannel`）、`HostClient`、离线缓存、会话状态池与实时负载轮询。
  */
+@Stable
 class HostModel(
     val knownHost: KnownHost,
     val channel: HostChannel,
@@ -595,6 +622,9 @@ class HostModel(
     }
 
     val id: String = knownHost.id
+    /** 按 HostUiState 引用精确命中的单槽首页树与项目派生缓存，供首页、顶栏与弹窗共享复用。 */
+    @Volatile
+    internal var homeDerivedCache: Any? = null
     val remote: RemoteChannel? = channel as? RemoteChannel
     val client = HostClient(channel)
     val terminals = TerminalClient(channel)
@@ -623,6 +653,8 @@ class HostModel(
         private set
     private var hasLiveLists = false
     private var lastListsSyncAtMs = 0L
+    /** 最近一次收到远端全量刷新或列表类实时事件的时间戳（毫秒），独立于前台全量刷新保鲜窗口。 */
+    private var lastLiveSignalAtMs = 0L
     private var stayedOnlineSinceSync = false
     private var resuming = false
     private var loadWatchCount = 0
@@ -654,16 +686,37 @@ class HostModel(
     private fun currentRelayMain(): String =
         app?.regions?.main ?: Relay.MAIN
 
-    private fun usesOfficialRelay(relay: HostRelay?, main: String): Boolean =
-        relay != null && relay.officialUrls(main).isNotEmpty()
+    private fun isOfficialOrigin(
+        origin: String,
+        main: String = currentRelayMain(),
+        snapshot: RelayRegionService.Snapshot = currentRegionSnapshot(),
+    ): Boolean {
+        val normalized = Relay.origin(origin) ?: origin
+        if (Relay.isTrusted(normalized, main)) return true
+        if (app?.regions?.isOfficialOrigin(normalized) == true) return true
+        return snapshot.isKnownOrigin(normalized)
+    }
+
+    private fun usesOfficialRelay(
+        relay: HostRelay?,
+        main: String,
+        snapshot: RelayRegionService.Snapshot = currentRegionSnapshot(),
+    ): Boolean =
+        relay != null && relay.officialUrls(main) { isOfficialOrigin(it, main, snapshot) }.isNotEmpty()
 
     /** Owner-hosted relay endpoint configured on this computer, if any. */
     val ownRelayEndpoint: OwnRelayEndpoint?
-        get() = currentKnownHost.relay?.ownEndpoint(currentRelayMain())
+        get() {
+            val main = currentRelayMain()
+            return currentKnownHost.relay?.ownEndpoint(main) { isOfficialOrigin(it, main) }
+        }
 
     /** True when this host uses an owner-hosted relay exclusively (no official relay URLs). */
     val isOwnRelay: Boolean
-        get() = currentKnownHost.relay?.isOwn(currentRelayMain()) == true
+        get() {
+            val main = currentRelayMain()
+            return currentKnownHost.relay?.isOwn(main) { isOfficialOrigin(it, main) } == true
+        }
 
     private val initialOwnEndpoint: OwnRelayEndpoint? = ownRelayEndpoint
     private val initialOwnOrigin: String? = initialOwnEndpoint?.url
@@ -729,6 +782,14 @@ class HostModel(
     val isOnline: Boolean
         get() = _state.value.linkVisual == HostLinkVisual.Online
 
+    /** 本主机是否已完成至少一次远端在线列表同步（用于区分冷启动磁盘离线缓存与实时权威快照）。 */
+    val hasLiveListsSnapshot: Boolean
+        get() = hasLiveLists
+
+    /** 最近一次收到本主机实时同步或列表变更事件的时间戳（毫秒）；尚未实时同步时为 0。 */
+    val lastLiveSyncTimestampMs: Long
+        get() = maxOf(lastListsSyncAtMs, lastLiveSignalAtMs)
+
     init {
         loadFromOfflineCache()
         observeHostEvents()
@@ -751,9 +812,21 @@ class HostModel(
         scope.launch {
             snapshotFlow.collect { snapshot ->
                 val main = currentRelayMain()
+                val hostRelay = currentKnownHost.relay
+                val ownEndpoint = hostRelay?.ownEndpoint(main) { isOfficialOrigin(it, main, snapshot) }
+                val ownOrigin = ownEndpoint?.url
+                val usesOfficial = usesOfficialRelay(hostRelay, main, snapshot)
                 _state.update { cur ->
-                    val nextLabel = cur.displayReachLabel(snapshot, main)
-                    if (cur.reachLabel == nextLabel) cur else cur.copy(reachLabel = nextLabel)
+                    val updated = cur.copy(
+                        ownRelay = ownOrigin,
+                        ownRelayName = ownOrigin?.let { OwnRelay.name(it) },
+                        ownRelayPinned = !ownEndpoint?.pin.isNullOrBlank(),
+                        usesKettuRelay = usesOfficial,
+                        officialRelayActive = computeOfficialRelayActive(usesOfficial),
+                    )
+                    val nextLabel = updated.displayReachLabel(snapshot, main)
+                    val withLabel = updated.copy(reachLabel = nextLabel)
+                    if (withLabel == cur) cur else withLabel
                 }
             }
         }
@@ -767,14 +840,15 @@ class HostModel(
 
     /**
      * 应用返回前台时触发：恢复底层通道前台保活并重新上报在屏会话；
-     * 若连接一直在线未中断且列表数据仍在保鲜窗口内，则跳过冗余的全量 5-RPC 刷新。
+     * 若连接一直在线未中断且列表数据仍在保鲜窗口内（且未要求强制校准流体云），则跳过冗余的全量刷新。
      */
-    fun onEnterForeground() {
+    fun onEnterForeground(forceRefresh: Boolean = false) {
         isAppForeground = true
         remote?.setForeground(true)
         syncShownSessions()
         if (!isOnline) return
-        val stale = !hasLiveLists ||
+        val stale = forceRefresh ||
+            !hasLiveLists ||
             !stayedOnlineSinceSync ||
             nowMs() - lastListsSyncAtMs >= foregroundRefreshIntervalMs
         if (stale) {
@@ -962,9 +1036,10 @@ class HostModel(
         scope.launch {
             ch.hostState.collect { h ->
                 val main = currentRelayMain()
-                val ownEndpoint = h.relay?.ownEndpoint(main)
+                val snapshot = currentRegionSnapshot()
+                val ownEndpoint = h.relay?.ownEndpoint(main) { isOfficialOrigin(it, main, snapshot) }
                 val ownOrigin = ownEndpoint?.url
-                val usesOfficial = usesOfficialRelay(h.relay, main)
+                val usesOfficial = usesOfficialRelay(h.relay, main, snapshot)
                 _state.update { cur ->
                     val updated = cur.copy(
                         name = h.name,
@@ -980,7 +1055,7 @@ class HostModel(
                         relayRoutePreference = h.relayRoutePreference,
                         directAddresses = h.addresses,
                     )
-                    updated.copy(reachLabel = updated.displayReachLabel(currentRegionSnapshot(), main))
+                    updated.copy(reachLabel = updated.displayReachLabel(snapshot, main))
                 }
                 app?.syncOwnRelays()
             }
@@ -1096,6 +1171,8 @@ class HostModel(
                     browserTabsTracker.resetForConnectionChange()
                     sessionsRevision = null
                     hasLiveLists = false
+                    lastListsSyncAtMs = 0L
+                    lastLiveSignalAtMs = 0L
                     stayedOnlineSinceSync = false
                     shownSessionIds.clear()
                     lastReportedShownIds = null
@@ -1171,6 +1248,9 @@ class HostModel(
                 }
                 if (affectsLists) {
                     listEventRevision += 1L
+                    if (isOnline) {
+                        lastLiveSignalAtMs = nowMs()
+                    }
                     val effectiveEvent = if (
                         parsed is HostEventMessage.BotChanged &&
                         isOnline &&
@@ -1238,6 +1318,7 @@ class HostModel(
                         ?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content }
                     if (otherEventName == "plugins.changed") {
                         scope.launch { refreshPluginRefs() }
+                        scope.launch { refreshKettuCommands() }
                     }
                     SessionViewer.fromEvent(parsed.json)?.let { (sid, viewers) ->
                         _state.update { cur ->
@@ -1373,7 +1454,9 @@ class HostModel(
         }
 
         hasLiveLists = true
-        lastListsSyncAtMs = nowMs()
+        val syncedAt = nowMs()
+        lastListsSyncAtMs = syncedAt
+        lastLiveSignalAtMs = maxOf(lastLiveSignalAtMs, syncedAt)
         stayedOnlineSinceSync = isOnline
         publishCache()
         persistLists()
@@ -1549,6 +1632,17 @@ class HostModel(
         return waitingRequests(read.entries.map { ThreadEntry.fromJson(it) }).firstOrNull { it.answerKey == requestId }
     }
 
+    /** Returns the latest non-blank agent message markdown if this session's thread is in memory. */
+    fun cachedLastAgentMessage(sessionId: String): String? {
+        val entries = sessionModels[sessionId]?.state?.value?.entries ?: return null
+        for (i in entries.lastIndex downTo 0) {
+            val agent = entries[i] as? ThreadEntry.Agent ?: continue
+            val text = agent.entry.markdown.trim()
+            if (text.isNotEmpty()) return text
+        }
+        return null
+    }
+
     /** 获取或创建会话状态模型，按上限与 TTL 淘汰过期模型并限制离屏常驻线程数。 */
     fun sessionModel(sessionId: String): SessionModel {
         val existing = sessionModels[sessionId]
@@ -1697,6 +1791,7 @@ class HostModel(
             shownSessionIds.remove(sid)
             saveDraft(sid, SessionDraft())
             app?.notifications?.cancelForSession(id, sid)
+            app?.onLiveSessionForgotten(id, sid)
         }
         publishCache()
         persistLists()
@@ -1712,6 +1807,7 @@ class HostModel(
             shownSessionIds.remove(sid)
             saveDraft(sid, SessionDraft())
             app?.notifications?.cancelForSession(id, sid)
+            app?.onLiveSessionForgotten(id, sid)
         }
         publishCache()
         persistLists()
@@ -1755,6 +1851,7 @@ class HostModel(
             sessionModels.remove(sid)
             shownSessionIds.remove(sid)
             app?.notifications?.cancelForSession(id, sid)
+            app?.onLiveSessionForgotten(id, sid)
         }
         publishCache()
         persistLists()
@@ -1764,7 +1861,13 @@ class HostModel(
     /** Immediately removes a workflow task optimistically and returns its settle token. */
     fun deleteTaskNow(taskId: String): Double {
         val token = System.nanoTime().toDouble()
-        hostCache.deleteTaskNow(taskId, at = token)
+        val steps = hostCache.deleteTaskNow(taskId, at = token)
+        for (sid in steps) {
+            sessionModels.remove(sid)
+            shownSessionIds.remove(sid)
+            app?.notifications?.cancelForSession(id, sid)
+            app?.onLiveSessionForgotten(id, sid)
+        }
         publishCache()
         persistLists()
         runCatching { app?.syncWidgetsAndLiveNotifications() }
@@ -1935,6 +2038,14 @@ class HostModel(
         return refs
     }
 
+    /** 刷新主机插件与用户目录提供的 Kettu 斜杠命令（旧宿主不支持时静默忽略）。 */
+    suspend fun refreshKettuCommands(): List<KettuCommand> {
+        if (!isOnline) return _state.value.kettuCommands
+        val commands = runCatching { client.kettuCommands() }.getOrNull() ?: return _state.value.kettuCommands
+        _state.update { cur -> if (cur.kettuCommands == commands) cur else cur.copy(kettuCommands = commands) }
+        return commands
+    }
+
     /** Returns the cached open desktop browser tabs for [sessionId]. */
     fun browserTabs(sessionId: String): List<SessionBrowserTab> = browserTabsTracker.tabs(sessionId)
 
@@ -1996,6 +2107,7 @@ class HostModel(
         }
         runCatching { client.hostSettings() }.getOrNull()?.let { applyCloudEnabled(it.cloudEnabled) }
         runCatching { refreshPluginRefs() }
+        runCatching { refreshKettuCommands() }
         val supportsUpdates = details?.updates ?: _state.value.hostDetails?.updates ?: true
         val latest = if (supportsUpdates) {
             runCatching { client.updateStatus() }.getOrNull()

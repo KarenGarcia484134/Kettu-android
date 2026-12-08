@@ -160,6 +160,7 @@ import sh.kettu.android.ui.common.KettuTag
 import sh.kettu.android.ui.common.LinkConfirmationDialog
 import sh.kettu.android.ui.common.LinkTapDecision
 import sh.kettu.android.ui.common.LocalKettuHazeState
+import sh.kettu.android.ui.common.collectSliceAsState
 import sh.kettu.android.ui.common.ModalBottomSheet
 import sh.kettu.android.ui.common.PlanProgressRing
 import sh.kettu.android.ui.common.ViewerImage
@@ -257,7 +258,8 @@ fun SessionScreen(
     val scope = rememberCoroutineScope()
 
     val sessionModel = remember(host.id, sessionRef.sessionId) { host.sessionModel(sessionRef.sessionId) }
-    val appState by app.state.collectAsState()
+    // 仅订阅本页真正使用的 localMode 切片，避免无关全局状态变化引发 3600 行 SessionScreen 全量重组
+    val localMode by app.state.collectSliceAsState { it.localMode }
     val sessionState by sessionModel.state.collectAsState()
     val hostState by host.state.collectAsState()
 
@@ -350,16 +352,6 @@ fun SessionScreen(
     val pendingRequests = sessionState.pendingRequests
     val activeRequestIndex = sessionState.activeRequestIndex.coerceIn(0, (pendingRequests.size - 1).coerceAtLeast(0))
 
-    // Waiting permission badge count across ALL paired hosts (excluding the current session).
-    val allHostStates = appState.hosts.map { it.state.collectAsState().value }
-    val otherWaitingCount = remember(allHostStates, host.id, sessionRef.sessionId) {
-        computeWaitingElsewhereCount(
-            allHostStates = allHostStates,
-            currentHostId = host.id,
-            currentSessionId = sessionRef.sessionId,
-        )
-    }
-
     // Track brief "Back online" transition in the top bar subtitle after reconnecting.
     var prevLinkVisual by remember(sessionRef) { mutableStateOf(hostState.linkVisual) }
     var justReconnected by remember(sessionRef) { mutableStateOf(false) }
@@ -381,7 +373,7 @@ fun SessionScreen(
     val parentId = summary?.parentId ?: view?.parentId
     val isSubagent = summary?.origin == SessionOrigin.SUBAGENT || view?.origin == SessionOrigin.SUBAGENT || view?.subagent != null
     val parentTitle = remember(parentId, hostState.sessions) {
-        parentId?.let { pid -> hostState.sessions.firstOrNull { it.id == pid }?.title }
+        parentId?.let { pid -> hostState.session(pid)?.title }
     }
     val sessionViewers = hostState.sessionViewers[sessionRef.sessionId].orEmpty()
     val openOnCount = if (sessionViewers.isNotEmpty()) sessionViewers.size + 1 else 1
@@ -698,7 +690,7 @@ fun SessionScreen(
         }
     }
     val reportSaveOnly = problemReportSaveOnly(
-        localMode = appState.localMode,
+        localMode = localMode,
         hostCloudEnabled = hostCloudEnabled,
         hostAccountId = hostState.accountId,
     ) || hostReportSignedOut
@@ -904,10 +896,12 @@ fun SessionScreen(
     ) {
         // 1. Symmetric top navigation bar with corner waiting badge & stable dual-line title
         SessionTopBar(
+            app = app,
+            currentHostId = host.id,
+            currentSessionId = sessionRef.sessionId,
             title = title,
             subtitle = topBarSubtitle,
             isSubSession = !parentId.isNullOrBlank(),
-            otherWaitingCount = otherWaitingCount,
             onBack = onBack,
             onTitleClick = { showTitleMenu = true },
             onPanelsClick = { showPanelsSheet = true },
@@ -1249,6 +1243,9 @@ fun SessionScreen(
                                         },
                                         onOpenImage = openImage,
                                         onLinkClick = { url -> handleMarkdownLink(url) },
+                                        onOpenSession = { targetSid ->
+                                            onNavigate(AppRoute.Session(SessionRef(host.id, targetSid)))
+                                        },
                                         onCopied = { app.showToast(KettuStrings.t("Copied")) },
                                         onEditFromHere = if (entry.id in editableEntryIds && !sessionState.rewinding) {
                                             { requestEditFrom(entry.id) }

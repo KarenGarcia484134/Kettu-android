@@ -119,7 +119,11 @@ class FixtureChannel(
          * Agents、Projects、Git 状态、文件树、Artifacts、Tasks、Routines、Usage、
          * HostDetails 与 HostLoad，便于 UI 预览与集成冒烟验证。
          */
-        fun demo(nowMs: Double = 1_764_000_000_000.0, bench: Boolean = false): FixtureChannel {
+        fun demo(
+            nowMs: Double = 1_764_000_000_000.0,
+            bench: Boolean = false,
+            includeInboxSamples: Boolean = false,
+        ): FixtureChannel {
             val channel = FixtureChannel()
             val projectPath = "/Users/demo/Projects/KettuApp"
             val sessionId = "sess-demo-1"
@@ -283,7 +287,7 @@ class FixtureChannel(
                 updated
             }
 
-            val sessions = KettuJson.parseToJsonElement(
+            val baseSessions = KettuJson.parseToJsonElement(
                 """
                 [
                   {
@@ -291,7 +295,7 @@ class FixtureChannel(
                     "agentId": "claude-code",
                     "projectPath": "$projectPath",
                     "scratch": false,
-                    "title": "重构 Android 原生协议层",
+                    "title": "Refactor Android protocol layer",
                     "status": "ready",
                     "attention": "none",
                     "permissionCount": 0,
@@ -300,12 +304,261 @@ class FixtureChannel(
                     "origin": "user",
                     "branch": "feat/native-kotlin",
                     "model": "claude-sonnet-4-6",
+                    "lastTurn": { "reason": "end_turn", "endedAt": ${nowMs - 60_000.0} },
                     "pinnedAt": ${nowMs - 1_800_000.0}
                   }
                 ]
                 """.trimIndent(),
             ) as JsonArray
-            channel.respond("sessions.list", if (bench) JsonArray(listOf(BenchThread.summary(nowMs)) + sessions) else sessions)
+
+            val inboxLock = Any()
+            val inboxRequestsBySession = LinkedHashMap<String, MutableList<JsonObject>>()
+            val inboxAskedAtBySession = LinkedHashMap<String, Map<String, Double>>()
+            val inboxOutputsBySession = LinkedHashMap<String, JsonObject>()
+            val inboxSessions = mutableListOf<JsonObject>()
+
+            if (includeInboxSamples) {
+                val sidPerm = "sess-demo-perm"
+                val sidEdit = "sess-demo-edit"
+                val sidPlan = "sess-demo-plan"
+
+                inboxRequestsBySession[sidPerm] = mutableListOf(
+                    KettuJson.parseToJsonElement(
+                        """
+                        {
+                          "id": "tool-demo-safe-cmd",
+                          "kind": "tool",
+                          "title": "Run pnpm vitest run src/main/relay",
+                          "toolKind": "execute",
+                          "status": "pending",
+                          "rawInput": "pnpm vitest run src/main/relay",
+                          "description": "Re-run the two reconnect tests in the relay directory.",
+                          "permission": {
+                            "requestId": "req-demo-safe-cmd",
+                            "risk": "safe",
+                            "options": [
+                              { "id": "opt-allow-once", "name": "Allow once", "kind": "allow_once" },
+                              { "id": "opt-allow-always", "name": "Always allow", "kind": "allow_always" },
+                              { "id": "opt-deny", "name": "Deny", "kind": "reject_once" }
+                            ]
+                          }
+                        }
+                        """.trimIndent(),
+                    ) as JsonObject,
+                    KettuJson.parseToJsonElement(
+                        """
+                        {
+                          "id": "tool-demo-destructive",
+                          "kind": "tool",
+                          "title": "Run git worktree remove --force ../kettu-worktrees/fix-4303",
+                          "toolKind": "execute",
+                          "status": "pending",
+                          "rawInput": "git worktree remove --force ../kettu-worktrees/fix-4303",
+                          "description": "The branch for this worktree is already merged; removing it frees 2.1 GB.",
+                          "permission": {
+                            "requestId": "req-demo-destructive",
+                            "risk": "destructive",
+                            "options": [
+                              { "id": "opt-allow-once", "name": "Allow once", "kind": "allow_once" },
+                              { "id": "opt-allow-always", "name": "Always allow", "kind": "allow_always" },
+                              { "id": "opt-deny", "name": "Deny", "kind": "reject_once" }
+                            ]
+                          }
+                        }
+                        """.trimIndent(),
+                    ) as JsonObject,
+                )
+                inboxAskedAtBySession[sidPerm] = mapOf(
+                    "tool-demo-safe-cmd" to (nowMs - 120_000.0),
+                    "tool-demo-destructive" to (nowMs - 45_000.0),
+                )
+                inboxOutputsBySession[sidPerm] = KettuJson.parseToJsonElement(
+                    """
+                    {
+                      "artifacts": [],
+                      "references": [],
+                      "reply": "I traced the reconnect timeout to a stale keep-alive lease after switching from Wi-Fi to cellular. The two unit tests under src/main/relay reproduce the issue reliably, and the old fix-4303 worktree branch is already merged into dev so we can safely remove it after verifying the test suite passes."
+                    }
+                    """.trimIndent(),
+                ) as JsonObject
+
+                inboxRequestsBySession[sidEdit] = mutableListOf(
+                    KettuJson.parseToJsonElement(
+                        """
+                        {
+                          "id": "tool-demo-safe-edit",
+                          "kind": "tool",
+                          "title": "Edit app/src/main/kotlin/OverviewInbox.kt",
+                          "toolKind": "edit",
+                          "status": "pending",
+                          "locations": [{ "path": "app/src/main/kotlin/OverviewInbox.kt" }],
+                          "description": "Format relative wait times with tabular numerals.",
+                          "permission": {
+                            "requestId": "req-demo-safe-edit",
+                            "risk": "safe",
+                            "options": [
+                              { "id": "opt-allow-once", "name": "Allow once", "kind": "allow_once" },
+                              { "id": "opt-allow-always", "name": "Always allow", "kind": "allow_always" },
+                              { "id": "opt-deny", "name": "Deny", "kind": "reject_once" }
+                            ]
+                          }
+                        }
+                        """.trimIndent(),
+                    ) as JsonObject,
+                    KettuJson.parseToJsonElement(
+                        """
+                        {
+                          "id": "tool-demo-question",
+                          "kind": "tool",
+                          "title": "Ask",
+                          "toolKind": "other",
+                          "status": "pending",
+                          "question": "Should batch deny skip biometric verification on every device?",
+                          "permission": {
+                            "requestId": "req-demo-question",
+                            "questions": [
+                              {
+                                "header": "Batch deny",
+                                "question": "Should batch deny skip biometric verification on every device?",
+                                "multiSelect": false,
+                                "options": [
+                                  { "label": "Yes, deny immediately (Recommended)", "description": "Matches single-card deny behavior." },
+                                  { "label": "Require biometric check", "description": "Prompt before denying selected requests." }
+                                ]
+                              }
+                            ]
+                          }
+                        }
+                        """.trimIndent(),
+                    ) as JsonObject,
+                )
+                inboxAskedAtBySession[sidEdit] = mapOf(
+                    "tool-demo-safe-edit" to (nowMs - 240_000.0),
+                    "tool-demo-question" to (nowMs - 180_000.0),
+                )
+                inboxOutputsBySession[sidEdit] = KettuJson.parseToJsonElement(
+                    """
+                    {
+                      "artifacts": [],
+                      "references": [],
+                      "reply": "Updated the row layout to match the shared Overview inbox spec. Next I want to align the tabular wait timer column and confirm the batch deny verification rule before writing the final tests."
+                    }
+                    """.trimIndent(),
+                ) as JsonObject
+
+                inboxRequestsBySession[sidPlan] = mutableListOf(
+                    KettuJson.parseToJsonElement(
+                        """
+                        {
+                          "id": "tool-demo-plan",
+                          "kind": "tool",
+                          "title": "Plan",
+                          "toolKind": "switch_mode",
+                          "status": "pending",
+                          "permission": {
+                            "requestId": "req-demo-plan",
+                            "plan": {
+                              "markdown": "# Overview Inbox Rollout Plan\n\n1. Decode permission risk levels in KettuKit.\n2. Render destructive buttons with hairline danger styling.\n3. Add batch approval for safe permissions."
+                            },
+                            "options": [
+                              { "id": "opt-approve-plan", "name": "Approve plan", "kind": "allow_once", "preferred": true },
+                              { "id": "opt-reject-plan", "name": "Keep planning", "kind": "reject_once" }
+                            ]
+                          }
+                        }
+                        """.trimIndent(),
+                    ) as JsonObject,
+                )
+                inboxAskedAtBySession[sidPlan] = mapOf(
+                    "tool-demo-plan" to (nowMs - 360_000.0),
+                )
+
+                inboxSessions += KettuJson.parseToJsonElement(
+                    """
+                    {
+                      "id": "$sidPerm",
+                      "agentId": "claude-code",
+                      "projectPath": "$projectPath",
+                      "scratch": false,
+                      "title": "Clean up merged worktrees & relay tests",
+                      "status": "awaiting_permission",
+                      "attention": "permission",
+                      "permissionCount": 2,
+                      "createdAt": ${nowMs - 1_800_000.0},
+                      "updatedAt": ${nowMs - 45_000.0},
+                      "origin": "user",
+                      "branch": "fix/relay-reconnect",
+                      "model": "claude-sonnet-4-6"
+                    }
+                    """.trimIndent(),
+                ) as JsonObject
+                inboxSessions += KettuJson.parseToJsonElement(
+                    """
+                    {
+                      "id": "$sidEdit",
+                      "agentId": "codex",
+                      "projectPath": "$projectPath",
+                      "scratch": false,
+                      "title": "Overview inbox request rows",
+                      "status": "awaiting_permission",
+                      "attention": "permission",
+                      "permissionCount": 2,
+                      "createdAt": ${nowMs - 2_400_000.0},
+                      "updatedAt": ${nowMs - 180_000.0},
+                      "origin": "user",
+                      "branch": "feat/overview-inbox",
+                      "model": "gpt-5.3-codex"
+                    }
+                    """.trimIndent(),
+                ) as JsonObject
+                inboxSessions += KettuJson.parseToJsonElement(
+                    """
+                    {
+                      "id": "$sidPlan",
+                      "agentId": "claude-code",
+                      "projectPath": "$projectPath",
+                      "scratch": false,
+                      "title": "Mobile release checklist",
+                      "status": "awaiting_permission",
+                      "attention": "permission",
+                      "permissionCount": 1,
+                      "createdAt": ${nowMs - 3_000_000.0},
+                      "updatedAt": ${nowMs - 360_000.0},
+                      "origin": "user",
+                      "branch": "dev",
+                      "model": "claude-opus-4-6"
+                    }
+                    """.trimIndent(),
+                ) as JsonObject
+            }
+
+            fun currentSessionsList(): JsonArray = synchronized(inboxLock) {
+                val base = baseSessions.map { it as JsonObject }
+                val dynamicInbox = inboxSessions.map { obj ->
+                    val sid = obj.str("id") ?: ""
+                    val remaining = inboxRequestsBySession[sid]?.size ?: 0
+                    if (remaining > 0) {
+                        JsonObject(
+                            obj + mapOf(
+                                "permissionCount" to JsonPrimitive(remaining),
+                                "status" to JsonPrimitive("awaiting_permission"),
+                                "attention" to JsonPrimitive("permission"),
+                            ),
+                        )
+                    } else {
+                        JsonObject(
+                            obj + mapOf(
+                                "permissionCount" to JsonPrimitive(0),
+                                "status" to JsonPrimitive("ready"),
+                                "attention" to JsonPrimitive("none"),
+                            ),
+                        )
+                    }
+                }
+                val combined = if (bench) listOf(BenchThread.summary(nowMs)) + base else dynamicInbox + base
+                JsonArray(combined)
+            }
+            channel.handle("sessions.list") { currentSessionsList() }
 
             val snapshotJson = buildJsonObject {
                 put("session", buildJsonObject {
@@ -414,12 +667,40 @@ class FixtureChannel(
                 }
             }
 
+            fun buildInboxSessionSnapshot(sid: String): JsonObject? = synchronized(inboxLock) {
+                val summary = inboxSessions.firstOrNull { it.str("id") == sid } ?: return@synchronized null
+                val entries = mutableListOf<JsonObject>()
+                inboxOutputsBySession[sid]?.str("reply")?.let { reply ->
+                    entries += buildJsonObject {
+                        put("id", "e-agent-$sid")
+                        put("kind", "agent")
+                        put("markdown", reply)
+                        put("streaming", false)
+                        put("at", nowMs - 90_000.0)
+                    }
+                }
+                entries += inboxRequestsBySession[sid].orEmpty()
+                buildJsonObject {
+                    put("session", summary)
+                    put("entries", JsonArray(entries))
+                    put("seq", entries.size)
+                }
+            }
+
             val benchSnapshot = if (bench) BenchThread.snapshot(nowMs) else null
             channel.handle("sessions.open") { params ->
-                if (benchSnapshot != null && params.str("sessionId") == BenchThread.SESSION_ID) benchSnapshot else buildDemoSnapshot()
+                val sid = params.str("sessionId") ?: sessionId
+                when {
+                    benchSnapshot != null && sid == BenchThread.SESSION_ID -> benchSnapshot
+                    else -> buildInboxSessionSnapshot(sid) ?: buildDemoSnapshot()
+                }
             }
             channel.handle("sessions.snapshot") { params ->
-                if (benchSnapshot != null && params.str("sessionId") == BenchThread.SESSION_ID) benchSnapshot else buildDemoSnapshot()
+                val sid = params.str("sessionId") ?: sessionId
+                when {
+                    benchSnapshot != null && sid == BenchThread.SESSION_ID -> benchSnapshot
+                    else -> buildInboxSessionSnapshot(sid) ?: buildDemoSnapshot()
+                }
             }
             channel.handle("sessions.rewind") { params ->
                 val sid = params.str("sessionId") ?: sessionId
@@ -546,11 +827,49 @@ class FixtureChannel(
 
             channel.respondJson("artifacts.list", "[]")
             channel.respondJson("tasks.list", "[]")
-            channel.respondJson("workflows.list", "[]")
+            registerMarketplaceDemo(channel, nowMs)
             channel.respondJson("routines.list", """{ "routines": [], "active": [] }""")
             channel.respondJson("sessions.outline", """{ "entries": [] }""")
-            channel.respondJson("sessions.requests", """{ "entries": [] }""")
-            channel.respondJson("sessions.outputs", """{ "sessions": [] }""")
+            channel.handle("sessions.requests") { params ->
+                val sid = params.str("sessionId") ?: ""
+                synchronized(inboxLock) {
+                    val entries = inboxRequestsBySession[sid].orEmpty().toList()
+                    val askedAt = inboxAskedAtBySession[sid]
+                    buildJsonObject {
+                        put("entries", JsonArray(entries))
+                        if (askedAt != null && entries.isNotEmpty()) {
+                            put(
+                                "askedAt",
+                                buildJsonObject {
+                                    for ((k, v) in askedAt) {
+                                        put(k, v)
+                                    }
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+            channel.handle("permissions.respond") { params ->
+                val sid = params.str("sessionId") ?: ""
+                val reqId = params.str("requestId") ?: ""
+                synchronized(inboxLock) {
+                    inboxRequestsBySession[sid]?.removeAll { entry ->
+                        val perm = entry["permission"] as? JsonObject
+                        perm?.get("requestId")?.let { (it as? JsonPrimitive)?.content } == reqId
+                    }
+                }
+                JsonNull
+            }
+            channel.handle("sessions.outputs") { params ->
+                val sid = params.str("sessionId") ?: ""
+                synchronized(inboxLock) {
+                    inboxOutputsBySession[sid] ?: buildJsonObject {
+                        put("artifacts", JsonArray(emptyList()))
+                        put("references", JsonArray(emptyList()))
+                    }
+                }
+            }
             channel.respondJson("sessions.context", "null")
             channel.respondJson("usage.status", """{ "running": false, "agents": [] }""")
             channel.respondJson(

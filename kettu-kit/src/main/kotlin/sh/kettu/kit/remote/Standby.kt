@@ -182,7 +182,7 @@ class HandoffTransport(
 class AsideConnection(
     val transport: HandoffTransport,
     channel: NoiseChannel,
-    val reach: HostReach,
+    @Volatile var reach: HostReach,
     private val quietMs: Long,
     private val answerMs: Long,
     private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L },

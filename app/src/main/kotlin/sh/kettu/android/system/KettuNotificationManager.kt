@@ -209,7 +209,7 @@ class KettuNotificationManager(private val context: Context) {
     /**
      * A request that waits for the user. Its buttons answer the request the host offered to allow
      * once; allowing needs an unlocked phone, and is left to the app when the notification hides
-     * what it allows or allowing must be verified first.
+     * what it allows, when allowing must be verified first, or when the request is destructive.
      */
     fun showApprovalNotification(
         hostId: String,
@@ -220,6 +220,8 @@ class KettuNotificationManager(private val context: Context) {
         allowOnce: HostAttention.AllowOnce?,
         details: Boolean = true,
         requireBiometricForAllow: Boolean = false,
+        isDestructive: Boolean = false,
+        denyRequestId: String? = allowOnce?.requestId,
     ) {
         if (!enabled || !hasPermission()) return
         ensureChannels()
@@ -247,7 +249,14 @@ class KettuNotificationManager(private val context: Context) {
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setPublicVersion(lockScreenVersion(CHANNEL_ATTENTION, hostName, waiting, contentPi))
 
-        if (allowOnce != null) {
+        if (isDestructive) {
+            val reqId = denyRequestId ?: allowOnce?.requestId
+            if (reqId != null) {
+                val denyPi = actionPendingIntent(ACTION_DENY, hostId, sessionId, reqId, null, notifId, 2)
+                builder.addAction(0, KettuStrings.t("Deny"), denyPi)
+            }
+            builder.addAction(0, KettuStrings.t("Open"), contentPi)
+        } else if (allowOnce != null) {
             if (showsDetails && !requireBiometricForAllow) {
                 val allowPi = actionPendingIntent(
                     ACTION_ALLOW_ONCE, hostId, sessionId, allowOnce.requestId, allowOnce.optionId, notifId, 1,
@@ -522,6 +531,11 @@ class NotificationActionReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action == LiveUpdatesController.ACTION_LIVE_UPDATE_DISMISSED) {
+            // 即使进程刚被系统重新拉起、回调尚未挂载，也先解绑并直接取消通知栏卡片，确保「知道了」100% 销卡
+            KettuKeepAliveService.detachIfUsing(LiveUpdatesController.LIVE_PROMOTED_NOTIFICATION_ID)
+            runCatching {
+                NotificationManagerCompat.from(context).cancel(LiveUpdatesController.LIVE_PROMOTED_NOTIFICATION_ID)
+            }
             onLiveUpdateDismissed?.invoke(intent.getStringExtra(LiveUpdatesController.EXTRA_DISMISSED_KEY))
             return
         }

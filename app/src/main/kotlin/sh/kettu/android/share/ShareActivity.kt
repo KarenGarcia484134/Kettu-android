@@ -409,8 +409,7 @@ private fun ShareSheetScreen(
                             suspend {
                                 withContext(Dispatchers.IO) {
                                     try {
-                                        val (bytes, mimeType) = file.read(appContext)
-                                        Triple(bytes, mimeType, file.name)
+                                        file.readPrepared(appContext)
                                     } finally {
                                         file.discard(appContext)
                                     }

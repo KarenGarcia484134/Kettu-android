@@ -59,6 +59,7 @@ import sh.kettu.android.ui.common.KettuTag
 import sh.kettu.android.ui.common.ModalBottomSheet
 import sh.kettu.kit.client.applyPluginUpdate
 import sh.kettu.kit.client.checkPluginUpdates
+import sh.kettu.kit.client.commandsAndRoles
 import sh.kettu.kit.client.declinePluginUpdate
 import sh.kettu.kit.client.pluginActionRun
 import sh.kettu.kit.client.pluginViewAction
@@ -72,6 +73,7 @@ import sh.kettu.kit.client.setPluginSecret
 import sh.kettu.kit.client.setPluginSetting
 import sh.kettu.kit.client.setPluginToolAgents
 import sh.kettu.kit.client.uninstallPlugin
+import sh.kettu.kit.model.CommandsAndRolesResult
 import sh.kettu.kit.model.InstalledKettuPlugin
 import sh.kettu.kit.model.MarketAgents
 import sh.kettu.kit.model.PluginNoticeKind
@@ -103,6 +105,7 @@ fun PluginHomeScreen(
     val locale = if (KettuStrings.isChinese()) "zh-CN" else "en"
 
     var plugin by remember(host.id, pluginId) { mutableStateOf<InstalledKettuPlugin?>(null) }
+    var commandsAndRoles by remember(host.id) { mutableStateOf<CommandsAndRolesResult?>(null) }
     var loading by remember(host.id, pluginId) { mutableStateOf(true) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -124,6 +127,7 @@ fun PluginHomeScreen(
         runCatching {
             val list = host.client.plugins()
             plugin = list.firstOrNull { it.id == pluginId }
+            commandsAndRoles = runCatching { host.client.commandsAndRoles() }.getOrNull()
         }.onFailure { error = it.message ?: KettuStrings.t("Could not load plugin") }
         loading = false
     }
@@ -729,10 +733,64 @@ fun PluginHomeScreen(
                 }
             }
 
-            // 7. 包含的子项清单（可跳转子管理页，随插件整包卸载）
-            if (current.contents.itemCount > 0 || !current.skipped.isNullOrEmpty()) {
+            // 6b. Commands & Roles provided by this plugin (D4)
+            val pluginCommands = (
+                commandsAndRoles?.commands
+                    ?.filter { it.pluginId == current.id }
+                    ?.map { it.name to it.description }
+                    .orEmpty() +
+                    current.contents.commands.map { it.name to it.description }
+                ).distinctBy { it.first }
+            val pluginRoles = (
+                commandsAndRoles?.roles
+                    ?.filter { it.pluginId == current.id }
+                    ?.map { (it.title?.ifBlank { it.name } ?: it.name) to it.description }
+                    .orEmpty() +
+                    current.contents.roles.map { (it.title ?: it.name) to it.description }
+                ).distinctBy { it.first }
+            if (pluginCommands.isNotEmpty() || pluginRoles.isNotEmpty()) {
+                item(key = "plugin_commands_and_roles") {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        MarketSectionHeader(
+                            title = KettuStrings.t("Commands & Roles"),
+                            count = pluginCommands.size + pluginRoles.size,
+                        )
+                        MarketGroupedCard {
+                            var crIdx = 0
+                            pluginCommands.forEach { (name, desc) ->
+                                if (crIdx++ > 0) MarketCardDivider()
+                                MarketRowItem(
+                                    title = "/$name",
+                                    subtitle = desc.ifBlank { KettuStrings.t("Slash command") },
+                                    icon = KettuIcon.Slash,
+                                    showChevron = false,
+                                    onClick = {},
+                                )
+                            }
+                            pluginRoles.forEach { (title, desc) ->
+                                if (crIdx++ > 0) MarketCardDivider()
+                                MarketRowItem(
+                                    title = title,
+                                    subtitle = desc.ifBlank { KettuStrings.t("Agent role") },
+                                    icon = KettuIcon.User,
+                                    showChevron = false,
+                                    onClick = {},
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 7. Included items (excluding Commands & Roles already shown in their dedicated D4 section)
+            val nonCommandItemCount = current.contents.servers.size +
+                current.contents.skills.size +
+                current.contents.workflows.size +
+                current.contents.themes.size +
+                current.contents.templates.size
+            if (nonCommandItemCount > 0 || !current.skipped.isNullOrEmpty()) {
                 item(key = "plugin_included_items") {
-                    KettuSectionHeader(title = KettuStrings.t("Included items"), count = current.contents.itemCount)
+                    KettuSectionHeader(title = KettuStrings.t("Included items"), count = nonCommandItemCount)
                     Spacer(Modifier.height(4.dp))
                     if (!current.skipped.isNullOrEmpty()) {
                         MarketBanner(
@@ -780,26 +838,6 @@ fun PluginHomeScreen(
                                 onClick = {
                                     keptWfId?.let { id -> onNavigate(AppRoute.WorkflowDetail(host.id, id)) }
                                 },
-                            )
-                        }
-                        current.contents.commands.forEach { cmd ->
-                            if (idx++ > 0) MarketCardDivider()
-                            MarketRowItem(
-                                title = "/${cmd.name}",
-                                subtitle = cmd.description.ifBlank { KettuStrings.t("Slash command") },
-                                icon = KettuIcon.Slash,
-                                showChevron = false,
-                                onClick = {},
-                            )
-                        }
-                        current.contents.roles.forEach { role ->
-                            if (idx++ > 0) MarketCardDivider()
-                            MarketRowItem(
-                                title = role.title ?: role.name,
-                                subtitle = role.description.ifBlank { KettuStrings.t("Agent role") },
-                                icon = KettuIcon.User,
-                                showChevron = false,
-                                onClick = {},
                             )
                         }
                         current.contents.themes.forEach { theme ->

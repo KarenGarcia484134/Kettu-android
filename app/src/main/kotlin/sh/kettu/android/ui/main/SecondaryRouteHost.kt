@@ -73,6 +73,12 @@ import sh.kettu.android.ui.hosts.HostSessionsScreen
 import sh.kettu.android.ui.hosts.HostSettingsScreen
 import sh.kettu.android.ui.hosts.HostsListScreen
 import sh.kettu.android.ui.hosts.PairingScreen
+import sh.kettu.android.ui.marketplace.MarketBuiltinScreen
+import sh.kettu.android.ui.marketplace.MarketItemScreen
+import sh.kettu.android.ui.marketplace.MarketListingScreen
+import sh.kettu.android.ui.marketplace.MarketPublisherScreen
+import sh.kettu.android.ui.marketplace.MarketSkillDetailScreen
+import sh.kettu.android.ui.marketplace.MarketYouScreen
 import sh.kettu.android.ui.marketplace.MarketplaceScreen
 import sh.kettu.android.ui.marketplace.McpServerDetailScreen
 import sh.kettu.android.ui.marketplace.PluginHomeScreen
@@ -510,6 +516,7 @@ fun SecondaryRouteHost(
                     host = host,
                     cardKey = route.cardKey,
                     onBack = onBack,
+                    onNavigate = onNavigate,
                 )
             } else {
                 HostMissingFallback(onBack = onBack)
@@ -524,6 +531,66 @@ fun SecondaryRouteHost(
                     host = host,
                     initialTab = route.tab,
                     initialFilter = route.initialFilter,
+                    onBack = onBack,
+                    onNavigate = onNavigate,
+                )
+            } else {
+                HostMissingFallback(onBack = onBack)
+            }
+        }
+
+        is AppRoute.MarketItem -> {
+            val host = resolveHost(route.hostId)
+            if (host != null) {
+                MarketItemScreen(
+                    app = app,
+                    host = host,
+                    itemKind = route.itemKind,
+                    itemId = route.itemId,
+                    onBack = onBack,
+                    onNavigate = onNavigate,
+                )
+            } else {
+                HostMissingFallback(onBack = onBack)
+            }
+        }
+
+        is AppRoute.MarketYou -> {
+            val host = resolveHost(route.hostId)
+            if (host != null) {
+                MarketYouScreen(
+                    app = app,
+                    host = host,
+                    onBack = onBack,
+                    onNavigate = onNavigate,
+                )
+            } else {
+                HostMissingFallback(onBack = onBack)
+            }
+        }
+
+        is AppRoute.MarketListing -> {
+            val host = resolveHost(route.hostId)
+            if (host != null) {
+                MarketListingScreen(
+                    app = app,
+                    host = host,
+                    listingId = route.listingId,
+                    onBack = onBack,
+                    onNavigate = onNavigate,
+                )
+            } else {
+                HostMissingFallback(onBack = onBack)
+            }
+        }
+
+        is AppRoute.MarketPublisher -> {
+            val host = resolveHost(route.hostId)
+            if (host != null) {
+                MarketPublisherScreen(
+                    app = app,
+                    host = host,
+                    handle = route.handle,
                     onBack = onBack,
                     onNavigate = onNavigate,
                 )
@@ -554,6 +621,35 @@ fun SecondaryRouteHost(
                     app = app,
                     host = host,
                     serverId = route.serverId,
+                    onBack = onBack,
+                    onNavigate = onNavigate,
+                )
+            } else {
+                HostMissingFallback(onBack = onBack)
+            }
+        }
+
+        is AppRoute.MarketSkillDetail -> {
+            val host = resolveHost(route.hostId)
+            if (host != null) {
+                MarketSkillDetailScreen(
+                    app = app,
+                    host = host,
+                    skillId = route.skillId,
+                    onBack = onBack,
+                    onNavigate = onNavigate,
+                )
+            } else {
+                HostMissingFallback(onBack = onBack)
+            }
+        }
+
+        is AppRoute.MarketBuiltin -> {
+            val host = resolveHost(route.hostId)
+            if (host != null) {
+                MarketBuiltinScreen(
+                    app = app,
+                    host = host,
                     onBack = onBack,
                     onNavigate = onNavigate,
                 )

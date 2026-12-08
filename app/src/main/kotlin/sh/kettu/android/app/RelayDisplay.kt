@@ -98,25 +98,28 @@ object RelayDisplay {
         snapshot: RelayRegionService.Snapshot = RelayRegionService.Snapshot(),
         main: String = Relay.MAIN,
     ): Boolean {
+        reach.own?.let { return it }
         if (snapshot.isKnownOrigin(reach.origin)) return false
         if (isMainRelayOrigin(reach.origin, main)) return false
         val normalizedReach = RelayRegions.normalizeOrigin(reach.origin) ?: reach.origin.trim()
         val normalizedOwn = hostUi.ownRelay?.let { RelayRegions.normalizeOrigin(it) ?: it.trim() }
-        if (normalizedOwn != null && normalizedOwn == normalizedReach) return true
-        return RelayUse.isOwnReach(reach.origin, reach.region, main) &&
-            (hostUi.ownRelay != null || !hostUi.usesKettuRelay)
+        if (normalizedOwn != null) return normalizedOwn == normalizedReach
+        if (hostUi.usesKettuRelay) return false
+        return RelayUse.isOwnReach(reach.origin, reach.region, main)
     }
 
     /**
      * Resolves a localized display name for an official Kettu relay [origin] or region ID against
-     * the verified signed [snapshot], returning null instead of leaking raw hostnames, bare IP
-     * addresses, or unlocalized region identifiers when unknown.
+     * the verified signed [snapshot] (falling back to sanitized [regionNames] / [regionHint]),
+     * returning null instead of leaking raw hostnames, bare IP addresses, or unlocalized region
+     * identifiers when unknown.
      */
     fun resolveOfficialRegionNameOrNull(
         origin: String,
         snapshot: RelayRegionService.Snapshot,
         main: String = Relay.MAIN,
         regionHint: String? = null,
+        regionNames: Map<String, String> = emptyMap(),
         languageTag: String = activeRegionLanguageTag(),
     ): String? {
         val trimmedOrigin = origin.trim()
@@ -140,9 +143,21 @@ object RelayDisplay {
             }
             snapshot.localizedNameById(hint, languageTag)?.let { return it }
             snapshot.findRegionByDefaultName(hint)?.let { return it.localizedName(languageTag) }
-            if (isSafeOfficialRegionHint(hint)) {
-                return hint
+        }
+
+        if (regionNames.isNotEmpty()) {
+            val localized = RelayRegions.localizedName(
+                fallback = "",
+                names = regionNames,
+                languageTag = languageTag,
+            ).trim()
+            if (localized.isNotEmpty() && isSafeOfficialRegionHint(localized)) {
+                return localized
             }
+        }
+
+        if (hint != null && isSafeOfficialRegionHint(hint)) {
+            return hint
         }
 
         if (normalizedOrigin != null) {
@@ -165,12 +180,14 @@ object RelayDisplay {
         snapshot: RelayRegionService.Snapshot,
         main: String = Relay.MAIN,
         regionHint: String? = null,
+        regionNames: Map<String, String> = emptyMap(),
         languageTag: String = activeRegionLanguageTag(),
     ): String = resolveOfficialRegionNameOrNull(
         origin = origin,
         snapshot = snapshot,
         main = main,
         regionHint = regionHint,
+        regionNames = regionNames,
         languageTag = languageTag,
     ) ?: KettuStrings.t("Official relay")
 
@@ -184,6 +201,7 @@ object RelayDisplay {
         snapshot: RelayRegionService.Snapshot,
         main: String = Relay.MAIN,
         regionHint: String? = null,
+        regionNames: Map<String, String> = emptyMap(),
         languageTag: String = activeRegionLanguageTag(),
         allowOwnFallback: Boolean = false,
     ): String {
@@ -192,6 +210,7 @@ object RelayDisplay {
             snapshot = snapshot,
             main = main,
             regionHint = regionHint,
+            regionNames = regionNames,
             languageTag = languageTag,
         )?.let { return it }
 
@@ -292,31 +311,33 @@ object RelayDisplay {
         for (entry in hosts) {
             if (entry.linkVisual != HostLinkVisual.Online) continue
             val reach = entry.reach as? HostReach.Relay ?: continue
+            val normalizedReach = RelayRegions.normalizeOrigin(reach.origin) ?: reach.origin.trim()
+            val normalizedOwn = entry.ownRelay?.let { RelayRegions.normalizeOrigin(it) ?: it.trim() }
             val regionHint = reach.region
             val isKnownOfficial = snapshot.isKnownOrigin(reach.origin) ||
                 isMainRelayOrigin(reach.origin, main) ||
+                Relay.isTrusted(normalizedReach, main) ||
                 (
                     regionHint != null && (
                         snapshot.findRegionById(regionHint) != null ||
                             snapshot.findRegionByDefaultName(regionHint) != null
                         )
                     )
-            val normalizedReach = RelayRegions.normalizeOrigin(reach.origin) ?: reach.origin.trim()
-            val normalizedOwn = entry.ownRelay?.let { RelayRegions.normalizeOrigin(it) ?: it.trim() }
-            val matchesOwn = normalizedOwn != null && normalizedOwn == normalizedReach
-            if (!isKnownOfficial && (matchesOwn || entry.isOwnRelay || (!entry.usesKettuRelay && RelayUse.isOwnReach(reach.origin, regionHint, main)))) {
-                continue
+            val isOwn = reach.own ?: when {
+                isKnownOfficial -> false
+                normalizedOwn != null -> normalizedOwn == normalizedReach
+                entry.isOwnRelay -> true
+                !entry.usesKettuRelay -> RelayUse.isOwnReach(reach.origin, regionHint, main)
+                else -> false
             }
-            if (!isKnownOfficial && RelayUse.isOwnReach(reach.origin, regionHint, main)) {
-                continue
-            }
+            if (isOwn) continue
             val matched = snapshot.findRegionByOrigin(reach.origin)
                 ?: reach.region?.let { hint ->
                     snapshot.findRegionById(hint) ?: snapshot.findRegionByDefaultName(hint)
                 }
             val canonical = when {
                 matched != null -> RelayRegions.normalizeOrigin(matched.origin) ?: matched.origin
-                else -> RelayRegions.normalizeOrigin(reach.origin) ?: reach.origin.trim()
+                else -> normalizedReach
             }
             if (canonical.isNotEmpty()) {
                 result.add(canonical)
@@ -532,6 +553,7 @@ object RelayDisplay {
                         snapshot = snapshot,
                         main = main,
                         regionHint = r.region,
+                        regionNames = r.regionNames,
                         languageTag = languageTag,
                     ) ?: KettuStrings.t("Official relay")
                     val rtt = snapshot.roundTripFor(r.origin)
@@ -574,6 +596,7 @@ object RelayDisplay {
                                 snapshot = snapshot,
                                 main = main,
                                 regionHint = r.region,
+                                regionNames = r.regionNames,
                                 languageTag = languageTag,
                             )
                             if (regionName != null) {
@@ -644,6 +667,7 @@ object RelayDisplay {
                             snapshot = snapshot,
                             main = main,
                             regionHint = r.region,
+                            regionNames = r.regionNames,
                             languageTag = languageTag,
                         )
                         val detail = if (regionName != null) {
@@ -730,6 +754,7 @@ object RelayDisplay {
                         snapshot = snapshot,
                         main = main,
                         regionHint = r.region,
+                        regionNames = r.regionNames,
                         languageTag = languageTag,
                     )
                     val rtt = snapshot.roundTripFor(r.origin)
@@ -792,6 +817,7 @@ object RelayDisplay {
                             snapshot = snapshot,
                             main = main,
                             regionHint = r.region,
+                            regionNames = r.regionNames,
                             languageTag = languageTag,
                         )
                         if (regionName != null) {
@@ -834,6 +860,7 @@ object RelayDisplay {
                         snapshot = snapshot,
                         main = main,
                         regionHint = r.region,
+                        regionNames = r.regionNames,
                         languageTag = languageTag,
                     )
                     if (regionName != null) {

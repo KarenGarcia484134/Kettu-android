@@ -1,8 +1,10 @@
 package sh.kettu.kit.push
 
 import kotlinx.serialization.json.JsonElement
+import sh.kettu.kit.core.bool
 import sh.kettu.kit.core.obj
 import sh.kettu.kit.core.str
+import sh.kettu.kit.model.PermissionRisk
 
 /**
  * What a host says needs the user in one of its sessions, as its own window notifies it. Every
@@ -15,7 +17,14 @@ data class HostAttention(
     val body: String,
     /** The request a notification may allow once by itself, and the option that does it. */
     val allowOnce: AllowOnce? = null,
+    /** Host-reported permission risk level when present on the attention payload. */
+    val risk: PermissionRisk? = null,
+    /** Request id used for Deny actions even when Allow once is withheld (e.g. destructive). */
+    val denyRequestId: String? = allowOnce?.requestId,
 ) {
+    val isDestructive: Boolean
+        get() = risk == PermissionRisk.DESTRUCTIVE
+
     enum class Kind(val rawValue: String) {
         PERMISSION("permission"),
         TURN_ENDED("turn-ended"),
@@ -43,12 +52,26 @@ data class HostAttention(
             val allow = attention.obj("allowOnce")
             val requestId = allow.str("requestId")?.takeIf(::isId)
             val optionId = allow.str("optionId")?.takeIf(::isId)
+            val reqObj = attention.obj("request")
+            val parsedRisk = PermissionRisk.fromRaw(attention.str("risk"))
+                ?: PermissionRisk.fromRaw(reqObj.str("risk"))
+                ?: if (attention.bool("destructive") == true || reqObj.bool("destructive") == true) {
+                    PermissionRisk.DESTRUCTIVE
+                } else {
+                    null
+                }
+            val parsedAllowOnce = if (requestId != null && optionId != null) AllowOnce(requestId, optionId) else null
+            val resolvedDenyId = parsedAllowOnce?.requestId
+                ?: reqObj.str("id")?.takeIf(::isId)
+                ?: attention.str("requestId")?.takeIf(::isId)
             return HostAttention(
                 kind = kind,
                 sessionId = sessionId,
                 title = clip(title, MAX_TITLE),
                 body = clip(body, MAX_BODY),
-                allowOnce = if (requestId != null && optionId != null) AllowOnce(requestId, optionId) else null,
+                allowOnce = parsedAllowOnce,
+                risk = parsedRisk,
+                denyRequestId = resolvedDenyId,
             )
         }
 

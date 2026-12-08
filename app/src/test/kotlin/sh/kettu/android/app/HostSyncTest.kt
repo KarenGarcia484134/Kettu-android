@@ -29,7 +29,9 @@ import sh.kettu.kit.core.HostRpcException
 import sh.kettu.kit.core.KettuJson
 import sh.kettu.kit.model.AgentOptions
 import sh.kettu.kit.model.AgentStatus
+import sh.kettu.kit.model.CachedLists
 import sh.kettu.kit.model.DeviceCache
+import sh.kettu.kit.model.LastTurn
 import sh.kettu.kit.model.Project
 import sh.kettu.kit.model.ProjectIcon
 import sh.kettu.kit.model.ProjectIconColor
@@ -37,7 +39,10 @@ import sh.kettu.kit.model.ProjectIconName
 import sh.kettu.kit.model.SessionOrigin
 import sh.kettu.kit.model.SessionStatus
 import sh.kettu.kit.model.SessionSummary
+import sh.kettu.kit.model.SessionTaskRef
+import sh.kettu.kit.model.StepState
 import sh.kettu.kit.model.TaskStatus
+import sh.kettu.kit.model.TaskStepSummary
 import sh.kettu.kit.model.TaskSummary
 import sh.kettu.kit.remote.ChannelMessage
 import sh.kettu.kit.remote.ClosingReason
@@ -594,6 +599,126 @@ class HostSyncTest {
             assertTrue(resetResult.isSuccess)
             assertNull(hostModel.state.value.projectIcon("/work/kettu"))
             assertEquals(JsonNull, recordedIconParams.last())
+        } finally {
+            hostModel.stop()
+            deviceCache.close()
+        }
+    }
+
+    @Test
+    fun `HostModel 冷启动恢复与 forceRefresh 前台校准能收口磁盘残留的已完成 workflow 运行态步骤会话`(@TempDir tempDir: File) = runBlocking {
+        val deviceCache = DeviceCache(folder = tempDir, delayMillis = 10L)
+        val known = testKnownHost()
+        val staleStepSession = SessionSummary(
+            id = "step-sess-5",
+            agentId = "claude-code",
+            projectPath = "/work/kettu",
+            title = "5-step workflow",
+            status = SessionStatus.RUNNING,
+            origin = SessionOrigin.TASK,
+            task = SessionTaskRef(taskId = "wf-142", stepId = "step-5", roundId = "r1"),
+            turnStartedAt = 10_000.0,
+            updatedAt = 10_000.0,
+        )
+        // 预先写入一份进程被杀前残留的“运行中”离线缓存
+        deviceCache.save(
+            CachedLists(
+                savedAt = 20_000L,
+                sessions = listOf(staleStepSession),
+                tasks = listOf(
+                    TaskSummary(
+                        id = "wf-142",
+                        projectPath = "/work/kettu",
+                        title = "5-step workflow",
+                        workflowId = "wf",
+                        workflowName = "Ship",
+                        status = TaskStatus.RUNNING,
+                        running = true,
+                        steps = listOf(
+                            TaskStepSummary(id = "step-5", name = "Verify", state = StepState.RUNNING, sessionId = "step-sess-5"),
+                        ),
+                        updatedAt = 20_000.0,
+                    ),
+                ),
+            ),
+            hostId = known.id,
+        )
+        deviceCache.flushNow()
+
+        var tasksCalls = 0
+        val refreshGate = CompletableDeferred<Unit>()
+        var taskOnHost = TaskSummary(
+            id = "wf-142",
+            projectPath = "/work/kettu",
+            title = "5-step workflow",
+            workflowId = "wf",
+            workflowName = "Ship",
+            status = TaskStatus.DONE,
+            running = false,
+            needsYou = false,
+            steps = listOf(
+                TaskStepSummary(
+                    id = "step-5",
+                    name = "Verify",
+                    state = StepState.DONE,
+                    sessionId = "step-sess-5",
+                    endedAt = 90_000.0,
+                ),
+            ),
+            endedAt = 90_000.0,
+            updatedAt = 90_000.0,
+        )
+        val channel = FakeHostChannel { method, _ ->
+            when (method) {
+                "sessions.list" -> {
+                    refreshGate.await()
+                    KettuJson.encodeToJsonElement(emptyList<SessionSummary>())
+                }
+                "projects.list" -> KettuJson.encodeToJsonElement(emptyList<Project>())
+                "agents.list" -> KettuJson.encodeToJsonElement(emptyList<AgentStatus>())
+                "agents.options" -> KettuJson.encodeToJsonElement(emptyList<AgentOptions>())
+                "tasks.list" -> {
+                    tasksCalls++
+                    KettuJson.encodeToJsonElement(listOf(taskOnHost))
+                }
+                else -> null
+            }
+        }
+
+        val clock = java.util.concurrent.atomic.AtomicLong(100_000L)
+        val hostModel = HostModel(
+            knownHost = known,
+            channel = channel,
+            deviceCache = deviceCache,
+            dispatcher = Dispatchers.Unconfined,
+            nowMs = { clock.get() },
+        )
+        try {
+            // 1. 远端刷新完成前：仅加载了磁盘离线缓存，hasLiveListsSnapshot 必须为 false，防止误唤醒流体云
+            assertFalse(hostModel.hasLiveListsSnapshot)
+            assertEquals(0L, hostModel.lastLiveSyncTimestampMs)
+
+            // 2. 放行远端刷新：sessions.list 不含 task 步骤，但 tasks.list 返回 5/5 步 DONE -> 立即收口为 READY
+            refreshGate.complete(Unit)
+            yield()
+            assertTrue(hostModel.hasLiveListsSnapshot)
+            assertEquals(100_000L, hostModel.lastLiveSyncTimestampMs)
+            val settled = hostModel.state.value.sessions.single { it.id == "step-sess-5" }
+            assertEquals(SessionStatus.READY, settled.status)
+            assertNull(settled.turnStartedAt)
+            assertEquals(LastTurn.Reason.END_TURN, settled.lastTurn?.reason)
+            assertEquals(1, tasksCalls)
+
+            // 3. 在 5 分钟保鲜窗口内普通回前台不重复刷新，但 forceRefresh = true 立即触发校准刷新
+            clock.addAndGet(30_000L)
+            hostModel.onEnterForeground(forceRefresh = false)
+            yield()
+            assertEquals(1, tasksCalls)
+
+            hostModel.onEnterForeground(forceRefresh = true)
+            yield()
+            assertEquals(2, tasksCalls)
+            assertEquals(130_000L, hostModel.lastLiveSyncTimestampMs)
         } finally {
             hostModel.stop()
             deviceCache.close()

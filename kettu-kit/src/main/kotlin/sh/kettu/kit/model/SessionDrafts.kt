@@ -7,6 +7,7 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.UUID
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 
@@ -95,31 +96,83 @@ class DraftStore(
     )
 
     private val lock = Any()
-    /** Drafts not written yet, by file; an empty one removes its file. */
+    /** 尚未落盘的待写入草稿；空草稿表示删除对应文件。 */
     private val pending = linkedMapOf<File, SessionDraft>()
+    /** 内存草稿缓存，避免在主线程打开会话时反复执行同步磁盘读写与 JSON 解码。 */
+    private val cache = hashMapOf<File, SessionDraft?>()
+    /** 是否已在后台完成目录预热扫描；预热后缓存未命中即可直接判定无草稿。 */
+    private var warmedUp = false
+    /** 防止重复提交后台预热任务。 */
+    private var warmUpSubmitted = false
+    /** 主机目录删除版本号，用于屏蔽预热扫描期间并发删除产生的过期条目。 */
+    private val removedFolderVersions = hashMapOf<File, Long>()
     private var scheduled = false
 
     private val executor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { runnable ->
         Thread(runnable, "kettu-drafts").apply { isDaemon = true }
     }
 
+    /**
+     * 在后台单线程预热已落盘的会话草稿到内存缓存。
+     * 完成后，主线程打开会话调用 [read] 将直接命中内存而不再阻塞磁盘 I/O。
+     */
+    fun warmUpAsync(): Future<*> {
+        synchronized(lock) {
+            if (warmUpSubmitted) {
+                return executor.submit { }
+            }
+            warmUpSubmitted = true
+        }
+        return executor.submit {
+            val versionsBefore = synchronized(lock) { HashMap(removedFolderVersions) }
+            val loaded = hashMapOf<File, SessionDraft?>()
+            if (folder.isDirectory) {
+                val hostDirs = folder.listFiles().orEmpty()
+                for (hostDir in hostDirs) {
+                    if (!hostDir.isDirectory) continue
+                    val files = hostDir.listFiles().orEmpty()
+                    for (file in files) {
+                        if (!file.isFile || file.extension != "json") continue
+                        loaded[file] = readFromDisk(file)
+                    }
+                }
+            }
+            synchronized(lock) {
+                for ((file, draft) in loaded) {
+                    val parent = file.parentFile
+                    if (parent != null && removedFolderVersions[parent] != versionsBefore[parent]) {
+                        continue
+                    }
+                    if (!pending.containsKey(file) && !cache.containsKey(file)) {
+                        cache[file] = draft
+                    }
+                }
+                warmedUp = true
+            }
+        }
+    }
+
     fun read(hostId: String, sessionId: String): SessionDraft? {
         val file = draftFile(hostId, sessionId)
         synchronized(lock) {
             if (pending.containsKey(file)) return pending[file]?.takeUnless { it.isEmpty }
+            if (cache.containsKey(file)) return cache[file]
+            if (warmedUp) return null
         }
-        if (!file.isFile) return null
-        val saved = runCatching {
-            ModelJson.decodeFromString<Envelope>(file.readText(Charsets.UTF_8))
-        }.getOrNull() ?: return null
-        if (saved.version != VERSION) return null
-        return saved.draft.takeUnless { it.isEmpty }
+        val decoded = readFromDisk(file)
+        synchronized(lock) {
+            if (pending.containsKey(file)) return pending[file]?.takeUnless { it.isEmpty }
+            cache[file] = decoded
+            return decoded
+        }
     }
 
     fun save(hostId: String, sessionId: String, draft: SessionDraft) {
         val file = draftFile(hostId, sessionId)
+        val normalized = draft.takeUnless { it.isEmpty }
         val schedule = synchronized(lock) {
             pending[file] = draft
+            cache[file] = normalized
             if (scheduled) {
                 false
             } else {
@@ -146,11 +199,25 @@ class DraftStore(
     fun remove(hostId: String) {
         val target = hostFolder(hostId)
         synchronized(lock) {
+            removedFolderVersions[target] = (removedFolderVersions[target] ?: 0L) + 1L
             pending.keys.removeAll { it.parentFile == target }
+            cache.keys.removeAll { it.parentFile == target }
         }
         executor.submit {
             if (target.exists()) target.deleteRecursively()
+            synchronized(lock) {
+                cache.keys.removeAll { it.parentFile == target && !pending.containsKey(it) }
+            }
         }.get()
+    }
+
+    private fun readFromDisk(file: File): SessionDraft? {
+        if (!file.isFile) return null
+        val saved = runCatching {
+            ModelJson.decodeFromString<Envelope>(file.readText(Charsets.UTF_8))
+        }.getOrNull() ?: return null
+        if (saved.version != VERSION) return null
+        return saved.draft.takeUnless { it.isEmpty }
     }
 
     private fun writePending() {

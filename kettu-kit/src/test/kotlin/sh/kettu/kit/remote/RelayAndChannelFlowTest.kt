@@ -655,7 +655,7 @@ class RelayAndChannelFlowTest {
             val paired = channel.pair()
             assertEquals("OwnRelayMac", paired.name)
             assertEquals(relayA, paired.relay)
-            assertEquals(HostReach.Relay(originA, null), channel.reachState.value)
+            assertEquals(HostReach.Relay(originA, null, own = true), channel.reachState.value)
             assertEquals(1, dialedCalls.size)
             assertEquals(pinA, dialedCalls[0].second)
             assertFalse(dialedCalls[0].third.contains("token"), "自建中继 connect 消息绝不能携带 token")
@@ -677,7 +677,7 @@ class RelayAndChannelFlowTest {
 
             val reachedB = async {
                 withTimeout(4_000L) {
-                    channel.reachState.first { it == HostReach.Relay(originB, null) }
+                    channel.reachState.first { it == HostReach.Relay(originB, null, own = true) }
                 }
             }
             currentHostTransport?.close()

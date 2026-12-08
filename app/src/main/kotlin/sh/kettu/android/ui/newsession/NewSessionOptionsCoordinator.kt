@@ -23,10 +23,13 @@ import sh.kettu.kit.model.ActiveSpeed
 import sh.kettu.kit.model.AgentOptions
 import sh.kettu.kit.model.ConfigOption
 import sh.kettu.kit.model.ConfigValue
+import sh.kettu.kit.model.KettuCommand
 import sh.kettu.kit.model.SessionSummary
+import sh.kettu.kit.model.SlashCommand
 import sh.kettu.kit.model.activeSpeed
 import sh.kettu.kit.model.applyConfigOptionPick
 import sh.kettu.kit.model.harnessOf
+import sh.kettu.kit.model.mergedWithKettu
 import sh.kettu.kit.model.orderStartOptionIds
 import sh.kettu.kit.model.resolveCrossSpeedPick
 import sh.kettu.kit.model.showing
@@ -79,6 +82,39 @@ internal fun resolveNewSessionOptions(
         )
     }
     return known?.startConfig(picks = picks).orEmpty()
+}
+
+/**
+ * 解析新建会话当前可用的斜杠命令与 Skill 列表：
+ * - Workflow 任务模式或未选定智能体时返回空列表；
+ * - 仅当预热会话 [prepared] 与当前选中的电脑、项目及智能体（[expectedKey] / [preparedForKey] / [agentId]）
+ *   精确匹配时，采用其 `prepared.commands`；
+ * - 过滤掉依赖已有会话上下文的 `/btw`，并与主机的 [kettuCommands] 合并去重。
+ */
+internal fun resolveNewSessionSlashCommands(
+    prepared: SessionSummary?,
+    preparedForKey: String?,
+    expectedKey: String?,
+    agentId: String?,
+    kettuCommands: List<KettuCommand>,
+    isWorkflowMode: Boolean,
+): List<SlashCommand> {
+    if (isWorkflowMode || agentId.isNullOrBlank()) return emptyList()
+    val agentCommands = if (
+        expectedKey != null &&
+        preparedForKey == expectedKey &&
+        prepared != null &&
+        prepared.agentId == agentId
+    ) {
+        prepared.prepared?.commands.orEmpty()
+            .filterNot { it.name.removePrefix("/").equals("btw", ignoreCase = true) }
+    } else {
+        emptyList()
+    }
+    val filteredKettu = kettuCommands.filterNot {
+        it.name.removePrefix("/").equals("btw", ignoreCase = true)
+    }
+    return agentCommands.mergedWithKettu(filteredKettu)
 }
 
 /**

@@ -8,10 +8,13 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -108,6 +111,7 @@ import sh.kettu.kit.model.PendingElicitation
 import sh.kettu.kit.model.PendingPermission
 import sh.kettu.kit.model.PendingQuestion
 import sh.kettu.kit.model.PermissionKind
+import sh.kettu.kit.model.PermissionRisk
 import sh.kettu.kit.model.PlanDiff
 import sh.kettu.kit.model.PlanLine
 import sh.kettu.kit.model.ProblemReportEntry
@@ -120,6 +124,7 @@ import sh.kettu.kit.model.ThreadRequest
 import sh.kettu.kit.model.ToolContent
 import sh.kettu.kit.model.ToolEntry
 import sh.kettu.kit.model.WorkflowSuggestion
+import sh.kettu.kit.model.resolvePermissionRisk
 import kotlin.math.ceil
 
 // ============================================================================
@@ -524,8 +529,11 @@ private fun PermissionRequestBody(
     val firstDiff = remember(tool) {
         tool.content.firstOrNull { it is ToolContent.Diff } as? ToolContent.Diff
     }
+    val risk = remember(request.permission, tool.toolKind) {
+        resolvePermissionRisk(request.permission, tool.toolKind)
+    }
     val presentation = remember(tool) { buildPermissionRequestPresentation(tool) }
-    val orderedOptions = remember(options) { orderPermissionOptions(options) }
+    val orderedOptions = remember(options, risk) { orderPermissionOptions(options, risk) }
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         // Clarify what kind of permission is being requested above the target preview.
@@ -547,6 +555,10 @@ private fun PermissionRequestBody(
                 if (diff.deletions > 0) {
                     Text("−${diff.deletions}", style = KettuType.code.copy(fontSize = 12.sp), color = colors.removed)
                 }
+            }
+            if (risk != PermissionRisk.SAFE) {
+                Spacer(modifier = Modifier.weight(1f))
+                PermissionRiskTag(risk = risk)
             }
         }
 
@@ -571,8 +583,9 @@ private fun PermissionRequestBody(
         }
 
         // Tool reason or context description (selectable and expandable when long).
-        if (!presentation.reason.isNullOrBlank()) {
-            RequestReasonQuote(presentation.reason)
+        val reasonText = presentation.reason ?: request.permission.reason?.trim()?.takeIf { it.isNotEmpty() }
+        if (!reasonText.isNullOrBlank()) {
+            RequestReasonQuote(reasonText)
         }
 
         // Reject-with-note input flow.
@@ -605,17 +618,37 @@ private fun PermissionRequestBody(
             )
         } else {
             if (orderedOptions.isEmpty()) {
-                AdaptiveRequestActionBar(
-                    compact = compact,
-                    secondaryText = KettuStrings.t("Reject"),
-                    secondaryStyle = KettuButtonStyle.Danger,
-                    secondaryIcon = KettuIcon.Close,
-                    onSecondaryClick = { onAnswer("reject_once", emptyMap()) },
-                    primaryText = KettuStrings.t("Allow"),
-                    primaryStyle = KettuButtonStyle.Primary,
-                    primaryIcon = KettuIcon.Check,
-                    onPrimaryClick = { onAnswer("allow_once", emptyMap()) },
-                )
+                if (risk == PermissionRisk.DESTRUCTIVE) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        PermissionActionCardButton(
+                            label = KettuStrings.t("Allow once"),
+                            description = null,
+                            role = PermissionActionRole.DestructiveAllow,
+                            onClick = { onAnswer("allow_once", emptyMap()) },
+                        )
+                        PermissionActionCardButton(
+                            label = KettuStrings.t("Deny"),
+                            description = null,
+                            role = PermissionActionRole.Destructive,
+                            onClick = { onAnswer("reject_once", emptyMap()) },
+                        )
+                    }
+                } else {
+                    AdaptiveRequestActionBar(
+                        compact = compact,
+                        secondaryText = KettuStrings.t("Reject"),
+                        secondaryStyle = KettuButtonStyle.Danger,
+                        secondaryIcon = KettuIcon.Close,
+                        onSecondaryClick = { onAnswer("reject_once", emptyMap()) },
+                        primaryText = KettuStrings.t("Allow"),
+                        primaryStyle = KettuButtonStyle.Primary,
+                        primaryIcon = KettuIcon.Check,
+                        onPrimaryClick = { onAnswer("allow_once", emptyMap()) },
+                    )
+                }
             } else {
                 // Render every protocol-provided permission option as a full-width multi-line button
                 // so narrow phone screens never clip scope labels or descriptions.
@@ -2450,6 +2483,31 @@ internal fun SelectableOptionCard(
 }
 
 @Composable
+private fun PermissionRiskTag(risk: PermissionRisk) {
+    val colors = Palette.colors
+    val isDestructive = risk == PermissionRisk.DESTRUCTIVE
+    val fg = if (isDestructive) colors.dangerStrong else colors.att
+    val bg = if (isDestructive) colors.dangerTint else colors.attTint
+    val borderColor = if (isDestructive) colors.dangerBorder else colors.attRing
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(bg)
+            .border(0.5.dp, borderColor, RoundedCornerShape(6.dp))
+            .padding(horizontal = 7.dp, vertical = 2.5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        KettuIconView(icon = KettuIcon.Alert, size = 12.dp, tint = fg)
+        Text(
+            text = KettuStrings.t(if (isDestructive) "Destructive" else "Risky"),
+            style = KettuType.tag.copy(fontWeight = FontWeight.Medium),
+            color = fg,
+        )
+    }
+}
+
+@Composable
 private fun PermissionActionCardButton(
     label: String,
     description: String?,
@@ -2459,35 +2517,43 @@ private fun PermissionActionCardButton(
 ) {
     val colors = Palette.colors
     val shape = RoundedCornerShape(12.dp)
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
     val bg = when (role) {
         PermissionActionRole.Primary -> colors.primaryBg
         PermissionActionRole.Secondary -> colors.subtle
         PermissionActionRole.Destructive -> colors.dangerTint
+        PermissionActionRole.DestructiveAllow -> if (pressed) colors.dangerTint else colors.card
     }
     val border = when (role) {
         PermissionActionRole.Primary -> BorderStroke(1.dp, colors.control.copy(alpha = 0.28f))
         PermissionActionRole.Secondary -> BorderStroke(0.75.dp, colors.lineStrong)
         PermissionActionRole.Destructive -> BorderStroke(0.85.dp, colors.dangerBorder)
+        PermissionActionRole.DestructiveAllow -> BorderStroke(0.75.dp, colors.line)
     }
     val titleColor = when (role) {
         PermissionActionRole.Primary -> colors.primaryInk
         PermissionActionRole.Secondary -> colors.ink
         PermissionActionRole.Destructive -> colors.dangerStrong
+        PermissionActionRole.DestructiveAllow -> colors.dangerStrong
     }
     val descColor = when (role) {
         PermissionActionRole.Primary -> colors.primaryInk.copy(alpha = 0.85f)
         PermissionActionRole.Secondary -> colors.ink2
         PermissionActionRole.Destructive -> colors.danger.copy(alpha = 0.9f)
+        PermissionActionRole.DestructiveAllow -> colors.danger.copy(alpha = 0.9f)
     }
     val icon = when (role) {
         PermissionActionRole.Primary -> KettuIcon.Check
         PermissionActionRole.Secondary -> KettuIcon.CheckDouble
         PermissionActionRole.Destructive -> KettuIcon.Close
+        PermissionActionRole.DestructiveAllow -> KettuIcon.Check
     }
     val iconTint = when (role) {
         PermissionActionRole.Primary -> colors.primaryInk
         PermissionActionRole.Secondary -> colors.ok
         PermissionActionRole.Destructive -> colors.dangerStrong
+        PermissionActionRole.DestructiveAllow -> colors.dangerStrong
     }
 
     Surface(
@@ -2495,7 +2561,11 @@ private fun PermissionActionCardButton(
             .fillMaxWidth()
             .heightIn(min = 44.dp)
             .clip(shape)
-            .clickable(onClick = onClick),
+            .clickable(
+                interactionSource = interactionSource,
+                indication = if (role == PermissionActionRole.DestructiveAllow) null else LocalIndication.current,
+                onClick = onClick,
+            ),
         shape = shape,
         color = bg,
         border = border,
@@ -3466,8 +3536,16 @@ private fun BotWorkRequestBody(
     onOpenSession: (() -> Unit)?,
 ) {
     val entry = request.entry
-    val options = entry.permission?.options.orEmpty()
+    val permission = entry.permission
+    val options = permission?.options.orEmpty()
+    val risk = permission?.let { resolvePermissionRisk(it, entry.toolKind) } ?: PermissionRisk.SAFE
+    val isDestructive = risk == PermissionRisk.DESTRUCTIVE
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (risk != PermissionRisk.SAFE) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                PermissionRiskTag(risk = risk)
+            }
+        }
         RequestResourceRow(
             icon = toolKindIcon(entry.toolKind),
             title = entry.toolTitle.ifBlank { KettuStrings.t("Work approval") },
@@ -3475,26 +3553,52 @@ private fun BotWorkRequestBody(
         )
         if (!entry.reason.isNullOrBlank()) RequestReasonQuote(entry.reason!!)
         if (entry.workHostId == null && options.isNotEmpty()) {
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                val denyOpt = options.firstOrNull { !it.kind.allows }
-                val allowOpt = options.firstOrNull { it.kind.allows }
-                if (denyOpt != null) {
-                    KettuButton(
-                        text = denyOpt.name.ifBlank { KettuStrings.t("Decline") },
-                        onClick = { onAnswer(denyOpt.kind.rawValue, mapOf("optionId" to denyOpt.id)) },
-                        style = KettuButtonStyle.Subtle,
-                        modifier = Modifier.weight(1f),
-                        compact = compact,
-                    )
+            val denyOpt = options.firstOrNull { !it.kind.allows }
+            val allowOpt = if (isDestructive) {
+                options.firstOrNull { it.kind == PermissionKind.ALLOW_ONCE }
+                    ?: options.firstOrNull { it.kind.allows && it.kind != PermissionKind.ALLOW_ALWAYS }
+            } else {
+                options.firstOrNull { it.kind.allows }
+            }
+            if (isDestructive) {
+                Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (allowOpt != null) {
+                        PermissionActionCardButton(
+                            label = allowOpt.name.ifBlank { KettuStrings.t("Allow once") },
+                            description = allowOpt.description,
+                            role = PermissionActionRole.DestructiveAllow,
+                            onClick = { onAnswer(allowOpt.kind.rawValue, mapOf("optionId" to allowOpt.id)) },
+                        )
+                    }
+                    if (denyOpt != null) {
+                        PermissionActionCardButton(
+                            label = denyOpt.name.ifBlank { KettuStrings.t("Decline") },
+                            description = denyOpt.description,
+                            role = PermissionActionRole.Destructive,
+                            onClick = { onAnswer(denyOpt.kind.rawValue, mapOf("optionId" to denyOpt.id)) },
+                        )
+                    }
                 }
-                if (allowOpt != null) {
-                    KettuButton(
-                        text = allowOpt.name.ifBlank { KettuStrings.t("Allow once") },
-                        onClick = { onAnswer(allowOpt.kind.rawValue, mapOf("optionId" to allowOpt.id)) },
-                        style = KettuButtonStyle.Primary,
-                        modifier = Modifier.weight(1.2f),
-                        compact = compact,
-                    )
+            } else {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (denyOpt != null) {
+                        KettuButton(
+                            text = denyOpt.name.ifBlank { KettuStrings.t("Decline") },
+                            onClick = { onAnswer(denyOpt.kind.rawValue, mapOf("optionId" to denyOpt.id)) },
+                            style = KettuButtonStyle.Subtle,
+                            modifier = Modifier.weight(1f),
+                            compact = compact,
+                        )
+                    }
+                    if (allowOpt != null) {
+                        KettuButton(
+                            text = allowOpt.name.ifBlank { KettuStrings.t("Allow once") },
+                            onClick = { onAnswer(allowOpt.kind.rawValue, mapOf("optionId" to allowOpt.id)) },
+                            style = KettuButtonStyle.Primary,
+                            modifier = Modifier.weight(1.2f),
+                            compact = compact,
+                        )
+                    }
                 }
             }
         } else if (onOpenSession != null) {

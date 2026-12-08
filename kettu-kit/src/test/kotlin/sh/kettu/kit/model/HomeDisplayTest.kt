@@ -1,6 +1,8 @@
 package sh.kettu.kit.model
 
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import java.util.Locale
 
@@ -14,6 +16,7 @@ class HomeDisplayTest {
         assertEquals("homeProjectStyle", HomeDisplayStorageKeys.PROJECT_STYLE)
         assertEquals("homeProjectSort", HomeDisplayStorageKeys.PROJECT_SORT)
         assertEquals("homeShowEmptyProjects", HomeDisplayStorageKeys.SHOW_EMPTY_PROJECTS)
+        assertEquals("homeShowBots", HomeDisplayStorageKeys.SHOW_BOTS)
         assertEquals("homeFlatProjectOrder", HomeDisplayStorageKeys.FLAT_PROJECT_ORDER)
 
         assertEquals(HomeProjectLayout.COMPUTER, HomeProjectLayout.fromRawValue(null))
@@ -335,5 +338,24 @@ class HomeDisplayTest {
         // maxShown 为 0 时仅保留保活项
         val zeroLimit = limitHomeTreeRows(long, maxShown = 0) { it.active }
         assertEquals(listOf("s2", "s7", "s9"), zeroLimit.map { it.id })
+    }
+
+    @Test
+    fun `resolveHomeShowBots 与 shouldShowHomeBotsSection 严格遵守方案 A1 规则`() {
+        // 默认自动态（未手动切换）：0 个 Bot 时不占位，有 Bot 时默认显示
+        assertFalse(resolveHomeShowBots(preference = null, hasBots = false))
+        assertFalse(shouldShowHomeBotsSection(preference = null, hasBots = false, hasOnlineHost = true))
+        assertTrue(resolveHomeShowBots(preference = null, hasBots = true))
+        assertTrue(shouldShowHomeBotsSection(preference = null, hasBots = true, hasOnlineHost = false))
+        assertTrue(shouldShowHomeBotsSection(preference = null, hasBots = true, hasOnlineHost = true))
+
+        // 显式关闭：无论是否有 Bot 或在线主机，首页一律彻底隐藏
+        assertFalse(resolveHomeShowBots(preference = false, hasBots = true))
+        assertFalse(shouldShowHomeBotsSection(preference = false, hasBots = true, hasOnlineHost = true))
+
+        // 显式开启：有在线主机时允许 0 个 Bot 展示新建入口，全离线且无 Bot 时不画空壳
+        assertTrue(resolveHomeShowBots(preference = true, hasBots = false))
+        assertTrue(shouldShowHomeBotsSection(preference = true, hasBots = false, hasOnlineHost = true))
+        assertFalse(shouldShowHomeBotsSection(preference = true, hasBots = false, hasOnlineHost = false))
     }
 }

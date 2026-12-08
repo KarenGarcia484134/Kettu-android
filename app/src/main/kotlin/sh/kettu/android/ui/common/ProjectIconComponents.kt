@@ -514,8 +514,20 @@ fun DashedFolderMark(
     color: Color = Palette.colors.iconInk,
     modifier: Modifier = Modifier,
 ) {
+    val density = LocalDensity.current
     val scaledPath = remember { Path() }
+    val composePath = remember(scaledPath) { scaledPath.asComposePath() }
     val matrix = remember { Matrix() }
+    val stroke = remember(density) {
+        with(density) {
+            val dashPx = 2.dp.toPx()
+            Stroke(
+                width = 1.15.dp.toPx(),
+                cap = StrokeCap.Round,
+                pathEffect = PathEffect.dashPathEffect(floatArrayOf(dashPx, dashPx)),
+            )
+        }
+    }
     Canvas(modifier = modifier.size(size)) {
         val scale = min(this.size.width, this.size.height) / 24f
         val dx = (this.size.width - 24f * scale) / 2f
@@ -525,15 +537,10 @@ fun DashedFolderMark(
         matrix.postTranslate(dx, dy)
         scaledPath.set(ProjectFolderVectorPaths.dashedOutline)
         scaledPath.transform(matrix)
-        val dashPx = 2.dp.toPx()
         drawPath(
-            path = scaledPath.asComposePath(),
+            path = composePath,
             color = color,
-            style = Stroke(
-                width = 1.15.dp.toPx(),
-                cap = StrokeCap.Round,
-                pathEffect = PathEffect.dashPathEffect(floatArrayOf(dashPx, dashPx)),
-            ),
+            style = stroke,
         )
     }
 }
