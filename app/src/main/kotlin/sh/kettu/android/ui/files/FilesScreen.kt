@@ -880,7 +880,7 @@ fun FileViewerScreen(
                 modifier = Modifier
                     .clip(RoundedCornerShape(6.dp))
                     .clickable {
-                        clipboard.setText(AnnotatedString(filePath))
+                        clipboard.setText(AnnotatedString(FilePath.absolutePath(projectPath, filePath)))
                         app.showToast(KettuStrings.t("Path copied"))
                     }
                     .padding(horizontal = 6.dp, vertical = 3.dp),

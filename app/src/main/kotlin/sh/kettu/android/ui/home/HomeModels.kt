@@ -230,13 +230,28 @@ internal data class HomeProject(
          */
         fun rowsForHost(host: HostModel, state: HostUiState): List<HomeProject> {
             val tree = buildHostHomeTree(host, state)
+            val activeProjects = state.projects.filter { it.archivedAt == null }
+            val activePaths = activeProjects.mapTo(HashSet()) { it.path }
+            val folderToOwner = HashMap<String, String>()
+            for (project in activeProjects) {
+                folderToOwner.putIfAbsent(project.path, project.path)
+                project.folders?.forEach { folder ->
+                    folderToOwner.putIfAbsent(folder, project.path)
+                }
+            }
             val byPath = HashMap<String, MutableList<HomeNode>>()
             val scratch = mutableListOf<HomeNode>()
             for (node in tree) {
-                if (node.scratch) scratch.add(node)
-                else byPath.getOrPut(node.projectPath) { mutableListOf() }.add(node)
+                if (node.scratch) {
+                    scratch.add(node)
+                } else {
+                    val owner = folderToOwner[node.projectPath]
+                        ?: node.session?.projectOwner?.takeIf { it in activePaths }
+                        ?: node.projectPath
+                    byPath.getOrPut(owner) { mutableListOf() }.add(node)
+                }
             }
-            val out = ArrayList<HomeProject>(state.projects.size + 1)
+            val out = ArrayList<HomeProject>(activeProjects.size + 1)
             if (scratch.isNotEmpty()) {
                 out.add(
                     HomeProject(
@@ -247,8 +262,7 @@ internal data class HomeProject(
                     ),
                 )
             }
-            for (project in state.projects) {
-                if (project.archivedAt != null) continue
+            for (project in activeProjects) {
                 val list = byPath[project.path].orEmpty().sortedWith(latestFirst)
                 out.add(HomeProject(host = host, hostState = state, project = project, nodes = list))
             }

@@ -29,6 +29,8 @@ internal data class HomeChild(
     val level: Int = 1,
     val subagents: List<SessionSummary> = emptyList(),
     val startedHere: Boolean = false,
+    val nestedSubagentLastExecutedAt: Double = 0.0,
+    val nestedSubagentBackground: Boolean = false,
 ) {
     val id: String
         get() = when {
@@ -60,6 +62,19 @@ internal data class HomeChild(
             }
             return own || subagents.any { it.isWorking }
         }
+
+    val hasBackgroundWork: Boolean
+        get() = (session?.hasBackgroundWork == true) ||
+            nestedSubagentBackground ||
+            subagents.any { it.hasBackgroundWork }
+
+    val lastExecutedAt: Double
+        get() = maxOf(
+            session?.lastExecutedAt ?: 0.0,
+            step?.startedAt ?: 0.0,
+            nestedSubagentLastExecutedAt,
+            subagents.maxOfOrNull { it.lastExecutedAt } ?: 0.0,
+        )
 }
 
 /** Priority bucket: NeedsYou > Running > Recent. */
@@ -73,6 +88,8 @@ internal data class HomeNode(
     val task: TaskSummary? = null,
     val children: List<HomeChild> = emptyList(),
     val subagents: List<SessionSummary> = emptyList(),
+    val nestedSubagentLastExecutedAt: Double = 0.0,
+    val nestedSubagentBackground: Boolean = false,
 ) : ProjectOrderItem {
     val parentId: String get() = session?.id ?: task?.id ?: ""
     val id: String get() = "${host.id}/$parentId"
@@ -96,10 +113,15 @@ internal data class HomeNode(
         }
 
     override val updatedAt: Double
-        get() = when {
-            session != null -> session.updatedAt
-            task != null -> maxOf(task.updatedAt, children.firstOrNull { it.startedHere }?.session?.updatedAt ?: 0.0)
-            else -> 0.0
+        get() {
+            val own = when {
+                session != null -> session.lastExecutedAt
+                task != null -> task.updatedAt
+                else -> 0.0
+            }
+            val subMax = maxOf(nestedSubagentLastExecutedAt, subagents.maxOfOrNull { it.lastExecutedAt } ?: 0.0)
+            val childMax = children.maxOfOrNull { it.lastExecutedAt } ?: 0.0
+            return maxOf(own, subMax, childMax)
         }
 
     override val pinnedAt: Double?
@@ -130,6 +152,16 @@ internal data class HomeNode(
     val needsYou: Boolean get() = ownWaits || askingSubagent != null || children.any { it.waits }
 
     val running: Boolean get() = ownRuns || subagents.any { it.isWorking } || children.any { it.running }
+
+    val hasBackgroundWork: Boolean
+        get() = (session?.hasBackgroundWork == true) ||
+            nestedSubagentBackground ||
+            subagents.any { it.hasBackgroundWork } ||
+            children.any { it.hasBackgroundWork }
+
+    /** 是否属于首页顶部「正在运行」分类（包含运行中、启动中、等待审批与后台运行中的会话/任务）。 */
+    val isActiveRunning: Boolean
+        get() = needsYou || running || task?.status == TaskStatus.RUNNING || hasBackgroundWork
 
     val isUnread: Boolean
         get() = (session?.attention == SessionAttention.UNREAD) ||
@@ -214,6 +246,12 @@ internal val SessionSummary.isWaitingUser: Boolean
 internal val SessionSummary.isWorking: Boolean
     get() = status.isRunning || status == SessionStatus.STARTING
 
+internal val SessionSummary.hasBackgroundWork: Boolean
+    get() = stillRunning != null || (status == SessionStatus.RUNNING && phase == "waiting_background")
+
+internal val SessionSummary.lastExecutedAt: Double
+    get() = maxOf(updatedAt, turnStartedAt ?: 0.0, lastTurn?.endedAt ?: 0.0)
+
 internal val SessionSummary.displayTitle: String
     get() = title?.takeIf { it.isNotBlank() } ?: KettuStrings.t("Untitled session")
 
@@ -238,11 +276,34 @@ internal fun buildHostHomeTree(host: HostModel, state: HostUiState): List<HomeNo
     kids.values.forEach { list -> list.sortWith(compareBy<SessionSummary> { it.createdAt }.thenBy { it.id }) }
     agents.values.forEach { list -> list.sortWith(compareBy<SessionSummary> { it.createdAt }.thenBy { it.id }) }
 
+    fun nestedSubagentStats(parentId: String, seen: MutableSet<String> = mutableSetOf()): Pair<Double, Boolean> {
+        var latest = 0.0
+        var bg = false
+        for (sub in agents[parentId].orEmpty()) {
+            if (!seen.add(sub.id)) continue
+            if (sub.lastExecutedAt > latest) latest = sub.lastExecutedAt
+            if (sub.hasBackgroundWork) bg = true
+            val (nestedLatest, nestedBg) = nestedSubagentStats(sub.id, seen)
+            if (nestedLatest > latest) latest = nestedLatest
+            if (nestedBg) bg = true
+        }
+        return latest to bg
+    }
+
     fun collectChildren(parentId: String, level: Int, seen: MutableSet<String>): List<HomeChild> {
         val out = mutableListOf<HomeChild>()
         for (child in kids[parentId].orEmpty()) {
             if (!seen.add(child.id)) continue
-            out.add(HomeChild(session = child, level = level, subagents = agents[child.id].orEmpty()))
+            val (subLatest, subBg) = nestedSubagentStats(child.id)
+            out.add(
+                HomeChild(
+                    session = child,
+                    level = level,
+                    subagents = agents[child.id].orEmpty(),
+                    nestedSubagentLastExecutedAt = subLatest,
+                    nestedSubagentBackground = subBg,
+                ),
+            )
             out.addAll(collectChildren(child.id, 2, seen))
         }
         for (sub in agents[parentId].orEmpty()) {
@@ -274,6 +335,7 @@ internal fun buildHostHomeTree(host: HostModel, state: HostUiState): List<HomeNo
         if (s.id in startedFrom) continue
         val seen = mutableSetOf(s.id)
         val childRows = collectChildren(s.id, 1, seen)
+        val (subLatest, subBg) = nestedSubagentStats(s.id)
         nodes.add(
             HomeNode(
                 host = host,
@@ -281,6 +343,8 @@ internal fun buildHostHomeTree(host: HostModel, state: HostUiState): List<HomeNo
                 session = s,
                 children = childRows,
                 subagents = agents[s.id].orEmpty(),
+                nestedSubagentLastExecutedAt = subLatest,
+                nestedSubagentBackground = subBg,
             ),
         )
     }
@@ -292,12 +356,15 @@ internal fun buildHostHomeTree(host: HostModel, state: HostUiState): List<HomeNo
         val originSummary = originId?.let { byId[it] }
         if (originSummary != null) {
             seen.add(originSummary.id)
+            val (subLatest, subBg) = nestedSubagentStats(originSummary.id)
             childRows.add(
                 HomeChild(
                     session = originSummary,
                     level = 1,
                     subagents = agents[originSummary.id].orEmpty(),
                     startedHere = true,
+                    nestedSubagentLastExecutedAt = subLatest,
+                    nestedSubagentBackground = subBg,
                 ),
             )
             childRows.addAll(collectChildren(originSummary.id, 2, seen))
@@ -308,7 +375,17 @@ internal fun buildHostHomeTree(host: HostModel, state: HostUiState): List<HomeNo
         for (step in startedSteps) {
             val stepSession = step.sessionId?.let { byId[it] }
             val stepSubagents = step.sessionId?.let { agents[it].orEmpty() } ?: emptyList()
-            childRows.add(HomeChild(session = stepSession, step = step, level = 1, subagents = stepSubagents))
+            val (stepSubLatest, stepSubBg) = step.sessionId?.let { nestedSubagentStats(it) } ?: (0.0 to false)
+            childRows.add(
+                HomeChild(
+                    session = stepSession,
+                    step = step,
+                    level = 1,
+                    subagents = stepSubagents,
+                    nestedSubagentLastExecutedAt = stepSubLatest,
+                    nestedSubagentBackground = stepSubBg,
+                ),
+            )
             val sid = step.sessionId
             if (sid != null && seen.add(sid)) {
                 childRows.addAll(collectChildren(sid, 2, seen))

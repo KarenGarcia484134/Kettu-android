@@ -240,6 +240,45 @@ object FilePath {
 
     fun name(path: String): String = path.substringAfterLast('/')
 
+    /**
+     * 将项目根路径与文件相对路径拼接为宿主机完整绝对路径；
+     * 若 [filePath] 本身已是绝对路径（POSIX `/`、Windows 盘符或 UNC `\\`），直接原样返回；
+     * 完整保留文件名中合法的前导/尾随空格与反斜杠等 POSIX 字符。
+     */
+    fun absolutePath(projectPath: String, filePath: String): String {
+        if (filePath.isEmpty()) return projectPath
+        if (projectPath.isEmpty()) return filePath
+
+        val isWindows = isWindowsPath(projectPath)
+        if (isAbsolute(filePath, isWindows)) return filePath
+        val sep = if (isWindows) '\\' else '/'
+        val base = if (isWindows) projectPath.trimEnd('\\', '/') else projectPath.trimEnd('/')
+        val rel = if (isWindows) {
+            filePath.trimStart('\\', '/').replace('/', '\\')
+        } else {
+            filePath.trimStart('/')
+        }
+        if (rel.isEmpty()) return projectPath
+        return if (base.isEmpty()) "$sep$rel" else "$base$sep$rel"
+    }
+
+    private fun isWindowsPath(path: String): Boolean {
+        if (path.startsWith("\\\\")) return true
+        return path.length >= 2 &&
+            path[0].isLetter() &&
+            path[1] == ':' &&
+            (path.length == 2 || path[2] == '\\' || path[2] == '/')
+    }
+
+    private fun isAbsolute(path: String, windowsHost: Boolean): Boolean {
+        if (!windowsHost) return path.startsWith("/")
+        if (path.startsWith("\\\\")) return true
+        return path.length >= 3 &&
+            path[0].isLetter() &&
+            path[1] == ':' &&
+            (path[2] == '\\' || path[2] == '/')
+    }
+
     /** 根目录文件返回空串 `""`。 */
     fun folder(path: String): String {
         val idx = path.lastIndexOf('/')

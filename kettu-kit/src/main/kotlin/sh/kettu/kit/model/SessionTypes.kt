@@ -940,12 +940,25 @@ data class PreparedInfo(
     val openedAt: Double,
 )
 
+/** Background work currently running for a session (commands, subagents, monitors, or schedules). */
+@Serializable
+data class StillRunning(
+    val commands: Int = 0,
+    val subagents: Int = 0,
+    val monitors: Int? = null,
+    val scheduled: Int? = null,
+    val reportsBack: Boolean = false,
+    val unnamed: Boolean? = null,
+)
+
 /** 会话列表中的单条会话摘要。 */
 @Serializable
 data class SessionSummary(
     val id: String,
     val agentId: String,
     val projectPath: String,
+    /** Primary path of the owning project when `projectPath` is an additional source folder. */
+    val projectOwner: String? = null,
     val scratch: Boolean = false,
     val title: String? = null,
     val status: SessionStatus,
@@ -974,6 +987,10 @@ data class SessionSummary(
     val plan: PlanProgress? = null,
     /** 当前运行轮次开始时间（毫秒）。 */
     val turnStartedAt: Double? = null,
+    /** 当前运行回合所处阶段（如 thinking / writing / waiting_background），旧主机为空。 */
+    val phase: String? = null,
+    /** 后台持续运行中的命令、子代理、监控或定时任务，旧主机为空。 */
+    val stillRunning: StillRunning? = null,
     /** 若会话运行在 Worktree 中则非空。 */
     val worktree: SessionWorktree? = null,
     /** 上一轮结束原因（限额/出错/取消/正常完成等）。 */

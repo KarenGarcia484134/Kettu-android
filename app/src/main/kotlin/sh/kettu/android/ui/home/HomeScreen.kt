@@ -338,6 +338,35 @@ fun HomeScreen(
         globalNeeds.filter { it.host.id in scopedHostIds }
     }
     val runningNodes = remember(visibleNodes) { visibleNodes.filter { it.group == HomeGroup.Running } }
+    val onlineRunningHostIds = visiblePairs
+        .filter { (_, state) -> state.effectiveLinkVisual(nowMs) == HostLinkVisual.Online }
+        .map { it.first.id }
+        .toSet()
+    val activeRunningItems = remember(visiblePairs, onlineRunningHostIds) {
+        visiblePairs
+            .filter { (host, _) -> host.id in onlineRunningHostIds }
+            .flatMap { (host, state) ->
+                HomeProject.rowsForHost(host, state).flatMap { projectItem ->
+                    projectItem.nodes
+                        .filter { it.isActiveRunning }
+                        .map { node -> projectItem to node }
+                }
+            }.sortedWith(
+                Comparator { a, b ->
+                    val cmp = b.second.updatedAt.compareTo(a.second.updatedAt)
+                    if (cmp != 0) cmp else a.second.id.compareTo(b.second.id)
+                },
+            )
+    }
+    val runningSectionOpen = appState.isHomeFoldOpen("running", defaultOpen = true)
+    LaunchedEffect(activeRunningItems, runningSectionOpen) {
+        val current = openedSwipeKey
+        if (current != null && current.startsWith("run_")) {
+            if (!runningSectionOpen || activeRunningItems.none { "run_${it.second.id}" == current }) {
+                openedSwipeKey = null
+            }
+        }
+    }
     val readyCount = remember(visibleNodes) {
         visibleNodes.count { classifyOverviewBucket(it) == OverviewBucket.Ready }
     }
@@ -506,6 +535,60 @@ fun HomeScreen(
                 )
             }
         } else {
+            // 2.5 正在运行的会话分类（位于项目栏最上面，按最后执行时间降序，同时保留在原项目内）
+            if (!editing && activeRunningItems.isNotEmpty()) {
+                item(key = "home_running_header") {
+                    HomeRunningSectionHeader(
+                        count = activeRunningItems.size,
+                        expanded = runningSectionOpen,
+                        onToggle = {
+                            if (runningSectionOpen && openedSwipeKey?.startsWith("run_") == true) {
+                                openedSwipeKey = null
+                            }
+                            app.setHomeFold("running", !runningSectionOpen)
+                        },
+                    )
+                }
+                if (runningSectionOpen) {
+                    items(activeRunningItems, key = { "running_${it.second.id}" }) { (projectItem, node) ->
+                        val visual = projectItem.hostState.effectiveLinkVisual(nowMs)
+                        val subtitle = if (several) {
+                            "${projectItem.displayName} · ${projectItem.hostState.name}"
+                        } else {
+                            projectItem.displayName
+                        }
+                        HomeTreeSessionRow(
+                            node = node,
+                            online = visual == HostLinkVisual.Online,
+                            offline = visual == HostLinkVisual.Offline,
+                            nowMs = nowMs,
+                            openedSwipeKey = openedSwipeKey,
+                            onOpenedSwipeKeyChange = { openedSwipeKey = it },
+                            onOpenSession = { sid ->
+                                onNavigate(AppRoute.Session(SessionRef(projectItem.host.id, sid)))
+                            },
+                            onOpenTask = { tid ->
+                                onNavigate(AppRoute.Task(TaskRef(projectItem.host.id, tid)))
+                            },
+                            onPinSession = { s -> projectItem.host.togglePinSession(s.id, !s.isPinned) },
+                            onMarkSessionReadToggle = { s -> projectItem.host.markSessionUnread(s.id, !s.isUnread) },
+                            onRenameSession = { s ->
+                                renamingSession = projectItem.host to s
+                                renameText = s.title.orEmpty()
+                            },
+                            onArchiveSession = { s -> projectItem.host.archiveSession(s.id) },
+                            onDeleteSession = { s -> pendingDeleteSession = projectItem.host to s },
+                            onPinTask = { t -> projectItem.host.togglePinTask(t.id, t.pinnedAt == null) },
+                            onArchiveTask = { t -> projectItem.host.archiveTask(t.id, true) },
+                            onDeleteTask = { t -> pendingDeleteTask = projectItem.host to t },
+                            leadingPadding = 20.dp,
+                            subtitle = subtitle,
+                            swipeKeyPrefix = "run",
+                        )
+                    }
+                }
+            }
+
             // 3. Projects 标题栏与 M1 展示配置菜单（编辑态替换为蓝色 Done）
             item(key = "home_projects_header") {
                 HomeProjectsSectionBar(

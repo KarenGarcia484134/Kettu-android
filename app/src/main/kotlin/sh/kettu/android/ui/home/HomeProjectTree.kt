@@ -43,6 +43,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import sh.kettu.android.app.HostUiState
@@ -73,6 +74,7 @@ import sh.kettu.kit.model.LastTurn
 import sh.kettu.kit.model.ProjectSessionOrder
 import sh.kettu.kit.model.SessionSort
 import sh.kettu.kit.model.SessionSummary
+import sh.kettu.kit.model.TaskStatus
 import sh.kettu.kit.model.TaskSummary
 import sh.kettu.kit.model.limitHomeTreeRows
 
@@ -651,14 +653,66 @@ private fun HomeTreeHostPill(
 }
 
 /**
- * 展开树单行子会话/任务（minHeight 40.dp，左侧缩进 50.dp 精准对齐项目名首字母）：
+ * 首页顶部「正在运行」分类标题栏：展示名称、数量与折叠箭头，点击切换折叠态。
+ */
+@Composable
+internal fun HomeRunningSectionHeader(
+    count: Int,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = Palette.colors
+    val kettuHaptics = rememberKettuHaptics()
+    val chevronRotation by animateFloatAsState(
+        targetValue = if (expanded) 0f else -90f,
+        animationSpec = tween(durationMillis = 180),
+        label = "home_running_chevron",
+    )
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clickable {
+                kettuHaptics.segmentTick()
+                onToggle()
+            }
+            .padding(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(
+            text = KettuStrings.t("Running"),
+            style = KettuType.section,
+            color = colors.ink2,
+            maxLines = 1,
+            softWrap = false,
+        )
+        Text(
+            text = count.toString(),
+            style = KettuType.section.copy(fontWeight = FontWeight.Normal).tabular,
+            color = colors.faint,
+            maxLines = 1,
+            softWrap = false,
+        )
+        KettuIconView(
+            icon = KettuIcon.ChevronDown,
+            size = 13.dp,
+            tint = colors.faint,
+            modifier = Modifier.graphicsLayer { rotationZ = chevronRotation },
+        )
+    }
+}
+
+/**
+ * 展开树单行子会话/任务（minHeight 40.dp，默认左侧缩进 50.dp 精准对齐项目名首字母；
+ * 复用于首页顶部「正在运行」分类时可传入 `leadingPadding = 20.dp` 与所属项目 `subtitle`）：
  * - 左侧 `20.dp` 槽内放 `18.dp` Agent 彩色图标或 Workflow 分段进度环（无白圆壳）+ `10.dp` 间距 + 单行标题（`15.sp`，未读加粗）；
  * - 行尾紧凑状态：置顶标记 / 子会话胶囊 `↳ N`（不做三层缩进）+ Waiting / Running(可选 Plan 环 + 九点阵) / Limit / Failed / Unread / 相对时间；
  * - 支持左滑归档/删除、右滑置顶/标未读、长按完整原生会话菜单及 RowDust 消散锚点。
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun HomeTreeSessionRow(
+internal fun HomeTreeSessionRow(
     node: HomeNode,
     online: Boolean,
     offline: Boolean,
@@ -675,6 +729,9 @@ private fun HomeTreeSessionRow(
     onPinTask: (TaskSummary) -> Unit,
     onArchiveTask: (TaskSummary) -> Unit,
     onDeleteTask: (TaskSummary) -> Unit,
+    leadingPadding: Dp = 50.dp,
+    subtitle: String? = null,
+    swipeKeyPrefix: String = "tsess",
 ) {
     val colors = Palette.colors
     val haptic = LocalHapticFeedback.current
@@ -738,7 +795,7 @@ private fun HomeTreeSessionRow(
     )
 
     SwipeRevealRow(
-        itemKey = "tsess_${node.id}",
+        itemKey = "${swipeKeyPrefix}_${node.id}",
         openedKey = openedSwipeKey,
         onOpenedKeyChange = onOpenedSwipeKeyChange,
         leadingActions = leadingActions,
@@ -769,7 +826,7 @@ private fun HomeTreeSessionRow(
                         },
                     )
                     .alpha(if (offline) 0.5f else 1f)
-                    .padding(start = 50.dp, end = 20.dp, top = 4.dp, bottom = 4.dp),
+                    .padding(start = leadingPadding, end = 20.dp, top = 4.dp, bottom = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
@@ -789,18 +846,31 @@ private fun HomeTreeSessionRow(
                     }
                 }
 
-                // 单行标题（15.sp，未读加粗）
-                Text(
-                    text = node.title,
-                    style = KettuType.rowTitle.copy(
-                        fontSize = 15.sp,
-                        fontWeight = if (node.isUnread) FontWeight.SemiBold else FontWeight.Normal,
-                    ),
-                    color = colors.ink,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                // 标题（15.sp，未读加粗）与可选项目上下文副标题
+                Column(
                     modifier = Modifier.weight(1f),
-                )
+                    verticalArrangement = Arrangement.spacedBy(1.dp),
+                ) {
+                    Text(
+                        text = node.title,
+                        style = KettuType.rowTitle.copy(
+                            fontSize = 15.sp,
+                            fontWeight = if (node.isUnread) FontWeight.SemiBold else FontWeight.Normal,
+                        ),
+                        color = colors.ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (!subtitle.isNullOrBlank()) {
+                        Text(
+                            text = subtitle,
+                            style = KettuType.facts.copy(fontSize = 12.sp),
+                            color = colors.faint,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
 
                 // 行尾紧凑状态
                 Row(
@@ -1018,13 +1088,14 @@ private fun HomeTreeSessionTrailingStatus(
             }
         }
 
-        node.running -> {
+        node.running || node.hasBackgroundWork || node.task?.status == TaskStatus.RUNNING -> {
             val plan = node.runningSession?.activeRunPlan()
+            val activeTurn = node.running || node.task?.status == TaskStatus.RUNNING
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                if (plan != null) {
+                if (plan != null && activeTurn) {
                     PlanProgressRing(
                         completed = plan.done,
                         total = plan.total,
@@ -1034,7 +1105,11 @@ private fun HomeTreeSessionTrailingStatus(
                 }
                 DotMatrix(
                     size = 13.dp,
-                    color = if (online) colors.fox else colors.faint,
+                    color = when {
+                        !online -> colors.faint
+                        activeTurn -> colors.fox
+                        else -> colors.ink3
+                    },
                     animated = online,
                 )
             }
