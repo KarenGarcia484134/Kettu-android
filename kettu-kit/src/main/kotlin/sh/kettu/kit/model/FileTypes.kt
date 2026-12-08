@@ -17,11 +17,11 @@ import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.put
 import sh.kettu.kit.core.HostRpcException
 import sh.kettu.kit.core.bool
+import sh.kettu.kit.core.bytes
 import sh.kettu.kit.core.int
 import sh.kettu.kit.core.str
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
-import java.util.Base64
 import java.util.Locale
 
 // ============================================================================
@@ -98,10 +98,8 @@ sealed class MediaRead {
             val kind = json.str("kind") ?: ""
             return when (kind) {
                 "granted" -> {
-                    val b64 = json.str("bytes")
+                    val bytes = json.bytes("bytes")
                         ?: throw HostRpcException("internal", "主机返回了损坏的媒体分片数据")
-                    val bytes = runCatching { Base64.getDecoder().decode(b64) }.getOrNull()
-                        ?: throw HostRpcException("internal", "主机返回了无效的 Base64 媒体数据")
                     val mediaEl = json["media"]
                         ?: throw HostRpcException("internal", "主机缺少 media 字段")
                     val media = ModelJson.decodeFromJsonElement<MediaFile>(mediaEl)

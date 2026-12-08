@@ -249,6 +249,25 @@ class HostClientProtocolTest {
         val media = client.readMedia("/p", "shot.png")
         assertTrue(media is sh.kettu.kit.model.MediaRead.Granted)
         assertEquals(3, (media as sh.kettu.kit.model.MediaRead.Granted).bytes.size)
+
+        // media.read 解码 RemoteChannel 二进制流回填的 {"$bytes": "<base64url>", "size": N} 对象
+        val streamedPngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0xFB.toByte(), 0xFF.toByte(), 0xFE.toByte())
+        val streamedUrlB64 = Base64.getUrlEncoder().withoutPadding().encodeToString(streamedPngBytes)
+        val streamChannel = FixtureChannel().respondJson(
+            "media.read",
+            """
+            {
+              "kind": "granted",
+              "media": { "name": "05_combat_action.png", "kind": "image", "mimeType": "image/png", "size": ${streamedPngBytes.size}, "width": 100, "height": 100 },
+              "offset": 0,
+              "length": ${streamedPngBytes.size},
+              "bytes": { "${'$'}bytes": "$streamedUrlB64", "size": ${streamedPngBytes.size} }
+            }
+            """.trimIndent(),
+        )
+        val streamedMedia = HostClient(streamChannel).readMedia("/p", "05_combat_action.png")
+        assertTrue(streamedMedia is sh.kettu.kit.model.MediaRead.Granted)
+        assertTrue(streamedPngBytes.contentEquals((streamedMedia as sh.kettu.kit.model.MediaRead.Granted).bytes))
     }
 
     @Test
