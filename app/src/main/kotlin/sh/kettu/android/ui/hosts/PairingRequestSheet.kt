@@ -65,6 +65,7 @@ import sh.kettu.android.theme.HostSystemIcon
 import sh.kettu.android.theme.KettuIcon
 import sh.kettu.android.theme.KettuIconView
 import sh.kettu.android.theme.KettuType
+import sh.kettu.android.theme.KettuProtectedSurface
 import sh.kettu.android.theme.Palette
 import sh.kettu.android.ui.common.DotMatrix
 import sh.kettu.android.ui.common.KettuTag
@@ -84,11 +85,13 @@ fun PairingRequestSheetHost(
 ) {
     val pairingState by app.pairingRequests.state.collectAsState()
     val card = pairingState.frontCard ?: return
-    PairingRequestSheet(
-        card = card,
-        app = app,
-        activity = activity,
-    )
+    KettuProtectedSurface {
+        PairingRequestSheet(
+            card = card,
+            app = app,
+            activity = activity,
+        )
+    }
 }
 
 /**

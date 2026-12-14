@@ -14,16 +14,19 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.put
+import org.junit.jupiter.api.Assertions.assertArrayEquals
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import sh.kettu.kit.client.HostClient
+import sh.kettu.kit.client.readMedia
 import sh.kettu.kit.core.HostRpcException
 import sh.kettu.kit.core.KettuJson
 import sh.kettu.kit.core.int
 import sh.kettu.kit.core.jsonObj
 import sh.kettu.kit.core.str
+import sh.kettu.kit.model.MediaRead
 import sh.kettu.kit.model.ThreadState
 import java.util.Collections
 
@@ -376,7 +379,108 @@ class ResponseStreamTest {
             assertEquals(680, thread.older)
             assertEquals(320, thread.entries.size)
             assertEquals("turn-319", thread.entries.last().id)
-            assertEquals(Int.MAX_VALUE, thread.session.usage?.tokens?.total)
+            assertEquals(3_900_000_000L, thread.session.usage?.tokens?.total)
+            assertEquals(2_500_000_000L, thread.session.usage?.tokens?.input)
+            assertEquals(45_000_000L, thread.session.usage?.tokens?.output)
+            assertEquals(3_100_000_000L, thread.session.usage?.tokens?.cacheRead)
+        } finally {
+            channel.stop()
+            serverJobs.forEach { it.cancel() }
+        }
+    }
+
+    @Test
+    fun `HostClient readMedia decodes streamed $stream bytes filled by RemoteChannel`(): Unit = runBlocking {
+        val hostKey = NoiseKeyPair.generate()
+        val deviceKey = NoiseKeyPair.generate()
+        val addr = DirectAddress("203.0.113.57", 42422)
+        val host = KnownHost(
+            name = "Media Host",
+            publicKey = hostKey.publicKey,
+            addresses = listOf(addr),
+            platform = "darwin",
+            version = "0.1.67",
+        )
+        // Binary payload covering all byte values (guarantees '-', '_', and unpadded Base64Url).
+        val imageBytes = ByteArray(1027) { i -> (i and 0xFF).toByte() }
+        val serverJobs = Collections.synchronizedList(mutableListOf<kotlinx.coroutines.Job>())
+
+        val channel = RemoteChannel(
+            host = host,
+            client = testClient,
+            deviceKey = { deviceKey },
+            timing = RemoteChannel.Timing(attemptMs = 2_000L, backoffMs = 50L),
+            connect = {
+                val (cMem, sMem) = MemoryTransport.pair()
+                val job = launch(Dispatchers.Default) {
+                    try {
+                        val ch = acceptHostHandshake(sMem, hostKey)
+                        ch.open(sMem.receive())
+                        val welcome = JsonObject(
+                            mapOf(
+                                "type" to JsonPrimitive("welcome"),
+                                "protocol" to JsonPrimitive(PROTOCOL_VERSION),
+                                "host" to jsonObj("name" to "Media Host", "platform" to "darwin", "version" to "0.1.67"),
+                                "features" to JsonArray(listOf(JsonPrimitive(RESPONSE_STREAM_FEATURE), JsonPrimitive(BYTES_FEATURE))),
+                                "terminal" to JsonPrimitive(true),
+                                "addresses" to JsonArray(listOf(jsonObj("host" to addr.host, "port" to addr.port))),
+                                "resume" to JsonPrimitive("tok_media"),
+                            ),
+                        )
+                        sendJson(sMem, ch, welcome)
+                        var nextStream = 2U
+                        while (true) {
+                            val msg = ch.open(sMem.receive()) as? NoiseChannel.Message.Json ?: continue
+                            when (msg.value.str("type")) {
+                                "ping" -> sendJson(sMem, ch, pongMessage())
+                                "request" -> {
+                                    val reqId = msg.value.int("id") ?: continue
+                                    if (msg.value.str("method") == "media.read") {
+                                        val sid = nextStream
+                                        nextStream += 2U
+                                        val result = jsonObj(
+                                            "kind" to "granted",
+                                            "media" to jsonObj(
+                                                "name" to "shot.png",
+                                                "kind" to "image",
+                                                "mimeType" to "image/png",
+                                                "size" to imageBytes.size,
+                                                "width" to 32,
+                                                "height" to 32,
+                                            ),
+                                            "offset" to 0,
+                                            "length" to imageBytes.size,
+                                            "bytes" to jsonObj("\$stream" to sid.toLong(), "size" to imageBytes.size),
+                                        )
+                                        sendJson(
+                                            sMem,
+                                            ch,
+                                            jsonObj("type" to "response", "id" to reqId, "result" to result),
+                                        )
+                                        sendBytesChunked(sMem, ch, sid, imageBytes, chunkSize = 256)
+                                        sendJson(sMem, ch, streamEndMessage(sid))
+                                    }
+                                }
+                            }
+                        }
+                    } catch (_: Throwable) {
+                    }
+                }
+                serverJobs.add(job)
+                cMem
+            },
+        )
+
+        try {
+            channel.start()
+            withTimeout(3_000L) { channel.connectionState.first { it is ConnectionState.Online } }
+            val client = HostClient(channel)
+            val media = withTimeout(5_000L) { client.readMedia("/work/repo", "shot.png", sessionId = "sess-1") }
+            assertTrue(media is MediaRead.Granted, "Expected MediaRead.Granted, got $media")
+            val granted = media as MediaRead.Granted
+            assertEquals("shot.png", granted.media.name)
+            assertEquals(imageBytes.size, granted.length)
+            assertArrayEquals(imageBytes, granted.bytes)
         } finally {
             channel.stop()
             serverJobs.forEach { it.cancel() }

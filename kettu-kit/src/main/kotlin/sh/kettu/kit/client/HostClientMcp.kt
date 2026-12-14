@@ -137,7 +137,11 @@ suspend fun HostClient.editMarketServers(
             ?: throw HostRpcException("internal", "主机 settings.update 缺少 marketplace 字段")
         ModelJson.decodeFromJsonElement(el)
     } catch (e: HostRpcException) {
-        if (e.message.contains("marketplace.mcpEdit")) {
+        val msg = e.message
+        // 仅当旧宿主完全不认识 marketplace.mcpEdit 键本身时回退整表写回；
+        // 若报错针对 mcpEdit 子字段（如旧宿主 < v0.1.57 拒绝 terminal 字段），则直接抛出避免覆盖其他字段。
+        val unknownMcpEditKey = msg.contains("marketplace.mcpEdit") && !msg.contains("marketplace.mcpEdit.")
+        if (unknownMcpEditKey) {
             setMarketServers(applyMarketServerEdits(kept, put = put, remove = remove))
         } else {
             throw e

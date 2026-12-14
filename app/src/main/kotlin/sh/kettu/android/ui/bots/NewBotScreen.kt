@@ -1,4 +1,5 @@
 package sh.kettu.android.ui.bots
+import sh.kettu.android.ui.common.topSafeInsetPadding
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -15,7 +16,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -176,7 +176,7 @@ fun NewBotScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(colors.app)
-                .statusBarsPadding(),
+                .topSafeInsetPadding(),
         ) {
             Row(
                 modifier = Modifier
@@ -574,6 +574,11 @@ fun NewBotScreen(
                                     is BotGrant.Project -> BotGrantLevelPill(grant.level)
                                     is BotGrant.Folder -> BotGrantLevelPill(grant.level)
                                     is BotGrant.Computer -> BotGrantLevelPill(grant.level)
+                                    is BotGrant.McpTool -> BotMiniTag(
+                                        text = KettuStrings.t("Always allow"),
+                                        fg = colors.control,
+                                        bg = colors.controlTint,
+                                    )
                                 }
                                 KettuIconView(
                                     icon = KettuIcon.Close,

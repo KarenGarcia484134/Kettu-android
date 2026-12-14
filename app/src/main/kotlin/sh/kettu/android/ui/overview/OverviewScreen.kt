@@ -23,7 +23,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -88,6 +87,8 @@ import sh.kettu.android.theme.Palette
 import sh.kettu.android.theme.tabular
 import sh.kettu.android.ui.common.AttentionDot
 import sh.kettu.android.ui.common.DropdownMenu
+import sh.kettu.android.ui.common.deliverableFileDisplayName
+import sh.kettu.android.ui.common.openDeliverableFile
 import sh.kettu.android.ui.common.HostLinkVisual
 import sh.kettu.android.ui.common.KettuButton
 import sh.kettu.android.ui.common.KettuButtonStyle
@@ -112,6 +113,7 @@ import sh.kettu.android.ui.home.isWaitingUser
 import sh.kettu.android.ui.home.isWorking
 import sh.kettu.android.ui.home.projectDisplayName
 import sh.kettu.android.ui.home.toSegmentStates
+import sh.kettu.android.ui.main.LocalTabletOverviewSelect
 import sh.kettu.android.ui.main.SecondaryTopBar
 import sh.kettu.android.ui.requests.NeedItemMark
 import sh.kettu.android.ui.requests.formatCompactRelativeMs
@@ -574,6 +576,16 @@ fun OverviewScreen(
                     }
                 }
             } else {
+                val tabletOverviewSelect = LocalTabletOverviewSelect.current
+                val openOverviewDetail: (OverviewWorkItem) -> Unit = { item ->
+                    val hostId = item.node.host.id
+                    val parentId = item.node.parentId
+                    if (tabletOverviewSelect != null) {
+                        tabletOverviewSelect(hostId, parentId)
+                    } else {
+                        onNavigate(AppRoute.OverviewDetail(hostId, parentId))
+                    }
+                }
                 when (mode) {
                     OverviewMode.Inbox -> OverviewInboxContent(
                         allWaitingEntries = scopedWaitingEntries,
@@ -610,9 +622,7 @@ fun OverviewScreen(
                         onToggleRunning = { inboxRunningExpanded = !inboxRunningExpanded },
                         onToggleStopped = { inboxStoppedExpanded = !inboxStoppedExpanded },
                         multipleHosts = multipleHosts,
-                        onOpenDetail = { item ->
-                            onNavigate(AppRoute.OverviewDetail(item.node.host.id, item.node.parentId))
-                        },
+                        onOpenDetail = openOverviewDetail,
                         onOpenWork = { item -> navigateToWork(item.node, onNavigate) },
                     )
                     OverviewMode.Flow -> OverviewFlowContent(
@@ -627,9 +637,7 @@ fun OverviewScreen(
                         multipleHosts = multipleHosts,
                         expandedCards = expandedFlowCards,
                         onToggleExpand = { id -> expandedFlowCards[id] = !(expandedFlowCards[id] ?: false) },
-                        onOpenDetail = { item ->
-                            onNavigate(AppRoute.OverviewDetail(item.node.host.id, item.node.parentId))
-                        },
+                        onOpenDetail = openOverviewDetail,
                         onOpenWork = { item -> navigateToWork(item.node, onNavigate) },
                         onNavigate = onNavigate,
                     )
@@ -638,9 +646,7 @@ fun OverviewScreen(
                         multipleHosts = multipleHosts,
                         selectedId = selectedTimelineId,
                         onSelect = { id -> selectedTimelineId = if (selectedTimelineId == id) null else id },
-                        onOpenDetail = { item ->
-                            onNavigate(AppRoute.OverviewDetail(item.node.host.id, item.node.parentId))
-                        },
+                        onOpenDetail = openOverviewDetail,
                         onOpenWork = { item -> navigateToWork(item.node, onNavigate) },
                     )
                 }
@@ -1514,7 +1520,11 @@ private fun OverviewWorkCard(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    KettuIconView(icon = KettuIcon.Subsession, size = 13.dp, tint = colors.ink2)
+                    KettuIconView(
+                        icon = if (node.children.isEmpty() && node.subagents.isNotEmpty()) KettuIcon.Subagent else KettuIcon.Subsession,
+                        size = 13.dp,
+                        tint = colors.ink2,
+                    )
                     Text(text = totalBranches.toString(), style = KettuType.tag, color = colors.ink2)
                     KettuIconView(
                         icon = if (expandedChildren) KettuIcon.ChevronUp else KettuIcon.ChevronDown,
@@ -1570,7 +1580,7 @@ private fun OverviewWorkCard(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        AgentMark(agentId = sub.agentId, size = 16.dp)
+                        KettuIconView(icon = KettuIcon.Subagent, size = 16.dp, tint = colors.iconInk)
                         Text(
                             text = sub.displayTitle,
                             style = KettuType.facts,
@@ -2149,11 +2159,20 @@ fun OverviewDetailScreen(
                                     }
                                     is TaskDeliveryEntry.Deliverable.File -> {
                                         HorizontalDivider(thickness = 0.5.dp, color = colors.lineSubtle)
+                                        val deliverableProjectPath = taskView?.summary?.projectPath
+                                            ?.takeIf { it.isNotBlank() }
+                                            ?: node.projectPath
                                         Row(
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .clickable {
-                                                    onNavigate(AppRoute.FileViewer(host.id, node.projectPath, d.path))
+                                                    openDeliverableFile(
+                                                        hostId = host.id,
+                                                        projectPath = deliverableProjectPath,
+                                                        rawPath = d.path,
+                                                        onNavigate = onNavigate,
+                                                        onError = { app.showToast(it) },
+                                                    )
                                                 }
                                                 .padding(horizontal = 14.dp, vertical = 11.dp),
                                             verticalAlignment = Alignment.CenterVertically,
@@ -2161,7 +2180,11 @@ fun OverviewDetailScreen(
                                         ) {
                                             KettuIconView(icon = KettuIcon.File, size = 17.dp, tint = colors.ink2)
                                             Column(modifier = Modifier.weight(1f)) {
-                                                Text(text = d.title, style = KettuType.buttonSmall, color = colors.ink)
+                                                Text(
+                                                    text = d.title.ifBlank { deliverableFileDisplayName(d.path) },
+                                                    style = KettuType.buttonSmall,
+                                                    color = colors.ink,
+                                                )
                                                 Text(text = d.path, style = KettuType.code, color = colors.ink3, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                             }
                                             KettuIconView(icon = KettuIcon.ChevronRight, size = 15.dp, tint = colors.faint)
@@ -2307,7 +2330,7 @@ fun OverviewDetailScreen(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     ) {
-                                        AgentMark(agentId = sub.agentId, size = 16.dp)
+                                        KettuIconView(icon = KettuIcon.Subagent, size = 16.dp, tint = colors.iconInk)
                                         Text(
                                             text = sub.displayTitle,
                                             style = KettuType.facts,

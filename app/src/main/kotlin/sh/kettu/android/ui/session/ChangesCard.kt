@@ -72,7 +72,7 @@ internal fun collectTurnFileChanges(tools: List<ToolEntry>): List<TurnFileChange
                 is ToolContent.Diff -> {
                     val cleanPath = block.path.trim()
                     if (cleanPath.isEmpty()) continue
-                    val diff = LineDiff.compute(block.oldText, block.newText)
+                    val diff = block.computeLineDiff()
                     val acc = byPath.getOrPut(cleanPath) { Accumulator(cleanPath) }
                     acc.added += diff.insertions
                     acc.removed += diff.deletions
@@ -317,7 +317,7 @@ private fun ChangesFileRow(
                     resolvedDiffs.isNotEmpty() -> {
                         resolvedDiffs.forEach { diffBlock ->
                             val computed = remember(diffBlock) {
-                                LineDiff.compute(diffBlock.oldText, diffBlock.newText)
+                                diffBlock.computeLineDiff()
                             }
                             CompactDiffPreview(diff = computed, maxLines = 24)
                         }

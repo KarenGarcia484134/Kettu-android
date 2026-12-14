@@ -64,6 +64,8 @@ enum class HostManagePage {
     Agents,
     Harnesses,
     RemoteAccess,
+    HostFiles,
+    CloudSync,
     Updates,
     Memory,
     Sharing,
@@ -93,11 +95,14 @@ enum class SessionPanelKind {
     Files,
     Changes,
     Terminal,
+    Browser,
     Devices,
+    Computer,
     Board,
     SubSessions,
     Requests,
     Artifacts,
+    Swarm,
 }
 
 /** Top-level Marketplace spaces (Discover and Installed). */
@@ -112,7 +117,25 @@ enum class MarketTabKind {
 sealed interface AppRoute {
     @Serializable data class Session(val ref: SessionRef) : AppRoute
     @Serializable data class SessionPanel(val ref: SessionRef, val kind: SessionPanelKind) : AppRoute
-    @Serializable data class FileViewer(val hostId: String, val projectPath: String, val filePath: String, val line: Int? = null) : AppRoute
+    @Serializable data class ProjectPanel(
+        val hostId: String,
+        val projectPath: String,
+        val kind: SessionPanelKind,
+    ) : AppRoute
+    @Serializable data class PluginPanel(
+        val hostId: String,
+        val pluginId: String,
+        val viewId: String,
+        val sessionId: String? = null,
+        val projectPath: String = "",
+    ) : AppRoute
+    @Serializable data class FileViewer(
+        val hostId: String,
+        val projectPath: String,
+        val filePath: String,
+        val line: Int? = null,
+        val startInEditMode: Boolean = false,
+    ) : AppRoute
     @Serializable data class DiffViewer(val hostId: String, val projectPath: String, val filePath: String) : AppRoute
     @Serializable data class Task(val ref: TaskRef) : AppRoute
     @Serializable data class TaskDocument(val ref: TaskRef, val roundId: String) : AppRoute
@@ -141,8 +164,13 @@ sealed interface AppRoute {
         val recordedTo: Double? = null,
     ) : AppRoute
     @Serializable data class AgentDetail(val hostId: String, val agentId: String) : AppRoute
+    @Serializable data class HarnessDetail(val hostId: String, val harnessId: String) : AppRoute
+    @Serializable data class HarnessLog(val hostId: String, val harnessId: String) : AppRoute
+    @Serializable data class ModelProviders(val hostId: String) : AppRoute
+    @Serializable data class SshServers(val hostId: String) : AppRoute
     @Serializable data class HostNotifications(val hostId: String) : AppRoute
     @Serializable data class HostLoad(val hostId: String) : AppRoute
+    @Serializable data class RemoteDesktop(val hostId: String) : AppRoute
     @Serializable data class Project(val hostId: String, val path: String) : AppRoute
     @Serializable data class NoProject(val hostId: String) : AppRoute
     @Serializable data class ProjectWorktreeSettings(val hostId: String, val path: String) : AppRoute
@@ -179,6 +207,7 @@ sealed interface AppRoute {
     ) : AppRoute
     @Serializable data object You : AppRoute
     @Serializable data class YouPage(val page: YouSubPage) : AppRoute
+    @Serializable data object ThemeLibrary : AppRoute
     @Serializable data object Language : AppRoute
     @Serializable data object Bots : AppRoute
     @Serializable data class BotPage(val hostId: String, val botId: String) : AppRoute
@@ -203,7 +232,7 @@ sealed interface AppRoute {
     @Serializable data class BotSettings(
         val hostId: String,
         val botId: String,
-        val tab: BotSettingsTab = BotSettingsTab.Role,
+        val tab: BotSettingsTab = BotSettingsTab.Brain,
     ) : AppRoute
     @Serializable data class BotChannelEntry(
         val hostId: String,

@@ -26,8 +26,10 @@ jobs:
             echo "Tag $GITHUB_REF_NAME does not match versionName $version"
             exit 1
           fi
+      - name: 运行核心单元测试
+        run: ./gradlew :kettu-kit:test
       - name: 构建发布包
-        run: ./gradlew :kettu-kit:test :app:assembleRelease :app:bundleRelease
+        run: ./gradlew :app:assembleRelease :app:bundleRelease
       - name: 签名
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}

@@ -360,7 +360,7 @@ fun BotsListScreen(
                         showHostName = multiHost,
                         onOpenChat = { onNavigate(AppRoute.BotPage(item.host.id, item.bot.id)) },
                         onOpenChannels = {
-                            onNavigate(AppRoute.BotSettings(item.host.id, item.bot.id, BotSettingsTab.Entries))
+                            onNavigate(AppRoute.BotSettings(item.host.id, item.bot.id, BotSettingsTab.Triggers))
                         },
                         onTogglePin = {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -387,10 +387,10 @@ fun BotsListScreen(
             onTogglePin = { app.togglePinBot(liveItem.host.id, liveItem.bot.id) },
             onOpenChat = { onNavigate(AppRoute.BotPage(liveItem.host.id, liveItem.bot.id)) },
             onOpenChannels = {
-                onNavigate(AppRoute.BotSettings(liveItem.host.id, liveItem.bot.id, BotSettingsTab.Entries))
+                onNavigate(AppRoute.BotSettings(liveItem.host.id, liveItem.bot.id, BotSettingsTab.Triggers))
             },
             onEdit = {
-                onNavigate(AppRoute.BotSettings(liveItem.host.id, liveItem.bot.id, BotSettingsTab.Role))
+                onNavigate(AppRoute.BotSettings(liveItem.host.id, liveItem.bot.id, BotSettingsTab.Brain))
             },
             onTogglePaused = { liveItem.host.setBotPaused(liveItem.bot.id, !liveItem.bot.paused) },
             onDelete = { deleteTarget = liveItem.host to liveItem.bot },

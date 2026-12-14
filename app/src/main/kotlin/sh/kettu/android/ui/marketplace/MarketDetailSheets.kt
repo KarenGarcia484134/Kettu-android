@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -898,85 +899,95 @@ internal fun PluginInstallPlanSheet(
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         containerColor = colors.card,
     ) {
+        val maxSheetHeight = (androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp * 0.85f)
+            .coerceAtLeast(320f).dp
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .heightIn(max = maxSheetHeight)
                 .navigationBarsPadding()
-                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 18.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                MarketIconTile(
-                    title = plan.contents.shownTitle(locale),
-                    iconUrl = plan.contents.icon,
-                    fallbackIcon = KettuIcon.Puzzle,
-                    useInitialFallback = true,
-                    size = 44.dp,
-                )
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(text = plan.contents.shownTitle(locale), style = KettuType.navTitle, color = colors.ink)
-                    val meta = listOfNotNull(
-                        plan.contents.version?.let { "v$it" },
-                        runtimeTierLabel(plan.contents.runtimeTier),
-                    ).joinToString(" · ")
-                    if (meta.isNotBlank()) Text(text = meta, style = KettuType.facts, color = colors.ink3)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    MarketIconTile(
+                        title = plan.contents.shownTitle(locale),
+                        iconUrl = plan.contents.icon,
+                        fallbackIcon = KettuIcon.Puzzle,
+                        useInitialFallback = true,
+                        size = 44.dp,
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(text = plan.contents.shownTitle(locale), style = KettuType.navTitle, color = colors.ink)
+                        val meta = listOfNotNull(
+                            plan.contents.version?.let { "v$it" },
+                            runtimeTierLabel(plan.contents.runtimeTier),
+                        ).joinToString(" · ")
+                        if (meta.isNotBlank()) Text(text = meta, style = KettuType.facts, color = colors.ink3)
+                    }
                 }
-            }
-            val desc = plan.contents.shownDescription(locale)
-            if (desc.isNotBlank()) Text(text = desc, style = KettuType.facts, color = colors.ink2)
+                val desc = plan.contents.shownDescription(locale)
+                if (desc.isNotBlank()) Text(text = desc, style = KettuType.facts, color = colors.ink2)
 
-            if (!plan.blocked.isNullOrBlank()) MarketBanner(text = plan.blocked!!, tone = "danger")
-            if (plan.contents.hooks) {
-                MarketBanner(text = KettuStrings.t("This plugin's portable hooks do not run in Kettu."), tone = "info")
-            }
-            if (!plan.skipped.isNullOrEmpty()) {
-                MarketBanner(
-                    text = KettuStrings.tf(
-                        "Skipped duplicate skills: %@",
-                        plan.skipped!!.joinToString(", ") { "${it.name} (${it.from})" },
-                    ),
-                    tone = "warn",
-                )
-            }
-            plan.contents.warnings.forEach { w -> MarketBanner(text = w, tone = "warn") }
-
-            // 包含内容清单
-            val summaryItems = buildList {
-                if (plan.contents.skills.isNotEmpty()) add(KettuStrings.tf("%lld skills", plan.contents.skills.size))
-                if (plan.contents.servers.isNotEmpty()) add(KettuStrings.tf("%lld MCP servers", plan.contents.servers.size))
-                if (plan.contents.workflows.isNotEmpty()) add(KettuStrings.tf("%lld workflows", plan.contents.workflows.size))
-                if (plan.contents.commands.isNotEmpty()) add(KettuStrings.tf("%lld commands", plan.contents.commands.size))
-                if (plan.contents.roles.isNotEmpty()) add(KettuStrings.tf("%lld roles", plan.contents.roles.size))
-                if (plan.contents.botChannels.isNotEmpty()) add(KettuStrings.tf("%lld bot channels", plan.contents.botChannels.size))
-                if (plan.contents.channels.isNotEmpty()) add(KettuStrings.tf("%lld notification channels", plan.contents.channels.size))
-            }
-            if (summaryItems.isNotEmpty()) {
-                KettuCard(modifier = Modifier.fillMaxWidth(), backgroundColor = colors.subtle) {
-                    Text(text = KettuStrings.t("Includes"), style = KettuType.tag.copy(fontWeight = FontWeight.SemiBold), color = colors.ink2)
-                    Spacer(Modifier.height(4.dp))
-                    Text(text = summaryItems.joinToString(" · "), style = KettuType.facts, color = colors.ink)
+                if (!plan.blocked.isNullOrBlank()) MarketBanner(text = plan.blocked!!, tone = "danger")
+                if (plan.contents.hooks) {
+                    MarketBanner(text = KettuStrings.t("This plugin's portable hooks do not run in Kettu."), tone = "info")
                 }
-            }
+                if (!plan.skipped.isNullOrEmpty()) {
+                    MarketBanner(
+                        text = KettuStrings.tf(
+                            "Skipped duplicate skills: %@",
+                            plan.skipped!!.joinToString(", ") { "${it.name} (${it.from})" },
+                        ),
+                        tone = "warn",
+                    )
+                }
+                plan.contents.warnings.forEach { w -> MarketBanner(text = w, tone = "warn") }
 
-            if (permissions.isNotEmpty()) {
-                Text(text = KettuStrings.t("Requested permissions"), style = KettuType.section, color = colors.ink3)
-                KettuCard(modifier = Modifier.fillMaxWidth(), backgroundColor = colors.subtle) {
-                    permissions.forEach { perm ->
-                        val riskColor = when (perm.risk) {
-                            PluginRisk.HIGH -> colors.dangerStrong
-                            PluginRisk.CAUTION -> colors.warning
-                            PluginRisk.NORMAL -> colors.ink2
+                // 包含内容清单
+                val summaryItems = buildList {
+                    if (plan.contents.skills.isNotEmpty()) add(KettuStrings.tf("%lld skills", plan.contents.skills.size))
+                    if (plan.contents.servers.isNotEmpty()) add(KettuStrings.tf("%lld MCP servers", plan.contents.servers.size))
+                    if (plan.contents.workflows.isNotEmpty()) add(KettuStrings.tf("%lld workflows", plan.contents.workflows.size))
+                    if (plan.contents.commands.isNotEmpty()) add(KettuStrings.tf("%lld commands", plan.contents.commands.size))
+                    if (plan.contents.roles.isNotEmpty()) add(KettuStrings.tf("%lld roles", plan.contents.roles.size))
+                    if (plan.contents.botChannels.isNotEmpty()) add(KettuStrings.tf("%lld bot channels", plan.contents.botChannels.size))
+                    if (plan.contents.channels.isNotEmpty()) add(KettuStrings.tf("%lld notification channels", plan.contents.channels.size))
+                }
+                if (summaryItems.isNotEmpty()) {
+                    KettuCard(modifier = Modifier.fillMaxWidth(), backgroundColor = colors.subtle) {
+                        Text(text = KettuStrings.t("Includes"), style = KettuType.tag.copy(fontWeight = FontWeight.SemiBold), color = colors.ink2)
+                        Spacer(Modifier.height(4.dp))
+                        Text(text = summaryItems.joinToString(" · "), style = KettuType.facts, color = colors.ink)
+                    }
+                }
+
+                if (permissions.isNotEmpty()) {
+                    Text(text = KettuStrings.t("Requested permissions"), style = KettuType.section, color = colors.ink3)
+                    KettuCard(modifier = Modifier.fillMaxWidth(), backgroundColor = colors.subtle) {
+                        permissions.forEach { perm ->
+                            val riskColor = when (perm.risk) {
+                                PluginRisk.HIGH -> colors.dangerStrong
+                                PluginRisk.CAUTION -> colors.warning
+                                PluginRisk.NORMAL -> colors.ink2
+                            }
+                            Text(
+                                text = "• ${perm.raw}",
+                                style = KettuType.code,
+                                color = riskColor,
+                                modifier = Modifier.padding(vertical = 2.dp),
+                            )
                         }
-                        Text(
-                            text = "• ${perm.raw}",
-                            style = KettuType.code,
-                            color = riskColor,
-                            modifier = Modifier.padding(vertical = 2.dp),
-                        )
                     }
                 }
             }
@@ -1004,7 +1015,7 @@ internal fun PluginInstallPlanSheet(
                     },
                 )
             }
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(6.dp))
         }
     }
 }

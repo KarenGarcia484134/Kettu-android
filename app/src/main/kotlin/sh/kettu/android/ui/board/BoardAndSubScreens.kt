@@ -28,7 +28,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -81,6 +80,9 @@ import sh.kettu.android.ui.common.ProjectIconMark
 import sh.kettu.android.ui.composer.pickMode
 import sh.kettu.android.ui.files.buildHighlightedLines
 import sh.kettu.android.ui.main.SecondaryTopBar
+import sh.kettu.android.ui.swarm.SwarmMemberMark
+import sh.kettu.android.ui.swarm.SwarmMemberStatusIndicator
+import sh.kettu.android.ui.swarm.SwarmUiCoordinator
 import sh.kettu.kit.client.BackgroundTaskOutput
 import sh.kettu.kit.client.artifacts
 import sh.kettu.kit.client.modelRequestRaw
@@ -101,6 +103,8 @@ import sh.kettu.kit.model.RequestsSystem
 import sh.kettu.kit.model.SessionOrigin
 import sh.kettu.kit.model.SessionStatus
 import sh.kettu.kit.model.SessionSummary
+import sh.kettu.kit.model.SwarmMemberColorKey
+import sh.kettu.kit.model.deriveSwarmSidebarMembers
 import sh.kettu.kit.model.UserContent
 import sh.kettu.kit.model.menuAgents
 import sh.kettu.kit.model.startValues
@@ -286,7 +290,7 @@ fun BoardPanelScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
-                                    KettuIconView(icon = KettuIcon.Bot, size = 18.dp, tint = colors.att)
+                                    KettuIconView(icon = KettuIcon.Subagent, size = 18.dp, tint = colors.att)
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
                                             text = ag.title?.ifBlank { null } ?: KettuStrings.t("Sub-agent"),
@@ -318,7 +322,7 @@ fun BoardPanelScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
-                                    KettuIconView(icon = KettuIcon.Bot, size = 18.dp, tint = colors.iconInk)
+                                    KettuIconView(icon = KettuIcon.Subagent, size = 18.dp, tint = colors.iconInk)
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
                                             text = ag.title?.ifBlank { null } ?: KettuStrings.t("Sub-agent"),
@@ -624,7 +628,7 @@ private fun BackgroundTaskBoardItem(
                 }
                 when {
                     loadingOutput -> {
-                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = colors.control)
+                        DotMatrix(size = 14.dp, color = colors.fox, animated = true)
                     }
                     output == null || output.output.isBlank() -> {
                         Text(
@@ -690,6 +694,18 @@ fun SubSessionsPanelScreen(
     }
     val userSubs = remember(children) { children.filter { it.origin != SessionOrigin.SUBAGENT } }
     val subAgents = remember(children) { children.filter { it.origin == SessionOrigin.SUBAGENT } }
+    val parentSummary = remember(hostUi.sessions, sessionRef.sessionId) {
+        hostUi.sessions.firstOrNull { it.id == sessionRef.sessionId }
+    }
+    val cachedSwarmSnapshot = SwarmUiCoordinator.cachedSnapshot(host.id, sessionRef.sessionId)
+    val swarmMemberBySessionId = remember(parentSummary, cachedSwarmSnapshot, subAgents) {
+        val hasSwarm = parentSummary?.swarm != null || cachedSwarmSnapshot != null
+        deriveSwarmSidebarMembers(
+            hasSwarm = hasSwarm,
+            snapshot = cachedSwarmSnapshot,
+            subagents = subAgents,
+        ).mapNotNull { member -> member.sessionId?.let { it to member } }.toMap()
+    }
     val waitingCount = remember(children) { children.count { it.permissionCount > 0 } }
     val runningCount = remember(children) {
         children.count { it.permissionCount == 0 && (it.status.isRunning || it.status == SessionStatus.STARTING) }
@@ -785,9 +801,12 @@ fun SubSessionsPanelScreen(
                         KettuCard(modifier = Modifier.fillMaxWidth(), padding = PaddingValues(0.dp)) {
                             subAgents.forEachIndexed { idx, s ->
                                 if (idx > 0) HorizontalDivider(thickness = 0.5.dp, color = colors.lineSubtle)
+                                val swarmMember = swarmMemberBySessionId[s.id]
                                 SubSessionListRow(
                                     summary = s,
                                     isSubAgent = true,
+                                    swarmMemberName = swarmMember?.name,
+                                    swarmMemberColor = swarmMember?.colorKey,
                                     onClick = { onNavigate(AppRoute.Session(SessionRef(host.id, s.id))) },
                                 )
                             }
@@ -803,6 +822,8 @@ fun SubSessionsPanelScreen(
 private fun SubSessionListRow(
     summary: SessionSummary,
     isSubAgent: Boolean,
+    swarmMemberName: String? = null,
+    swarmMemberColor: SwarmMemberColorKey? = null,
     onClick: () -> Unit,
 ) {
     val colors = Palette.colors
@@ -818,7 +839,13 @@ private fun SubSessionListRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(11.dp),
     ) {
-        if (isSubAgent) {
+        if (swarmMemberName != null && swarmMemberColor != null) {
+            SwarmMemberMark(
+                name = swarmMemberName,
+                colorKey = swarmMemberColor,
+                size = 24.dp,
+            )
+        } else if (isSubAgent) {
             Box(
                 modifier = Modifier
                     .size(30.dp)
@@ -826,7 +853,7 @@ private fun SubSessionListRow(
                     .background(colors.subtle),
                 contentAlignment = Alignment.Center,
             ) {
-                KettuIconView(icon = KettuIcon.Bot, size = 17.dp, tint = colors.iconInk)
+                KettuIconView(icon = KettuIcon.Subagent, size = 17.dp, tint = colors.iconInk)
             }
         } else {
             AgentMark(agentId = summary.agentId, size = 24.dp)
@@ -834,7 +861,7 @@ private fun SubSessionListRow(
 
         Column(modifier = Modifier.weight(1f)) {
             Text(
-                text = summary.title?.takeIf { it.isNotBlank() } ?: KettuStrings.t("Untitled session"),
+                text = swarmMemberName ?: summary.title?.takeIf { it.isNotBlank() } ?: KettuStrings.t("Untitled session"),
                 style = KettuType.rowTitle,
                 color = colors.ink,
                 maxLines = 1,
@@ -860,11 +887,18 @@ private fun SubSessionListRow(
             )
         }
 
-        when {
-            waiting -> AttentionDot()
-            running -> DotMatrix(size = 14.dp, color = colors.fox)
-            summary.status == SessionStatus.FAILED -> KettuIconView(icon = KettuIcon.AlertCircle, size = 16.dp, tint = colors.dangerStrong)
-            else -> KettuIconView(icon = KettuIcon.CheckCircle, size = 16.dp, tint = colors.ok)
+        if (swarmMemberName != null) {
+            SwarmMemberStatusIndicator(
+                working = running && !waiting,
+                needsYou = waiting,
+            )
+        } else {
+            when {
+                waiting -> AttentionDot()
+                running -> DotMatrix(size = 14.dp, color = colors.fox)
+                summary.status == SessionStatus.FAILED -> KettuIconView(icon = KettuIcon.AlertCircle, size = 16.dp, tint = colors.dangerStrong)
+                else -> KettuIconView(icon = KettuIcon.CheckCircle, size = 16.dp, tint = colors.ok)
+            }
         }
     }
 }
@@ -1313,7 +1347,7 @@ fun ModelRequestsPanelScreen(
         when {
             loading -> {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(color = colors.control)
+                    DotMatrix(size = 20.dp, color = colors.fox, animated = true)
                 }
             }
             unavailable -> {
@@ -1523,7 +1557,7 @@ fun ModelRequestsPanelScreen(
                 when {
                     loadingRaw -> {
                         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            CircularProgressIndicator(color = colors.control)
+                            DotMatrix(size = 20.dp, color = colors.fox, animated = true)
                         }
                     }
                     rawError != null -> {
@@ -1567,9 +1601,9 @@ private fun RequestsOverviewCard(overview: ModelRequestsOverview?, fallbackCount
     val tokens = overview?.tokens
     val cells = listOf(
         KettuStrings.t("Requests") to (overview?.requests ?: fallbackCount).toString(),
-        KettuStrings.t("Input") to (tokens?.inputTotal?.let(::formatCompactInt) ?: "—"),
-        KettuStrings.t("Cached") to (tokens?.cacheRead?.let(::formatCompactInt) ?: "—"),
-        KettuStrings.t("Output") to (tokens?.output?.let(::formatCompactInt) ?: "—"),
+        KettuStrings.t("Input") to (tokens?.inputTotal?.let(::formatCompactCount) ?: "—"),
+        KettuStrings.t("Cached") to (tokens?.cacheRead?.let(::formatCompactCount) ?: "—"),
+        KettuStrings.t("Output") to (tokens?.output?.let(::formatCompactCount) ?: "—"),
         KettuStrings.t("Cost") to (overview?.costUsd?.let { String.format(Locale.US, "$%.3f", it) } ?: "—"),
     )
     KettuCard(modifier = Modifier.fillMaxWidth(), padding = PaddingValues(horizontal = 8.dp, vertical = 12.dp)) {
@@ -1749,9 +1783,9 @@ private fun ModelRequestRowCard(
                     overflow = TextOverflow.Ellipsis,
                 )
                 val tokenSummary = buildList {
-                    request.tokens.inputTotal?.let { add("In ${formatCompactInt(it)}") }
-                    request.tokens.cacheRead?.takeIf { it > 0 }?.let { add("Cache ${formatCompactInt(it)}") }
-                    request.tokens.output?.let { add("Out ${formatCompactInt(it)}") }
+                    request.tokens.inputTotal?.let { add("In ${formatCompactCount(it)}") }
+                    request.tokens.cacheRead?.takeIf { it > 0L }?.let { add("Cache ${formatCompactCount(it)}") }
+                    request.tokens.output?.let { add("Out ${formatCompactCount(it)}") }
                     add(durationText)
                 }.joinToString(" · ")
                 Text(
@@ -1862,8 +1896,16 @@ private fun formatShortClock(epochMs: Double): String {
     return fmt.format(Date(epochMs.toLong()))
 }
 
-private fun formatCompactInt(value: Int): String = when {
-    value >= 1_000_000 -> String.format(Locale.US, "%.1fM", value / 1_000_000.0)
-    value >= 1_000 -> String.format(Locale.US, "%.1fk", value / 1_000.0)
-    else -> value.toString()
+private fun formatCompactInt(value: Int): String = formatCompactCount(value.toLong())
+
+private fun formatCompactCount(value: Long): String {
+    val sign = if (value < 0L) "-" else ""
+    val absVal = kotlin.math.abs(value.toDouble())
+    return when {
+        absVal >= 1_000_000_000_000.0 -> String.format(Locale.US, "%s%.2fT", sign, absVal / 1_000_000_000_000.0)
+        absVal >= 1_000_000_000.0 -> String.format(Locale.US, "%s%.2fB", sign, absVal / 1_000_000_000.0)
+        absVal >= 1_000_000.0 -> String.format(Locale.US, "%s%.1fM", sign, absVal / 1_000_000.0)
+        absVal >= 1_000.0 -> String.format(Locale.US, "%s%.1fk", sign, absVal / 1_000.0)
+        else -> value.toString()
+    }
 }

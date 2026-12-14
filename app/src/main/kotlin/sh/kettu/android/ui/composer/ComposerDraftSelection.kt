@@ -240,10 +240,10 @@ internal fun appendFileMentionDraftText(currentDraft: String, path: String): Str
 }
 
 /**
- * 将草稿末尾的 `@query` 替换为完整提及文本；若未命中尾部 `@` 则直接追加。
+ * 将草稿末尾的 `@query`（兼容全角 `＠`）替换为完整提及文本；若未命中尾部 `@` 则直接追加。
  */
 internal fun replaceTrailingAtQuery(draft: String, replacement: String): String {
-    val idx = draft.lastIndexOf('@')
+    val idx = draft.lastIndexOfAny(charArrayOf('@', '\uFF20'))
     if (idx < 0) return draft + replacement
     return draft.substring(0, idx) + replacement
 }

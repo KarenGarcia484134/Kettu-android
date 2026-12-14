@@ -1,4 +1,5 @@
 package sh.kettu.android.ui.hosts
+import sh.kettu.android.ui.common.topSafeInsetPadding
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -19,7 +20,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -244,7 +244,7 @@ fun ArchivedSessionsRedesignScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(colors.app)
-                    .statusBarsPadding(),
+                    .topSafeInsetPadding(),
             ) {
                 Row(
                     modifier = Modifier

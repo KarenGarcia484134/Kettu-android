@@ -107,7 +107,11 @@ internal fun buildPermissionRequestPresentation(tool: ToolEntry): PermissionRequ
 
     val hasExplicitPayload = rawInput != null || locationLines.isNotEmpty()
     val targetText = candidateTarget.takeIf { target ->
-        target.isNotEmpty() && (hasExplicitPayload || !target.equals(headline, ignoreCase = true))
+        shouldSurfacePermissionTargetPreview(
+            headline = headline,
+            candidateTarget = target,
+            hasExplicitPayload = hasExplicitPayload,
+        )
     }
 
     val reason = tool.description
@@ -242,4 +246,54 @@ internal fun splitRecommendedOptionLabel(raw: String): Pair<String, Boolean> {
     } else {
         raw.trim() to false
     }
+}
+
+/** Maximum lines allowed for request headlines inside dock, inline, and sheet headers. */
+internal const val REQUEST_HEADER_MAX_LINES = 2
+
+/**
+ * Normalizes line breaks and repeated whitespace in a request headline so multi-line commands
+ * fill the clamped header cleanly instead of wasting lines on blank breaks.
+ */
+internal fun formatRequestHeaderHeadline(raw: String): String =
+    raw.trim().replace(Regex("""\s+"""), " ")
+
+/**
+ * Decides whether the permission body should render [RequestCodePreviewBox] for [candidateTarget].
+ * Always shows explicit raw inputs / file paths, and also surfaces long or multi-line tool titles
+ * that would be truncated by the clamped 2-line request header so users can still inspect, expand,
+ * and copy the full command.
+ */
+internal fun shouldSurfacePermissionTargetPreview(
+    headline: String,
+    candidateTarget: String,
+    hasExplicitPayload: Boolean,
+): Boolean {
+    if (candidateTarget.isEmpty()) return false
+    if (hasExplicitPayload) return true
+    if (!candidateTarget.equals(headline, ignoreCase = true)) return true
+    return candidateTarget.contains('\n') ||
+        shouldOfferPreviewExpansion(
+            text = candidateTarget,
+            collapsedMaxLines = REQUEST_HEADER_MAX_LINES,
+            charsPerLine = 26,
+        )
+}
+
+/**
+ * Computes the preferred maximum height (in dp) for the floating bottom [RequestDock] so it never
+ * fills the entire viewport or clips approval actions on phones, landscape screens, or tablets.
+ */
+internal fun resolveRequestDockMaxHeightDp(screenHeightDp: Int): Float {
+    if (screenHeightDp <= 0) return 520f
+    return (screenHeightDp * 0.72f).coerceIn(220f, 600f)
+}
+
+/**
+ * Computes the maximum scrollable height (in dp) for a page inside the global Needs-you sheet,
+ * avoiding a fixed minimum larger than short/landscape viewports.
+ */
+internal fun resolveRequestSheetMaxHeightDp(screenHeightDp: Int): Float {
+    if (screenHeightDp <= 0) return 600f
+    return (screenHeightDp * 0.76f).coerceIn(280f, 680f)
 }

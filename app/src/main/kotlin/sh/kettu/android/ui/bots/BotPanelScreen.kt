@@ -1,4 +1,5 @@
 package sh.kettu.android.ui.bots
+import sh.kettu.android.ui.common.topSafeInsetPadding
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -11,7 +12,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
@@ -72,7 +72,7 @@ fun BotPanelScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(colors.app)
-                .statusBarsPadding(),
+                .topSafeInsetPadding(),
         ) {
             Row(
                 modifier = Modifier
@@ -156,7 +156,7 @@ fun BotPanelScreen(
                     modifier = Modifier
                         .size(38.dp)
                         .clip(CircleShape)
-                        .clickable { onNavigate(AppRoute.BotSettings(host.id, botId, BotSettingsTab.Role)) },
+                        .clickable { onNavigate(AppRoute.BotSettings(host.id, botId, BotSettingsTab.Brain)) },
                     contentAlignment = Alignment.Center,
                 ) {
                     KettuIconView(icon = KettuIcon.Settings, size = 19.dp, tint = colors.ink2)

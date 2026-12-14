@@ -967,6 +967,11 @@ fun BotChangeTimelineCard(
                                 is sh.kettu.kit.model.BotGrant.Project -> BotGrantLevelPill(grant.level)
                                 is sh.kettu.kit.model.BotGrant.Folder -> BotGrantLevelPill(grant.level)
                                 is sh.kettu.kit.model.BotGrant.Computer -> BotGrantLevelPill(grant.level)
+                                is sh.kettu.kit.model.BotGrant.McpTool -> BotMiniTag(
+                                    text = KettuStrings.t("Always allow"),
+                                    fg = colors.control,
+                                    bg = colors.controlTint,
+                                )
                             }
                         }
                     }

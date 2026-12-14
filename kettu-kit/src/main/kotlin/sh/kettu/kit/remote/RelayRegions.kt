@@ -21,6 +21,7 @@ import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
 import java.util.Locale
 import kotlin.math.ceil
+import kotlin.math.floor
 
 /** 主中继返回或主机在通道转发的已签名中继区域列表信封。 */
 @Serializable
@@ -54,21 +55,23 @@ data class SignedRegionList(
     }
 }
 
-/** 已通过签名校验的一条中继区域节点。 */
+/** A verified relay region entry from a signed region list. */
 data class ListedRegion(
     val id: String,
     val name: String,
-    /** 可选的多语言显示名称映射（键为 BCP 47 语言标签，例如 `en`、`zh-CN`）。 */
+    /** Optional localized display names keyed by BCP 47 tag (e.g. `en`, `zh-CN`). */
     val names: Map<String, String> = emptyMap(),
     val origin: String,
     val pin: String? = null,
     val state: State = State.ACTIVE,
+    /** Optional server-reported load penalty in milliseconds (`0..60_000`, default `0`). */
+    val penaltyMs: Int = 0,
 ) {
     enum class State(val rawValue: String) {
-        /** 正常可用，可参与选路与连接。 */
+        /** Active and eligible for routing and connections. */
         ACTIVE("active"),
 
-        /** 仅用于测速探测，不发起业务连接。 */
+        /** Used for latency probing only, not session connections. */
         PROBE("probe");
 
         companion object {
@@ -77,15 +80,15 @@ data class ListedRegion(
         }
     }
 
-    /** 按指定语言标签返回最匹配的区域展示名，未命中时回退默认名称。 */
+    /** Resolves the best localized display name for [languageTag], falling back to [name]. */
     fun localizedName(languageTag: String): String =
         RelayRegions.localizedName(fallback = name, names = names, languageTag = languageTag)
 
     val endpoint: RelayEndpoint
-        get() = RelayEndpoint(origin = origin, pin = pin)
+        get() = RelayEndpoint(origin = origin, pin = pin, penaltyMs = penaltyMs)
 }
 
-/** 已验证的区域列表（`serial` 单调递增，用于防回放）。 */
+/** A verified region list (`serial` increases monotonically to prevent replay). */
 data class RegionList(
     val serial: Int,
     val regions: List<ListedRegion>,
@@ -94,11 +97,12 @@ data class RegionList(
     fun regionByOrigin(origin: String): ListedRegion? = regions.firstOrNull { it.origin == origin }
 }
 
-/** Relay endpoint to dial or ping, with optional SPKI pin and token policy. */
+/** Relay endpoint to dial or ping, with optional SPKI pin, token policy, and load penalty. */
 data class RelayEndpoint(
     val origin: String,
     val pin: String? = null,
     val sendsToken: Boolean = true,
+    val penaltyMs: Int = 0,
 )
 
 /** Host push notifying clients of its enabled own relay endpoint and host-side leg RTT. */
@@ -176,11 +180,14 @@ sealed class RelayPreference {
     }
 }
 
-/** 主机已登录的区域节点及主机到该区域的单程/往返 RTT（毫秒，未知为 null）。 */
+/** A region a host is signed in to alongside the host-to-region leg RTT (ms, or null if unknown). */
 data class HostLegRegion(
     val region: ListedRegion,
     val hostRtt: Int?,
-)
+) {
+    val penaltyMs: Int
+        get() = region.penaltyMs
+}
 
 /** 通道内主机发来的 `relay.regions` 消息。 */
 data class RelayRegionsMessage(
@@ -400,6 +407,11 @@ object RelayRegions {
             pin = pinText
         }
 
+        var penaltyMs = 0
+        if ("penaltyMs" in obj) {
+            penaltyMs = parseRttInt(obj["penaltyMs"]) ?: return null
+        }
+
         val origin = validateOrigin(url, pin, main) ?: return null
         return ListedRegion(
             id = id,
@@ -408,6 +420,7 @@ object RelayRegions {
             origin = origin,
             pin = pin,
             state = state,
+            penaltyMs = penaltyMs,
         )
     }
 
@@ -452,34 +465,89 @@ object RelayRegions {
         ipv4Regex.matches(host) || (host.startsWith('[') && host.endsWith(']'))
 
     /**
-     * 按完整端到端 RTT（设备段 + 主机段）升序排列主机区域；
-     * 任一段 RTT 未知的排在已知之后，并保持主机原始顺序。
+     * Orders a host's regions by composite stability score (sweet-spot compressed whole-path RTT +
+     * load penalty + failure penalty), falling back to device-leg composite score when the host leg
+     * is unknown, then penalty, then the host's original order.
      */
-    fun rank(regions: List<HostLegRegion>, deviceRtt: (ListedRegion) -> Int?): List<ListedRegion> {
-        data class Item(val region: ListedRegion, val totalRtt: Int?, val order: Int)
+    fun rank(regions: List<HostLegRegion>, deviceRtt: (ListedRegion) -> Int?): List<ListedRegion> =
+        rank(regions = regions, deviceRtt = deviceRtt, failures = { 0 })
+
+    /**
+     * Orders a host's regions by composite stability score incorporating [failures] per region.
+     */
+    fun rank(
+        regions: List<HostLegRegion>,
+        deviceRtt: (ListedRegion) -> Int?,
+        failures: (ListedRegion) -> Int,
+    ): List<ListedRegion> {
+        data class Item(
+            val region: ListedRegion,
+            val fullScore: Double?,
+            val deviceScore: Double?,
+            val unknownPenalty: Double,
+            val order: Int,
+        )
         return regions.mapIndexed { order, leg ->
             val device = deviceRtt(leg.region)
             val total = if (device != null && leg.hostRtt != null) device + leg.hostRtt else null
-            Item(leg.region, total, order)
+            val penalty = maxOf(0, leg.region.penaltyMs).toDouble()
+            val failPenalty = PathTimes.failurePenalty(failures(leg.region))
+            val fullScore = total?.let { PathTimes.effectiveRtt(it.toDouble()) + penalty + failPenalty }
+            val deviceScore = device?.let { PathTimes.effectiveRtt(it.toDouble()) + penalty + failPenalty }
+            Item(
+                region = leg.region,
+                fullScore = fullScore,
+                deviceScore = deviceScore,
+                unknownPenalty = penalty + failPenalty,
+                order = order,
+            )
         }.sortedWith { a, b ->
             when {
-                a.totalRtt != null && b.totalRtt != null && a.totalRtt != b.totalRtt -> a.totalRtt.compareTo(b.totalRtt)
-                a.totalRtt == null && b.totalRtt != null -> 1
-                a.totalRtt != null && b.totalRtt == null -> -1
+                a.fullScore != null && b.fullScore != null && a.fullScore != b.fullScore ->
+                    a.fullScore.compareTo(b.fullScore)
+                a.fullScore == null && b.fullScore != null -> 1
+                a.fullScore != null && b.fullScore == null -> -1
+                a.deviceScore != null && b.deviceScore != null && a.deviceScore != b.deviceScore ->
+                    a.deviceScore.compareTo(b.deviceScore)
+                a.deviceScore == null && b.deviceScore != null -> 1
+                a.deviceScore != null && b.deviceScore == null -> -1
+                a.unknownPenalty != b.unknownPenalty -> a.unknownPenalty.compareTo(b.unknownPenalty)
                 else -> a.order.compareTo(b.order)
             }
         }.map { it.region }
     }
 
-    /** 选取本设备测速最快的若干个 `active` 区域 ID（最多 [PREFERRED] 个）。 */
-    fun fastest(list: RegionList, deviceRtt: (ListedRegion) -> Int?): List<String> {
-        data class Timed(val id: String, val rtt: Int, val order: Int)
-        return list.regions
-            .filter { it.state == ListedRegion.State.ACTIVE }
-            .mapIndexedNotNull { order, region ->
-                deviceRtt(region)?.let { Timed(region.id, it, order) }
-            }
-            .sortedWith(compareBy<Timed> { it.rtt }.thenBy { it.order })
+    /**
+     * Picks up to [PREFERRED] active regions ranked by `effectiveRtt(deviceRtt) + penaltyMs`.
+     */
+    fun fastest(list: RegionList, deviceRtt: (ListedRegion) -> Int?): List<String> =
+        fastest(list = list, deviceRtt = deviceRtt, isCoolingDown = { false })
+
+    /**
+     * Picks up to [PREFERRED] active regions ranked by `effectiveRtt(deviceRtt) + penaltyMs`,
+     * excluding regions in repeated-failure cooldown unless all measured active regions are cooling down.
+     */
+    fun fastest(
+        list: RegionList,
+        deviceRtt: (ListedRegion) -> Int?,
+        isCoolingDown: (ListedRegion) -> Boolean,
+    ): List<String> {
+        data class Timed(val id: String, val score: Double, val coolingDown: Boolean, val order: Int)
+        val measured = list.regions.mapIndexedNotNull { order, region ->
+            if (region.state != ListedRegion.State.ACTIVE) return@mapIndexedNotNull null
+            val rtt = deviceRtt(region) ?: return@mapIndexedNotNull null
+            val score = PathTimes.effectiveRtt(rtt.toDouble()) + maxOf(0, region.penaltyMs).toDouble()
+            Timed(
+                id = region.id,
+                score = score,
+                coolingDown = isCoolingDown(region),
+                order = order,
+            )
+        }
+        val healthy = measured.filter { !it.coolingDown }
+        val pool = if (healthy.isNotEmpty()) healthy else measured
+        return pool
+            .sortedWith(compareBy<Timed> { it.score }.thenBy { it.order })
             .take(PREFERRED)
             .map { it.id }
     }
@@ -500,6 +568,16 @@ object RelayRegions {
             return sorted[idx]
         }
         return rank(0.5) to rank(0.9)
+    }
+
+    private fun parseRttInt(element: JsonElement?): Int? {
+        val prim = element.primOrNull() ?: return null
+        if (prim.isString) return null
+        prim.intOrNull?.let { return if (it in 0..MAX_RTT) it else null }
+        val number = prim.content.toDoubleOrNull() ?: return null
+        if (!number.isFinite() || floor(number) != number) return null
+        if (number < 0.0 || number > MAX_RTT.toDouble()) return null
+        return number.toInt()
     }
 
     private fun nonNegativeLong(element: JsonElement?): Long? {

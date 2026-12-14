@@ -15,9 +15,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -79,6 +81,11 @@ import sh.kettu.android.theme.KettuIconView
 import sh.kettu.android.theme.KettuType
 import sh.kettu.android.theme.Palette
 import sh.kettu.android.ui.bots.BotAvatarView
+import sh.kettu.android.ui.bots.BotWorkApprovalRoute
+import sh.kettu.android.ui.bots.findBotWorkRequest
+import sh.kettu.android.ui.bots.isBotWorkHostRestricted
+import sh.kettu.android.ui.bots.resolveBotWorkApprovalRoute
+import sh.kettu.android.ui.bots.resolveBotWorkMainAnswerSession
 import sh.kettu.android.ui.common.AttentionDot
 import sh.kettu.android.ui.common.HostLinkVisual
 import sh.kettu.android.ui.common.KettuButton
@@ -93,6 +100,7 @@ import sh.kettu.android.ui.common.kettuPressScale
 import sh.kettu.android.ui.hosts.HostBanner
 import sh.kettu.kit.client.retryStep
 import sh.kettu.kit.client.reviewRound
+import sh.kettu.kit.model.SessionOrigin
 import sh.kettu.kit.model.StepState
 import sh.kettu.kit.model.TaskNeed
 import sh.kettu.kit.model.TaskSummary
@@ -566,7 +574,16 @@ private fun RequestSheetPage(
         }
     }
 
-    val maxPageHeight = (LocalConfiguration.current.screenHeightDp * 0.76f).dp.coerceIn(560.dp, 680.dp)
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val screenHeightDp = LocalConfiguration.current.screenHeightDp
+    val imeBottomDp = with(density) {
+        androidx.compose.foundation.layout.WindowInsets.ime.getBottom(density).toDp().value
+    }
+    val visibleBudgetDp = (screenHeightDp - imeBottomDp - 120f).coerceAtLeast(240f)
+    val maxPageHeight = minOf(
+        resolveRequestSheetMaxHeightDp(screenHeightDp),
+        visibleBudgetDp,
+    ).dp
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -648,7 +665,11 @@ private fun RequestSheetPage(
                                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                                     modifier = Modifier.weight(1f, fill = false),
                                 ) {
-                                    KettuIconView(icon = KettuIcon.Subsession, size = 12.dp, tint = colors.ink3)
+                                    KettuIconView(
+                                        icon = if (kind.summary.origin == SessionOrigin.SUBAGENT) KettuIcon.Subagent else KettuIcon.Subsession,
+                                        size = 12.dp,
+                                        tint = colors.ink3,
+                                    )
                                     Text(
                                         text = item.parentTitle,
                                         style = KettuType.facts,
@@ -812,25 +833,103 @@ private fun RequestSheetPage(
                         }
                     }
                     explicitRequest != null && item.sessionId != null -> {
-                        val targetSessionId = item.sessionId!!
-                        SheetThreadRequestBody(
+                        val sessionSummary = (item.kind as? NeedItem.Kind.Session)?.summary
+                        val isBotWorkSession = sessionSummary?.isBotWork == true
+                        val botMainTarget = resolveBotWorkMainAnswerSession(
+                            isBotWorkSession = isBotWorkSession,
                             request = explicitRequest,
-                            failure = sessionAnswers.failure(explicitRequest),
-                            hostState = item.hostState,
-                            connected = connected,
-                            onAnswer = { decision, payload ->
-                                if (!connected) return@SheetThreadRequestBody
-                                item.host.answers.answer(
-                                    sessionId = targetSessionId,
-                                    request = explicitRequest,
-                                    decision = decision,
-                                    payload = payload,
-                                    onAnswered = { onAnswered() },
-                                )
-                            },
-                            onOpenSession = onOpen,
-                            onOpenRoutine = onOpenRoutine,
+                            needBot = bot,
                         )
+                        val botHomeHost = (bot?.hostId ?: botMainTarget?.first)?.let { app.hostById(it) }
+                        val botHomeState = botHomeHost?.state?.collectAsState()?.value
+                        val matchingWorkReq = if (isBotWorkSession) {
+                            findBotWorkRequest(
+                                requests = botHomeState?.botRequests ?: item.hostState.botRequests,
+                                workSessionId = item.sessionId!!,
+                                explicitRequestId = sessionSummary?.bot?.requestId,
+                            )
+                        } else {
+                            null
+                        }
+                        var directRestricted by remember(item.id, explicitRequest.id) { mutableStateOf(false) }
+                        val route = resolveBotWorkApprovalRoute(
+                            isBotWorkSession = isBotWorkSession,
+                            request = explicitRequest,
+                            workHostId = item.host.id,
+                            workSessionId = item.sessionId!!,
+                            workRequest = matchingWorkReq,
+                            botHomeHostId = bot?.hostId ?: botMainTarget?.first,
+                            botHomeHostOnline = botHomeHost?.isOnline == true,
+                            botMainSessionId = botMainTarget?.second ?: bot?.bot?.mainSessionId,
+                            directRestrictedByHost = directRestricted,
+                        )
+                        val effectiveFailure = sessionAnswers.failure(explicitRequest)
+                        if (route is BotWorkApprovalRoute.FallbackBanner) {
+                            // 旧版主机拒绝工作会话直审且无可用自动回落目标时，引导前往 Bot 主对话处理
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(
+                                    text = KettuStrings.t("Respond to this request in the Bot's chat."),
+                                    style = KettuType.facts,
+                                    color = colors.ink2,
+                                )
+                                KettuButton(
+                                    text = KettuStrings.t("Open Bot chat"),
+                                    icon = KettuIcon.Chat,
+                                    style = KettuButtonStyle.Primary,
+                                    compact = true,
+                                    onClick = onOpen,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                        } else {
+                            val directRoute = route as BotWorkApprovalRoute.Direct
+                            val targetHost = if (botHomeHost != null && directRoute.targetHostId == botHomeHost.id) {
+                                botHomeHost
+                            } else {
+                                item.host
+                            }
+                            val fallbackHost = directRoute.fallbackHostId?.let { fhid ->
+                                if (fhid == botHomeHost?.id) botHomeHost else app.hostById(fhid)
+                            }
+                            val targetConnected = if (targetHost.id != item.host.id) {
+                                targetHost.isOnline
+                            } else {
+                                connected
+                            }
+                            SheetThreadRequestBody(
+                                request = explicitRequest,
+                                failure = effectiveFailure,
+                                hostState = item.hostState,
+                                connected = targetConnected,
+                                onAnswer = { decision, payload ->
+                                    if (!targetConnected) return@SheetThreadRequestBody
+                                    item.host.answers.answerWithFallback(
+                                        trackingSessionId = item.sessionId!!,
+                                        targetSessionId = directRoute.targetSessionId,
+                                        targetClient = targetHost.client,
+                                        request = explicitRequest,
+                                        decision = decision,
+                                        payload = payload,
+                                        fallbackClient = fallbackHost?.client,
+                                        fallbackSessionId = directRoute.fallbackSessionId,
+                                        onRestrictedFailure = { directRestricted = true },
+                                        onAnswered = {
+                                            if (targetHost.id != item.host.id) {
+                                                app.requests.invalidateSession(targetHost.id, directRoute.targetSessionId)
+                                                targetHost.scheduleRefresh()
+                                            }
+                                            if (fallbackHost != null && directRoute.fallbackSessionId != null) {
+                                                app.requests.invalidateSession(fallbackHost.id, directRoute.fallbackSessionId)
+                                                fallbackHost.scheduleRefresh()
+                                            }
+                                            onAnswered()
+                                        },
+                                    )
+                                },
+                                onOpenSession = onOpen,
+                                onOpenRoutine = onOpenRoutine,
+                            )
+                        }
                     }
                     item.kind is NeedItem.Kind.Task -> {
                         val kind = item.kind
@@ -1098,9 +1197,11 @@ private fun SheetThreadRequestBody(
             KettuIconView(icon = requestIcon(request), size = 13.dp, tint = colors.attDot)
         }
         Text(
-            text = requestHeadline(request, hostState.name),
+            text = formatRequestHeaderHeadline(requestHeadline(request, hostState.name)),
             style = KettuType.rowTitle.copy(fontSize = 14.5.sp),
             color = colors.ink,
+            maxLines = REQUEST_HEADER_MAX_LINES,
+            overflow = TextOverflow.Ellipsis,
             softWrap = true,
             modifier = Modifier.weight(1f),
         )
@@ -1148,7 +1249,11 @@ internal fun NeedItemMark(
                         .background(colors.subtle),
                     contentAlignment = Alignment.Center,
                 ) {
-                    AgentMark(agentId = kind.summary.agentId, size = size * 0.56f)
+                    if (kind.summary.origin == SessionOrigin.SUBAGENT) {
+                        KettuIconView(icon = KettuIcon.Subagent, size = size * 0.56f, tint = colors.iconInk)
+                    } else {
+                        AgentMark(agentId = kind.summary.agentId, size = size * 0.56f)
+                    }
                 }
             }
             is NeedItem.Kind.Task -> {

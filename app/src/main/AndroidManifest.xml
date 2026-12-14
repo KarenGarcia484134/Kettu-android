@@ -54,6 +54,10 @@
                 <data android:scheme="sh.kettu.ios" />
                 <data android:scheme="kettu" />
             </intent-filter>
+
+            <meta-data
+                android:name="android.app.shortcuts"
+                android:resource="@xml/shortcuts" />
         </activity>
 
         <!-- 15 selectable launcher app icons (default orange + 5 plain + 9 origami) -->
@@ -68,6 +72,9 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <meta-data
+                android:name="android.app.shortcuts"
+                android:resource="@xml/shortcuts" />
         </activity-alias>
 
         <activity-alias
@@ -309,6 +316,19 @@
             <meta-data
                 android:name="android.appwidget.provider"
                 android:resource="@xml/sessions_widget_info" />
+        </receiver>
+
+        <!-- Jetpack Glance home screen widget: Overview (lead waiting request + plan limits) -->
+        <receiver
+            android:name=".widget.OverviewWidgetReceiver"
+            android:exported="true"
+            android:label="Overview">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/overview_widget_info" />
         </receiver>
 
         <provider

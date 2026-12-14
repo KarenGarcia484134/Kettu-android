@@ -149,6 +149,8 @@ internal fun countInboxFilters(entries: List<WaitingRequestEntry>): InboxFilterC
  */
 internal fun isInboxEntryBatchEligible(entry: WaitingRequestEntry): Boolean {
     if (entry.sessionId == null) return false
+    // bot_work 会话权限需经 Bot 主对话转发，不直接参与对工作会话的批量直提
+    if ((entry.needItem.kind as? NeedItem.Kind.Session)?.summary?.isBotWork == true) return false
     val req = entry.request as? ThreadRequest.Permission ?: return false
     if (!isBatchSelectablePermission(req.permission, req.tool.toolKind)) return false
     val options = req.permission.options
@@ -229,6 +231,12 @@ private fun resolveInboxRowTitle(
                 ?: requestHeadline(req, entry.hostState.name)
             title to false
         }
+        is ThreadRequest.Decision -> {
+            req.entry.title.ifBlank { requestHeadline(req, entry.hostState.name) } to false
+        }
+        is ThreadRequest.FileAccess -> {
+            requestHeadline(req, entry.hostState.name) to false
+        }
         else -> waitingEntrySummaryLine(entry, snapshot) to false
     }
 }
@@ -249,6 +257,8 @@ private fun resolveInboxRowKind(entry: WaitingRequestEntry): Pair<String, InboxK
             }
         }
         is ThreadRequest.Questions -> KettuStrings.t("Question (inbox)") to InboxKindTone.Normal
+        is ThreadRequest.Decision -> KettuStrings.t("Decision") to InboxKindTone.Normal
+        is ThreadRequest.FileAccess -> KettuStrings.t("File access") to InboxKindTone.Normal
         is ThreadRequest.PlanApproval -> KettuStrings.t("Plan") to InboxKindTone.Normal
         is ThreadRequest.WorkflowProposal -> KettuStrings.t("Workflow") to InboxKindTone.Normal
         is ThreadRequest.BotWorkRequest -> {

@@ -34,6 +34,7 @@ import sh.kettu.kit.model.MarketAgents
 import sh.kettu.kit.model.MarketCatalog
 import sh.kettu.kit.model.MarketConnection
 import sh.kettu.kit.model.MarketDirectorySort
+import sh.kettu.kit.model.MarketOpenConnectResult
 import sh.kettu.kit.model.MarketPublished
 import sh.kettu.kit.model.MarketPublisher
 import sh.kettu.kit.model.MarketSearch
@@ -134,8 +135,24 @@ suspend fun HostClient.setMarketKeys(serverId: String, values: Map<String, Strin
         })
     })
 
-suspend fun HostClient.connectServer(serverId: String): ConnectStart =
-    call("market.connect", buildJsonObject { put("serverId", serverId) })
+/** 发起托管 MCP 服务器的 OAuth 登录；移动端默认带 `openOnHost = true` 请求主机尝试本地拉起浏览器。 */
+suspend fun HostClient.marketConnect(
+    serverId: String,
+    openOnHost: Boolean = true,
+): ConnectStart = call("market.connect", buildJsonObject {
+    put("serverId", serverId)
+    if (openOnHost) put("openOnHost", true)
+})
+
+/** [marketConnect] 的兼容别名，默认 `openOnHost = true`。 */
+suspend fun HostClient.connectServer(
+    serverId: String,
+    openOnHost: Boolean = true,
+): ConnectStart = marketConnect(serverId = serverId, openOnHost = openOnHost)
+
+/** 请求主机在本地浏览器重新打开进行中的 OAuth 登录链接（仅接受 loginId，由主机查表打开）。 */
+suspend fun HostClient.marketOpenConnect(loginId: String): MarketOpenConnectResult =
+    call("market.openConnect", buildJsonObject { put("loginId", loginId) })
 
 suspend fun HostClient.cancelConnect(loginId: String) {
     send("market.cancelConnect", buildJsonObject { put("loginId", loginId) })

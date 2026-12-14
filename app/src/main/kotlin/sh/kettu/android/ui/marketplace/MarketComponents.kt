@@ -1,4 +1,5 @@
 package sh.kettu.android.ui.marketplace
+import sh.kettu.android.ui.common.topSafeInsetPadding
 
 import android.content.Context
 import android.content.Intent
@@ -21,7 +22,6 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
@@ -46,6 +46,10 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -135,7 +139,7 @@ internal fun MarketTopBar(
         modifier = Modifier
             .fillMaxWidth()
             .background(colors.app)
-            .statusBarsPadding(),
+            .topSafeInsetPadding(),
     ) {
         Row(
             modifier = Modifier
@@ -197,7 +201,7 @@ internal fun MarketTopBar(
     }
 }
 
-/** Top-right circular avatar button for Your page (D1), with an orange attention dot when action is needed. */
+/** 右上角圆形账号头像入口（带待办橙点），优先使用账号显示名称作为无障碍标签。 */
 @Composable
 internal fun MarketAvatarButton(
     signedIn: Boolean,
@@ -207,9 +211,19 @@ internal fun MarketAvatarButton(
     onClick: () -> Unit,
 ) {
     val colors = Palette.colors
+    val label = if (!displayName.isNullOrBlank()) {
+        "${KettuStrings.t("Your page")}, $displayName"
+    } else {
+        KettuStrings.t("Your page")
+    }
     Box(
         modifier = Modifier
             .size(38.dp)
+            .clip(CircleShape)
+            .semantics {
+                role = Role.Button
+                contentDescription = label
+            }
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
@@ -1154,6 +1168,7 @@ internal fun kindDisplayLabel(kind: DiscoverKindFilter): String = when (kind) {
     DiscoverKindFilter.Skills -> KettuStrings.t("Skill")
     DiscoverKindFilter.Mcp -> KettuStrings.t("MCP server")
     DiscoverKindFilter.Workflows -> KettuStrings.t("Workflow")
+    DiscoverKindFilter.Themes -> KettuStrings.t("Theme")
     DiscoverKindFilter.All -> ""
 }
 
@@ -1163,6 +1178,7 @@ internal fun kindFallbackIcon(kind: DiscoverKindFilter): KettuIcon = when (kind)
     DiscoverKindFilter.Skills -> KettuIcon.Sparkles
     DiscoverKindFilter.Mcp -> KettuIcon.Mcp
     DiscoverKindFilter.Workflows -> KettuIcon.Workflow
+    DiscoverKindFilter.Themes -> KettuIcon.Appearance
     DiscoverKindFilter.All -> KettuIcon.Marketplace
 }
 

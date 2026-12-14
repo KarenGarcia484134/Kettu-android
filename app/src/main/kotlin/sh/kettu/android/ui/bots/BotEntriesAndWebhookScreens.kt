@@ -1,4 +1,5 @@
 package sh.kettu.android.ui.bots
+import sh.kettu.android.ui.common.topSafeInsetPadding
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -15,7 +16,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -78,10 +78,15 @@ import sh.kettu.kit.model.BotChannelView
 import sh.kettu.kit.model.BotGrantLevel
 import sh.kettu.kit.model.BotPairingCode
 import sh.kettu.kit.model.BotView
+import sh.kettu.kit.model.BOT_WEBHOOK_AUTH_HEADER_MAX_CHARS
 import sh.kettu.kit.model.BotWebhookAnswerStatus
+import sh.kettu.kit.model.BotWebhookAuthMode
 import sh.kettu.kit.model.BotWebhookInput
 import sh.kettu.kit.model.BotWebhookSecretResult
 import sh.kettu.kit.model.PluginText
+import sh.kettu.kit.model.cleanBotWebhookAuthHeader
+import sh.kettu.kit.model.isValidBotWebhookAuthHeaderInput
+import java.util.Locale
 
 // ============================================================================
 // 1. BotChannelEntryScreen (1:1 & shared channel credentials, /pair, owners, groups, safety)
@@ -132,7 +137,7 @@ fun BotChannelEntryScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(colors.app)
-                .statusBarsPadding(),
+                .topSafeInsetPadding(),
         ) {
             Row(
                 modifier = Modifier
@@ -790,6 +795,12 @@ fun BotWebhookDetailScreen(
     var instruction by remember(webhook?.id, webhook?.instruction) { mutableStateOf(webhook?.instruction.orEmpty()) }
     var callbackUrl by remember(webhook?.id, webhook?.callbackUrl) { mutableStateOf(webhook?.callbackUrl.orEmpty()) }
     var maxLevel by remember(webhook?.id, webhook?.maxLevel) { mutableStateOf(webhook?.maxLevel ?: BotGrantLevel.READ) }
+    var authMode by remember(webhook?.id, webhook?.authMode) {
+        mutableStateOf(webhook?.authMode ?: BotWebhookAuthMode.SIGNATURE)
+    }
+    var authHeader by remember(webhook?.id, webhook?.authHeader) {
+        mutableStateOf(webhook?.authHeader.orEmpty())
+    }
     var secretSheet by remember { mutableStateOf<BotWebhookSecretResult?>(null) }
     var confirmDelete by remember { mutableStateOf(false) }
 
@@ -802,7 +813,7 @@ fun BotWebhookDetailScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(colors.app)
-                .statusBarsPadding(),
+                .topSafeInsetPadding(),
         ) {
             Row(
                 modifier = Modifier
@@ -838,10 +849,18 @@ fun BotWebhookDetailScreen(
         val deliveries = remember(bot.webhookDeliveries, webhook.id) {
             bot.webhookDeliveries.orEmpty().filter { it.webhookId == webhook.id }
         }
+        val authHeaderValid = authMode != BotWebhookAuthMode.TOKEN || isValidBotWebhookAuthHeaderInput(authHeader)
+        val normalizedHeaderForCompare = if (authMode == BotWebhookAuthMode.TOKEN) {
+            cleanBotWebhookAuthHeader(authHeader) ?: authHeader.trim().lowercase(Locale.ROOT)
+        } else {
+            ""
+        }
         val dirty = name.trim() != webhook.name ||
             instruction != webhook.instruction ||
             callbackUrl.trim() != webhook.callbackUrl.orEmpty() ||
-            maxLevel != webhook.maxLevel
+            maxLevel != webhook.maxLevel ||
+            authMode != webhook.authMode ||
+            (authMode == BotWebhookAuthMode.TOKEN && normalizedHeaderForCompare != webhook.authHeader.orEmpty())
 
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
@@ -855,6 +874,7 @@ fun BotWebhookDetailScreen(
                             .fillMaxWidth()
                             .padding(horizontal = 14.dp, vertical = 11.dp),
                         verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Text(
                             text = KettuStrings.t("Enabled"),
@@ -862,6 +882,7 @@ fun BotWebhookDetailScreen(
                             color = colors.ink,
                             modifier = Modifier.weight(1f),
                         )
+                        BotWebhookAuthModePill(webhook.authMode)
                         KettuSwitch(
                             checked = webhook.enabled,
                             enabled = isOnline,
@@ -872,6 +893,28 @@ fun BotWebhookDetailScreen(
                                 }
                             },
                         )
+                    }
+                    if (webhook.authMode == BotWebhookAuthMode.TOKEN && !webhook.authHeader.isNullOrBlank()) {
+                        HorizontalDivider(thickness = 0.5.dp, color = colors.lineSubtle)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = KettuStrings.t("Custom auth header"),
+                                style = KettuType.tag,
+                                color = colors.ink3,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                text = webhook.authHeader!!,
+                                style = KettuType.code.copy(fontSize = 12.sp),
+                                color = colors.ink,
+                            )
+                        }
                     }
                     if (!endpointUrl.isNullOrBlank()) {
                         HorizontalDivider(thickness = 0.5.dp, color = colors.lineSubtle)
@@ -945,6 +988,12 @@ fun BotWebhookDetailScreen(
                             placeholder = KettuStrings.t("Callback URL (optional)"),
                             mono = true,
                         )
+                        BotWebhookAuthSection(
+                            authMode = authMode,
+                            onAuthModeChange = { authMode = it },
+                            authHeader = authHeader,
+                            onAuthHeaderChange = { authHeader = it.take(BOT_WEBHOOK_AUTH_HEADER_MAX_CHARS) },
+                        )
                         Text(text = KettuStrings.t("Maximum permission level"), style = KettuType.tag, color = colors.ink3)
                         KettuSegmentedControl(
                             options = BotGrantLevel.upTo(BotGrantLevel.FULL).map { it to BotV2Labels.grantLevelLabel(it) },
@@ -957,10 +1006,20 @@ fun BotWebhookDetailScreen(
                                 text = KettuStrings.t("Save changes"),
                                 style = KettuButtonStyle.Primary,
                                 compact = true,
+                                enabled = name.trim().isNotEmpty() && authHeaderValid,
                                 modifier = Modifier.fillMaxWidth(),
                                 onClick = {
                                     scope.launch {
                                         val cleanCb = callbackUrl.trim()
+                                        val cleanedHeader = if (authMode == BotWebhookAuthMode.TOKEN) {
+                                            cleanBotWebhookAuthHeader(authHeader)
+                                        } else {
+                                            null
+                                        }
+                                        val shouldClearHeader = when {
+                                            authMode != BotWebhookAuthMode.TOKEN -> webhook.authHeader != null
+                                            else -> cleanedHeader == null && webhook.authHeader != null
+                                        }
                                         host.updateBotWebhook(
                                             botId = bot.id,
                                             webhookId = webhook.id,
@@ -970,6 +1029,9 @@ fun BotWebhookDetailScreen(
                                                 maxLevel = maxLevel,
                                                 callbackUrl = cleanCb.takeIf { it.isNotEmpty() },
                                                 clearCallbackUrl = cleanCb.isEmpty(),
+                                                authMode = authMode,
+                                                authHeader = cleanedHeader,
+                                                clearAuthHeader = shouldClearHeader,
                                             ),
                                         ).onSuccess {
                                             app.showToast(KettuStrings.t("Saved"))
@@ -1033,10 +1095,23 @@ fun BotWebhookDetailScreen(
             // Rotate secret & Delete
             item(key = "wh_actions") {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (webhook.authMode == BotWebhookAuthMode.NONE) {
+                        Text(
+                            text = KettuStrings.t("No-auth mode does not require a secret for incoming calls; the secret is only used to sign callback responses."),
+                            style = KettuType.tag,
+                            color = colors.ink3,
+                            modifier = Modifier.padding(horizontal = 4.dp),
+                        )
+                    }
+                    val rotateLabel = when (webhook.authMode) {
+                        BotWebhookAuthMode.SIGNATURE -> KettuStrings.t("Rotate signing secret")
+                        BotWebhookAuthMode.TOKEN -> KettuStrings.t("Rotate webhook token")
+                        BotWebhookAuthMode.NONE -> KettuStrings.t("Rotate callback secret")
+                    }
                     KettuButton(
-                        text = KettuStrings.t("Rotate signing secret"),
+                        text = rotateLabel,
                         icon = KettuIcon.Rotate,
-                        style = KettuButtonStyle.Subtle,
+                        style = if (webhook.authMode == BotWebhookAuthMode.NONE) KettuButtonStyle.Ghost else KettuButtonStyle.Subtle,
                         enabled = isOnline,
                         modifier = Modifier.fillMaxWidth(),
                         onClick = {
@@ -1062,6 +1137,8 @@ fun BotWebhookDetailScreen(
         secretSheet?.let { secret ->
             BotWebhookSecretSheet(
                 result = secret,
+                authMode = webhook.authMode,
+                authHeader = webhook.authHeader,
                 onCopied = { app.showToast(KettuStrings.t("Copied")) },
                 onDismiss = { secretSheet = null },
             )
@@ -1106,6 +1183,73 @@ fun BotWebhookDetailScreen(
     }
 }
 
+@Composable
+private fun BotWebhookAuthSection(
+    authMode: BotWebhookAuthMode,
+    onAuthModeChange: (BotWebhookAuthMode) -> Unit,
+    authHeader: String,
+    onAuthHeaderChange: (String) -> Unit,
+) {
+    val colors = Palette.colors
+    val headerValid = authMode != BotWebhookAuthMode.TOKEN || isValidBotWebhookAuthHeaderInput(authHeader)
+
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(text = KettuStrings.t("Authentication"), style = KettuType.tag, color = colors.ink3)
+        KettuSegmentedControl(
+            options = BotWebhookAuthMode.entries.map { it to BotV2Labels.webhookAuthModeShortLabel(it) },
+            selected = authMode,
+            onSelect = onAuthModeChange,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Text(
+            text = BotV2Labels.webhookAuthModeDescription(authMode),
+            style = KettuType.tag.copy(lineHeight = 16.sp),
+            color = colors.ink3,
+        )
+        if (authMode == BotWebhookAuthMode.TOKEN) {
+            BotInlineField(
+                value = authHeader,
+                onValueChange = onAuthHeaderChange,
+                placeholder = KettuStrings.t("Custom header (optional, e.g. X-Codeup-Token)"),
+                mono = true,
+            )
+            if (!headerValid) {
+                Text(
+                    text = KettuStrings.t("Header name may only contain letters, digits, and hyphens (max 64 characters)."),
+                    style = KettuType.tag,
+                    color = colors.dangerStrong,
+                )
+            } else {
+                Text(
+                    text = KettuStrings.t("Leave empty to accept built-in token headers, Authorization: Bearer, or ?token= / ?secret=."),
+                    style = KettuType.tag.copy(lineHeight = 15.5.sp),
+                    color = colors.faint,
+                )
+            }
+        } else if (authMode == BotWebhookAuthMode.NONE) {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                color = colors.attTint,
+                border = BorderStroke(0.5.dp, colors.attRing),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 9.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    KettuIconView(icon = KettuIcon.Alert, size = 15.dp, tint = colors.att)
+                    Text(
+                        text = KettuStrings.t("Anyone with this URL can trigger this Bot without a secret. Keep the maximum permission level as low as possible."),
+                        style = KettuType.tag.copy(lineHeight = 16.sp),
+                        color = colors.ink,
+                    )
+                }
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun BotNewWebhookSheet(
@@ -1120,8 +1264,11 @@ fun BotNewWebhookSheet(
     var instruction by remember { mutableStateOf("") }
     var maxLevel by remember { mutableStateOf(BotGrantLevel.READ) }
     var callbackUrl by remember { mutableStateOf("") }
+    var authMode by remember { mutableStateOf(BotWebhookAuthMode.SIGNATURE) }
+    var authHeader by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    val authHeaderValid = authMode != BotWebhookAuthMode.TOKEN || isValidBotWebhookAuthHeaderInput(authHeader)
 
     ModalBottomSheet(
         onDismissRequest = { if (!busy) onDismiss() },
@@ -1188,6 +1335,12 @@ fun BotNewWebhookSheet(
                 placeholder = KettuStrings.t("Callback URL (optional)"),
                 mono = true,
             )
+            BotWebhookAuthSection(
+                authMode = authMode,
+                onAuthModeChange = { authMode = it },
+                authHeader = authHeader,
+                onAuthHeaderChange = { authHeader = it.take(BOT_WEBHOOK_AUTH_HEADER_MAX_CHARS) },
+            )
             Text(text = KettuStrings.t("Maximum permission level"), style = KettuType.tag, color = colors.ink3)
             KettuSegmentedControl(
                 options = BotGrantLevel.upTo(BotGrantLevel.FULL).map { it to BotV2Labels.grantLevelLabel(it) },
@@ -1203,7 +1356,7 @@ fun BotNewWebhookSheet(
             KettuButton(
                 text = if (busy) KettuStrings.t("Creating…") else KettuStrings.t("Create webhook"),
                 style = KettuButtonStyle.Primary,
-                enabled = name.trim().isNotEmpty() && !busy,
+                enabled = name.trim().isNotEmpty() && authHeaderValid && !busy,
                 modifier = Modifier.fillMaxWidth(),
                 onClick = {
                     busy = true
@@ -1217,6 +1370,12 @@ fun BotNewWebhookSheet(
                                 maxLevel = maxLevel,
                                 callbackUrl = callbackUrl.trim().takeIf { it.isNotEmpty() },
                                 enabled = true,
+                                authMode = authMode,
+                                authHeader = if (authMode == BotWebhookAuthMode.TOKEN) {
+                                    cleanBotWebhookAuthHeader(authHeader)
+                                } else {
+                                    null
+                                },
                             ),
                         ).onSuccess { result ->
                             busy = false
@@ -1236,11 +1395,43 @@ fun BotNewWebhookSheet(
 @Composable
 fun BotWebhookSecretSheet(
     result: BotWebhookSecretResult,
+    authMode: BotWebhookAuthMode? = null,
+    authHeader: String? = null,
     onCopied: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val colors = Palette.colors
     val clipboard = LocalClipboardManager.current
+    val matchedWebhook = remember(result) {
+        result.webhookId?.let { id -> result.bot.webhooks?.firstOrNull { it.id == id } }
+    }
+    val effectiveMode = authMode ?: matchedWebhook?.authMode ?: BotWebhookAuthMode.SIGNATURE
+    val effectiveHeader = authHeader ?: matchedWebhook?.authHeader
+
+    val sheetTitle = when (effectiveMode) {
+        BotWebhookAuthMode.SIGNATURE -> KettuStrings.t("Save your signing secret")
+        BotWebhookAuthMode.TOKEN -> KettuStrings.t("Save your webhook token")
+        BotWebhookAuthMode.NONE -> KettuStrings.t("Webhook URL ready")
+    }
+    val sheetHint = when (effectiveMode) {
+        BotWebhookAuthMode.SIGNATURE ->
+            KettuStrings.t("This secret is shown only once. Copy it now to sign incoming webhook requests.")
+        BotWebhookAuthMode.TOKEN -> if (!effectiveHeader.isNullOrBlank()) {
+            KettuStrings.tf(
+                "This token is shown only once. Send it in the %@ header, Authorization: Bearer, or ?token=.",
+                effectiveHeader,
+            )
+        } else {
+            KettuStrings.t("This token is shown only once. Send it in a supported token header, Authorization: Bearer, or ?token=.")
+        }
+        BotWebhookAuthMode.NONE ->
+            KettuStrings.t("No-auth mode accepts requests to this URL without verification. Save the secret below only if you verify callback responses.")
+    }
+    val secretSectionTitle = when (effectiveMode) {
+        BotWebhookAuthMode.SIGNATURE -> KettuStrings.t("Signing secret")
+        BotWebhookAuthMode.TOKEN -> KettuStrings.t("Webhook token")
+        BotWebhookAuthMode.NONE -> KettuStrings.t("Callback secret")
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -1255,13 +1446,21 @@ fun BotWebhookSecretSheet(
                 .padding(bottom = 20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = sheetTitle,
+                    style = KettuType.navTitle.copy(fontSize = 17.sp),
+                    color = colors.ink,
+                    modifier = Modifier.weight(1f),
+                )
+                BotWebhookAuthModePill(effectiveMode)
+            }
             Text(
-                text = KettuStrings.t("Save your signing secret"),
-                style = KettuType.navTitle.copy(fontSize = 17.sp),
-                color = colors.ink,
-            )
-            Text(
-                text = KettuStrings.t("This secret is shown only once. Copy it now to sign incoming webhook requests."),
+                text = sheetHint,
                 style = KettuType.facts,
                 color = colors.ink2,
             )
@@ -1283,7 +1482,7 @@ fun BotWebhookSecretSheet(
                     KettuIconView(icon = KettuIcon.Copy, size = 16.dp, tint = colors.control)
                 }
             }
-            BotFormSectionCard(title = KettuStrings.t("Signing secret")) {
+            BotFormSectionCard(title = secretSectionTitle) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()

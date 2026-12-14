@@ -31,6 +31,7 @@ import sh.kettu.kit.model.BotDispatchParams
 import sh.kettu.kit.model.BotDraft
 import sh.kettu.kit.model.BotExportResult
 import sh.kettu.kit.model.BotGrantLevel
+import sh.kettu.kit.model.BotHandoffResult
 import sh.kettu.kit.model.BotHostTarget
 import sh.kettu.kit.model.BotList
 import sh.kettu.kit.model.BotMemoryProposal
@@ -207,6 +208,7 @@ suspend fun HostClient.sendBotMain(
     content: List<UserContent>? = null,
     sourceSessionId: String? = null,
     sourceHostId: String? = null,
+    start: BotChatStart? = null,
 ): BotSendMainResult = call(
     "bots.sendMain",
     buildJsonObject {
@@ -215,6 +217,23 @@ suspend fun HostClient.sendBotMain(
         if (content != null) put("content", ModelJson.encodeToJsonElement(content))
         if (sourceSessionId != null) put("sourceSessionId", sourceSessionId)
         if (sourceHostId != null) put("sourceHostId", sourceHostId)
+        if (start != null) put("start", start.toJsonObject())
+    },
+)
+
+/** Hands off a prompt from a regular session to a Bot (`bots.handoff`). */
+suspend fun HostClient.handoffToBot(
+    botId: String,
+    sessionId: String,
+    text: String,
+    contextSummary: String? = null,
+): BotHandoffResult = call(
+    "bots.handoff",
+    buildJsonObject {
+        put("botId", botId)
+        put("sessionId", sessionId)
+        put("text", text)
+        if (!contextSummary.isNullOrBlank()) put("contextSummary", contextSummary)
     },
 )
 

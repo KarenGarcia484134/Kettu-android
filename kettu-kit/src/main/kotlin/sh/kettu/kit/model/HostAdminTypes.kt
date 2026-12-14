@@ -157,6 +157,8 @@ data class HostSettings(
         val lightModel: LightModel? = null,
         /** Whether the host predicts the next user message after a turn finishes (null on older hosts). */
         val promptSuggestions: Boolean? = null,
+        /** Preferred agent id for new sessions (null follows desktop automatic order). */
+        val defaultAgent: String? = null,
     )
 
     /** Kettu 轻量任务（生成标题/分支名/提交说明/报告草稿）的模型选择策略。 */
@@ -269,6 +271,11 @@ data class HostSettings(
         val discoverable: Boolean? = null,
         val relayChoice: RelayChoice? = null,
         val ownRelay: OwnRelaySettings? = null,
+        val allowUserForwards: Boolean? = null,
+        val allowLanForwards: Boolean? = null,
+        val inbox: RemoteInboxSettings? = null,
+        /** Idle sleep policy while remote access is on: `off`, `ac`, or `always`. */
+        val preventSleep: String? = null,
     ) {
         @Serializable
         data class Direct(
@@ -455,6 +462,9 @@ data class HostSettingsPatch(
     fun lightModel(model: HostSettings.LightModel): HostSettingsPatch =
         setting("general", buildJsonObject { put("lightModel", ModelJson.encodeToJsonElement(model)) })
 
+    fun defaultAgent(agentId: String?): HostSettingsPatch =
+        setting("general", buildJsonObject { put("defaultAgent", agentId?.let { JsonPrimitive(it) } ?: JsonNull) })
+
     fun autoUpdate(harnessId: String, on: Boolean): HostSettingsPatch =
         setting("agents", buildJsonObject { put(harnessId, buildJsonObject { put("autoUpdate", on) }) })
 
@@ -557,6 +567,19 @@ data class HostSettingsPatch(
         },
     )
 
+    /** Writable remotely when host supports remoteDataControl. */
+    fun allowUserForwards(on: Boolean): HostSettingsPatch = remote(buildJsonObject { put("allowUserForwards", on) })
+
+    /** Writable remotely when host supports remoteDataControl. */
+    fun allowLanForwards(on: Boolean): HostSettingsPatch = remote(buildJsonObject { put("allowLanForwards", on) })
+
+    /** Writable remotely when host supports remoteDataControl. */
+    fun inboxRequireConfirm(on: Boolean): HostSettingsPatch = remote(
+        buildJsonObject {
+            put("inbox", buildJsonObject { put("requireConfirm", on) })
+        },
+    )
+
     // Protected host-only remote settings (rejected with `forbidden` over paired-device RPC on current hosts).
     fun remoteAccess(on: Boolean): HostSettingsPatch = remote(buildJsonObject { put("enabled", on) })
     fun terminal(on: Boolean): HostSettingsPatch = remote(buildJsonObject { put("terminal", on) })
@@ -564,7 +587,9 @@ data class HostSettingsPatch(
     fun ownRelayEnabled(on: Boolean): HostSettingsPatch = remote(buildJsonObject { put("ownRelayEnabled", on) })
     fun relay(choice: HostSettings.RelayChoice): HostSettingsPatch = remote(buildJsonObject { put("relay", choice.rawValue) })
     fun discoverable(on: Boolean): HostSettingsPatch = remote(buildJsonObject { put("discoverable", on) })
+    fun preventSleep(mode: String): HostSettingsPatch = remote(buildJsonObject { put("preventSleep", mode) })
     fun directEnabled(on: Boolean): HostSettingsPatch = direct(buildJsonObject { put("enabled", on) })
+    fun directWeb(on: Boolean): HostSettingsPatch = direct(buildJsonObject { put("web", on) })
     fun directPort(port: Int): HostSettingsPatch = direct(buildJsonObject { put("port", port) })
     fun directAddresses(addresses: List<DirectAddress>): HostSettingsPatch =
         direct(
@@ -1123,6 +1148,10 @@ data class HostDetails(
     val logsPath: String? = null,
     /** Whether the host supports `diagnostics.*` RPCs, `diagnostics.verboseUntil`, and `diagnostics.changed` events. */
     val diagnostics: Boolean? = null,
+    /** Whether the host unlocks remote file/tunnel/inbox control (`file.read`, `file.archive`, `fs.*`, `forwards.*`, `inbox.status`). */
+    val remoteDataControl: Boolean? = null,
+    /** Whether the host supports remote E2EE Cloud Sync management (`sync.*`). */
+    val configSync: Boolean? = null,
 )
 
 /** 远程更新时机确认可选动作，与主机端 `UpdateConfirmationAction` 协议严格一致。 */
@@ -1918,6 +1947,11 @@ sealed class HostAdminEvent {
     data class SharingChanged(val status: SharingStatus) : HostAdminEvent()
     data class UpdatesChanged(val status: HostUpdateStatus) : HostAdminEvent()
     data class DiagnosticsChanged(val status: HostDiagnosticsStatus) : HostAdminEvent()
+    data class ForwardsChanged(val status: UserForwardsStatus) : HostAdminEvent()
+    data class InboxChanged(val status: HostInboxStatus) : HostAdminEvent()
+    data class SyncChanged(val state: HostConfigSyncState) : HostAdminEvent()
+    data class ThemesChanged(val themes: HostThemes) : HostAdminEvent()
+    data class SshVaultChanged(val snapshot: SshVaultFullSnapshot) : HostAdminEvent()
 
     companion object {
         fun fromJson(json: JsonObject): HostAdminEvent? = when (json.str("type")) {
@@ -1944,6 +1978,21 @@ sealed class HostAdminEvent {
             "diagnostics.changed" -> json["status"]
                 ?.let { runCatching { ModelJson.decodeFromJsonElement<HostDiagnosticsStatus>(it) }.getOrNull() }
                 ?.let { DiagnosticsChanged(it) }
+            "forwards.changed" -> json["status"]
+                ?.let { runCatching { ModelJson.decodeFromJsonElement<UserForwardsStatus>(it) }.getOrNull() }
+                ?.let { ForwardsChanged(it) }
+            "inbox.changed" -> json["status"]
+                ?.let { runCatching { ModelJson.decodeFromJsonElement<HostInboxStatus>(it) }.getOrNull() }
+                ?.let { InboxChanged(it) }
+            "sync.changed" -> json["state"]
+                ?.let { runCatching { ModelJson.decodeFromJsonElement<HostConfigSyncState>(it) }.getOrNull() }
+                ?.let { SyncChanged(it) }
+            "themes.changed" -> json["themes"]
+                ?.let { runCatching { ModelJson.decodeFromJsonElement<HostThemes>(it) }.getOrNull() }
+                ?.let { ThemesChanged(it) }
+            "sshVault.changed" -> json["snapshot"]
+                ?.let { runCatching { ModelJson.decodeFromJsonElement<SshVaultFullSnapshot>(it) }.getOrNull() }
+                ?.let { SshVaultChanged(it) }
             else -> null
         }
     }

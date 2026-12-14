@@ -721,6 +721,7 @@ data class Routine(
     val prompt: String,
     val agentId: String,
     val projectPath: String? = null,
+    val botId: String? = null,
     val options: List<RoutineOption> = emptyList(),
     val trigger: RoutineTrigger,
     val scope: PermissionScope = PermissionScope.STANDARD,
@@ -1106,7 +1107,7 @@ private object RoutineChangeOutcomeSerializer : KSerializer<RoutineChangeEntry.O
             "expired" -> RoutineChangeEntry.Outcome.Expired
             "ended" -> RoutineChangeEntry.Outcome.Ended
             "failed" -> RoutineChangeEntry.Outcome.Failed(message = obj.str("message") ?: "")
-            else -> throw SerializationException("Unknown RoutineChangeEntry.Outcome: ${obj.str("kind")}")
+            else -> RoutineChangeEntry.Outcome.Ended
         }
     }
 }
@@ -1166,7 +1167,7 @@ private object RoutineChangeEntrySerializer : KSerializer<RoutineChangeEntry> {
                 "expired" -> RoutineChangeEntry.Outcome.Expired
                 "ended" -> RoutineChangeEntry.Outcome.Ended
                 "failed" -> RoutineChangeEntry.Outcome.Failed(message = outObj.str("message") ?: "")
-                else -> null
+                else -> RoutineChangeEntry.Outcome.Ended
             }
         }
         return RoutineChangeEntry(

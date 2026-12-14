@@ -42,11 +42,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -61,13 +64,25 @@ import sh.kettu.android.theme.Palette
 import sh.kettu.android.ui.common.AlertDialog
 import sh.kettu.android.ui.common.DotMatrix
 import sh.kettu.android.ui.common.HostLinkVisual
+import sh.kettu.android.ui.common.ImageViewerDialog
 import sh.kettu.android.ui.common.KettuButton
 import sh.kettu.android.ui.common.KettuButtonStyle
 import sh.kettu.android.ui.common.ModalBottomSheet
+import sh.kettu.android.ui.common.ViewerImage
+import sh.kettu.android.ui.common.shareImage
+import sh.kettu.android.ui.files.InlineMediaPlayer
+import sh.kettu.android.ui.hosts.shareOrOpenExportedFile
+import sh.kettu.kit.client.downloadFileToDir
+import sh.kettu.kit.client.downloadMediaToDir
+import sh.kettu.kit.client.readMediaWithFallback
 import sh.kettu.kit.model.BotSpaceList
 import sh.kettu.kit.model.BotView
 import sh.kettu.kit.model.BotWorkspaceEntry
 import sh.kettu.kit.model.BotWorkspaceFileContent
+import sh.kettu.kit.model.FilePath
+import sh.kettu.kit.model.MediaKind
+import sh.kettu.kit.model.MediaRead
+import java.io.File
 
 /**
  * Dedicated Bot Space browser matching iOS `BotSpaceView` (`BotSpaceAndRecordViews.swift`):
@@ -194,7 +209,7 @@ fun BotSpaceView(
                         KettuIconView(icon = KettuIcon.FolderOpen, size = 20.dp, tint = colors.control)
                         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
-                                text = current?.displayPath?.takeIf { it.isNotBlank() } ?: KettuStrings.t("Bot space"),
+                                text = current?.displayPath?.takeIf { it.isNotBlank() } ?: KettuStrings.tf("%@’s files", bot.name),
                                 style = KettuType.code.copy(fontSize = 12.5.sp),
                                 color = colors.ink,
                                 maxLines = 2,
@@ -277,7 +292,7 @@ fun BotSpaceView(
             item(key = "space_empty") {
                 BotDetailEmptyStage(
                     icon = KettuIcon.Folder,
-                    title = KettuStrings.t("Space is empty"),
+                    title = KettuStrings.t("No files yet"),
                     subtitle = KettuStrings.tf(
                         "Files %@ writes or reference documents you upload for it appear here.",
                         bot.name,
@@ -449,17 +464,117 @@ private fun BotSpaceFilePreviewSheet(
 ) {
     val colors = Palette.colors
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var content by remember(entry.path) { mutableStateOf<BotWorkspaceFileContent?>(null) }
     var loading by remember(entry.path) { mutableStateOf(true) }
     var error by remember(entry.path) { mutableStateOf<String?>(null) }
+    var imageBytes by remember(entry.path) { mutableStateOf<ByteArray?>(null) }
+    var localMediaFile by remember(entry.path) { mutableStateOf<File?>(null) }
+    var mediaLoading by remember(entry.path) { mutableStateOf(false) }
+    var downloading by remember(entry.path) { mutableStateOf(false) }
+    var actionError by remember(entry.path) { mutableStateOf<String?>(null) }
+    var viewingImageFullscreen by remember(entry.path) { mutableStateOf(false) }
+
+    val mediaKind = remember(content, entry.path) {
+        content?.mediaFile?.kind ?: FilePath.mediaKind(entry.path)
+    }
+    val workspaceRoot = remember(content) { content?.workspacePath?.takeIf { it.isNotBlank() } }
+    val resolvedMime = remember(content, entry.path) {
+        content?.mediaFile?.mimeType?.takeIf { it.isNotBlank() } ?: inferBotWorkspaceMime(entry.path)
+    }
 
     LaunchedEffect(botId, entry.path) {
         loading = true
         error = null
+        imageBytes = null
+        localMediaFile = null
+        actionError = null
         host.botWorkspaceRead(botId, entry.path)
-            .onSuccess { content = it }
+            .onSuccess { loaded ->
+                content = loaded
+                if (loaded.binary) {
+                    val kind = loaded.mediaFile?.kind ?: FilePath.mediaKind(entry.path)
+                    val wsRoot = loaded.workspacePath?.takeIf { it.isNotBlank() }
+                    when (kind) {
+                        MediaKind.IMAGE -> {
+                            mediaLoading = true
+                            val bytes = if (wsRoot != null) {
+                                when (val r = runCatching { host.client.readMediaWithFallback(wsRoot, entry.path) }.getOrNull()) {
+                                    is MediaRead.Granted -> r.bytes.takeIf { it.isNotEmpty() }
+                                    else -> null
+                                }
+                            } else {
+                                null
+                            } ?: if (wsRoot != null) {
+                                runCatching {
+                                    host.client.downloadFileToDir(
+                                        cacheRoot = File(context.cacheDir, "bot-space"),
+                                        path = entry.path,
+                                        projectPath = wsRoot,
+                                    ).first.readBytes()
+                                }.getOrNull()
+                            } else {
+                                null
+                            }
+                            imageBytes = bytes
+                            mediaLoading = false
+                        }
+                        MediaKind.AUDIO, MediaKind.VIDEO -> {
+                            if (wsRoot != null) {
+                                mediaLoading = true
+                                val downloaded = runCatching {
+                                    host.client.downloadMediaToDir(
+                                        cacheRoot = File(context.cacheDir, "bot-space"),
+                                        projectPath = wsRoot,
+                                        path = entry.path,
+                                    ).first
+                                }.getOrNull() ?: runCatching {
+                                    host.client.downloadFileToDir(
+                                        cacheRoot = File(context.cacheDir, "bot-space"),
+                                        path = entry.path,
+                                        projectPath = wsRoot,
+                                    ).first
+                                }.getOrNull()
+                                localMediaFile = downloaded
+                                mediaLoading = false
+                            }
+                        }
+                        else -> Unit
+                    }
+                }
+            }
             .onFailure { error = it.message ?: KettuStrings.t("Failed to load file") }
         loading = false
+    }
+
+    fun downloadAndOpenBinary(preferOpen: Boolean) {
+        if (downloading) return
+        val wsRoot = workspaceRoot
+        if (wsRoot == null) {
+            actionError = KettuStrings.t("Download unavailable on this host version")
+            return
+        }
+        downloading = true
+        actionError = null
+        scope.launch {
+            runCatching {
+                val existing = localMediaFile?.takeIf { it.exists() && it.length() > 0L }
+                val (file, mime) = if (existing != null) {
+                    existing to resolvedMime
+                } else {
+                    val (downloaded, _, serverMime) = host.client.downloadFileToDir(
+                        cacheRoot = File(context.cacheDir, "bot-space"),
+                        path = entry.path,
+                        projectPath = wsRoot,
+                    )
+                    downloaded to (serverMime.ifBlank { resolvedMime })
+                }
+                shareOrOpenExportedFile(context, file, mime, preferOpen = preferOpen)
+            }.onFailure { err ->
+                actionError = err.message ?: KettuStrings.t("Download failed")
+            }
+            downloading = false
+        }
     }
 
     ModalBottomSheet(
@@ -537,11 +652,138 @@ private fun BotSpaceFilePreviewSheet(
                 }
 
                 content?.binary == true -> {
-                    BotDetailEmptyStage(
-                        icon = KettuIcon.File,
-                        title = KettuStrings.t("Binary file"),
-                        subtitle = KettuStrings.t("Open on your computer to inspect this file."),
-                    )
+                    when {
+                        mediaLoading -> {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(200.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                DotMatrix(size = 18.dp, color = colors.fox, animated = true)
+                            }
+                        }
+                        mediaKind == MediaKind.IMAGE && imageBytes != null -> {
+                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(280.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(colors.subtle)
+                                        .clickable { viewingImageFullscreen = true },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    AsyncImage(
+                                        model = ImageRequest.Builder(context).data(imageBytes).crossfade(false).build(),
+                                        contentDescription = entry.name,
+                                        contentScale = ContentScale.Fit,
+                                        modifier = Modifier.fillMaxSize(),
+                                    )
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    KettuButton(
+                                        text = KettuStrings.t("Open"),
+                                        icon = KettuIcon.Expand,
+                                        style = KettuButtonStyle.Primary,
+                                        compact = true,
+                                        onClick = { viewingImageFullscreen = true },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    KettuButton(
+                                        text = KettuStrings.t("Share"),
+                                        icon = KettuIcon.Share,
+                                        style = KettuButtonStyle.Subtle,
+                                        compact = true,
+                                        onClick = {
+                                            val data = imageBytes ?: return@KettuButton
+                                            scope.launch { shareImage(context, data, resolvedMime) }
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                            }
+                        }
+                        (mediaKind == MediaKind.AUDIO || mediaKind == MediaKind.VIDEO) && localMediaFile != null -> {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(if (mediaKind == MediaKind.VIDEO) 300.dp else 220.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(colors.subtle),
+                            ) {
+                                InlineMediaPlayer(
+                                    file = localMediaFile!!,
+                                    isAudio = mediaKind == MediaKind.AUDIO,
+                                    title = entry.name,
+                                    subtitle = BotV2Labels.formatBytes(entry.size),
+                                    onSaveOrShare = {
+                                        shareOrOpenExportedFile(context, localMediaFile!!, resolvedMime, preferOpen = false)
+                                    },
+                                )
+                            }
+                        }
+                        else -> {
+                            val isPdf = entry.name.endsWith(".pdf", ignoreCase = true) ||
+                                resolvedMime.equals("application/pdf", ignoreCase = true)
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(colors.subtle)
+                                    .padding(18.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                KettuIconView(
+                                    icon = if (isPdf) KettuIcon.Pdf else KettuIcon.File,
+                                    size = 30.dp,
+                                    tint = colors.ink2,
+                                )
+                                Text(
+                                    text = entry.name,
+                                    style = KettuType.rowTitle,
+                                    color = colors.ink,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = "${BotV2Labels.formatBytes(entry.size)} · $resolvedMime",
+                                    style = KettuType.tag,
+                                    color = colors.ink3,
+                                )
+                                if (!actionError.isNullOrBlank()) {
+                                    Text(text = actionError!!, style = KettuType.tag, color = colors.dangerStrong)
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    KettuButton(
+                                        text = if (downloading) KettuStrings.t("Downloading…") else KettuStrings.t("Open"),
+                                        icon = KettuIcon.External,
+                                        style = KettuButtonStyle.Primary,
+                                        compact = true,
+                                        enabled = !downloading && workspaceRoot != null,
+                                        onClick = { downloadAndOpenBinary(preferOpen = true) },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    KettuButton(
+                                        text = KettuStrings.t("Share"),
+                                        icon = KettuIcon.Share,
+                                        style = KettuButtonStyle.Subtle,
+                                        compact = true,
+                                        enabled = !downloading && workspaceRoot != null,
+                                        onClick = { downloadAndOpenBinary(preferOpen = false) },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
 
                 else -> {
@@ -574,6 +816,45 @@ private fun BotSpaceFilePreviewSheet(
             }
         }
     }
+
+    if (viewingImageFullscreen && imageBytes != null) {
+        val viewerImage = remember(entry.path, imageBytes) {
+            ViewerImage(
+                id = "botspace:$botId:${entry.path}",
+                mimeType = resolvedMime,
+                title = entry.name,
+                load = { imageBytes!! },
+            )
+        }
+        ImageViewerDialog(
+            images = listOf(viewerImage),
+            startIndex = 0,
+            title = entry.name,
+            onShare = { bytes, mime -> scope.launch { shareImage(context, bytes, mime) } },
+            onDismiss = { viewingImageFullscreen = false },
+        )
+    }
+}
+
+private fun inferBotWorkspaceMime(path: String): String = when (path.substringAfterLast('.', "").lowercase()) {
+    "pdf" -> "application/pdf"
+    "png" -> "image/png"
+    "jpg", "jpeg" -> "image/jpeg"
+    "gif" -> "image/gif"
+    "webp" -> "image/webp"
+    "svg" -> "image/svg+xml"
+    "mp4", "m4v" -> "video/mp4"
+    "mov" -> "video/quicktime"
+    "webm" -> "video/webm"
+    "mp3" -> "audio/mpeg"
+    "wav" -> "audio/wav"
+    "m4a", "aac" -> "audio/mp4"
+    "ogg" -> "audio/ogg"
+    "zip" -> "application/zip"
+    "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    "xlsx" -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    "pptx" -> "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+    else -> "application/octet-stream"
 }
 
 private fun resolveDisplayName(context: android.content.Context, uri: Uri): String? =

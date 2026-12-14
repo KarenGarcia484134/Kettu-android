@@ -26,6 +26,7 @@ import sh.kettu.kit.client.configureBotChannel
 import sh.kettu.kit.client.createBot
 import sh.kettu.kit.client.deleteBot
 import sh.kettu.kit.client.detachBotSession
+import sh.kettu.kit.client.handoffToBot
 import sh.kettu.kit.client.readBotAvatar
 import sh.kettu.kit.client.retryPendingBotRequest
 import sh.kettu.kit.client.sendBotMain
@@ -1074,5 +1075,90 @@ class BotTypesTest {
         for (spec in BotExampleSpec.ALL) {
             assertEquals(BotLimits.STANDARD, spec.limits, "Example ${spec.id} should default to unlimited limits")
         }
+    }
+
+    @Test
+    fun `sendBotMain forwards BotChatStart and handoffToBot decodes BotHandoffResult`() = runTest {
+        val channel = FixtureChannel()
+            .respondJson(
+                "bots.sendMain",
+                """{"sessionId":"sess-main-2","bot":{"id":"bot-1","name":"Ops","handle":"ops","agentId":"claude-code"}}""",
+            )
+            .respondJson(
+                "bots.handoff",
+                """{"botSessionId":"sess-bot-9","entryId":"ent-handoff-1"}""",
+            )
+        val client = HostClient(channel)
+
+        val sent = client.sendBotMain(
+            botId = "bot-1",
+            text = "Run checks",
+            start = BotChatStart(
+                agentId = "codex",
+                model = "gpt-5.4",
+                effort = "high",
+                mode = "agent-full-access",
+            ),
+        )
+        assertEquals("sess-main-2", sent.sessionId)
+        val startObj = channel.lastRequest?.params?.obj("start")
+        assertNotNull(startObj)
+        assertEquals("codex", startObj!!.str("agentId"))
+        assertEquals("gpt-5.4", startObj.str("model"))
+        assertEquals("high", startObj.str("effort"))
+        assertEquals("agent-full-access", startObj.str("mode"))
+
+        val handoff = client.handoffToBot(
+            botId = "bot-1",
+            sessionId = "sess-user-1",
+            text = "Investigate flaky CI test",
+            contextSummary = "Android PR review",
+        )
+        assertEquals(BotHandoffResult(botSessionId = "sess-bot-9", entryId = "ent-handoff-1"), handoff)
+        assertEquals("bots.handoff", channel.lastRequest?.method)
+        assertEquals("bot-1", channel.lastRequest?.params?.str("botId"))
+        assertEquals("sess-user-1", channel.lastRequest?.params?.str("sessionId"))
+        assertEquals("Investigate flaky CI test", channel.lastRequest?.params?.str("text"))
+        assertEquals("Android PR review", channel.lastRequest?.params?.str("contextSummary"))
+    }
+
+    @Test
+    fun `BotHandoffMention parses leading handle, strips prefix, filters bots, and formats resources`() {
+        val ops = BotView(id = "b1", name = "Ops Runner", handle = "ops")
+        val qa = BotView(id = "b2", name = "QA Auditor", handle = "qa-bot")
+        val opsProd = BotView(id = "b3", name = "Ops Production", handle = "ops-prod")
+        val bots = listOf(ops, qa, opsProd)
+
+        // Parsing leading @handle (ASCII and full-width ＠)
+        val ascii = parseLeadingBotMention("@Ops check tests")
+        assertEquals(LeadingBotMention(handle = "ops", body = "check tests", hasDelimiter = true), ascii)
+        val fullWidth = parseLeadingBotMention("  ＠QA-Bot   review diff")
+        assertEquals(LeadingBotMention(handle = "qa-bot", body = "review diff", hasDelimiter = true), fullWidth)
+        val noDelim = parseLeadingBotMention("@ops")
+        assertEquals(LeadingBotMention(handle = "ops", body = "", hasDelimiter = false), noDelim)
+        assertNull(parseLeadingBotMention("hello @ops"))
+
+        // Banner matching requires delimiter so typing @ops while completing @ops-prod stays clean
+        assertNull(matchLeadingBotHandoff("@ops", bots, requireDelimiter = true))
+        val matchedBanner = matchLeadingBotHandoff("@ops run build", bots, requireDelimiter = true)
+        assertEquals(ops.id, matchedBanner?.bot?.id)
+        assertEquals("run build", matchedBanner?.body)
+        assertEquals(ops.id, matchLeadingBotHandoff("@ops", bots, requireDelimiter = false)?.bot?.id)
+
+        // Stripping preserves trailing message and inline @file tokens
+        assertEquals("check @src/Main.kt", stripLeadingBotMention("@ops check @src/Main.kt", "ops"))
+        assertEquals("review this", stripLeadingBotMention("  ＠QA-Bot   review this", "qa-bot"))
+        assertEquals("hello @ops", stripLeadingBotMention("hello @ops", "ops"))
+
+        // Filtering ranks handle prefix ahead of name/substring matches
+        val filtered = filterMentionBots(bots, "ops")
+        assertEquals(listOf("b1", "b3"), filtered.map { it.id })
+        assertEquals(listOf("b2"), filterMentionBots(bots, "auditor").map { it.id })
+
+        // Resource formatting appends deduplicated workspace paths
+        val formatted = formatBotHandoffResources("Check logs", listOf("app/build.gradle.kts", "app/build.gradle.kts", "docs/"))
+        assertTrue(formatted.startsWith("Check logs\n\nReferenced workspace resources:\n"))
+        assertTrue(formatted.contains("- File: `app/build.gradle.kts`"))
+        assertTrue(formatted.contains("- Folder: `docs/`"))
     }
 }

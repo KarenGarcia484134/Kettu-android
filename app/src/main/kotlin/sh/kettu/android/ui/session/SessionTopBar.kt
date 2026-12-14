@@ -1,16 +1,17 @@
 package sh.kettu.android.ui.session
+import sh.kettu.android.ui.common.topSafeInsetPadding
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
@@ -40,6 +41,12 @@ import sh.kettu.android.ui.common.HostLinkVisual
 import sh.kettu.android.ui.common.KettuGlassIconButton
 import sh.kettu.android.ui.common.ProjectIconMark
 import sh.kettu.android.ui.common.collectSliceAsState
+import sh.kettu.android.ui.main.LocalTabletDetailHasBack
+import sh.kettu.android.ui.main.LocalTabletSidebarDocked
+import sh.kettu.android.ui.main.LocalTabletSidebarOpen
+import sh.kettu.android.ui.main.LocalTabletSidebarToggle
+import sh.kettu.android.ui.main.LocalTabletWorkbenchState
+import sh.kettu.android.ui.main.TabletSidebarToggleButton
 import sh.kettu.kit.model.ProjectIcon
 import sh.kettu.kit.model.PullRequest
 import sh.kettu.kit.model.PullRequestRef
@@ -110,6 +117,7 @@ internal sealed interface SessionTitleSubtitle {
     @Immutable
     data class SubSession(
         val label: String,
+        val isSubagent: Boolean = false,
     ) : SessionTitleSubtitle
 
     @Immutable
@@ -176,7 +184,7 @@ internal fun resolveSessionTitleSubtitle(
             cleanParent != null -> KettuStrings.tf("Sub-session of %@", cleanParent)
             else -> KettuStrings.t("Sub-session")
         }
-        return SessionTitleSubtitle.SubSession(label = label)
+        return SessionTitleSubtitle.SubSession(label = label, isSubagent = isSubagent)
     }
 
     // Tier 3: Git branch + PR badge
@@ -230,6 +238,7 @@ internal fun SessionTopBar(
     onBack: () -> Unit,
     onTitleClick: () -> Unit,
     onPanelsClick: () -> Unit,
+    swarmChip: (@Composable () -> Unit)? = null,
 ) {
     SessionTopBarFrame(
         title = title,
@@ -245,6 +254,7 @@ internal fun SessionTopBar(
         },
         onTitleClick = onTitleClick,
         onPanelsClick = onPanelsClick,
+        swarmChip = swarmChip,
     )
 }
 
@@ -257,6 +267,7 @@ internal fun SessionTopBar(
     onBack: () -> Unit,
     onTitleClick: () -> Unit,
     onPanelsClick: () -> Unit,
+    swarmChip: (@Composable () -> Unit)? = null,
 ) {
     SessionTopBarFrame(
         title = title,
@@ -270,6 +281,7 @@ internal fun SessionTopBar(
         },
         onTitleClick = onTitleClick,
         onPanelsClick = onPanelsClick,
+        swarmChip = swarmChip,
     )
 }
 
@@ -281,45 +293,85 @@ private fun SessionTopBarFrame(
     backButton: @Composable () -> Unit,
     onTitleClick: () -> Unit,
     onPanelsClick: () -> Unit,
+    swarmChip: (@Composable () -> Unit)? = null,
 ) {
     val colors = Palette.colors
-    Column(
+    val tabletSidebarToggle = LocalTabletSidebarToggle.current
+    val tabletSidebarOpen = LocalTabletSidebarOpen.current
+    val tabletSidebarDocked = LocalTabletSidebarDocked.current
+    val tabletDetailHasBack = LocalTabletDetailHasBack.current
+    val tabletWorkbench = LocalTabletWorkbenchState.current
+    val workbenchOpen = tabletWorkbench?.isOpen == true
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxWidth()
             .background(colors.app)
-            .statusBarsPadding(),
+            .topSafeInsetPadding(),
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(54.dp)
-                .padding(horizontal = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            // Leading 48dp slot: circular Back button with corner-anchored waiting-elsewhere badge
-            backButton()
+        val inlineSwarmChip = swarmChip != null && maxWidth >= 600.dp
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(54.dp)
+                    .padding(horizontal = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                // Leading slot: tablet sidebar toggle (paired with Back when sidebar is not docked or nested),
+                // or phone circular Back button with waiting-elsewhere badge.
+                if (tabletSidebarToggle != null) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        TabletSidebarToggleButton(
+                            isOpen = tabletSidebarOpen,
+                            onClick = tabletSidebarToggle,
+                        )
+                        if (!tabletSidebarDocked || tabletDetailHasBack) {
+                            backButton()
+                        }
+                    }
+                } else {
+                    backButton()
+                }
 
-            // Centered stable dual-line title label
-            SessionTitleLabel(
-                title = title,
-                subtitle = subtitle,
-                showChevron = !isSubSession,
-                onClick = onTitleClick,
-                modifier = Modifier.weight(1f),
-            )
+                // Centered stable dual-line title label
+                SessionTitleLabel(
+                    title = title,
+                    subtitle = subtitle,
+                    showChevron = !isSubSession,
+                    onClick = onTitleClick,
+                    modifier = Modifier.weight(1f),
+                )
 
-            // Symmetric trailing 48dp slot: 42dp circular glass More (...) button
-            KettuGlassIconButton(
-                icon = KettuIcon.More,
-                contentDescription = KettuStrings.t("Panels"),
-                onClick = onPanelsClick,
-                visualSize = 42.dp,
-                tint = colors.ink,
-                hazeState = null,
-            )
+                if (inlineSwarmChip) {
+                    swarmChip?.invoke()
+                }
+
+                // Symmetric trailing slot: Workbench panel button (highlighted when tablet Column 3 is open)
+                KettuGlassIconButton(
+                    icon = KettuIcon.Panel,
+                    contentDescription = if (workbenchOpen) KettuStrings.t("Close Workbench") else KettuStrings.t("Workbench"),
+                    onClick = onPanelsClick,
+                    visualSize = 42.dp,
+                    tint = if (workbenchOpen) colors.control else colors.ink,
+                    hazeState = null,
+                )
+            }
+            if (swarmChip != null && !inlineSwarmChip) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 12.dp, end = 12.dp, bottom = 7.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    swarmChip()
+                }
+            }
+            HorizontalDivider(color = colors.lineSubtle, thickness = 0.5.dp)
         }
-        HorizontalDivider(color = colors.lineSubtle, thickness = 0.5.dp)
     }
 }
 
@@ -442,7 +494,11 @@ private fun SessionTitleLabel(
                 }
 
                 is SessionTitleSubtitle.SubSession -> {
-                    KettuIconView(icon = KettuIcon.Subsession, size = 11.dp, tint = colors.ink3)
+                    KettuIconView(
+                        icon = if (subtitle.isSubagent) KettuIcon.Subagent else KettuIcon.Subsession,
+                        size = 11.dp,
+                        tint = colors.ink3,
+                    )
                     Text(
                         text = subtitle.label,
                         style = KettuType.tag.copy(fontSize = 11.5.sp),

@@ -21,6 +21,8 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.put
 import sh.kettu.kit.core.bool
+import sh.kettu.kit.core.double
+import sh.kettu.kit.core.long
 import sh.kettu.kit.core.str
 import sh.kettu.kit.core.strVal
 import java.util.Locale
@@ -178,7 +180,7 @@ private object BotCheckFolderResultSerializer : KSerializer<BotCheckFolderResult
     }
 }
 
-/** Unified resource grant for a Bot: project, plain folder, entire computer, or managed SSH server. */
+/** Unified resource grant for a Bot: project, plain folder, entire computer, managed SSH server, or persistent MCP tool. */
 @Serializable(with = BotGrantSerializer::class)
 sealed class BotGrant {
     data class Project(
@@ -209,13 +211,25 @@ sealed class BotGrant {
         val level: BotSshGrantLevel = BotSshGrantLevel.READ,
     ) : BotGrant()
 
+    /** Persistent Bot-scoped authorization for one concrete MCP tool (`server` + exact `tool`). */
+    data class McpTool(
+        val server: String,
+        val tool: String,
+        val grantedAt: Long? = null,
+    ) : BotGrant()
+
     val id: String
         get() = when (this) {
             is Project -> "project:${hostId ?: "__self__"}:$path"
             is Folder -> "folder:${hostId ?: "__self__"}:$path"
             is Computer -> "computer:${hostId ?: "__self__"}"
             is Ssh -> "ssh:$serverId"
+            is McpTool -> "mcp_tool:$server\u0000$tool"
         }
+
+    /** True when this grant targets a computer, registered project, or folder (as opposed to SSH or MCP tool). */
+    val isPlaceGrant: Boolean
+        get() = this is Project || this is Folder || this is Computer
 
     /** Primary human-readable label for this granted resource. */
     val displayName: String
@@ -224,6 +238,7 @@ sealed class BotGrant {
             is Folder -> name?.takeIf { it.isNotEmpty() } ?: lastPathComponent(path)
             is Computer -> hostName?.takeIf { it.isNotEmpty() } ?: hostId.orEmpty()
             is Ssh -> name?.takeIf { it.isNotEmpty() } ?: serverId
+            is McpTool -> if (server.isNotBlank()) "$server · $tool" else tool
         }
 
     val isFullAccess: Boolean
@@ -232,6 +247,7 @@ sealed class BotGrant {
             is Folder -> level == BotGrantLevel.FULL
             is Computer -> level == BotGrantLevel.FULL
             is Ssh -> false
+            is McpTool -> false
         }
 
     fun withLevel(level: BotGrantLevel): BotGrant = when (this) {
@@ -239,6 +255,7 @@ sealed class BotGrant {
         is Folder -> copy(level = level)
         is Computer -> copy(level = level)
         is Ssh -> this
+        is McpTool -> this
     }
 
     fun withSshLevel(level: BotSshGrantLevel): BotGrant = when (this) {
@@ -276,10 +293,16 @@ sealed class BotGrant {
             if (name != null) put("name", name)
             put("level", level.rawValue)
         }
+        is McpTool -> buildJsonObject {
+            put("kind", "mcp_tool")
+            put("server", server)
+            put("tool", tool)
+            if (grantedAt != null) put("grantedAt", grantedAt)
+        }
     }
 
     companion object {
-        /** Merges [added] into [current], replacing earlier grants that share the same resource [id]. */
+        /** Merges [added] into [current], replacing earlier grants that share the same resource [id] while preserving all unrelated grants (including [McpTool]). */
         fun merging(current: List<BotGrant>, added: List<BotGrant>): List<BotGrant> {
             val result = ArrayList<BotGrant>(current.size + added.size)
             val indexById = HashMap<String, Int>()
@@ -294,6 +317,14 @@ sealed class BotGrant {
             }
             return result
         }
+
+        /** Updates the grant matching [updated.id] in [current] while preserving every other grant (including [McpTool]). */
+        fun updating(current: List<BotGrant>, updated: BotGrant): List<BotGrant> =
+            current.map { if (it.id == updated.id) updated else it }
+
+        /** Removes the grant matching [targetId] from [current] while preserving every other grant (including [McpTool]). */
+        fun removing(current: List<BotGrant>, targetId: String): List<BotGrant> =
+            current.filterNot { it.id == targetId }
 
         private fun lastPathComponent(path: String): String {
             val trimmed = path.trimEnd('/', '\\')
@@ -343,6 +374,12 @@ internal object BotGrantSerializer : KSerializer<BotGrant> {
                 serverId = obj.str("serverId") ?: "",
                 name = obj.str("name"),
                 level = BotSshGrantLevel.fromRaw(obj.str("level")),
+            )
+            "mcp_tool" -> BotGrant.McpTool(
+                server = obj.str("server")?.trim().orEmpty(),
+                tool = obj.str("tool")?.trim().orEmpty(),
+                grantedAt = obj.long("grantedAt")
+                    ?: obj.double("grantedAt")?.takeIf { it.isFinite() && it >= 0.0 }?.toLong(),
             )
             else -> throw SerializationException("Unknown BotGrant kind: $kind")
         }
@@ -721,6 +758,7 @@ data class BotGrantAsk(
     val hostName: String = "",
     val level: BotGrantLevel = BotGrantLevel.READ,
     val expiresAt: Double = 0.0,
+    val registerProjectOnly: Boolean = false,
     val ssh: SshAsk? = null,
 ) {
     @Serializable
@@ -902,6 +940,12 @@ private object BotDeliveryActionSerializer : KSerializer<BotDeliveryAction> {
         BotDeliveryAction.fromRaw(decoder.decodeString()) ?: BotDeliveryAction.PUSH_PR
 }
 
+/** The step of a delivery that failed or stopped short of finishing. */
+data class BotDeliveryStuck(
+    val step: BotDeliveryStep,
+    val failed: Boolean,
+)
+
 /** Code delivery state reported by a work session back to its Bot chat. */
 @Serializable
 data class BotDelivery(
@@ -921,17 +965,40 @@ data class BotDelivery(
     val stoppedAt: Double? = null,
     val reportedAt: Double = 0.0,
 ) {
-    /** True when the work turn stopped with undelivered changes still awaiting action. */
-    val isUnfinished: Boolean
-        get() = stoppedAt != null && cleanedAt == null && empty != true && choice == null
+    /** True once the `merge` step has completed, even if worktree cleanup is still deferred. */
+    val isMerged: Boolean
+        get() = steps.any { it.kind == BotDeliveryStepKind.MERGE && it.state == BotDeliveryStepState.DONE }
 
-    /** True when no automatic delivery rule exists and the owner has not chosen yet. */
+    /**
+     * First non-cleanup step that failed, or (once `stoppedAt` is set) remains unfinished while
+     * not intentionally held at `merge`. Matches desktop `botDeliveryStuck`.
+     */
+    val stuck: BotDeliveryStuck?
+        get() {
+            if (empty == true || choice == BotDeliveryChoice.DISCARD) return null
+            if (cleanedAt != null || isMerged) return null
+            val nonCleanup = steps.filter { it.kind != BotDeliveryStepKind.CLEANUP }
+            val failed = nonCleanup.firstOrNull { it.state == BotDeliveryStepState.FAILED }
+            if (failed != null) return BotDeliveryStuck(step = failed, failed = true)
+            if (stoppedAt == null) return null
+            val left = nonCleanup.firstOrNull {
+                it.state != BotDeliveryStepState.DONE && !(held == true && it.kind == BotDeliveryStepKind.MERGE)
+            }
+            return left?.let { BotDeliveryStuck(step = it, failed = false) }
+        }
+
+    /** True when the work turn stopped or failed on a non-cleanup step still needing action. */
+    val isUnfinished: Boolean
+        get() = stuck != null
+
+    /** True when no automatic delivery rule exists and the owner has not chosen or merged yet. */
     val awaitsChoice: Boolean
-        get() = rule == null && choice == null && empty != true && cleanedAt == null && stoppedAt == null
+        get() = !isMerged && rule == null && choice == null && empty != true && cleanedAt == null
 
     /** True while an automatic delivery rule is progressing and can still be held. */
     val canHold: Boolean
-        get() = rule != null &&
+        get() = !isMerged &&
+            rule != null &&
             held != true &&
             stoppedAt == null &&
             cleanedAt == null &&
@@ -1126,6 +1193,49 @@ data class BotChannelConnectionView(
 // Webhooks
 // ----------------------------------------------------------------------------
 
+/** Maximum length for a custom webhook static-token HTTP header name (matching Desktop). */
+const val BOT_WEBHOOK_AUTH_HEADER_MAX_CHARS: Int = 64
+
+/** Valid HTTP header name for a custom static-token header (RFC 9110 token subset, matching Desktop). */
+val BOT_WEBHOOK_AUTH_HEADER_REGEX: Regex = Regex("^[A-Za-z0-9-]+$")
+
+/** Lower-cased valid custom auth header name, or null when empty or invalid. */
+fun cleanBotWebhookAuthHeader(value: String?): String? {
+    val trimmed = value?.trim()?.lowercase(Locale.ROOT) ?: return null
+    if (trimmed.isEmpty() || trimmed.length > BOT_WEBHOOK_AUTH_HEADER_MAX_CHARS) return null
+    return if (BOT_WEBHOOK_AUTH_HEADER_REGEX.matches(trimmed)) trimmed else null
+}
+
+/** True when [raw] is either blank (use built-in headers) or a valid custom webhook auth header name. */
+fun isValidBotWebhookAuthHeaderInput(raw: String): Boolean {
+    val trimmed = raw.trim()
+    return trimmed.isEmpty() || cleanBotWebhookAuthHeader(trimmed) != null
+}
+
+/** How a webhook entry verifies incoming HTTP calls (defaults to [SIGNATURE] on older hosts). */
+@Serializable(with = BotWebhookAuthModeSerializer::class)
+enum class BotWebhookAuthMode(val rawValue: String) {
+    SIGNATURE("signature"),
+    TOKEN("token"),
+    NONE("none");
+
+    companion object {
+        fun fromRaw(raw: String?): BotWebhookAuthMode =
+            entries.firstOrNull { it.rawValue == raw } ?: SIGNATURE
+    }
+}
+
+private object BotWebhookAuthModeSerializer : KSerializer<BotWebhookAuthMode> {
+    override val descriptor: SerialDescriptor =
+        PrimitiveSerialDescriptor("BotWebhookAuthMode", PrimitiveKind.STRING)
+
+    override fun serialize(encoder: Encoder, value: BotWebhookAuthMode) =
+        encoder.encodeString(value.rawValue)
+
+    override fun deserialize(decoder: Decoder): BotWebhookAuthMode =
+        BotWebhookAuthMode.fromRaw(decoder.decodeString())
+}
+
 /** Single Webhook entry configured on a Bot (signing secret stays in host keychain and is never sent). */
 @Serializable(with = BotWebhookSerializer::class)
 class BotWebhook(
@@ -1135,6 +1245,8 @@ class BotWebhook(
     maxLevel: BotGrantLevel = BotGrantLevel.READ,
     val callbackUrl: String? = null,
     val enabled: Boolean = true,
+    val authMode: BotWebhookAuthMode = BotWebhookAuthMode.SIGNATURE,
+    val authHeader: String? = null,
     val project: BotChannelProject? = null,
     val createdAt: Double = 0.0,
     val secretAt: Double = createdAt,
@@ -1149,6 +1261,8 @@ class BotWebhook(
         maxLevel: BotGrantLevel = this.maxLevel,
         callbackUrl: String? = this.callbackUrl,
         enabled: Boolean = this.enabled,
+        authMode: BotWebhookAuthMode = this.authMode,
+        authHeader: String? = this.authHeader,
         project: BotChannelProject? = this.project,
         createdAt: Double = this.createdAt,
         secretAt: Double = this.secretAt,
@@ -1159,6 +1273,8 @@ class BotWebhook(
         maxLevel = maxLevel,
         callbackUrl = callbackUrl,
         enabled = enabled,
+        authMode = authMode,
+        authHeader = authHeader,
         project = project,
         createdAt = createdAt,
         secretAt = secretAt,
@@ -1173,6 +1289,8 @@ class BotWebhook(
             maxLevel == other.maxLevel &&
             callbackUrl == other.callbackUrl &&
             enabled == other.enabled &&
+            authMode == other.authMode &&
+            authHeader == other.authHeader &&
             project == other.project &&
             createdAt == other.createdAt &&
             secretAt == other.secretAt
@@ -1185,6 +1303,8 @@ class BotWebhook(
         result = 31 * result + maxLevel.hashCode()
         result = 31 * result + (callbackUrl?.hashCode() ?: 0)
         result = 31 * result + enabled.hashCode()
+        result = 31 * result + authMode.hashCode()
+        result = 31 * result + (authHeader?.hashCode() ?: 0)
         result = 31 * result + (project?.hashCode() ?: 0)
         result = 31 * result + createdAt.hashCode()
         result = 31 * result + secretAt.hashCode()
@@ -1193,7 +1313,8 @@ class BotWebhook(
 
     override fun toString(): String =
         "BotWebhook(id=$id, name=$name, instruction=$instruction, maxLevel=$maxLevel, " +
-            "callbackUrl=$callbackUrl, enabled=$enabled, project=$project, createdAt=$createdAt, secretAt=$secretAt)"
+            "callbackUrl=$callbackUrl, enabled=$enabled, authMode=$authMode, authHeader=$authHeader, " +
+            "project=$project, createdAt=$createdAt, secretAt=$secretAt)"
 }
 
 private object BotWebhookSerializer : KSerializer<BotWebhook> {
@@ -1205,6 +1326,8 @@ private object BotWebhookSerializer : KSerializer<BotWebhook> {
         val maxLevel: BotGrantLevel = BotGrantLevel.READ,
         val callbackUrl: String? = null,
         val enabled: Boolean = true,
+        val authMode: BotWebhookAuthMode = BotWebhookAuthMode.SIGNATURE,
+        val authHeader: String? = null,
         val project: BotChannelProject? = null,
         val createdAt: Double = 0.0,
         val secretAt: Double? = null,
@@ -1222,6 +1345,8 @@ private object BotWebhookSerializer : KSerializer<BotWebhook> {
                 maxLevel = value.maxLevel,
                 callbackUrl = value.callbackUrl,
                 enabled = value.enabled,
+                authMode = value.authMode,
+                authHeader = value.authHeader,
                 project = value.project,
                 createdAt = value.createdAt,
                 secretAt = value.secretAt,
@@ -1238,6 +1363,8 @@ private object BotWebhookSerializer : KSerializer<BotWebhook> {
             maxLevel = raw.maxLevel,
             callbackUrl = raw.callbackUrl,
             enabled = raw.enabled,
+            authMode = raw.authMode,
+            authHeader = cleanBotWebhookAuthHeader(raw.authHeader),
             project = raw.project,
             createdAt = raw.createdAt,
             secretAt = raw.secretAt ?: raw.createdAt,
@@ -1254,6 +1381,10 @@ data class BotWebhookInput(
     /** When true, explicitly encodes `"callbackUrl": null` to clear the callback URL. */
     val clearCallbackUrl: Boolean = false,
     val enabled: Boolean? = null,
+    val authMode: BotWebhookAuthMode? = null,
+    val authHeader: String? = null,
+    /** When true, explicitly encodes `"authHeader": null` to clear a previously configured custom header. */
+    val clearAuthHeader: Boolean = false,
     val project: BotChannelProject? = null,
     /** When true, explicitly encodes `"project": null` to run in the Bot's own space. */
     val clearProject: Boolean = false,
@@ -1270,6 +1401,12 @@ data class BotWebhookInput(
             put("callbackUrl", callbackUrl)
         }
         if (enabled != null) put("enabled", enabled)
+        if (authMode != null) put("authMode", authMode.rawValue)
+        if (clearAuthHeader) {
+            put("authHeader", JsonNull)
+        } else if (authHeader != null) {
+            put("authHeader", authHeader)
+        }
         if (clearProject) {
             put("project", JsonNull)
         } else if (project != null) {
@@ -1464,6 +1601,8 @@ data class BotWorkspaceFileContent(
     val truncated: Boolean = false,
     val size: Long = 0L,
     val binary: Boolean = false,
+    val workspacePath: String? = null,
+    val mediaFile: MediaFile? = null,
 )
 
 /** Three-partition Bot space listing returned by `bots.spaceList`. */
@@ -1600,6 +1739,7 @@ sealed class BotTargetAccessOutcome {
         val projectMode: BotHostProjectMode,
         val projectPaths: List<String>,
         val level: BotGrantLevel?,
+        val promotedProject: Boolean = false,
     ) : BotTargetAccessOutcome()
 
     data object Declined : BotTargetAccessOutcome()
@@ -1619,6 +1759,7 @@ private object BotTargetAccessOutcomeSerializer : KSerializer<BotTargetAccessOut
                 put("projectMode", value.projectMode.rawValue)
                 put("projectPaths", buildJsonArray { value.projectPaths.forEach { add(JsonPrimitive(it)) } })
                 value.level?.let { put("level", it.rawValue) }
+                if (value.promotedProject) put("promotedProject", true)
             }
             BotTargetAccessOutcome.Declined -> buildJsonObject { put("decision", "decline") }
             BotTargetAccessOutcome.Expired -> buildJsonObject { put("decision", "expired") }
@@ -1646,6 +1787,7 @@ private object BotTargetAccessOutcomeSerializer : KSerializer<BotTargetAccessOut
                     projectMode = mode,
                     projectPaths = paths,
                     level = level,
+                    promotedProject = obj.bool("promotedProject") == true,
                 )
             }
             "decline" -> BotTargetAccessOutcome.Declined
@@ -1671,6 +1813,7 @@ data class BotTargetAccessEntry(
     val requestedProjectPath: String? = null,
     val requestedProjectName: String? = null,
     val requestedFolder: Boolean? = null,
+    val registerProjectOnly: Boolean = false,
     val availableProjects: List<ProjectItem> = emptyList(),
     val existingProjects: List<String> = emptyList(),
     val reason: String = "",

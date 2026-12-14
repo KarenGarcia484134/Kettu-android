@@ -791,6 +791,86 @@ class ConnectionRelayP0Test {
         }
     }
 
+    @Test
+    fun `background RTT probe misses do not record connection failures while dialed unreachable does`() = runBlocking {
+        val dir = Files.createTempDirectory("kettu-probe-fail-stats").toFile()
+        val regionsFile = File(dir, "regions.json")
+        try {
+            val main = Relay.MAIN
+            val hkOrigin = "https://hk-1.relay.kettu.sh"
+            val shOrigin = "https://203.0.113.80:24443"
+            val shPin = Base64Url.encode(ByteArray(32) { 0x11 })
+            val signed = signRegionList(
+                serial = 1,
+                regionsJson = """[
+                    {"id":"hk-1","name":"Hong Kong","url":"$hkOrigin","state":"active"},
+                    {"id":"sh-1","name":"Shanghai","url":"$shOrigin","pin":"$shPin","state":"active"},
+                    {"id":"main","name":"Main","url":"$main","state":"active"}
+                ]""",
+            )
+            var now = Instant.parse("2026-11-14T12:00:00Z").toEpochMilli()
+            val postedReports = mutableListOf<String>()
+            val service = RelayRegionService(
+                main = main,
+                keys = testKeys,
+                file = regionsFile,
+                accessToken = { "oauth" },
+                exchangeRelayToken = { RelayToken("relay_tok", now + 200_000_000L) },
+                fetcher = AccountHttpFetcher { req ->
+                    when {
+                        req.url.endsWith(Relay.INFO_PATH) ->
+                            AccountHttpResponse(200, """{"relay":"kettu","features":["relay-tokens","regions","reports"]}""".toByteArray())
+                        req.url.endsWith(Relay.REGIONS_PATH) ->
+                            AccountHttpResponse(200, Json.encodeToString(JsonObject.serializer(), signed.toJson()).toByteArray())
+                        req.url.endsWith(Relay.REPORTS_PATH) -> {
+                            postedReports.add(req.body?.toString(Charsets.UTF_8) ?: "")
+                            AccountHttpResponse(204, ByteArray(0))
+                        }
+                        else -> AccountHttpResponse(204, ByteArray(0))
+                    }
+                },
+                // Only main responds to background RTT pings; hk-1 and sh-1 time out.
+                pinger = { ep -> if (ep.origin == main) 80 else null },
+                timing = RelayRegionService.Timing(firstReportMs = 0L, retryGapMs = 1_000L, checkMs = 600_000L),
+                nowMs = { now },
+                zone = ZoneOffset.UTC,
+            )
+            try {
+                service.setForeground(true)
+                service.setActive(true)
+                withTimeout(15_000L) {
+                    while (service.snapshot().roundTrips[main] != 80) delay(10L)
+                }
+                delay(100L)
+
+                // Only explicit dial attempts should affect connects/failures.
+                service.dialed(shOrigin, RelayAttempt.UNREACHABLE)
+                service.dialed(main, RelayAttempt.JOINED)
+
+                service.setForeground(false)
+                now += 86_400_000L
+                service.setForeground(true)
+                withTimeout(15_000L) {
+                    while (postedReports.isEmpty()) delay(10L)
+                }
+                val report = postedReports.first()
+                assertFalse(report.contains("\"id\":\"hk-1\""), "Failed RTT probe should not add hk-1 to $report")
+                assertTrue(
+                    report.contains("\"id\":\"sh-1\",\"rttMedian\":null,\"rttP90\":null,\"connects\":0,\"failures\":1"),
+                    "Expected real dial failure for sh-1 in $report",
+                )
+                assertTrue(
+                    report.contains("\"id\":\"main\",\"rttMedian\":80,\"rttP90\":80,\"connects\":1,\"failures\":0"),
+                    "Expected clean connect and RTT for main in $report",
+                )
+            } finally {
+                service.close()
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
     // ------------------------------------------------------------------------
     // 5. Global preference scoped per host (no freeze + no standby churn)
     // ------------------------------------------------------------------------

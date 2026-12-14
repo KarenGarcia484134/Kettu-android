@@ -40,10 +40,22 @@ data class UnsentMessage(
     val createdAt: Long,
     /** The agent the message hands the session to, when it was sent with a switch. */
     val switchAgentId: String? = null,
+    /** Target agent config options (model, effort, speed, mode) staged for the handoff. */
+    val switchOptions: Map<String, ConfigValue> = emptyMap(),
+    /** Target custom model provider staged for `sessions.switchAgent`, if any. */
+    val switchProvider: SessionProviderView? = null,
+    /** True when explicitly handing off back to the agent's official account (`provider: null`). */
+    val switchProviderOfficial: Boolean = false,
     val summarize: Boolean = true,
     /** Why it was not sent; null while it waits for the computer to be back. */
     val failure: String? = null,
-)
+) {
+    fun resolveSwitchProviderArg(): SessionProviderArg? = when {
+        switchProvider != null -> SessionProviderArg.Provider(switchProvider)
+        switchProviderOfficial -> SessionProviderArg.Official
+        else -> null
+    }
+}
 
 /** A browser tab reference persisted inside a saved session draft. */
 @Serializable
@@ -73,6 +85,8 @@ data class SessionDraft(
     val unsent: List<UnsentMessage> = emptyList(),
     /** The agent the next message hands the session to, as staged in the composer. */
     val switchAgentId: String? = null,
+    /** Target agent config options (model, effort, speed, mode) staged for the pending switch. */
+    val switchOptions: Map<String, ConfigValue> = emptyMap(),
     val summarize: Boolean = true,
 ) {
     val isEmpty: Boolean

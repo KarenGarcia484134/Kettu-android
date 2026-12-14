@@ -1,7 +1,13 @@
 package sh.kettu.android.ui.common
 
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import sh.kettu.android.app.AppRoute
+import sh.kettu.android.app.KettuStrings
+import sh.kettu.kit.model.LocalFileLink
+import sh.kettu.kit.model.MediaKind
 
 class LocalLinkRouterTest {
 
@@ -41,18 +47,22 @@ class LocalLinkRouterTest {
             LinkTapDecision.OpenMediaImage(path = "file:///tmp/shots/qa-1.jpg", title = "qa-1.jpg"),
             routeLinkTap("file:///tmp/shots/qa-1.jpg#L1", projectPath = project),
         )
-        // In-project video/audio opens in FileViewer; out-of-project shows clear in-app notice.
+        // In-project video/audio opens in FileViewer; out-of-project media routes to session-authorized media.read.
         assertEquals(
             LinkTapDecision.OpenProjectFile("demos/run.mp4", null),
             routeLinkTap("demos/run.mp4", projectPath = project),
         )
         assertEquals(
-            LinkTapDecision.ShowNotice("Can't play this here"),
+            LinkTapDecision.OpenMediaFile(path = "/tmp/demos/run.mp4", title = "run.mp4", kind = MediaKind.VIDEO),
             routeLinkTap("/tmp/demos/run.mp4", projectPath = project),
         )
         assertEquals(
-            LinkTapDecision.ShowNotice("Can't play this here"),
+            LinkTapDecision.OpenMediaFile(path = "/tmp/audio/clip.mp3", title = "clip.mp3", kind = MediaKind.AUDIO),
             routeLinkTap("/tmp/audio/clip.mp3", projectPath = project),
+        )
+        assertEquals(
+            LinkTapDecision.OpenMediaFile(path = "/tmp/docs/spec.pdf", title = "spec.pdf", kind = MediaKind.DOCUMENT),
+            routeLinkTap("/tmp/docs/spec.pdf", projectPath = project),
         )
     }
 
@@ -208,5 +218,207 @@ class LocalLinkRouterTest {
             LinkTapDecision.OpenProjectFile("reports/summary.html", null),
             routeLinkTap("reports/summary.html", projectPath = project),
         )
+    }
+
+    @Test
+    fun `normalizes POSIX, Windows, and relative workflow file deliverables into project-relative paths`() {
+        val posixProject = "/workspace/project"
+        val windowsProject = """C:\workspace\project"""
+
+        assertEquals(
+            DeliverableFileDecision.OpenFile("docs/report.md"),
+            resolveDeliverableFile("/workspace/project/docs/report.md", posixProject),
+        )
+        assertEquals(
+            DeliverableFileDecision.OpenFile("docs/report.md"),
+            resolveDeliverableFile("/workspace/project/docs/report.md", "$posixProject/"),
+        )
+        assertEquals(
+            DeliverableFileDecision.OpenFile("docs/report.md"),
+            resolveDeliverableFile("""C:\workspace\project\docs\report.md""", windowsProject),
+        )
+        assertEquals(
+            DeliverableFileDecision.OpenFile("docs/report.md"),
+            resolveDeliverableFile("c:/Workspace/Project/docs/report.md", """C:\workspace\project\"""),
+        )
+        // 项目内的图片/媒体交付物同样归一化为项目相对路径以交由 FileViewer 预览
+        assertEquals(
+            DeliverableFileDecision.OpenFile("screenshots/result.png"),
+            resolveDeliverableFile("""C:\workspace\project\screenshots\result.png""", windowsProject),
+        )
+        assertEquals(
+            DeliverableFileDecision.OpenFile("docs/report.md"),
+            resolveDeliverableFile("docs/report.md", posixProject),
+        )
+        assertEquals(
+            DeliverableFileDecision.OpenFile("docs/report.md"),
+            resolveDeliverableFile("""./docs\report.md""", windowsProject),
+        )
+    }
+
+    @Test
+    fun `rejects outside-project, traversal, UNC, directory, and malformed deliverable paths safely`() {
+        val posixProject = "/workspace/project"
+        val windowsProject = """C:\workspace\project"""
+
+        assertEquals(
+            DeliverableFileDecision.Rejected(
+                reason = LocalFileLink.UnreadableReason.OUTSIDE_PROJECT,
+                messageKey = "This file is outside the project.",
+            ),
+            resolveDeliverableFile("/etc/passwd", posixProject),
+        )
+        assertEquals(
+            DeliverableFileDecision.Rejected(
+                reason = LocalFileLink.UnreadableReason.OUTSIDE_PROJECT,
+                messageKey = "This file is outside the project.",
+            ),
+            resolveDeliverableFile("/workspace/project-other/report.md", posixProject),
+        )
+        assertEquals(
+            DeliverableFileDecision.Rejected(
+                reason = LocalFileLink.UnreadableReason.OUTSIDE_PROJECT,
+                messageKey = "This file is outside the project.",
+            ),
+            resolveDeliverableFile("""D:\other\secret.md""", windowsProject),
+        )
+        assertEquals(
+            DeliverableFileDecision.Rejected(
+                reason = LocalFileLink.UnreadableReason.OUTSIDE_PROJECT,
+                messageKey = "This file is outside the project.",
+            ),
+            resolveDeliverableFile("/tmp/outside.png", posixProject),
+        )
+        assertEquals(
+            DeliverableFileDecision.Rejected(
+                reason = LocalFileLink.UnreadableReason.OUTSIDE_PROJECT,
+                messageKey = "This file is outside the project.",
+            ),
+            resolveDeliverableFile("~/notes.md", posixProject),
+        )
+        assertEquals(
+            DeliverableFileDecision.Rejected(
+                reason = LocalFileLink.UnreadableReason.TRAVERSAL,
+                messageKey = "Can't open this file link.",
+            ),
+            resolveDeliverableFile("../secret.md", posixProject),
+        )
+        assertEquals(
+            DeliverableFileDecision.Rejected(
+                reason = LocalFileLink.UnreadableReason.TRAVERSAL,
+                messageKey = "Can't open this file link.",
+            ),
+            resolveDeliverableFile("/workspace/project/docs/../../etc/passwd", posixProject),
+        )
+        assertEquals(
+            DeliverableFileDecision.Rejected(
+                reason = LocalFileLink.UnreadableReason.TRAVERSAL,
+                messageKey = "Can't open this file link.",
+            ),
+            resolveDeliverableFile("""C:\workspace\project\sub\..\..\secret.txt""", windowsProject),
+        )
+        assertEquals(
+            DeliverableFileDecision.Rejected(
+                reason = LocalFileLink.UnreadableReason.TRAVERSAL,
+                messageKey = "Can't open this file link.",
+            ),
+            resolveDeliverableFile("../../outside.png", posixProject),
+        )
+        assertEquals(
+            DeliverableFileDecision.Rejected(
+                reason = LocalFileLink.UnreadableReason.INVALID,
+                messageKey = "Can't open this file link.",
+            ),
+            resolveDeliverableFile("""\\server\share\report.md""", windowsProject),
+        )
+        assertEquals(
+            DeliverableFileDecision.Rejected(
+                reason = LocalFileLink.UnreadableReason.INVALID,
+                messageKey = "Can't open this file link.",
+            ),
+            resolveDeliverableFile("//server/share/report.md", posixProject),
+        )
+        assertEquals(
+            DeliverableFileDecision.Rejected(
+                reason = LocalFileLink.UnreadableReason.INVALID,
+                messageKey = "Can't open this file link.",
+            ),
+            resolveDeliverableFile("/workspace/project/docs/", posixProject),
+        )
+        assertEquals(
+            DeliverableFileDecision.Rejected(
+                reason = LocalFileLink.UnreadableReason.INVALID,
+                messageKey = "Can't open this file link.",
+            ),
+            resolveDeliverableFile("""C:\workspace\project\docs\""", windowsProject),
+        )
+        assertEquals(
+            DeliverableFileDecision.Rejected(
+                reason = LocalFileLink.UnreadableReason.INVALID,
+                messageKey = "Can't open this file link.",
+            ),
+            resolveDeliverableFile("   ", posixProject),
+        )
+        assertEquals(
+            DeliverableFileDecision.Rejected(
+                reason = LocalFileLink.UnreadableReason.INVALID,
+                messageKey = "Can't open this file link.",
+            ),
+            resolveDeliverableFile("https://example.com/report.md", posixProject),
+        )
+        assertEquals(
+            DeliverableFileDecision.Rejected(
+                reason = LocalFileLink.UnreadableReason.INVALID,
+                messageKey = "Can't open this file link.",
+            ),
+            resolveDeliverableFile("/workspace/project/docs/report.md", ""),
+        )
+    }
+
+    @Test
+    fun `openDeliverableFile routes normalized paths to FileViewer and surfaces errors without routing`() {
+        val prevLocale = KettuStrings.currentLocale
+        try {
+            KettuStrings.currentLocale = "en"
+            var navigated: AppRoute? = null
+            var toast: String? = null
+
+            openDeliverableFile(
+                hostId = "h1",
+                projectPath = """C:\workspace\project""",
+                rawPath = """C:\workspace\project\docs\summary.md""",
+                onNavigate = { navigated = it },
+                onError = { toast = it },
+            )
+            assertEquals(
+                AppRoute.FileViewer("h1", """C:\workspace\project""", "docs/summary.md"),
+                navigated,
+            )
+            assertNull(toast)
+
+            navigated = null
+            openDeliverableFile(
+                hostId = "h1",
+                projectPath = "/workspace/project",
+                rawPath = "/etc/passwd",
+                onNavigate = { navigated = it },
+                onError = { toast = it },
+            )
+            assertNull(navigated)
+            assertEquals("This file is outside the project.", toast)
+        } finally {
+            KettuStrings.currentLocale = prevLocale
+        }
+    }
+
+    @Test
+    fun `deliverableFileDisplayName handles POSIX and Windows separators cleanly`() {
+        assertEquals("report.md", deliverableFileDisplayName("/workspace/project/docs/report.md"))
+        assertEquals("report.md", deliverableFileDisplayName("""C:\workspace\project\docs\report.md"""))
+        assertEquals("report.md", deliverableFileDisplayName("""docs/sub\report.md"""))
+        assertEquals("report.md", deliverableFileDisplayName("report.md"))
+        assertEquals("docs", deliverableFileDisplayName("""C:\workspace\project\docs\"""))
+        assertEquals("", deliverableFileDisplayName("   "))
+        assertTrue(deliverableFileDisplayName("/").isNotEmpty())
     }
 }

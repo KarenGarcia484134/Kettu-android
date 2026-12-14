@@ -5,6 +5,7 @@ import android.os.SystemClock
 import android.provider.Settings
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
@@ -18,11 +19,13 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -73,6 +76,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -82,6 +86,7 @@ import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.semantics.toggleableState
@@ -309,8 +314,8 @@ internal fun quantizedPingPongPhase(
     return if (cycle <= 1f) cycle else (2f - cycle).coerceIn(0f, 1f)
 }
 
-/** 查询系统动画时长缩放是否启用；用户关闭动画（`ANIMATOR_DURATION_SCALE <= 0`）时停止轮询。 */
-private fun isSystemAnimationEnabled(context: Context): Boolean = runCatching {
+/** 查询系统动画时长缩放是否启用；用户关闭动画（`ANIMATOR_DURATION_SCALE <= 0`）时停止动效。 */
+internal fun isSystemAnimationEnabled(context: Context): Boolean = runCatching {
     Settings.Global.getFloat(
         context.contentResolver,
         Settings.Global.ANIMATOR_DURATION_SCALE,
@@ -811,7 +816,13 @@ fun KettuButton(
         KettuButtonStyle.Danger -> BorderStroke(0.5.dp, colors.dangerBorder)
         else -> null
     }
-    val shape = RoundedCornerShape(if (compact) 8.dp else 12.dp)
+    val radii = Palette.radii
+    val buttonRadius = if (radii.hasCustomRadius) {
+        if (compact) (radii.control * 0.8).coerceIn(0.0, 20.0).dp else radii.control.dp
+    } else {
+        if (compact) 8.dp else 12.dp
+    }
+    val shape = RoundedCornerShape(buttonRadius)
     val interactive = enabled && !loading
     val effectiveAlpha = if (enabled) 1f else 0.45f
     val allowMultiLine = maxLines > 1
@@ -862,7 +873,13 @@ fun KettuButton(
     }
 }
 
-/** Soft neutral segmented control with a spring-animated sliding raised thumb and tactile tick. */
+private val SegmentedStretchEasing = CubicBezierEasing(0.25f, 0.9f, 0.3f, 1.0f)
+
+/**
+ * 柔和中性分段滑块控件：
+ * - 独立指示胶囊采用前缘领先拉伸（前缘 155ms / 后缘 225ms），支持按下微缩与水平拖拽切换；
+ * - 尊重系统动画时长缩放设置（关闭动画时零位移瞬时切换）并带触觉反馈。
+ */
 @Composable
 fun <T> KettuSegmentedControl(
     options: List<Pair<T, String>>,
@@ -872,10 +889,29 @@ fun <T> KettuSegmentedControl(
 ) {
     val colors = Palette.colors
     val haptics = rememberKettuHaptics()
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    val animationsEnabled = remember(context) { isSystemAnimationEnabled(context) }
     val count = options.size.coerceAtLeast(1)
     val selectedIndex = options.indexOfFirst { it.first == selected }.coerceAtLeast(0)
     val itemHorizontalPadding = if (options.size >= 5) 4.dp else 8.dp
     val thumbShape = RoundedCornerShape(9.dp)
+
+    val latestOptions by rememberUpdatedState(options)
+    val latestSelected by rememberUpdatedState(selected)
+    val latestOnSelect by rememberUpdatedState(onSelect)
+
+    var pressedCount by remember { mutableStateOf(0) }
+    var dragging by remember { mutableStateOf(false) }
+    val isPressed = pressedCount > 0 || dragging
+    val thumbScale by animateFloatAsState(
+        targetValue = if (isPressed && animationsEnabled) 0.965f else 1f,
+        animationSpec = tween(
+            durationMillis = if (animationsEnabled) 130 else 0,
+            easing = SegmentedStretchEasing,
+        ),
+        label = "segmentedThumbScale",
+    )
 
     Box(
         modifier = modifier
@@ -886,21 +922,97 @@ fun <T> KettuSegmentedControl(
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(32.dp),
+                .height(32.dp)
+                .pointerInput(count) {
+                    if (count <= 1) return@pointerInput
+                    detectHorizontalDragGestures(
+                        onDragStart = { offset ->
+                            dragging = true
+                            val trackW = size.width.toFloat()
+                            if (trackW > 0f) {
+                                val hit = ((offset.x / trackW) * count).toInt().coerceIn(0, count - 1)
+                                val next = latestOptions.getOrNull(hit)?.first
+                                if (next != null && next != latestSelected) {
+                                    haptics.segmentTick()
+                                    latestOnSelect(next)
+                                }
+                            }
+                        },
+                        onDragEnd = { dragging = false },
+                        onDragCancel = { dragging = false },
+                        onHorizontalDrag = { change, _ ->
+                            val trackW = size.width.toFloat()
+                            if (trackW > 0f) {
+                                val hit = ((change.position.x / trackW) * count).toInt().coerceIn(0, count - 1)
+                                val next = latestOptions.getOrNull(hit)?.first
+                                if (next != null && next != latestSelected) {
+                                    haptics.segmentTick()
+                                    latestOnSelect(next)
+                                }
+                            }
+                        },
+                    )
+                },
         ) {
-            val segmentWidth = maxWidth / count
-            val thumbOffsetState = animateDpAsState(
-                targetValue = segmentWidth * selectedIndex,
-                animationSpec = spring(dampingRatio = 0.82f, stiffness = 520f),
-                label = "segmentedControlThumb",
-            )
+            val trackWidthPx = with(density) { maxWidth.toPx() }
+            val segmentWidthPx = if (count > 0) trackWidthPx / count else 0f
+            val targetLeftPx = segmentWidthPx * selectedIndex
+            val targetRightPx = segmentWidthPx * (selectedIndex + 1)
 
-            if (options.isNotEmpty()) {
+            val pillLeft = remember { Animatable(targetLeftPx) }
+            val pillRight = remember { Animatable(targetRightPx) }
+            var initialized by remember { mutableStateOf(false) }
+            var lastTrackWidthPx by remember { mutableFloatStateOf(trackWidthPx) }
+            var lastCount by remember { mutableStateOf(count) }
+
+            LaunchedEffect(selectedIndex, trackWidthPx, count, animationsEnabled) {
+                val layoutChanged = !initialized || abs(trackWidthPx - lastTrackWidthPx) > 0.5f || count != lastCount
+                lastTrackWidthPx = trackWidthPx
+                lastCount = count
+                if (layoutChanged || !animationsEnabled) {
+                    pillLeft.snapTo(targetLeftPx)
+                    pillRight.snapTo(targetRightPx)
+                    initialized = true
+                    return@LaunchedEffect
+                }
+                val movingRight = targetLeftPx > pillLeft.value + 0.5f
+                val movingLeft = targetLeftPx < pillLeft.value - 0.5f
+                val leftDuration = when {
+                    movingLeft -> 155
+                    movingRight -> 225
+                    else -> 180
+                }
+                val rightDuration = when {
+                    movingRight -> 155
+                    movingLeft -> 225
+                    else -> 180
+                }
+                // 前缘 155ms 先行伸出、后缘 225ms 紧随收拢，形成利落拉伸手感。
+                launch {
+                    pillLeft.animateTo(
+                        targetValue = targetLeftPx,
+                        animationSpec = tween(durationMillis = leftDuration, easing = SegmentedStretchEasing),
+                    )
+                }
+                launch {
+                    pillRight.animateTo(
+                        targetValue = targetRightPx,
+                        animationSpec = tween(durationMillis = rightDuration, easing = SegmentedStretchEasing),
+                    )
+                }
+            }
+
+            if (options.isNotEmpty() && trackWidthPx > 0f) {
+                val widthDp = with(density) { (pillRight.value - pillLeft.value).coerceAtLeast(0f).toDp() }
                 Box(
                     modifier = Modifier
-                        .offset { IntOffset(thumbOffsetState.value.roundToPx(), 0) }
-                        .width(segmentWidth)
+                        .offset { IntOffset(pillLeft.value.roundToInt(), 0) }
+                        .width(widthDp)
                         .fillMaxHeight()
+                        .graphicsLayer {
+                            scaleX = thumbScale
+                            scaleY = thumbScale
+                        }
                         .kettuRaised(
                             raise = KettuRaise.Card,
                             shape = thumbShape,
@@ -915,9 +1027,21 @@ fun <T> KettuSegmentedControl(
             ) {
                 options.forEach { (value, label) ->
                     val isSelected = value == selected
+                    val interactionSource = remember { MutableInteractionSource() }
+                    val itemPressed by interactionSource.collectIsPressedAsState()
+                    DisposableEffect(itemPressed) {
+                        if (itemPressed) {
+                            pressedCount += 1
+                        }
+                        onDispose {
+                            if (itemPressed) {
+                                pressedCount = (pressedCount - 1).coerceAtLeast(0)
+                            }
+                        }
+                    }
                     val textColor by animateColorAsState(
                         targetValue = if (isSelected) colors.ink else colors.ink2,
-                        animationSpec = tween(durationMillis = 140),
+                        animationSpec = tween(durationMillis = if (animationsEnabled) 140 else 0),
                         label = "segmentedItemText",
                     )
                     Box(
@@ -925,8 +1049,12 @@ fun <T> KettuSegmentedControl(
                             .weight(1f)
                             .fillMaxHeight()
                             .clip(thumbShape)
+                            .semantics {
+                                role = Role.Tab
+                                this.selected = isSelected
+                            }
                             .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
+                                interactionSource = interactionSource,
                                 indication = null,
                             ) {
                                 if (value != selected) {
@@ -964,7 +1092,9 @@ fun KettuCard(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val colors = Palette.colors
-    val shape = RoundedCornerShape(cornerRadius)
+    val radii = Palette.radii
+    val effectiveRadius = if (radii.hasCustomRadius && cornerRadius == 18.dp) radii.card.dp else cornerRadius
+    val shape = RoundedCornerShape(effectiveRadius)
     val resolvedBorder = if (borderColor == colors.line) Color.Unspecified else borderColor
     Column(
         modifier = modifier

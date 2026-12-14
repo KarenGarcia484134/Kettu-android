@@ -77,9 +77,13 @@ import sh.kettu.android.ui.common.KettuButtonStyle
 import sh.kettu.android.ui.common.ModalBottomSheet
 import sh.kettu.android.ui.common.SiteIconBadge
 import sh.kettu.android.ui.hosts.HostBanner
+import sh.kettu.android.ui.marketplace.ReopenBrowserOutcome
+import sh.kettu.android.ui.marketplace.executeMarketOpenConnect
+import sh.kettu.android.ui.marketplace.extractOAuthDisplayDomain
 import sh.kettu.kit.client.acceptSessionMcpTools
 import sh.kettu.kit.client.cancelConnect
-import sh.kettu.kit.client.connectServer
+import sh.kettu.kit.client.marketConnect
+import sh.kettu.kit.client.marketConnections
 import sh.kettu.kit.client.marketplace
 import sh.kettu.kit.client.sessionMcpInsight
 import sh.kettu.kit.client.sessionMcpServer
@@ -1888,26 +1892,44 @@ private fun SessionMcpSignInSheet(
     val hostState by host.state.collectAsState()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
+    val isBrowserFlow = server.spec.oauthFlow == "browser"
+    val serverTitle = server.title.ifBlank { server.name }
+    val initialDomain = remember(server.id, server.spec.url) {
+        extractOAuthDisplayDomain(serverUrl = server.spec.url, fallback = serverTitle)
+    }
+
     var connectStart by remember(server.id) { mutableStateOf<ConnectStart?>(null) }
-    var starting by remember(server.id) { mutableStateOf(true) }
+    var starting by remember(server.id) { mutableStateOf(!isBrowserFlow) }
+    var reopenBusy by remember(server.id) { mutableStateOf(false) }
+    var hostOpenDegraded by remember(server.id) { mutableStateOf(false) }
     var error by remember(server.id) { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(server.id) {
-        starting = true
-        error = null
-        try {
-            val started = host.client.connectServer(server.id)
-            connectStart = started
-            if (started is ConnectStart.Open) {
-                onConnected()
-                onDismiss()
+    fun beginConnect() {
+        scope.launch {
+            starting = true
+            error = null
+            hostOpenDegraded = false
+            try {
+                val started = host.client.marketConnect(server.id, openOnHost = true)
+                connectStart = started
+                if (started is ConnectStart.Open) {
+                    onConnected()
+                    onDismiss()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                error = failureWords(e, hostState.name)
+            } finally {
+                starting = false
             }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Throwable) {
-            error = failureWords(e, hostState.name)
-        } finally {
-            starting = false
+        }
+    }
+
+    // 设备码 OAuth 打开即自动拉起；浏览器 OAuth 等待用户明确点击“在 <电脑> 上继续”再打开主机浏览器
+    LaunchedEffect(server.id, isBrowserFlow) {
+        if (!isBrowserFlow) {
+            beginConnect()
         }
     }
 
@@ -1973,8 +1995,56 @@ private fun SessionMcpSignInSheet(
                         Text(KettuStrings.t("Starting…"), style = KettuType.facts, color = colors.ink3)
                     }
                 }
-                error != null -> {
+                error != null && connectStart == null -> {
                     HostBanner(text = error!!)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        KettuButton(
+                            text = KettuStrings.t("Cancel"),
+                            style = KettuButtonStyle.Subtle,
+                            onClick = onDismiss,
+                        )
+                        KettuButton(
+                            text = if (isBrowserFlow) {
+                                KettuStrings.tf("Continue on %@", hostState.name)
+                            } else {
+                                KettuStrings.t("Retry")
+                            },
+                            style = KettuButtonStyle.Primary,
+                            modifier = Modifier.weight(1f),
+                            onClick = { beginConnect() },
+                        )
+                    }
+                }
+                connectStart == null && isBrowserFlow -> {
+                    Text(
+                        text = KettuStrings.tf(
+                            "%@ signs in through a browser, so you finish on %@: %@ opens there.",
+                            serverTitle,
+                            hostState.name,
+                            initialDomain,
+                        ),
+                        style = KettuType.facts,
+                        color = colors.ink2,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        KettuButton(
+                            text = KettuStrings.t("Cancel"),
+                            style = KettuButtonStyle.Subtle,
+                            onClick = onDismiss,
+                        )
+                        KettuButton(
+                            text = KettuStrings.tf("Continue on %@", hostState.name),
+                            style = KettuButtonStyle.Primary,
+                            modifier = Modifier.weight(1f),
+                            onClick = { beginConnect() },
+                        )
+                    }
                 }
                 connectStart is ConnectStart.Device -> {
                     val device = connectStart as ConnectStart.Device
@@ -2028,11 +2098,119 @@ private fun SessionMcpSignInSheet(
                     )
                 }
                 connectStart is ConnectStart.Browser -> {
+                    val browser = connectStart as ConnectStart.Browser
+                    val displayDomain = remember(browser.url, initialDomain) {
+                        extractOAuthDisplayDomain(authUrl = browser.url, fallback = initialDomain)
+                    }
+                    val openedOnHost = browser.openedOnHost == true && !hostOpenDegraded
+                    fun copyAuthUrl(toastMessage: String = KettuStrings.t("Sign-in link copied")) {
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        cm?.setPrimaryClip(ClipData.newPlainText("sign-in-link", browser.url))
+                        host.app?.showToast(toastMessage)
+                    }
+
                     Text(
-                        text = KettuStrings.tf("Sign in on %@", hostState.name),
+                        text = KettuStrings.tf("Finish on %@", hostState.name),
+                        style = KettuType.rowTitle,
+                        color = colors.ink,
+                    )
+                    Text(
+                        text = if (openedOnHost) {
+                            KettuStrings.tf(
+                                "%@ opened on %@. Complete sign-in there — this updates by itself.",
+                                displayDomain,
+                                hostState.name,
+                            )
+                        } else {
+                            KettuStrings.tf(
+                                "Could not open %@ automatically on %@. Copy the sign-in link and open it in a browser on %@ — this updates by itself.",
+                                displayDomain,
+                                hostState.name,
+                                hostState.name,
+                            )
+                        },
                         style = KettuType.facts,
                         color = colors.ink2,
                     )
+                    if (!error.isNullOrBlank()) {
+                        HostBanner(text = error!!)
+                    }
+                    if (openedOnHost) {
+                        KettuButton(
+                            text = KettuStrings.tf("Open %@ again", displayDomain),
+                            style = KettuButtonStyle.Primary,
+                            enabled = !reopenBusy,
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                reopenBusy = true
+                                error = null
+                                scope.launch {
+                                    when (val outcome = executeMarketOpenConnect(host.client, browser.loginId)) {
+                                        ReopenBrowserOutcome.Reopened -> {
+                                            host.app?.showToast(
+                                                KettuStrings.tf("Opened %@ on %@", displayDomain, hostState.name),
+                                            )
+                                        }
+                                        ReopenBrowserOutcome.FallbackToCopyLink -> {
+                                            hostOpenDegraded = true
+                                            copyAuthUrl(
+                                                KettuStrings.tf(
+                                                    "Couldn't open automatically on %@ — sign-in link copied",
+                                                    hostState.name,
+                                                ),
+                                            )
+                                        }
+                                        ReopenBrowserOutcome.LoginNotFound -> {
+                                            val conn = runCatching { host.client.marketConnections()[server.id] }.getOrNull()
+                                            if (conn is MarketConnection.Connected) {
+                                                onConnected()
+                                                onDismiss()
+                                            } else {
+                                                error = KettuStrings.t("This sign-in session has expired. Close and try signing in again.")
+                                            }
+                                        }
+                                        is ReopenBrowserOutcome.Failed -> {
+                                            error = outcome.message
+                                        }
+                                    }
+                                    reopenBusy = false
+                                }
+                            },
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            KettuButton(
+                                text = KettuStrings.t("Cancel"),
+                                style = KettuButtonStyle.Ghost,
+                                onClick = onDismiss,
+                            )
+                            KettuButton(
+                                text = KettuStrings.t("Copy sign-in link"),
+                                style = KettuButtonStyle.Subtle,
+                                modifier = Modifier.weight(1f),
+                                onClick = { copyAuthUrl() },
+                            )
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            KettuButton(
+                                text = KettuStrings.t("Cancel"),
+                                style = KettuButtonStyle.Ghost,
+                                onClick = onDismiss,
+                            )
+                            KettuButton(
+                                text = KettuStrings.t("Copy sign-in link"),
+                                style = KettuButtonStyle.Primary,
+                                modifier = Modifier.weight(1f),
+                                onClick = { copyAuthUrl() },
+                            )
+                        }
+                    }
                 }
             }
         }

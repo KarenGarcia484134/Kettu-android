@@ -182,7 +182,13 @@ private object MarketConnectionSerializer : KSerializer<MarketConnection> {
 sealed class ConnectStart {
     abstract val loginId: String
 
-    data class Browser(override val loginId: String, val url: String) : ConnectStart()
+    data class Browser(
+        override val loginId: String,
+        val url: String,
+        /** 请求 `openOnHost = true` 时表示主机是否已自动拉起本地浏览器；旧宿主省略时为 null。 */
+        val openedOnHost: Boolean? = null,
+    ) : ConnectStart()
+
     data class Device(
         override val loginId: String,
         val userCode: String,
@@ -192,6 +198,12 @@ sealed class ConnectStart {
 
     data class Open(override val loginId: String) : ConnectStart()
 }
+
+/** 重新在主机浏览器中打开进行中的 OAuth 登录链接的返回结果（`market.openConnect`）。 */
+@Serializable
+data class MarketOpenConnectResult(
+    val opened: Boolean = false,
+)
 
 private object ConnectStartSerializer : KSerializer<ConnectStart> {
     override val descriptor = buildClassSerialDescriptor("ConnectStart")
@@ -204,7 +216,11 @@ private object ConnectStartSerializer : KSerializer<ConnectStart> {
         val obj = jsonDecoder.decodeJsonElement() as? JsonObject ?: throw SerializationException("ConnectStart 必须是 JSON 对象")
         val loginId = obj.str("loginId") ?: throw SerializationException("缺少 loginId")
         return when (obj.str("kind")) {
-            "browser" -> ConnectStart.Browser(loginId, obj.str("url") ?: throw SerializationException("缺少 url"))
+            "browser" -> ConnectStart.Browser(
+                loginId = loginId,
+                url = obj.str("url") ?: throw SerializationException("缺少 url"),
+                openedOnHost = obj.bool("openedOnHost"),
+            )
             "device" -> ConnectStart.Device(
                 loginId = loginId,
                 userCode = obj.str("userCode") ?: throw SerializationException("缺少 userCode"),
@@ -228,6 +244,12 @@ data class MarketServer(
     val spec: McpSpec,
     val agents: MarketAgents = MarketAgents.All,
     val on: Boolean = true,
+    /**
+     * 该服务是否同步到已接管的终端/第三方应用配置中：
+     * - `null`（省略）或 `true`：跟随主机终端接管状态同步；
+     * - `false`：仅将该服务从终端接管配置中排除。
+     */
+    val terminal: Boolean? = null,
     /** 透传主机额外字段（如 `run`、`toolsOff`、`projects`、`importedFrom`、`plugin`），避免写回时丢失。 */
     val rest: Map<String, JsonElement> = emptyMap(),
 ) {
@@ -282,6 +304,8 @@ data class MarketServer(
     fun withRun(next: McpRun?): MarketServer = withRestField("run", next?.trimmed)
     fun withToolsOff(next: List<String>): MarketServer = withRestField("toolsOff", next.takeIf { it.isNotEmpty() })
     fun withProjects(next: McpProjects?): MarketServer = withRestField("projects", next)
+    /** 返回更新单个服务终端同步标志后的副本（保留所有未知扩展字段）。 */
+    fun withTerminal(next: Boolean?): MarketServer = copy(terminal = next)
 
     companion object {
         private val NON_SLUG = Regex("""[^a-z0-9_-]+""")
@@ -313,11 +337,12 @@ data class MarketServer(
 }
 
 private object MarketServerSerializer : KSerializer<MarketServer> {
-    private val MODELED_KEYS = setOf("id", "name", "title", "source", "version", "spec", "agents", "on")
+    private val MODELED_KEYS = setOf("id", "name", "title", "source", "version", "spec", "agents", "on", "terminal")
     override val descriptor = buildClassSerialDescriptor("MarketServer")
     override fun serialize(encoder: Encoder, value: MarketServer) {
         val jsonEncoder = encoder as? JsonEncoder ?: throw SerializationException("MarketServer 仅支持 JSON 编码")
         val map = LinkedHashMap<String, JsonElement>(value.rest)
+        map.remove("terminal")
         map["id"] = JsonPrimitive(value.id)
         map["name"] = JsonPrimitive(value.name)
         map["title"] = JsonPrimitive(value.title)
@@ -326,6 +351,8 @@ private object MarketServerSerializer : KSerializer<MarketServer> {
         map["spec"] = value.spec.json
         map["agents"] = ModelJson.encodeToJsonElement(value.agents)
         map["on"] = JsonPrimitive(value.on)
+        // terminal 为 null 时省略该键，兼容旧宿主并符合主机端 schema（不接受 null）
+        value.terminal?.let { map["terminal"] = JsonPrimitive(it) }
         jsonEncoder.encodeJsonElement(JsonObject(map))
     }
 
@@ -342,6 +369,7 @@ private object MarketServerSerializer : KSerializer<MarketServer> {
             spec = McpSpec(obj["spec"] ?: JsonObject(emptyMap())),
             agents = obj["agents"]?.let { ModelJson.decodeFromJsonElement<MarketAgents>(it) } ?: MarketAgents.All,
             on = obj.bool("on") ?: true,
+            terminal = obj.bool("terminal"),
             rest = rest,
         )
     }
@@ -952,7 +980,7 @@ data class CommunityItem(
     val handle: String,
     val slug: String,
     val name: String,
-    /** `skill`、`workflow`、`agent-plugin` 或 `mcp-server`。 */
+    /** `skill`, `workflow`, `agent-plugin`, `mcp-server`, or `theme`. */
     val kind: String,
     val harness: String? = null,
     val description: String = "",
@@ -964,7 +992,7 @@ data class CommunityItem(
     val steps: List<String>? = null,
     val waits: List<String>? = null,
     val adds: List<MarketPublishEntry.Adds>? = null,
-    /** 插件图标（宿主校验缓存后的 data URL 或云端图标地址）。 */
+    /** Host-verified icon data URL or remote icon URL. */
     @Serializable(with = FlexibleIconStringSerializer::class)
     val icon: String? = null,
     val category: String? = null,
@@ -972,6 +1000,11 @@ data class CommunityItem(
     val locales: MarketLocales? = null,
     @Serializable(with = FlexibleRuntimeTierSerializer::class)
     val runtimeTier: String? = null,
+    /** Summary for `theme` listings so Discover cards render without downloading the package. */
+    val theme: MarketThemeSummary? = null,
+    /** Host-verified preview image data URL for `theme` listings. */
+    @Serializable(with = FlexibleIconStringSerializer::class)
+    val themeImage: String? = null,
 ) {
     fun shownName(locale: String): String = locales?.localizedName(locale) ?: name
     fun shownDescription(locale: String): String = locales?.localizedDescription(locale) ?: description
@@ -1015,9 +1048,15 @@ data class MarketListing(
     val locales: MarketLocales? = null,
     @Serializable(with = FlexibleRuntimeTierSerializer::class)
     val runtimeTier: String? = null,
+    /** Summary for `theme` listings. */
+    val theme: MarketThemeSummary? = null,
+    /** Host-verified preview image data URL merged from top-level `CommunityListing.themeImage`. */
+    val themeImageDataUrl: String? = null,
 ) {
-    /** 优先返回宿主预检缓存的 data URL，其次返回云端图标 URL。 */
+    /** Prefers host-verified icon data URL over raw icon metadata URL. */
     val resolvedIcon: String? get() = iconDataUrl ?: icon?.url
+    /** Prefers host-verified theme preview image data URL over summary image URL. */
+    val resolvedThemeImage: String? get() = themeImageDataUrl ?: theme?.image?.url
     fun shownName(locale: String): String = locales?.localizedName(locale) ?: name
     fun shownDescription(locale: String): String = locales?.localizedDescription(locale) ?: description
 }
@@ -1089,8 +1128,16 @@ private object CommunityListingSerializer : KSerializer<CommunityListing> {
                     is JsonObject -> raw.str("url")?.takeIf { it.isNotEmpty() }
                     else -> null
                 }
+                val topThemeImage = when (val raw = obj["themeImage"]) {
+                    is JsonPrimitive -> raw.takeIf { it.isString }?.content?.takeIf { it.isNotEmpty() }
+                    is JsonObject -> raw.str("url")?.takeIf { it.isNotEmpty() }
+                    else -> null
+                }
                 CommunityListing.Listed(
-                    listing = if (topIcon != null) decoded.copy(iconDataUrl = topIcon) else decoded,
+                    listing = decoded.copy(
+                        iconDataUrl = topIcon ?: decoded.iconDataUrl,
+                        themeImageDataUrl = topThemeImage ?: decoded.themeImageDataUrl,
+                    ),
                     server = obj["server"]?.takeIf { it !is JsonNull }?.let { ModelJson.decodeFromJsonElement(it) },
                     bundle = obj["bundle"]?.takeIf { it !is JsonNull }?.let { ModelJson.decodeFromJsonElement(it) },
                 )

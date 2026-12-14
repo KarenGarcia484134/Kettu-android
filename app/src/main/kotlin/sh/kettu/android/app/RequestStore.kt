@@ -216,7 +216,8 @@ internal fun expandWaitingRequestEntries(
             continue
         }
 
-        val waiting = snapshot.waitingRequestsFor(item.host.id, sid, sessionAnswers)
+        val liveBotRequests = item.host.state.value.botRequests
+        val waiting = snapshot.waitingRequestsFor(item.host.id, sid, sessionAnswers, liveBotRequests)
         val waitingSuggestions = open.suggestions
             ?.filter { it.answer is WorkflowSuggestion.Answer.Waiting }
             .orEmpty()
@@ -261,8 +262,8 @@ internal fun expandWaitingRequestEntries(
             }
         }
 
-        if (!addedAny && !snapshot.allAnsweredHere(item.host.id, sid, sessionAnswers)) {
-            val rawWaiting = waitingRequests(open.entries.map { ThreadEntry.fromJson(it) })
+        if (!addedAny && !snapshot.allAnsweredHere(item.host.id, sid, sessionAnswers, liveBotRequests)) {
+            val rawWaiting = waitingRequests(open.entries.map { ThreadEntry.fromJson(it) }, liveBotRequests)
             if (rawWaiting.isEmpty() && waitingSuggestions.isEmpty()) {
                 val id = "${item.id}::pending"
                 if (seenIds.add(id)) {
@@ -306,9 +307,10 @@ class RequestStore(
             hostId: String,
             sessionId: String,
             answers: SessionAnswers = SessionAnswers(),
+            botRequests: List<sh.kettu.kit.model.BotRequest> = emptyList(),
         ): List<ThreadRequest> {
             val open = asksByKey["$hostId/$sessionId"] ?: return emptyList()
-            val parsed = waitingRequests(open.entries.map { ThreadEntry.fromJson(it) })
+            val parsed = waitingRequests(open.entries.map { ThreadEntry.fromJson(it) }, botRequests)
             return answers.showing(parsed)
         }
 
@@ -331,11 +333,16 @@ class RequestStore(
          * True when we have already read this session's requests and every waiting request on it
          * was optimistically answered from this device.
          */
-        fun allAnsweredHere(hostId: String, sessionId: String, answers: SessionAnswers): Boolean {
+        fun allAnsweredHere(
+            hostId: String,
+            sessionId: String,
+            answers: SessionAnswers,
+            botRequests: List<sh.kettu.kit.model.BotRequest> = emptyList(),
+        ): Boolean {
             if (answers.hidden.isEmpty()) return false
             val open = asksByKey["$hostId/$sessionId"] ?: return false
             if (open.suggestions?.any { it.answer is WorkflowSuggestion.Answer.Waiting } == true) return false
-            val raw = waitingRequests(open.entries.map { ThreadEntry.fromJson(it) })
+            val raw = waitingRequests(open.entries.map { ThreadEntry.fromJson(it) }, botRequests)
             return raw.isNotEmpty() && answers.showing(raw).isEmpty()
         }
     }

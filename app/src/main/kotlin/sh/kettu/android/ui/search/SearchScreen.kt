@@ -1,4 +1,5 @@
 package sh.kettu.android.ui.search
+import sh.kettu.android.ui.common.topSafeInsetPadding
 
 import android.content.Context
 import androidx.compose.foundation.background
@@ -18,7 +19,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -28,7 +28,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -78,6 +77,7 @@ import sh.kettu.android.theme.KettuType
 import sh.kettu.android.theme.LocalLanguageVersion
 import sh.kettu.android.theme.Palette
 import sh.kettu.android.ui.common.AttentionDot
+import sh.kettu.android.ui.common.DotMatrix
 import sh.kettu.android.ui.common.HostLinkVisual
 import sh.kettu.android.ui.common.KettuCard
 import sh.kettu.android.ui.common.KettuSectionHeader
@@ -461,7 +461,7 @@ fun SearchScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(colors.app)
-            .statusBarsPadding()
+            .topSafeInsetPadding()
             .navigationBarsPadding(),
     ) {
         // 顶部圆角搜索输入栏 + 取消返回
@@ -515,9 +515,8 @@ fun SearchScreen(
                     )
                 }
                 if (searchingRemote) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(15.dp),
-                        strokeWidth = 2.dp,
+                    DotMatrix(
+                        size = 15.dp,
                         color = colors.control,
                     )
                 } else if (query.isNotEmpty()) {
@@ -728,9 +727,8 @@ fun SearchScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(13.dp),
-                                strokeWidth = 1.8.dp,
+                            DotMatrix(
+                                size = 13.dp,
                                 color = colors.control,
                             )
                             Text(
@@ -1130,6 +1128,7 @@ private fun SearchArtifactRow(
     val icon = when (item.artifact.kind) {
         ArtifactKind.DOCUMENT -> KettuIcon.Doc
         ArtifactKind.SLIDES -> KettuIcon.Slides
+        ArtifactKind.SHEET -> KettuIcon.Table
         ArtifactKind.CANVAS -> KettuIcon.Layers
         ArtifactKind.WEB -> KettuIcon.Artifacts
     }

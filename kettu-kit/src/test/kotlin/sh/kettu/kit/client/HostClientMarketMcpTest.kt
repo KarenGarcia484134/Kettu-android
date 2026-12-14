@@ -9,11 +9,15 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import sh.kettu.kit.core.HostRpcException
 import sh.kettu.kit.core.bool
 import sh.kettu.kit.core.str
+import sh.kettu.kit.model.ConnectStart
 import sh.kettu.kit.model.ExternalSkillConflictStrategy
 import sh.kettu.kit.model.ExternalSkillImportResult
 import sh.kettu.kit.model.MarketAgents
@@ -369,5 +373,109 @@ class HostClientMarketMcpTest {
         val bundle = client.bundlePrepareLocal("/tmp/local.mcpb")
         assertEquals("tok-local", bundle.token)
         assertEquals("/tmp/local.mcpb", channel.lastRequest?.params?.str("path"))
+    }
+
+    @Test
+    fun `marketConnect 发送 openOnHost、解码 openedOnHost，marketOpenConnect 按 loginId 重新打开`() = runTest {
+        val channel = FixtureChannel()
+            .handle("market.connect") { params ->
+                val openOnHost = params.bool("openOnHost")
+                buildJsonObject {
+                    put("loginId", "11111111-1111-1111-1111-111111111111")
+                    put("kind", "browser")
+                    put("url", "https://linear.app/oauth/authorize?client_id=kettu")
+                    if (openOnHost == true) put("openedOnHost", true)
+                }
+            }
+            .handle("market.openConnect") { params ->
+                val loginId = params.str("loginId")
+                when (loginId) {
+                    "11111111-1111-1111-1111-111111111111" -> buildJsonObject { put("opened", true) }
+                    "22222222-2222-2222-2222-222222222222" -> buildJsonObject { put("opened", false) }
+                    else -> throw HostRpcException("not_found", "Login session no longer active")
+                }
+            }
+
+        val client = HostClient(channel)
+
+        // 默认 openOnHost = true
+        val started = client.marketConnect("srv-linear") as ConnectStart.Browser
+        assertEquals("market.connect", channel.lastRequest?.method)
+        assertEquals("srv-linear", channel.lastRequest?.params?.str("serverId"))
+        assertEquals(true, channel.lastRequest?.params?.bool("openOnHost"))
+        assertEquals(true, started.openedOnHost)
+
+        // 显式 openOnHost = false 时不附带 openOnHost 参数
+        val withoutHostOpen = client.marketConnect("srv-linear", openOnHost = false) as ConnectStart.Browser
+        assertFalse("openOnHost" in (channel.lastRequest?.params ?: JsonObject(emptyMap())))
+        assertNull(withoutHostOpen.openedOnHost)
+
+        // marketOpenConnect 返回 opened = true / false
+        assertTrue(client.marketOpenConnect("11111111-1111-1111-1111-111111111111").opened)
+        assertEquals("market.openConnect", channel.lastRequest?.method)
+        assertEquals("11111111-1111-1111-1111-111111111111", channel.lastRequest?.params?.str("loginId"))
+
+        assertFalse(client.marketOpenConnect("22222222-2222-2222-2222-222222222222").opened)
+
+        // 失效 loginId 透传 HostRpcException("not_found")
+        val err = assertThrows(HostRpcException::class.java) {
+            kotlinx.coroutines.runBlocking {
+                client.marketOpenConnect("33333333-3333-3333-3333-333333333333")
+            }
+        }
+        assertEquals("not_found", err.code)
+    }
+
+    @Test
+    fun `editMarketServers 透传单服务 terminal 字段且在旧宿主拒绝 terminal 时不误触发整表覆盖`() = runTest {
+        var settingsUpdateCalls = 0
+        var lastPutTerminal: Boolean? = null
+        var lastPutExtra: String? = null
+        val channel = FixtureChannel()
+            .handle("settings.update") { params ->
+                settingsUpdateCalls++
+                val mcpEdit = params["patch"]!!.jsonObject["marketplace"]!!.jsonObject["mcpEdit"]!!.jsonObject
+                val putItem = mcpEdit["put"]!!.jsonArray.first().jsonObject
+                lastPutTerminal = putItem.bool("terminal")
+                lastPutExtra = putItem.str("futureFlag")
+                buildJsonObject {
+                    put("marketplace", buildJsonObject {
+                        put("mcp", mcpEdit["put"]!!)
+                        put("skills", JsonArray(emptyList()))
+                    })
+                }
+            }
+
+        val client = HostClient(channel)
+        val srv = MarketServer(
+            id = "srv-1",
+            name = "linear",
+            title = "Linear",
+            source = "registry",
+            spec = McpSpec(buildJsonObject { put("type", "http"); put("url", "https://mcp.linear.app/mcp") }),
+            rest = mapOf("futureFlag" to JsonPrimitive("keep")),
+        )
+
+        val updated = client.editMarketServers(put = listOf(srv.withTerminal(false)), kept = listOf(srv))
+        assertEquals(1, settingsUpdateCalls)
+        assertEquals(false, lastPutTerminal)
+        assertEquals("keep", lastPutExtra)
+        assertEquals(false, updated.mcp.first().terminal)
+        assertEquals(JsonPrimitive("keep"), updated.mcp.first().rest["futureFlag"])
+
+        // 旧宿主 < v0.1.57 认识 mcpEdit 但拒绝 terminal 子字段时，只发一次请求且直接抛错
+        var legacyCalls = 0
+        val legacyChannel = FixtureChannel().handle("settings.update") { _ ->
+            legacyCalls++
+            throw HostRpcException("invalid_params", """Unknown setting "marketplace.mcpEdit.put[0].terminal"""")
+        }
+        val legacyClient = HostClient(legacyChannel)
+        val thrown = assertThrows(HostRpcException::class.java) {
+            kotlinx.coroutines.runBlocking {
+                legacyClient.editMarketServers(put = listOf(srv.withTerminal(false)), kept = listOf(srv))
+            }
+        }
+        assertEquals(1, legacyCalls)
+        assertTrue(thrown.message.contains(".terminal"))
     }
 }

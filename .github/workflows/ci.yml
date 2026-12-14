@@ -46,4 +46,4 @@ jobs:
       # 单测通过后再执行 Android Debug 构建与 Lint，复用已预热的 Gradle daemon 与模块产物。
       - if: steps.changes.outputs.gradle == 'true'
         name: Android 构建与 Lint 检查
-        run: ./gradlew :app:assembleDebug :app:lint
+        run: ./gradlew :app:assembleDebug :app:lintDebug

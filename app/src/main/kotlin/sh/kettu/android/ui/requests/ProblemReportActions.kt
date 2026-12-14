@@ -4,6 +4,8 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -29,16 +31,22 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -46,9 +54,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import sh.kettu.android.app.AppModel
 import sh.kettu.android.app.HostModel
+import sh.kettu.android.app.HostUiState
 import sh.kettu.android.app.KettuStrings
+import sh.kettu.android.app.SessionModel
 import sh.kettu.android.app.failureWords
 import sh.kettu.android.theme.KettuIcon
 import sh.kettu.android.theme.KettuIconView
@@ -60,11 +73,13 @@ import sh.kettu.android.ui.common.KettuCard
 import sh.kettu.android.ui.common.KettuSegmentedControl
 import sh.kettu.android.ui.common.KettuSwitch
 import sh.kettu.android.ui.common.ModalBottomSheet
+import sh.kettu.android.ui.common.rememberKettuHaptics
 import sh.kettu.android.ui.hosts.HostBanner
 import sh.kettu.android.ui.hosts.formatByteSize
 import sh.kettu.kit.client.HostClient
 import sh.kettu.kit.client.answerReport
 import sh.kettu.kit.client.buildReport
+import sh.kettu.kit.client.cloudEnabled
 import sh.kettu.kit.client.submitReport
 import sh.kettu.kit.core.HostRpcException
 import sh.kettu.kit.model.DeviceReport
@@ -75,6 +90,7 @@ import sh.kettu.kit.model.ReportNotBuiltException
 import sh.kettu.kit.model.ReportNotSubmittedException
 import sh.kettu.kit.model.ReportRange
 import sh.kettu.kit.model.SubmittedReport
+import sh.kettu.kit.model.ThreadRequest
 import java.io.File
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
@@ -269,6 +285,251 @@ internal fun launchSaveOrShareReport(
             .onSuccess { onSharedFallback() }
             .onFailure(onError)
     }
+}
+
+/**
+ * 普通会话页与 Bot 主对话共用的问题报告卡片控制器，统一处理发送、本地导出、编辑弹窗与错误回显。
+ */
+internal class ProblemReportCardController(
+    val saveOnly: Boolean,
+    val busy: String?,
+    private val failureLookup: (ThreadRequest) -> String?,
+    val send: (ThreadRequest.ProblemReport) -> Unit,
+    val save: (ThreadRequest.ProblemReport) -> Unit,
+    val openEdit: (ThreadRequest.ProblemReport) -> Unit,
+    private val editSheetContent: @Composable () -> Unit,
+) {
+    /** 查询指定问题报告请求最近一次本地/云端操作的失败文案。 */
+    fun failureFor(request: ThreadRequest): String? = failureLookup(request)
+
+    /** 挂载问题报告编辑底部弹窗（无编辑目标时不渲染）。 */
+    @Composable
+    fun EditSheetHost() {
+        editSheetContent()
+    }
+}
+
+/**
+ * 为当前会话（普通会话或 Bot 主对话）创建并维护问题报告卡片的完整交互状态。
+ */
+@Composable
+internal fun rememberProblemReportCardController(
+    app: AppModel,
+    host: HostModel,
+    hostState: HostUiState,
+    sessionId: String?,
+    sessionModel: SessionModel?,
+    agentId: String?,
+    isOnline: Boolean,
+    localMode: Boolean,
+    pendingRequests: List<ThreadRequest>,
+    onOpenUrl: (String) -> Unit,
+): ProblemReportCardController {
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    val haptics = rememberKettuHaptics()
+    val scope = rememberCoroutineScope()
+
+    val currentSessionId by rememberUpdatedState(sessionId)
+    val currentSessionModel by rememberUpdatedState(sessionModel)
+    val currentAgentId by rememberUpdatedState(agentId)
+    val currentHostName by rememberUpdatedState(hostState.name)
+
+    val stateKey = "${host.id}:${sessionId.orEmpty()}"
+    var hostCloudEnabled by remember(host.id) { mutableStateOf(true) }
+    var hostReportSignedOut by remember(host.id, hostState.accountId) { mutableStateOf(false) }
+    var editingReportRequest by remember(stateKey) { mutableStateOf<ThreadRequest.ProblemReport?>(null) }
+    var problemReportBusy by remember(stateKey) { mutableStateOf<String?>(null) }
+    val problemReportFailures = remember(stateKey) { mutableStateMapOf<String, String>() }
+    var pendingReportSave by remember(stateKey) {
+        mutableStateOf<Triple<ThreadRequest.ProblemReport, ByteArray, () -> Unit>?>(null)
+    }
+
+    val hasPendingProblemReport = pendingRequests.any { it is ThreadRequest.ProblemReport }
+    LaunchedEffect(host.id, isOnline, hasPendingProblemReport, editingReportRequest != null) {
+        if (!isOnline || (!hasPendingProblemReport && editingReportRequest == null)) return@LaunchedEffect
+        runCatching { host.client.cloudEnabled() }.onSuccess { enabled ->
+            hostCloudEnabled = enabled
+        }
+    }
+
+    val reportSaveOnly = problemReportSaveOnly(
+        localMode = localMode,
+        hostCloudEnabled = hostCloudEnabled,
+        hostAccountId = hostState.accountId,
+    ) || hostReportSignedOut
+    val currentSaveOnly by rememberUpdatedState(reportSaveOnly)
+
+    val saveReportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/zip"),
+    ) { uri ->
+        val pending = pendingReportSave
+        pendingReportSave = null
+        if (pending == null || uri == null) {
+            problemReportBusy = null
+            return@rememberLauncherForActivityResult
+        }
+        val (reportRequest, zipBytes, onSaved) = pending
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { writeReportZipToUri(context, uri, zipBytes) }
+                problemReportFailures.remove(reportRequest.entry.id)
+                currentSessionModel?.answerRequest(reportRequest, "saved", emptyMap()) {
+                    haptics.confirm()
+                }
+                app.showToast(KettuStrings.t("Saved locally"))
+                onSaved()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                val message = e.message?.takeIf { it.isNotBlank() } ?: KettuStrings.t("Couldn't save it")
+                problemReportFailures[reportRequest.entry.id] = message
+                app.showToast(message)
+            } finally {
+                problemReportBusy = null
+            }
+        }
+    }
+
+    fun startSaveReportZip(
+        reportRequest: ThreadRequest.ProblemReport,
+        zipBytes: ByteArray,
+        onSaved: () -> Unit = {},
+    ) {
+        pendingReportSave = Triple(reportRequest, zipBytes, onSaved)
+        launchSaveOrShareReport(
+            context = context,
+            zip = zipBytes,
+            launchDocumentSaver = { filename -> saveReportLauncher.launch(filename) },
+            onSharedFallback = {
+                pendingReportSave = null
+                problemReportBusy = null
+                problemReportFailures.remove(reportRequest.entry.id)
+                currentSessionModel?.answerRequest(reportRequest, "saved", emptyMap()) {
+                    haptics.confirm()
+                }
+                onSaved()
+            },
+            onError = { err ->
+                pendingReportSave = null
+                problemReportBusy = null
+                val message = err.message?.takeIf { it.isNotBlank() } ?: KettuStrings.t("Couldn't save it")
+                problemReportFailures[reportRequest.entry.id] = message
+                app.showToast(message)
+            },
+        )
+    }
+
+    fun sendProblemReportCard(reportRequest: ThreadRequest.ProblemReport) {
+        val activeSid = currentSessionId ?: return
+        val activeModel = currentSessionModel ?: return
+        if (problemReportBusy != null || currentSaveOnly) return
+        val entry = reportRequest.entry
+        problemReportBusy = "send"
+        problemReportFailures.remove(entry.id)
+        scope.launch {
+            try {
+                val submitted = sendDraftedProblemReport(
+                    client = host.client,
+                    sessionId = activeSid,
+                    entryId = entry.id,
+                    description = problemReportDraftDescription(entry),
+                    range = ReportRange.HOUR,
+                    extras = emptyList(),
+                    context = ReportContext(sessionId = activeSid, agentId = currentAgentId, error = entry.error),
+                    recordOutcome = false,
+                )
+                activeModel.answerRequest(
+                    reportRequest,
+                    "sent",
+                    mapOf("reportId" to submitted.id),
+                ) {
+                    haptics.confirm()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                if (isReportSignedOutError(e)) hostReportSignedOut = true
+                problemReportFailures[entry.id] = formatProblemReportFailure(e, currentHostName)
+            } finally {
+                problemReportBusy = null
+            }
+        }
+    }
+
+    fun saveProblemReportCard(reportRequest: ThreadRequest.ProblemReport) {
+        val activeSid = currentSessionId ?: return
+        if (currentSessionModel == null || problemReportBusy != null) return
+        val entry = reportRequest.entry
+        problemReportBusy = "save"
+        problemReportFailures.remove(entry.id)
+        scope.launch {
+            try {
+                val built = host.client.buildReport(
+                    description = problemReportDraftDescription(entry),
+                    range = ReportRange.HOUR,
+                    extras = emptyList(),
+                    context = ReportContext(sessionId = activeSid, agentId = currentAgentId, error = entry.error),
+                )
+                startSaveReportZip(reportRequest, built.zip)
+            } catch (e: CancellationException) {
+                problemReportBusy = null
+                throw e
+            } catch (e: Throwable) {
+                problemReportBusy = null
+                problemReportFailures[entry.id] = formatProblemReportFailure(e, currentHostName)
+            }
+        }
+    }
+
+    return ProblemReportCardController(
+        saveOnly = reportSaveOnly,
+        busy = problemReportBusy,
+        failureLookup = { req -> (req as? ThreadRequest.ProblemReport)?.let { problemReportFailures[it.entry.id] } },
+        send = ::sendProblemReportCard,
+        save = ::saveProblemReportCard,
+        openEdit = { req ->
+            problemReportFailures.remove(req.entry.id)
+            editingReportRequest = req
+        },
+        editSheetContent = {
+            val editingReport = editingReportRequest
+            val activeSid = currentSessionId
+            val activeModel = currentSessionModel
+            if (editingReport != null && activeSid != null && activeModel != null) {
+                val draft = remember(editingReport.entry.id, activeSid, currentAgentId) {
+                    createProblemReportDraft(activeSid, currentAgentId, editingReport.entry)
+                }
+                EditProblemReportSheet(
+                    draft = draft,
+                    host = host,
+                    hostName = hostState.name,
+                    isOnline = isOnline,
+                    saveOnly = reportSaveOnly,
+                    onHostSignedOut = { hostReportSignedOut = true },
+                    onRequestSaveZip = { zipBytes, onSaved ->
+                        startSaveReportZip(editingReport, zipBytes, onSaved)
+                    },
+                    onReportSent = { submitted ->
+                        problemReportFailures.remove(editingReport.entry.id)
+                        activeModel.answerRequest(
+                            editingReport,
+                            "sent",
+                            mapOf("reportId" to submitted.id),
+                        ) {
+                            haptics.confirm()
+                        }
+                    },
+                    onCopyId = { id ->
+                        clipboard.setText(AnnotatedString(id))
+                        app.showToast(KettuStrings.t("Copied"))
+                    },
+                    onOpenUrl = onOpenUrl,
+                    onDismiss = { editingReportRequest = null },
+                )
+            }
+        },
+    )
 }
 
 /**

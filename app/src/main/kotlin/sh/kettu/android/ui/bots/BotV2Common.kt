@@ -29,7 +29,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.descriptors.PrimitiveKind
+import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
+import kotlinx.serialization.descriptors.SerialDescriptor
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
 import sh.kettu.android.app.KettuStrings
 import sh.kettu.android.theme.KettuIcon
 import sh.kettu.android.theme.KettuIconView
@@ -47,6 +53,7 @@ import sh.kettu.kit.model.BotGrantLevel
 import sh.kettu.kit.model.BotNotDoneCategory
 import sh.kettu.kit.model.BotRequestStatus
 import sh.kettu.kit.model.BotSshGrantLevel
+import sh.kettu.kit.model.BotWebhookAuthMode
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -64,27 +71,160 @@ enum class BotPanelSection {
     fun localizedTitle(): String = when (this) {
         Tasks -> KettuStrings.t("Tasks")
         Memory -> KettuStrings.t("Memory")
-        Space -> KettuStrings.t("Space")
+        Space -> KettuStrings.t("Files")
     }
 }
 
-/** 5 instant-save tabs inside BotSettingsScreen. */
-@Serializable
-enum class BotSettingsTab {
+/**
+ * 8-section anchors for the unified single-page Bot Settings screen (Desktop 12-08 A·V parity):
+ * Role, Model, Access, Who can call it, Notifications, Limits, Computer, Pause or delete.
+ */
+enum class BotSettingsAnchor {
     Role,
-    Resources,
-    Collab,
-    Entries,
-    Advanced,
+    Model,
+    Access,
+    WhoCanCall,
+    Notifications,
+    Limits,
+    Computer,
+    PauseOrDelete,
     ;
 
     fun localizedTitle(): String = when (this) {
         Role -> KettuStrings.t("Role")
-        Resources -> KettuStrings.t("Resources")
-        Collab -> KettuStrings.t("Collab")
-        Entries -> KettuStrings.t("Entries")
-        Advanced -> KettuStrings.t("Advanced")
+        Model -> KettuStrings.t("Model")
+        Access -> KettuStrings.t("Access")
+        WhoCanCall -> KettuStrings.t("Who can call it")
+        Notifications -> KettuStrings.t("Notifications")
+        Limits -> KettuStrings.t("Limits")
+        Computer -> KettuStrings.t("Computer")
+        PauseOrDelete -> KettuStrings.t("Pause or delete")
     }
+
+    companion object {
+        fun fromInitialTab(tab: BotSettingsTab): BotSettingsAnchor = when (tab) {
+            BotSettingsTab.Brain -> Role
+            BotSettingsTab.Access -> Access
+            BotSettingsTab.Triggers -> WhoCanCall
+            BotSettingsTab.System -> Computer
+        }
+    }
+}
+
+/** Priority-ordered status capsule shown in the top-right corner of a Bot chat. */
+sealed interface BotStatusCapsuleState {
+    data object Offline : BotStatusCapsuleState
+    data object Paused : BotStatusCapsuleState
+    data class Waiting(val count: Int) : BotStatusCapsuleState
+    data class Working(val count: Int) : BotStatusCapsuleState
+    data object Idle : BotStatusCapsuleState
+}
+
+/**
+ * Resolves the Bot chat top-right status capsule priority:
+ * Offline > Paused > Waiting(count > 0) > Working(count > 0) > Idle.
+ */
+fun resolveBotStatusCapsule(
+    online: Boolean,
+    paused: Boolean,
+    waitingCount: Int,
+    activeCount: Int,
+): BotStatusCapsuleState = when {
+    !online -> BotStatusCapsuleState.Offline
+    paused -> BotStatusCapsuleState.Paused
+    waitingCount > 0 -> BotStatusCapsuleState.Waiting(waitingCount)
+    activeCount > 0 -> BotStatusCapsuleState.Working(activeCount)
+    else -> BotStatusCapsuleState.Idle
+}
+
+private val ROLE_HEADING_PREFIX_REGEX = Regex("^#{1,6}\\s+")
+private val ROLE_BULLET_PREFIX_REGEX = Regex("^[-*+]\\s+")
+private val ROLE_SENTENCE_END_REGEX = Regex("(?:[.!?](?:\\s|$)|[。！？])")
+
+/**
+ * Extracts a concise first sentence from `ROLE.md` for the Bot A·V profile header and
+ * the Role summary row in Bot Settings (matching iOS `BotDisplay.roleFirstSentence`).
+ */
+fun extractRoleFirstSentence(
+    roleMarkdown: String,
+    botName: String = "",
+    fallbackDescription: String = "",
+): String {
+    val lowerName = botName.trim().lowercase(Locale.ROOT)
+    for (raw in roleMarkdown.lineSequence()) {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) continue
+        if (trimmed.startsWith("#")) {
+            val headingBody = trimmed.replace(ROLE_HEADING_PREFIX_REGEX, "").trim()
+            val lower = headingBody.lowercase(Locale.ROOT)
+            if (lower == "role" || lower == "delivery" || (lowerName.isNotEmpty() && lower == lowerName)) {
+                continue
+            }
+            if (headingBody.isNotEmpty()) return extractFirstSentence(headingBody)
+            continue
+        }
+        val cleaned = trimmed
+            .replace(ROLE_BULLET_PREFIX_REGEX, "")
+            .replace("**", "")
+            .replace("`", "")
+            .trim()
+        if (cleaned.isNotEmpty()) {
+            return extractFirstSentence(cleaned)
+        }
+    }
+    return fallbackDescription.trim()
+}
+
+private fun extractFirstSentence(text: String): String {
+    val match = ROLE_SENTENCE_END_REGEX.find(text)
+    if (match != null) {
+        val sentence = text.substring(0, match.range.last + 1).trim()
+        if (sentence.isNotEmpty()) return sentence
+    }
+    return text
+}
+
+/**
+ * 4 Bot v3 instant-save tabs inside BotSettingsScreen (aligned with iOS `BotSettingsView.swift` & Desktop):
+ * Brain / Access / Triggers / System.
+ * Deserializer preserves backward compatibility with legacy 5-tab names (`Role`, `Resources`, `Collab`, `Entries`, `Advanced`).
+ */
+@Serializable(with = BotSettingsTabSerializer::class)
+enum class BotSettingsTab {
+    Brain,
+    Access,
+    Triggers,
+    System,
+    ;
+
+    fun localizedTitle(): String = when (this) {
+        Brain -> KettuStrings.t("Brain")
+        Access -> KettuStrings.t("Access")
+        Triggers -> KettuStrings.t("Triggers")
+        System -> KettuStrings.t("System (Bot settings)")
+    }
+
+    companion object {
+        /** Maps both Bot v3 tab names and legacy 5-tab names cleanly. */
+        fun fromName(raw: String?): BotSettingsTab = when (raw?.trim()?.lowercase(Locale.ROOT)) {
+            "brain", "role" -> Brain
+            "access", "resources" -> Access
+            "triggers", "entries", "collab" -> Triggers
+            "system", "advanced" -> System
+            else -> Brain
+        }
+    }
+}
+
+private object BotSettingsTabSerializer : KSerializer<BotSettingsTab> {
+    override val descriptor: SerialDescriptor =
+        PrimitiveSerialDescriptor("BotSettingsTab", PrimitiveKind.STRING)
+
+    override fun serialize(encoder: Encoder, value: BotSettingsTab) =
+        encoder.encodeString(value.name)
+
+    override fun deserialize(decoder: Decoder): BotSettingsTab =
+        BotSettingsTab.fromName(decoder.decodeString())
 }
 
 /** Prefill payload forwarded when tapping "Edit first" on a `bot_change` create card. */
@@ -245,6 +385,7 @@ object BotV2Labels {
         is BotGrant.Folder -> grant.displayName
         is BotGrant.Computer -> KettuStrings.t("Whole computer")
         is BotGrant.Ssh -> grant.displayName
+        is BotGrant.McpTool -> grant.displayName
     }
 
     fun grantSubtitle(grant: BotGrant, fallbackHostName: String? = null): String = when (grant) {
@@ -252,6 +393,7 @@ object BotV2Labels {
         is BotGrant.Folder -> listOfNotNull(grant.hostName ?: fallbackHostName, shortenGrantPath(grant.path)).joinToString(" · ")
         is BotGrant.Computer -> grant.hostName ?: fallbackHostName ?: grant.hostId.orEmpty()
         is BotGrant.Ssh -> KettuStrings.t("Managed SSH server")
+        is BotGrant.McpTool -> KettuStrings.t("Always allowed for this Bot")
     }
 
     fun grantKindIcon(grant: BotGrant): KettuIcon = when (grant) {
@@ -259,6 +401,28 @@ object BotV2Labels {
         is BotGrant.Folder -> KettuIcon.Folder
         is BotGrant.Computer -> KettuIcon.Computer
         is BotGrant.Ssh -> KettuIcon.Server
+        is BotGrant.McpTool -> KettuIcon.Wrench
+    }
+
+    fun webhookAuthModeLabel(mode: BotWebhookAuthMode): String = when (mode) {
+        BotWebhookAuthMode.SIGNATURE -> KettuStrings.t("HMAC signature")
+        BotWebhookAuthMode.TOKEN -> KettuStrings.t("Static token")
+        BotWebhookAuthMode.NONE -> KettuStrings.t("No auth (URL only)")
+    }
+
+    fun webhookAuthModeShortLabel(mode: BotWebhookAuthMode): String = when (mode) {
+        BotWebhookAuthMode.SIGNATURE -> KettuStrings.t("HMAC")
+        BotWebhookAuthMode.TOKEN -> KettuStrings.t("Token")
+        BotWebhookAuthMode.NONE -> KettuStrings.t("No auth")
+    }
+
+    fun webhookAuthModeDescription(mode: BotWebhookAuthMode): String = when (mode) {
+        BotWebhookAuthMode.SIGNATURE ->
+            KettuStrings.t("Requires Kettu HMAC-SHA256 timestamp signature, GitHub X-Hub-Signature-256, or Gitee signature.")
+        BotWebhookAuthMode.TOKEN ->
+            KettuStrings.t("Accepts X-Codeup-Token, X-Projex-Signature, X-Gitlab-Token, X-Gitee-Token, Authorization: Bearer, a custom header, or ?token= / ?secret= (also compatible with HMAC).")
+        BotWebhookAuthMode.NONE ->
+            KettuStrings.t("Accepts requests without signature or secret verification. Anyone with this URL can trigger this Bot.")
     }
 
     fun shortenGrantPath(path: String): String {
@@ -366,6 +530,21 @@ fun BotSshLevelPill(
         BotSshGrantLevel.EXEC -> colors.att to colors.attTint
     }
     BotMiniTag(text = BotV2Labels.sshLevelLabel(level), fg = fg, bg = bg, modifier = modifier)
+}
+
+/** Compact webhook auth mode badge (`HMAC` / `Token` / `No auth`). */
+@Composable
+fun BotWebhookAuthModePill(
+    mode: BotWebhookAuthMode,
+    modifier: Modifier = Modifier,
+) {
+    val colors = Palette.colors
+    val (fg, bg) = when (mode) {
+        BotWebhookAuthMode.SIGNATURE -> colors.ink2 to colors.subtle
+        BotWebhookAuthMode.TOKEN -> colors.info to colors.infoTint
+        BotWebhookAuthMode.NONE -> colors.att to colors.attTint
+    }
+    BotMiniTag(text = BotV2Labels.webhookAuthModeShortLabel(mode), fg = fg, bg = bg, modifier = modifier)
 }
 
 /** Reusable compact pill badge for Bot cards, rows, and headers. */

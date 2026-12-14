@@ -46,10 +46,12 @@ import kotlinx.coroutines.launch
 import sh.kettu.android.app.AppModel
 import sh.kettu.android.app.HostModel
 import sh.kettu.android.app.KettuStrings
+import sh.kettu.android.theme.BrokenThemeNotice
 import sh.kettu.android.theme.KettuIcon
 import sh.kettu.android.theme.KettuIconView
 import sh.kettu.android.theme.KettuType
 import sh.kettu.android.theme.Palette
+import sh.kettu.android.theme.ThemeStoreState
 import sh.kettu.android.ui.common.AlertDialog
 import sh.kettu.android.ui.common.HostFolderBrowserSheet
 import sh.kettu.android.ui.common.KettuSwitch
@@ -69,6 +71,7 @@ import sh.kettu.kit.model.CommunityItem
 import sh.kettu.kit.model.ExternalSkillConflictStrategy
 import sh.kettu.kit.model.ExternalSkillImportResult
 import sh.kettu.kit.model.InstalledKettuPlugin
+import sh.kettu.kit.model.InstalledTheme
 import sh.kettu.kit.model.LocalSkillPreview
 import sh.kettu.kit.model.MarketConnection
 import sh.kettu.kit.model.MarketServer
@@ -94,7 +97,9 @@ import sh.kettu.kit.model.WorkflowEntry
 
 internal fun LazyListScope.installedSectionItems(
     locale: String,
+    host: HostModel,
     hostName: String,
+    isOnline: Boolean,
     agentNames: Map<String, String>,
     selectedFilter: InstalledKindFilter,
     onSelectFilter: (InstalledKindFilter) -> Unit,
@@ -114,6 +119,8 @@ internal fun LazyListScope.installedSectionItems(
     builtInSkills: List<BuiltInSkill>,
     communityInstalled: CommunityInstalled?,
     workflows: List<WorkflowEntry>,
+    themeState: ThemeStoreState,
+    reinstallingBrokenTheme: Boolean,
     starterEntries: List<DiscoverEntry>,
     installingKeys: Set<String>,
     onHandleAttention: (InstalledAttentionRow) -> Unit,
@@ -124,18 +131,47 @@ internal fun LazyListScope.installedSectionItems(
     onInstallStarter: (DiscoverEntry) -> Unit,
     onTogglePlugin: (InstalledKettuPlugin, Boolean) -> Unit,
     onOpenPluginHome: (InstalledKettuPlugin) -> Unit,
+    onOpenPluginById: (String) -> Unit,
     onToggleSkill: (MarketSkill, Boolean) -> Unit,
     onOpenSkillDetail: (MarketSkill) -> Unit,
     onToggleServer: (MarketServer, Boolean) -> Unit,
     onOpenServerDetail: (MarketServer) -> Unit,
     onToggleWorkflow: (WorkflowEntry, Boolean) -> Unit,
     onOpenWorkflowDetail: (WorkflowEntry) -> Unit,
+    onUseTheme: (String) -> Unit,
+    onUpdateTheme: (InstalledTheme, String) -> Unit,
+    onRemoveTheme: (InstalledTheme) -> Unit,
+    onImportThemeFile: () -> Unit,
+    onReinstallBrokenTheme: (BrokenThemeNotice) -> Unit,
     onOpenBuiltin: () -> Unit,
 ) {
-    val counts = computeInstalledCounts(installedPlugins, settings, workflows)
+    val counts = computeInstalledCounts(installedPlugins, settings, workflows, themeState.installed)
 
-    // Empty state (matching i5-empty single-column layout)
-    if (counts.total == 0) {
+    // Empty state (matching single-column layout), unless viewing Themes where built-in Kettu always lives.
+    if (counts.total == 0 && selectedFilter != InstalledKindFilter.Themes && themeState.brokenActiveTheme == null) {
+        item(key = "installed_empty_chips") {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                val chips = listOf(
+                    InstalledKindFilter.All to KettuStrings.t("All"),
+                    InstalledKindFilter.Themes to KettuStrings.t("Themes"),
+                )
+                chips.forEach { (filter, label) ->
+                    MarketFilterChip(
+                        label = label,
+                        selected = selectedFilter == filter,
+                        count = if (filter == InstalledKindFilter.Themes) 1 else 0,
+                        showZeroCount = true,
+                        enabled = true,
+                        onClick = { onSelectFilter(filter) },
+                    )
+                }
+            }
+        }
         item(key = "installed_empty_state") {
             InstalledEmptyCard(
                 agentNames = agentNames,
@@ -236,6 +272,7 @@ internal fun LazyListScope.installedSectionItems(
                 InstalledKindFilter.Skills to KettuStrings.t("Skills"),
                 InstalledKindFilter.Mcp to KettuStrings.t("MCP servers"),
                 InstalledKindFilter.Workflows to KettuStrings.t("Workflows"),
+                InstalledKindFilter.Themes to KettuStrings.t("Themes"),
             )
             chips.forEach { (filter, label) ->
                 val count = counts.countFor(filter)
@@ -244,7 +281,10 @@ internal fun LazyListScope.installedSectionItems(
                     selected = selectedFilter == filter,
                     count = count,
                     showZeroCount = true,
-                    enabled = filter == InstalledKindFilter.All || count > 0 || selectedFilter == filter,
+                    enabled = filter == InstalledKindFilter.All ||
+                        filter == InstalledKindFilter.Themes ||
+                        count > 0 ||
+                        selectedFilter == filter,
                     onClick = { onSelectFilter(filter) },
                 )
             }
@@ -352,6 +392,28 @@ internal fun LazyListScope.installedSectionItems(
                 }
             }
         }
+    }
+
+    // 7.5 Themes group (always shown in Themes filter; shown in All when custom/broken themes exist)
+    if (selectedFilter == InstalledKindFilter.Themes ||
+        (selectedFilter == InstalledKindFilter.All &&
+            (themeState.installed.isNotEmpty() || themeState.brokenActiveTheme != null || themeState.failed.isNotEmpty()))
+    ) {
+        installedThemesSectionItems(
+            host = host,
+            hostName = hostName,
+            isOnline = isOnline,
+            themeState = themeState,
+            communityInstalled = communityInstalled,
+            compactOverview = selectedFilter != InstalledKindFilter.Themes,
+            reinstallingBroken = reinstallingBrokenTheme,
+            onUseTheme = onUseTheme,
+            onUpdateTheme = onUpdateTheme,
+            onRemoveTheme = onRemoveTheme,
+            onOpenPlugin = onOpenPluginById,
+            onImportFile = onImportThemeFile,
+            onReinstallBroken = onReinstallBrokenTheme,
+        )
     }
 
     // 8. Built into Kettu (always on, no toggle; opens dedicated built-in management page)
@@ -508,6 +570,7 @@ private fun AttentionCardRow(
         InstalledKindFilter.Skills -> KettuIcon.Sparkles
         InstalledKindFilter.Mcp -> KettuIcon.Mcp
         InstalledKindFilter.Workflows -> KettuIcon.Workflow
+        InstalledKindFilter.Themes -> KettuIcon.Appearance
         InstalledKindFilter.All -> KettuIcon.Marketplace
     }
     Row(

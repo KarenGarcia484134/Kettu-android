@@ -23,7 +23,6 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -56,6 +55,7 @@ import sh.kettu.android.theme.KettuIcon
 import sh.kettu.android.theme.KettuIconView
 import sh.kettu.android.theme.KettuType
 import sh.kettu.android.theme.Palette
+import sh.kettu.android.ui.common.DotMatrix
 import sh.kettu.android.ui.composer.formatAttachmentSize
 
 /** Handle for launching the zero-permission Android system Photo Picker sized to remaining slots. */
@@ -145,9 +145,8 @@ internal fun ReportScreenshotsSection(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 if (loadingCount > 0) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(12.dp),
-                        strokeWidth = 1.6.dp,
+                    DotMatrix(
+                        size = 13.dp,
                         color = colors.control,
                     )
                 }
@@ -344,9 +343,8 @@ private fun LoadingScreenshotTile() {
                 .border(0.5.dp, colors.line, shape),
             contentAlignment = Alignment.Center,
         ) {
-            CircularProgressIndicator(
-                modifier = Modifier.size(20.dp),
-                strokeWidth = 2.dp,
+            DotMatrix(
+                size = 18.dp,
                 color = colors.control,
             )
         }

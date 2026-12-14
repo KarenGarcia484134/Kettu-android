@@ -1,4 +1,5 @@
 package sh.kettu.android.ui.main
+import sh.kettu.android.ui.common.topSafeInsetPadding
 
 import androidx.appcompat.app.AppCompatActivity
 import androidx.compose.foundation.background
@@ -12,7 +13,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
@@ -28,15 +28,16 @@ import sh.kettu.android.app.AppRoute
 import sh.kettu.android.app.AppSection
 import sh.kettu.android.app.KettuStrings
 import sh.kettu.android.app.SessionPanelKind
+import sh.kettu.android.app.SessionRef
 import sh.kettu.android.theme.KettuIcon
 import sh.kettu.android.theme.KettuIconView
 import sh.kettu.android.theme.KettuType
 import sh.kettu.android.theme.LocalLanguageVersion
+import sh.kettu.android.theme.KettuProtectedSurface
 import sh.kettu.android.theme.Palette
 import sh.kettu.android.ui.accounts.AccountsTabScreen
 import sh.kettu.android.ui.artifacts.ArtifactViewerScreen
 import sh.kettu.android.ui.artifacts.ArtifactsTabScreen
-import sh.kettu.android.ui.artifacts.SessionArtifactsPanelScreen
 import sh.kettu.android.ui.board.BoardPanelScreen
 import sh.kettu.android.ui.board.ModelRequestsPanelScreen
 import sh.kettu.android.ui.board.NewSubSessionScreen
@@ -57,13 +58,14 @@ import sh.kettu.android.ui.changes.DiffViewerScreen
 import sh.kettu.android.ui.common.KettuButton
 import sh.kettu.android.ui.common.KettuButtonStyle
 import sh.kettu.android.ui.common.KettuGlassIconButton
-import sh.kettu.android.ui.devices.DevicesPanelScreen
 import sh.kettu.android.ui.files.FileViewerScreen
 import sh.kettu.android.ui.files.FilesPanelScreen
 import sh.kettu.android.ui.home.HomeScreen
 import sh.kettu.android.ui.hosts.AddComputerScreen
 import sh.kettu.android.ui.hosts.AgentDetailScreen
 import sh.kettu.android.ui.hosts.ArchivedSessionsRedesignScreen
+import sh.kettu.android.ui.hosts.HarnessDetailScreen
+import sh.kettu.android.ui.hosts.HarnessLogScreen
 import sh.kettu.android.ui.hosts.HostDashboardScreen
 import sh.kettu.android.ui.hosts.HostLoadScreen
 import sh.kettu.android.ui.hosts.HostManageScreen
@@ -72,7 +74,13 @@ import sh.kettu.android.ui.hosts.HostProjectsScreen
 import sh.kettu.android.ui.hosts.HostSessionsScreen
 import sh.kettu.android.ui.hosts.HostSettingsScreen
 import sh.kettu.android.ui.hosts.HostsListScreen
+import sh.kettu.android.ui.hosts.ModelProvidersScreen
 import sh.kettu.android.ui.hosts.PairingScreen
+import sh.kettu.android.ui.hosts.SshServersScreen
+import sh.kettu.android.ui.live.BrowserLiveScreen
+import sh.kettu.android.ui.live.ComputerLiveScreen
+import sh.kettu.android.ui.live.SurfaceInitialFocus
+import sh.kettu.android.ui.live.SurfacesPanelScreen
 import sh.kettu.android.ui.marketplace.MarketBuiltinScreen
 import sh.kettu.android.ui.marketplace.MarketItemScreen
 import sh.kettu.android.ui.marketplace.MarketListingScreen
@@ -83,21 +91,26 @@ import sh.kettu.android.ui.marketplace.MarketplaceScreen
 import sh.kettu.android.ui.marketplace.McpServerDetailScreen
 import sh.kettu.android.ui.marketplace.PluginHomeScreen
 import sh.kettu.android.ui.marketplace.WorkflowDetailScreen
+import sh.kettu.android.ui.plugins.PluginPanelScreen
 import sh.kettu.android.ui.projects.ProjectPageScreen
 import sh.kettu.android.ui.projects.ProjectWorktreeSettingsScreen
 import sh.kettu.android.ui.projects.ProjectWorktreesScreen
+import sh.kettu.android.ui.remotedesktop.RemoteDesktopScreen
 import sh.kettu.android.ui.routines.NewRoutineScreen
 import sh.kettu.android.ui.routines.RoutineDetailScreen
 import sh.kettu.android.ui.routines.RoutinesTabScreen
 import sh.kettu.android.ui.settings.LanguageScreen
 import sh.kettu.android.ui.settings.PhoneReportScreen
+import sh.kettu.android.ui.settings.ThemeLibraryScreen
 import sh.kettu.android.ui.settings.YouScreen
 import sh.kettu.android.ui.settings.YouSubPageScreen
+import sh.kettu.android.ui.swarm.SwarmPanelScreen
 import sh.kettu.android.ui.tasks.TaskDocumentScreen
 import sh.kettu.android.ui.tasks.TaskScreen
-import sh.kettu.android.ui.terminal.TerminalPanelScreen
 import sh.kettu.android.ui.usage.PlanLimitsDetailScreen
 import sh.kettu.android.ui.usage.UsageTabScreen
+import sh.kettu.android.ui.workbench.SessionWorkbenchArtifactsPane
+import sh.kettu.kit.model.PluginPanelId
 
 /**
  * 全量主 Tab 内容分发入口（Sessions / Artifacts / Routines / Usage 全部已真实接线）。
@@ -159,6 +172,7 @@ fun SecondaryRouteHost(
                         projectPath = projectPath,
                         onBack = onBack,
                         onNavigate = onNavigate,
+                        sessionRef = route.ref,
                     )
                     SessionPanelKind.Changes -> ChangesPanelScreen(
                         app = app,
@@ -166,14 +180,29 @@ fun SecondaryRouteHost(
                         projectPath = projectPath,
                         onBack = onBack,
                         onNavigate = onNavigate,
+                        sessionRef = route.ref,
                     )
-                    SessionPanelKind.Terminal -> TerminalPanelScreen(
+                    SessionPanelKind.Terminal -> SurfacesPanelScreen(
+                        app = app,
+                        host = host,
+                        sessionRef = route.ref,
+                        onBack = onBack,
+                        initialFocus = SurfaceInitialFocus.Terminal,
+                    )
+                    SessionPanelKind.Browser -> BrowserLiveScreen(
                         app = app,
                         host = host,
                         sessionRef = route.ref,
                         onBack = onBack,
                     )
-                    SessionPanelKind.Devices -> DevicesPanelScreen(
+                    SessionPanelKind.Devices -> SurfacesPanelScreen(
+                        app = app,
+                        host = host,
+                        sessionRef = route.ref,
+                        onBack = onBack,
+                        initialFocus = SurfaceInitialFocus.Device,
+                    )
+                    SessionPanelKind.Computer -> ComputerLiveScreen(
                         app = app,
                         host = host,
                         sessionRef = route.ref,
@@ -199,7 +228,15 @@ fun SecondaryRouteHost(
                         sessionRef = route.ref,
                         onBack = onBack,
                     )
-                    SessionPanelKind.Artifacts -> SessionArtifactsPanelScreen(
+                    SessionPanelKind.Artifacts -> SessionWorkbenchArtifactsPane(
+                        app = app,
+                        host = host,
+                        sessionRef = route.ref,
+                        projectPath = projectPath,
+                        onBack = onBack,
+                        onNavigate = onNavigate,
+                    )
+                    SessionPanelKind.Swarm -> SwarmPanelScreen(
                         app = app,
                         host = host,
                         sessionRef = route.ref,
@@ -207,6 +244,50 @@ fun SecondaryRouteHost(
                         onNavigate = onNavigate,
                     )
                 }
+            }
+        }
+
+        is AppRoute.ProjectPanel -> {
+            val host = resolveHost(route.hostId)
+            if (host == null) {
+                HostMissingFallback(onBack = onBack)
+            } else {
+                when (route.kind) {
+                    SessionPanelKind.Changes -> ChangesPanelScreen(
+                        app = app,
+                        host = host,
+                        projectPath = route.projectPath,
+                        onBack = onBack,
+                        onNavigate = onNavigate,
+                        sessionRef = null,
+                    )
+                    else -> FilesPanelScreen(
+                        app = app,
+                        host = host,
+                        projectPath = route.projectPath,
+                        onBack = onBack,
+                        onNavigate = onNavigate,
+                        sessionRef = null,
+                    )
+                }
+            }
+        }
+
+        is AppRoute.PluginPanel -> {
+            val host = resolveHost(route.hostId)
+            if (host != null) {
+                PluginPanelScreen(
+                    app = app,
+                    host = host,
+                    panelId = PluginPanelId(route.pluginId, route.viewId),
+                    onBack = onBack,
+                    sessionRef = route.sessionId?.let { SessionRef(route.hostId, it) },
+                    projectPath = route.projectPath,
+                    onOpenPluginSettings = { pid -> onNavigate(AppRoute.PluginHome(route.hostId, pid)) },
+                    onRemovedFromWorkbench = onBack,
+                )
+            } else {
+                HostMissingFallback(onBack = onBack)
             }
         }
 
@@ -221,6 +302,7 @@ fun SecondaryRouteHost(
                     initialLine = route.line,
                     onBack = onBack,
                     onNavigate = onNavigate,
+                    startInEditMode = route.startInEditMode,
                 )
             } else {
                 HostMissingFallback(onBack = onBack)
@@ -300,24 +382,35 @@ fun SecondaryRouteHost(
             onNavigate = onNavigate,
         )
 
-        is AppRoute.AddComputer -> AddComputerScreen(
-            app = app,
-            onBack = onBack,
-            onNavigate = onNavigate,
-        )
+        is AppRoute.AddComputer -> KettuProtectedSurface {
+            AddComputerScreen(
+                app = app,
+                onBack = onBack,
+                onNavigate = onNavigate,
+            )
+        }
 
-        is AppRoute.Pairing -> PairingScreen(
-            app = app,
-            activity = activity,
-            initialLink = route.initialLink,
-            onBack = onBack,
-            onNavigate = onNavigate,
-        )
+        is AppRoute.Pairing -> KettuProtectedSurface {
+            PairingScreen(
+                app = app,
+                activity = activity,
+                initialLink = route.initialLink,
+                onBack = onBack,
+                onNavigate = onNavigate,
+            )
+        }
 
         is AppRoute.Host -> {
             val host = resolveHost(route.hostId)
             if (host != null) {
-                HostDashboardScreen(app = app, host = host, onBack = onBack, onNavigate = onNavigate)
+                HostDashboardScreen(
+                    app = app,
+                    host = host,
+                    onBack = onBack,
+                    onNavigate = onNavigate,
+                    onOpenProviders = { onNavigate(AppRoute.ModelProviders(host.id)) },
+                    onOpenSshServers = { onNavigate(AppRoute.SshServers(host.id)) },
+                )
             } else {
                 HostMissingFallback(onBack = onBack)
             }
@@ -393,6 +486,63 @@ fun SecondaryRouteHost(
             val host = resolveHost(route.hostId)
             if (host != null) {
                 AgentDetailScreen(app = app, host = host, agentId = route.agentId, onBack = onBack)
+            } else {
+                HostMissingFallback(onBack = onBack)
+            }
+        }
+
+        is AppRoute.HarnessDetail -> {
+            val host = resolveHost(route.hostId)
+            if (host != null) {
+                HarnessDetailScreen(
+                    app = app,
+                    host = host,
+                    harnessId = route.harnessId,
+                    onBack = onBack,
+                    onNavigate = onNavigate,
+                    onOpenLog = { onNavigate(AppRoute.HarnessLog(host.id, route.harnessId)) },
+                )
+            } else {
+                HostMissingFallback(onBack = onBack)
+            }
+        }
+
+        is AppRoute.HarnessLog -> {
+            val host = resolveHost(route.hostId)
+            if (host != null) {
+                HarnessLogScreen(
+                    app = app,
+                    host = host,
+                    harnessId = route.harnessId,
+                    onBack = onBack,
+                )
+            } else {
+                HostMissingFallback(onBack = onBack)
+            }
+        }
+
+        is AppRoute.ModelProviders -> {
+            val host = resolveHost(route.hostId)
+            if (host != null) {
+                ModelProvidersScreen(
+                    app = app,
+                    host = host,
+                    onBack = onBack,
+                    onNavigate = onNavigate,
+                )
+            } else {
+                HostMissingFallback(onBack = onBack)
+            }
+        }
+
+        is AppRoute.SshServers -> {
+            val host = resolveHost(route.hostId)
+            if (host != null) {
+                SshServersScreen(
+                    app = app,
+                    host = host,
+                    onBack = onBack,
+                )
             } else {
                 HostMissingFallback(onBack = onBack)
             }
@@ -690,6 +840,19 @@ fun SecondaryRouteHost(
             }
         }
 
+        is AppRoute.RemoteDesktop -> {
+            val host = resolveHost(route.hostId)
+            if (host != null) {
+                RemoteDesktopScreen(
+                    app = app,
+                    host = host,
+                    onBack = onBack,
+                )
+            } else {
+                HostMissingFallback(onBack = onBack)
+            }
+        }
+
         is AppRoute.You -> YouScreen(
             app = app,
             activity = activity,
@@ -701,6 +864,13 @@ fun SecondaryRouteHost(
             app = app,
             activity = activity,
             page = route.page,
+            onBack = onBack,
+            onNavigate = onNavigate,
+        )
+
+        is AppRoute.ThemeLibrary -> ThemeLibraryScreen(
+            app = app,
+            themeStore = app.themeStore,
             onBack = onBack,
             onNavigate = onNavigate,
         )
@@ -888,11 +1058,13 @@ internal fun SecondaryTopBar(
     trailing: (@Composable () -> Unit)? = null,
 ) {
     val colors = Palette.colors
+    val tabletSidebarToggle = LocalTabletSidebarToggle.current
+    val tabletSidebarOpen = LocalTabletSidebarOpen.current
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .background(colors.app)
-            .statusBarsPadding(),
+            .topSafeInsetPadding(),
     ) {
         Row(
             modifier = Modifier
@@ -901,12 +1073,23 @@ internal fun SecondaryTopBar(
                 .padding(horizontal = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            KettuGlassIconButton(
-                icon = KettuIcon.Back,
-                contentDescription = KettuStrings.t("Back"),
-                onClick = onBack,
-                hazeState = null,
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                if (tabletSidebarToggle != null) {
+                    TabletSidebarToggleButton(
+                        isOpen = tabletSidebarOpen,
+                        onClick = tabletSidebarToggle,
+                    )
+                }
+                KettuGlassIconButton(
+                    icon = KettuIcon.Back,
+                    contentDescription = KettuStrings.t("Back"),
+                    onClick = onBack,
+                    hazeState = null,
+                )
+            }
             Column(
                 modifier = Modifier
                     .weight(1f)

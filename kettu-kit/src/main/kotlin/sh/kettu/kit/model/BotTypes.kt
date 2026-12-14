@@ -1730,6 +1730,13 @@ data class BotSendMainResult(
     val bot: BotView,
 )
 
+/** Result returned by bots.handoff when handing off a session message to a Bot. */
+@Serializable
+data class BotHandoffResult(
+    val botSessionId: String,
+    val entryId: String,
+)
+
 // ============================================================================
 // Thread entries for Bot dispatches, handoffs, and self-management cards
 // ============================================================================

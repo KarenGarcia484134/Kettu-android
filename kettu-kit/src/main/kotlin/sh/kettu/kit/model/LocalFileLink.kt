@@ -132,6 +132,7 @@ object LocalFileLink {
         // Media files route to `media.read`, which supports both project files and out-of-project
         // files explicitly named by the active session's thread.
         val mediaKind = FilePath.mediaKind(cleanPath)
+            ?: if (FilePath.isDocument(cleanPath)) MediaKind.DOCUMENT else null
         if (mediaKind != null) {
             val mediaPath = if (
                 relativeToFile != null &&
@@ -147,7 +148,7 @@ object LocalFileLink {
                 cleanPath
             }
             when (mediaKind) {
-                MediaKind.IMAGE, MediaKind.VIDEO -> return Action.Media(path = mediaPath, kind = mediaKind)
+                MediaKind.IMAGE, MediaKind.VIDEO, MediaKind.DOCUMENT -> return Action.Media(path = mediaPath, kind = mediaKind)
                 MediaKind.AUDIO -> return Action.Audio(path = mediaPath)
                 MediaKind.OTHER -> Unit
             }

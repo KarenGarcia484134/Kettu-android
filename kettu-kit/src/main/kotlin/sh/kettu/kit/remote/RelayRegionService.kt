@@ -331,6 +331,10 @@ class RelayRegionService(
     private val hosts = HashMap<String, List<HostLegRegion>>()
     private val hostOwn = HashMap<String, Pair<OwnRelayEndpoint, Int?>>()
     private val drainedUntilMs = HashMap<String, Long>()
+    // Per-origin recent connection failure timestamps retained up to 15 minutes.
+    private val regionFailures = HashMap<String, MutableList<Long>>()
+    // Per-origin 15-minute repeated-failure cooldown deadlines (>= 2 failures within 10 minutes).
+    private val regionRepeatedCooldownUntil = HashMap<String, Long>()
     // Verified official regions keyed by normalized origin alongside the highest accepted list serial.
     private val knownByOrigin = LinkedHashMap<String, Pair<Int, ListedRegion>>()
     // Thread-safe mirror of verified official regional origins for synchronous checks (e.g. onKettuRelay).
@@ -651,7 +655,7 @@ class RelayRegionService(
         origins.filter { it == main }
     }
 
-    /** 某区域拨号不可达或通知 drain 时调用，按 30 秒防抖触发列表刷新。 */
+    /** Triggers a 30s-debounced refresh of the signed region list after an unreachable/draining node. */
     suspend fun failed() {
         val shouldTrigger = mutex.withLock {
             if (!active || readingJob?.isActive == true) return@withLock false
@@ -661,6 +665,88 @@ class RelayRegionService(
         if (shouldTrigger) {
             scope.launch { tick(reporting = false) }
         }
+    }
+
+    /**
+     * Records an unexpected drop or dial/probe failure on [origin], activating the 90-second
+     * single-drop cooldown and (after >= 2 failures within 10 minutes) the 15-minute repeated-failure
+     * cooldown. Notifies listeners when an official region enters repeated-failure cooldown or
+     * changes [preferMessage].
+     */
+    suspend fun failed(origin: String) {
+        val shouldNotify = mutex.withLock {
+            val normalized = normalizedOrigin(origin)
+            val now = nowMs()
+            val official = isOfficialOriginLocked(normalized)
+            val wasRepeated = if (official) isRepeatedFailureCoolingDownLocked(normalized, now) else false
+            val preferBefore = if (official) preferMessageLocked(now) else null
+            val existingUntil = regionRepeatedCooldownUntil[normalized]
+            if (existingUntil != null && now >= existingUntil) {
+                regionRepeatedCooldownUntil.remove(normalized)
+            }
+            val kept = retainedFailuresLocked(normalized, now).toMutableList()
+            kept.add(now)
+            regionFailures[normalized] = kept
+            val inWindow = kept.count { recorded ->
+                val age = now - recorded
+                age in 0L..PathTimes.FAILURE_WINDOW_MS
+            }
+            if (inWindow >= 2) {
+                val until = now + PathTimes.REPEATED_FAILURE_COOLDOWN_MS
+                val prev = regionRepeatedCooldownUntil[normalized]
+                regionRepeatedCooldownUntil[normalized] = if (prev != null) maxOf(prev, until) else until
+            }
+            if (official) {
+                val nowRepeated = isRepeatedFailureCoolingDownLocked(normalized, now)
+                val preferAfter = preferMessageLocked(now)
+                (!wasRepeated && nowRepeated) || preferBefore != preferAfter
+            } else {
+                false
+            }
+        }
+        if (shouldNotify) emitChanged()
+    }
+
+    /** Returns the number of failures recorded for [origin] within the 10-minute failure window. */
+    suspend fun recentFailureCount(origin: String): Int = mutex.withLock {
+        recentFailureCountLocked(origin, nowMs())
+    }
+
+    /** Returns whether [origin] is in 90-second single-drop or 15-minute repeated-failure cooldown. */
+    suspend fun isCoolingDown(origin: String): Boolean = mutex.withLock {
+        isCoolingDownLocked(origin, nowMs())
+    }
+
+    /** Returns whether [origin] is currently in 15-minute repeated-failure cooldown. */
+    suspend fun isRepeatedFailureCoolingDown(origin: String): Boolean = mutex.withLock {
+        isRepeatedFailureCoolingDownLocked(origin, nowMs())
+    }
+
+    /** Returns whether [origin] is currently marked as draining. */
+    suspend fun isDrained(origin: String): Boolean = mutex.withLock {
+        isDrainedLocked(origin, nowMs())
+    }
+
+    /** Returns the server-reported load penalty (ms) for an official region, or 0 for own/unknown relays. */
+    suspend fun regionPenalty(origin: String): Int = mutex.withLock {
+        regionPenaltyLocked(origin)
+    }
+
+    /** Returns verified server-reported load penalties (ms) keyed by normalized official origin. */
+    suspend fun regionPenalties(): Map<String, Int> = mutex.withLock {
+        val result = LinkedHashMap<String, Int>()
+        for ((origin, entry) in knownByOrigin) {
+            val penalty = maxOf(0, entry.second.penaltyMs)
+            if (penalty > 0) result[origin] = penalty
+        }
+        for (region in list?.regions.orEmpty()) {
+            val normalized = normalizedOrigin(region.origin)
+            if (normalized !in result) {
+                val penalty = maxOf(0, region.penaltyMs)
+                if (penalty > 0) result[normalized] = penalty
+            }
+        }
+        result
     }
 
     /** Processes a host's `relay.regions` message, verifies its signature, merges regions, and probes new nodes. */
@@ -698,27 +784,37 @@ class RelayRegionService(
         }
     }
 
-    /** Returns the host's regions sorted by total RTT (draining nodes last), or null without a relay token. */
+    /**
+     * Returns the host's regions ordered best-first: healthy (non-draining & non-cooling-down) first,
+     * cooling-down next, draining last, sorted by composite stability score within each tier;
+     * returns null without a relay token or before the host reports regions.
+     */
     suspend fun ranked(hostId: String): List<ListedRegion>? = mutex.withLock {
         if (!hasRelayTokenLocked()) return@withLock null
         val hostList = hosts[hostId] ?: return@withLock null
-        val ordered = RelayRegions.rank(hostList) { times[it.origin]?.rtt }
         val now = nowMs()
-        val normal = ArrayList<ListedRegion>(ordered.size)
+        val ordered = RelayRegions.rank(
+            regions = withLatestPenaltyLocked(hostList),
+            deviceRtt = { times[it.origin]?.rtt },
+            failures = { recentFailureCountLocked(it.origin, now) },
+        )
+        val healthy = ArrayList<ListedRegion>(ordered.size)
+        val coolingDown = ArrayList<ListedRegion>()
         val drained = ArrayList<ListedRegion>()
         for (region in ordered) {
-            if (isDrainedLocked(region.origin, now)) {
-                drained.add(region)
-            } else {
-                normal.add(region)
+            when {
+                isDrainedLocked(region.origin, now) -> drained.add(region)
+                isCoolingDownLocked(region.origin, now) -> coolingDown.add(region)
+                else -> healthy.add(region)
             }
         }
-        normal + drained
+        healthy + coolingDown + drained
     }
 
     /**
-     * Returns up to [limit] fastest active verified official regions by measured device RTT
-     * (including bare-IP SPKI-pinned nodes), or empty when no relay token is held.
+     * Returns up to [limit] best active verified official regions ordered by tier (healthy first,
+     * cooling-down next, draining last) and composite stability score (including bare-IP SPKI-pinned
+     * nodes), or empty when no relay token is held.
      */
     suspend fun fastestActiveRegions(
         limit: Int = PAIRING_FASTEST_REGIONS,
@@ -727,37 +823,54 @@ class RelayRegionService(
         if (!hasRelayTokenLocked() || limit <= 0) return@withLock emptyList()
         val currentList = list ?: return@withLock emptyList()
         val now = nowMs()
+        data class Entry(
+            val region: ListedRegion,
+            val tier: Int,
+            val score: Double?,
+            val unknownPenalty: Double,
+            val order: Int,
+        )
         currentList.regions
             .asSequence()
             .map { r ->
-                val norm = Relay.origin(r.origin) ?: r.origin
+                val norm = normalizedOrigin(r.origin)
                 knownByOrigin[norm]?.second ?: r
             }
             .filter { it.state == ListedRegion.State.ACTIVE && it.origin != excluding }
-            .withIndex()
+            .mapIndexed { order, region ->
+                val penalty = maxOf(0, region.penaltyMs).toDouble()
+                val failPenalty = PathTimes.failurePenalty(recentFailureCountLocked(region.origin, now))
+                val score = times[region.origin]?.rtt?.let {
+                    PathTimes.effectiveRtt(it.toDouble()) + penalty + failPenalty
+                }
+                val tier = when {
+                    isDrainedLocked(region.origin, now) -> 2
+                    isCoolingDownLocked(region.origin, now) -> 1
+                    else -> 0
+                }
+                Entry(region, tier, score, penalty + failPenalty, order)
+            }
             .sortedWith { a, b ->
-                val aDrained = isDrainedLocked(a.value.origin, now)
-                val bDrained = isDrainedLocked(b.value.origin, now)
-                if (aDrained != bDrained) return@sortedWith if (aDrained) 1 else -1
-                val aRtt = times[a.value.origin]?.rtt
-                val bRtt = times[b.value.origin]?.rtt
                 when {
-                    aRtt != null && bRtt != null && aRtt != bRtt -> aRtt.compareTo(bRtt)
-                    aRtt == null && bRtt != null -> 1
-                    aRtt != null && bRtt == null -> -1
-                    else -> a.index.compareTo(b.index)
+                    a.tier != b.tier -> a.tier.compareTo(b.tier)
+                    a.score != null && b.score != null && a.score != b.score -> a.score.compareTo(b.score)
+                    a.score == null && b.score != null -> 1
+                    a.score != null && b.score == null -> -1
+                    a.unknownPenalty != b.unknownPenalty -> a.unknownPenalty.compareTo(b.unknownPenalty)
+                    else -> a.order.compareTo(b.order)
                 }
             }
             .take(limit)
-            .map { it.value }
+            .map { it.region }
             .toList()
     }
 
     /**
      * Returns combined endpoints to try for `hostId` in priority order, blending official regions
-     * and owner-hosted relays under per-host [routePreference], global preference, total RTT, and drain status.
+     * and owner-hosted relays under per-host [routePreference], global preference (when healthy),
+     * composite stability score, failure cooldowns, and drain status.
      * When [includeFastestRegions] is true (used during QR/link pairing), the top cached active official
-     * regions by RTT (including pinned bare-IP nodes) are raced alongside the pairing code's relay URLs.
+     * regions by stability score (including pinned bare-IP nodes) are raced alongside the pairing code's relay URLs.
      */
     suspend fun rankedEndpoints(
         hostId: String,
@@ -792,7 +905,13 @@ class RelayRegionService(
             val named = Relay.relays(hostRelay, main, null).filter { it != excluding }
             for (origin in allowed(named)) {
                 if (result.none { it.origin == origin }) {
-                    result.add(RelayEndpoint(origin = origin, pin = pinForOrigin(origin)))
+                    result.add(
+                        RelayEndpoint(
+                            origin = origin,
+                            pin = pinForOrigin(origin),
+                            penaltyMs = regionPenalty(origin),
+                        ),
+                    )
                 }
             }
             result
@@ -817,27 +936,41 @@ class RelayRegionService(
 
         return mutex.withLock {
             val now = nowMs()
-            fun isDrained(origin: String): Boolean = isDrainedLocked(origin, now)
+            fun tier(ep: RelayEndpoint): Int = when {
+                isDrainedLocked(ep.origin, now) -> 2
+                isCoolingDownLocked(ep.origin, now) -> 1
+                else -> 0
+            }
 
-            fun rtts(ep: RelayEndpoint): Pair<Int?, Int?> {
-                if (!ep.sendsToken) {
-                    val device = ownTimes[ep.origin]?.rtt
-                    val pushed = hostOwn[hostId]?.takeIf { it.first.url == ep.origin }?.second
-                    val full = if (device != null && pushed != null) device + pushed else null
-                    return full to device
+            fun scores(ep: RelayEndpoint): Triple<Double?, Double?, Double> {
+                val penalty = if (ep.sendsToken) {
+                    maxOf(0, verifiedRegionLocked(ep.origin)?.penaltyMs ?: ep.penaltyMs).toDouble()
+                } else {
+                    0.0
                 }
-                val device = times[ep.origin]?.rtt
-                val hostLeg = hosts[hostId]?.firstOrNull { it.region.origin == ep.origin }?.hostRtt
-                val full = if (device != null && hostLeg != null) device + hostLeg else null
-                return full to device
+                val failPenalty = PathTimes.failurePenalty(recentFailureCountLocked(ep.origin, now))
+                val device: Int?
+                val full: Int?
+                if (!ep.sendsToken) {
+                    device = ownTimes[ep.origin]?.rtt
+                    val pushed = hostOwn[hostId]?.takeIf { it.first.url == ep.origin }?.second
+                    full = if (device != null && pushed != null) device + pushed else null
+                } else {
+                    device = times[ep.origin]?.rtt
+                    val hostLeg = hosts[hostId]?.firstOrNull { it.region.origin == ep.origin }?.hostRtt
+                    full = if (device != null && hostLeg != null) device + hostLeg else null
+                }
+                val fullScore = full?.let { PathTimes.effectiveRtt(it.toDouble()) + penalty + failPenalty }
+                val deviceScore = device?.let { PathTimes.effectiveRtt(it.toDouble()) + penalty + failPenalty }
+                return Triple(fullScore, deviceScore, penalty + failPenalty)
             }
 
             val orderedAuto = candidates.withIndex().sortedWith { lhs, rhs ->
-                val ld = isDrained(lhs.value.origin)
-                val rd = isDrained(rhs.value.origin)
-                if (ld != rd) return@sortedWith if (ld) 1 else -1
-                val (laFull, laDev) = rtts(lhs.value)
-                val (rbFull, rbDev) = rtts(rhs.value)
+                val lt = tier(lhs.value)
+                val rt = tier(rhs.value)
+                if (lt != rt) return@sortedWith lt.compareTo(rt)
+                val (laFull, laDev, laUnknown) = scores(lhs.value)
+                val (rbFull, rbDev, rbUnknown) = scores(rhs.value)
                 when {
                     laFull != null && rbFull != null && laFull != rbFull -> laFull.compareTo(rbFull)
                     laFull == null && rbFull != null -> 1
@@ -845,6 +978,7 @@ class RelayRegionService(
                     laDev != null && rbDev != null && laDev != rbDev -> laDev.compareTo(rbDev)
                     laDev == null && rbDev != null -> 1
                     laDev != null && rbDev == null -> -1
+                    laUnknown != rbUnknown -> laUnknown.compareTo(rbUnknown)
                     else -> lhs.index.compareTo(rhs.index)
                 }
             }.map { it.value }
@@ -852,7 +986,7 @@ class RelayRegionService(
             when (val pref = preference) {
                 RelayPreference.Automatic -> orderedAuto
                 is RelayPreference.Own -> {
-                    val idx = orderedAuto.indexOfFirst { !it.sendsToken && it.origin == pref.origin }
+                    val idx = orderedAuto.indexOfFirst { !it.sendsToken && it.origin == pref.origin && tier(it) == 0 }
                     if (idx > 0) {
                         val copy = orderedAuto.toMutableList()
                         val chosen = copy.removeAt(idx)
@@ -865,9 +999,9 @@ class RelayRegionService(
                 is RelayPreference.Official -> {
                     val targetOrigin = officialOriginLocked(pref.id)
                     val idx = if (targetOrigin != null) {
-                        orderedAuto.indexOfFirst { it.sendsToken && it.origin == targetOrigin }
+                        orderedAuto.indexOfFirst { it.sendsToken && it.origin == targetOrigin && tier(it) == 0 }
                     } else {
-                        orderedAuto.indexOfFirst { it.sendsToken && Relay.region(it.origin, main) == pref.id }
+                        orderedAuto.indexOfFirst { it.sendsToken && Relay.region(it.origin, main) == pref.id && tier(it) == 0 }
                     }
                     if (idx > 0) {
                         val copy = orderedAuto.toMutableList()
@@ -884,7 +1018,7 @@ class RelayRegionService(
 
     /**
      * Resolves the preferred relay origin scoped to a specific host, returning null whenever
-     * the global or per-host preference does not match any available route on that host.
+     * the global or per-host preference does not match a healthy available route on that host.
      */
     suspend fun preferredOrigin(
         hostId: String,
@@ -896,7 +1030,11 @@ class RelayRegionService(
         val isOfficial: (String) -> Boolean = { isOfficialOrigin(it) }
         val ownOrigin = hostRelay.ownEndpoint(main, isOfficial)?.url?.let { Relay.origin(it) ?: it }
         if (routePreference == HostRelayPreference.OWN) {
-            return ownOrigin
+            if (ownOrigin == null) return null
+            return mutex.withLock {
+                val now = nowMs()
+                if (isDrainedLocked(ownOrigin, now) || isCoolingDownLocked(ownOrigin, now)) null else ownOrigin
+            }
         }
         val officialAvailable = includeOfficial && !hostRelay.isOwn(main, isOfficial)
         val officialOrigins: List<String> = if (officialAvailable) {
@@ -908,24 +1046,34 @@ class RelayRegionService(
         }
 
         return mutex.withLock {
-            when (val pref = preference) {
+            val now = nowMs()
+            val resolved: String? = when (val pref = preference) {
                 RelayPreference.Automatic -> null
                 is RelayPreference.Own -> {
                     if (routePreference == HostRelayPreference.OFFICIAL && officialAvailable) {
-                        return@withLock null
+                        null
+                    } else {
+                        val target = Relay.origin(pref.origin) ?: pref.origin
+                        if (ownOrigin != null && ownOrigin == target) ownOrigin else null
                     }
-                    val target = Relay.origin(pref.origin) ?: pref.origin
-                    if (ownOrigin != null && ownOrigin == target) ownOrigin else null
                 }
                 is RelayPreference.Official -> {
-                    if (!officialAvailable || officialOrigins.isEmpty()) return@withLock null
-                    val targetOrigin = officialOriginLocked(pref.id)?.let { Relay.origin(it) ?: it }
-                    if (targetOrigin != null) {
-                        officialOrigins.firstOrNull { it == targetOrigin }
+                    if (!officialAvailable || officialOrigins.isEmpty()) {
+                        null
                     } else {
-                        officialOrigins.firstOrNull { Relay.region(it, main) == pref.id }
+                        val targetOrigin = officialOriginLocked(pref.id)?.let { Relay.origin(it) ?: it }
+                        if (targetOrigin != null) {
+                            officialOrigins.firstOrNull { it == targetOrigin }
+                        } else {
+                            officialOrigins.firstOrNull { Relay.region(it, main) == pref.id }
+                        }
                     }
                 }
+            }
+            if (resolved == null || isDrainedLocked(resolved, now) || isCoolingDownLocked(resolved, now)) {
+                null
+            } else {
+                resolved
             }
         }
     }
@@ -970,31 +1118,44 @@ class RelayRegionService(
     }
 
     /**
-     * Generates `relay.prefer` prioritizing the user's selected official region when set.
+     * Generates `relay.prefer` with the best healthy regional nodes by `effectiveRtt(deviceRtt) + penaltyMs`,
+     * excluding regions in 15-minute repeated-failure cooldown (falling back if all active regions are
+     * cooling down) and prioritizing the user's selected official region when healthy.
      * Never spends one of the regional slots on "main", which hosts already connect to directly.
      */
     suspend fun preferMessage(): JsonObject? = mutex.withLock {
-        if (!hasRelayTokenLocked()) return@withLock null
-        val currentList = list ?: return@withLock null
-        val signed = saved.signed ?: return@withLock null
+        preferMessageLocked(nowMs())
+    }
+
+    private fun preferMessageLocked(now: Long): JsonObject? {
+        if (!hasRelayTokenLocked()) return null
+        val currentList = list ?: return null
+        val signed = saved.signed ?: return null
         val normalizedMain = RelayRegions.normalizeOrigin(main) ?: main
         val regionalOnly = currentList.copy(
             regions = currentList.regions.filter { r ->
                 r.id != "main" && (RelayRegions.normalizeOrigin(r.origin) ?: r.origin) != normalizedMain
             },
         )
-        var selected = RelayRegions.fastest(regionalOnly) { times[it.origin]?.rtt }
+        var selected = RelayRegions.fastest(
+            list = regionalOnly,
+            deviceRtt = { times[it.origin]?.rtt },
+            isCoolingDown = { isRepeatedFailureCoolingDownLocked(it.origin, now) },
+        )
         val pref = preference
         if (pref is RelayPreference.Official && pref.id != "main") {
             val target = regionalOnly.regionById(pref.id)
-            if (target != null && target.state == ListedRegion.State.ACTIVE) {
+            if (target != null &&
+                target.state == ListedRegion.State.ACTIVE &&
+                !isRepeatedFailureCoolingDownLocked(target.origin, now)
+            ) {
                 selected = (listOf(target.id) + selected.filter { it != target.id }).take(RelayRegions.PREFERRED)
             }
         }
-        if (selected.isEmpty()) null else RelayRegions.preferMessage(selected, signed)
+        return if (selected.isEmpty()) null else RelayRegions.preferMessage(selected, signed)
     }
 
-    /** Records an official relay dial outcome (including bare-IP pinned regions) into daily stats and stale-list refresh. */
+    /** Records an official relay dial outcome (including bare-IP pinned regions) into daily stats, cooldowns, and stale-list refresh. */
     suspend fun dialed(origin: String, attempt: RelayAttempt, official: Boolean? = null) {
         val normalized = Relay.origin(origin) ?: origin
         val isOfficial = official ?: mutex.withLock {
@@ -1006,6 +1167,7 @@ class RelayRegionService(
             RelayAttempt.JOINED -> countStat(normalized) { stats, id, now -> stats.connected(id, ok = true, atMs = now, zone = zone) }
             RelayAttempt.UNREACHABLE -> {
                 countStat(normalized) { stats, id, now -> stats.connected(id, ok = false, atMs = now, zone = zone) }
+                failed(normalized)
                 failed()
             }
         }
@@ -1311,19 +1473,87 @@ class RelayRegionService(
             }
         }
         val now = nowMs()
-        return candidates.withIndex().sortedWith { a, b ->
-            val aDrained = isDrainedLocked(a.value.origin, now)
-            val bDrained = isDrainedLocked(b.value.origin, now)
-            if (aDrained != bDrained) return@sortedWith if (aDrained) 1 else -1
-            val aRtt = times[a.value.origin]?.rtt
-            val bRtt = times[b.value.origin]?.rtt
-            when {
-                aRtt != null && bRtt != null && aRtt != bRtt -> aRtt.compareTo(bRtt)
-                aRtt == null && bRtt != null -> 1
-                aRtt != null && bRtt == null -> -1
-                else -> a.index.compareTo(b.index)
+        data class MirrorEntry(
+            val region: ListedRegion,
+            val tier: Int,
+            val score: Double?,
+            val unknownPenalty: Double,
+            val order: Int,
+        )
+        return candidates.mapIndexed { order, region ->
+            val penalty = maxOf(0, region.penaltyMs).toDouble()
+            val failPenalty = PathTimes.failurePenalty(recentFailureCountLocked(region.origin, now))
+            val score = times[region.origin]?.rtt?.let {
+                PathTimes.effectiveRtt(it.toDouble()) + penalty + failPenalty
             }
-        }.map { it.value }
+            val tier = when {
+                isDrainedLocked(region.origin, now) -> 2
+                isCoolingDownLocked(region.origin, now) -> 1
+                else -> 0
+            }
+            MirrorEntry(region, tier, score, penalty + failPenalty, order)
+        }.sortedWith { a, b ->
+            when {
+                a.tier != b.tier -> a.tier.compareTo(b.tier)
+                a.score != null && b.score != null && a.score != b.score -> a.score.compareTo(b.score)
+                a.score == null && b.score != null -> 1
+                a.score != null && b.score == null -> -1
+                a.unknownPenalty != b.unknownPenalty -> a.unknownPenalty.compareTo(b.unknownPenalty)
+                else -> a.order.compareTo(b.order)
+            }
+        }.map { it.region }
+    }
+
+    private fun normalizedOrigin(origin: String): String = Relay.origin(origin) ?: origin
+
+    private fun verifiedRegionLocked(origin: String): ListedRegion? {
+        val normalized = RelayRegions.normalizeOrigin(origin) ?: origin.trim()
+        if (normalized.isEmpty()) return null
+        return knownByOrigin[normalized]?.second ?: list?.regionByOrigin(normalized)
+    }
+
+    private fun regionPenaltyLocked(origin: String): Int {
+        val normalized = normalizedOrigin(origin)
+        if (!isOfficialOriginLocked(normalized)) return 0
+        return maxOf(0, verifiedRegionLocked(normalized)?.penaltyMs ?: 0)
+    }
+
+    private fun withLatestPenaltyLocked(regions: List<HostLegRegion>): List<HostLegRegion> =
+        regions.map { leg ->
+            val latest = verifiedRegionLocked(leg.region.origin)
+            if (latest != null && latest.penaltyMs != leg.region.penaltyMs) {
+                leg.copy(region = leg.region.copy(penaltyMs = latest.penaltyMs))
+            } else {
+                leg
+            }
+        }
+
+    private fun retainedFailuresLocked(origin: String, now: Long): List<Long> {
+        val normalized = normalizedOrigin(origin)
+        val existing = regionFailures[normalized] ?: return emptyList()
+        return existing.filter { recorded ->
+            val age = now - recorded
+            age in 0L..PathTimes.REPEATED_FAILURE_COOLDOWN_MS
+        }
+    }
+
+    private fun recentFailureCountLocked(origin: String, now: Long): Int =
+        retainedFailuresLocked(origin, now).count { recorded ->
+            val age = now - recorded
+            age in 0L..PathTimes.FAILURE_WINDOW_MS
+        }
+
+    private fun isRepeatedFailureCoolingDownLocked(origin: String, now: Long): Boolean {
+        val normalized = normalizedOrigin(origin)
+        val until = regionRepeatedCooldownUntil[normalized] ?: return false
+        return now < until
+    }
+
+    private fun isCoolingDownLocked(origin: String, now: Long): Boolean {
+        if (isRepeatedFailureCoolingDownLocked(origin, now)) return true
+        val last = retainedFailuresLocked(origin, now).lastOrNull() ?: return false
+        val age = now - last
+        return age in 0L until PathTimes.RECENT_DROP_COOLDOWN_MS
     }
 
     private fun isOfficialOriginLocked(origin: String): Boolean {
@@ -1441,12 +1671,8 @@ class RelayRegionService(
                 if (times[region.origin]?.rtt != rtt) changed = true
                 times[region.origin] = TimedSample(rtt = rtt, atMs = now)
                 val id = regionIdForStatsLocked(region.origin)
-                if (id != null) {
-                    if (rtt != null) {
-                        saved.stats.sample(id, rtt, now, zone)
-                    } else {
-                        saved.stats.connected(id, ok = false, atMs = now, zone = zone)
-                    }
+                if (id != null && rtt != null) {
+                    saved.stats.sample(id, rtt, now, zone)
                 }
             }
             saveLocked()

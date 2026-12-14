@@ -52,6 +52,9 @@ const val TOOL_OUTPUT_APPEND_FEATURE: String = "tool-output-append"
 /** hello / welcome 扩展特性：超过 64 KiB 的大 JSON 回答走 `response.stream` + `bytes` + `stream.end` 流式分块压缩传输。 */
 const val RESPONSE_STREAM_FEATURE: String = "response-stream"
 
+/** hello / welcome feature: opt into explicit `devices.watchList` / `devices.unwatchList` polling while the device list is shown. */
+const val DEVICE_LIST_WATCH_FEATURE: String = "device-list-watch"
+
 /** welcome 扩展特性：主机支持带 `since` 参数的 `sessions.list` 增量同步及实时事件 `rev` 修订号。 */
 const val SESSION_LIST_DELTA_FEATURE: String = "session-list-delta"
 
@@ -308,6 +311,7 @@ enum class StandbyRequest(val rawValue: String) {
  * - [standby] 仅与 [resume] 配合发给支持 standby 的主机
  * - [toolOutputAppend] 为 true 时声明支持 `tool-output-append` 增量工具输出补丁协议
  * - [responseStream] 为 true 时声明支持 `response-stream` 超过 64 KiB 的流式分块 JSON 响应协议
+ * - [deviceListWatch] when true, declares `device-list-watch` so the host polls devices only while watched
  */
 fun helloMessage(
     client: ClientInfo,
@@ -317,10 +321,12 @@ fun helloMessage(
     standby: StandbyRequest? = null,
     toolOutputAppend: Boolean = false,
     responseStream: Boolean = false,
+    deviceListWatch: Boolean = false,
 ): JsonObject {
     val features = mutableListOf<String>(IMAGE_REFS_FEATURE, TOOL_DIGESTS_FEATURE)
     if (toolOutputAppend) features.add(TOOL_OUTPUT_APPEND_FEATURE)
     if (responseStream) features.add(RESPONSE_STREAM_FEATURE)
+    if (deviceListWatch) features.add(DEVICE_LIST_WATCH_FEATURE)
     if (regions) features.add(RelayRegions.CHANNEL_FEATURE)
 
     val map = LinkedHashMap<String, JsonElement>()

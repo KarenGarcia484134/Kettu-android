@@ -337,6 +337,9 @@ class ThreadState private constructor(
             return _cachedPlanEntry
         }
 
+    /** Full live Swarm snapshot decoded from `session.swarm` when this session coordinates a Swarm. */
+    val swarm: SwarmSnapshot? get() = _session.swarm
+
     /** 内部零拷贝访问入口，供同模块读路径避免整表复制。 */
     internal val orderView: List<String> get() = _order
     internal fun rawEntry(id: String): JsonObject? = _raw[id]
@@ -415,6 +418,32 @@ class ThreadState private constructor(
             _older = page.older
             if (_revision == beforeRev) _revision += 1L
         }
+    }
+
+    /**
+     * Preserves already-loaded older history entries from [previous] when a fresh single-page
+     * snapshot overlaps with it. Returns true when at least one older entry is prepended.
+     */
+    fun preserveOlderPrefixFrom(previous: ThreadState): Boolean {
+        if (_older == null) return false
+        if (previous._session.id != _session.id) return false
+        val firstSnapId = _order.firstOrNull { !it.startsWith(OPTIMISTIC_ENTRY_PREFIX) } ?: return false
+        val overlapIndex = previous._order.indexOf(firstSnapId)
+        if (overlapIndex <= 0) return false
+        val prefix = ArrayList<JsonObject>(overlapIndex)
+        for (i in 0 until overlapIndex) {
+            val id = previous._order[i]
+            if (id.startsWith(OPTIMISTIC_ENTRY_PREFIX)) continue
+            val rawEntry = previous._raw[id] ?: continue
+            prefix.add(rawEntry)
+        }
+        if (prefix.isEmpty()) return false
+        prepend(prefix)
+        if (_older != previous._older) {
+            _older = previous._older
+            markMutated()
+        }
+        return true
     }
 
     /** 将更早的条目插入到列表头部，跳过已存在的条目 ID。 */

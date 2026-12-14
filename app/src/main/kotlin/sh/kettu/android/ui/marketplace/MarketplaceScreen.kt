@@ -1,5 +1,16 @@
 package sh.kettu.android.ui.marketplace
 
+import android.graphics.RenderEffect
+import android.graphics.Shader
+import android.os.Build
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -15,6 +26,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -35,8 +47,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.asComposeRenderEffect
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -57,11 +72,13 @@ import sh.kettu.android.theme.KettuIconView
 import sh.kettu.android.theme.KettuType
 import sh.kettu.android.theme.LocalLanguageVersion
 import sh.kettu.android.theme.Palette
+import sh.kettu.android.theme.ThemeStore
 import sh.kettu.android.ui.common.KettuButton
 import sh.kettu.android.ui.common.KettuButtonStyle
 import sh.kettu.android.ui.common.KettuSegmentedControl
 import sh.kettu.android.ui.common.LinkConfirmationDialog
 import sh.kettu.android.ui.common.ModalBottomSheet
+import sh.kettu.android.ui.common.isSystemAnimationEnabled
 import sh.kettu.kit.client.addCommunityWorkflow
 import sh.kettu.kit.client.addSkill
 import sh.kettu.kit.client.applyPluginUpdate
@@ -73,7 +90,6 @@ import sh.kettu.kit.client.checkPluginUpdates
 import sh.kettu.kit.client.checkSkillUpdates
 import sh.kettu.kit.client.communityInstalled
 import sh.kettu.kit.client.communityListing
-import sh.kettu.kit.client.connectServer
 import sh.kettu.kit.client.discardPlugin
 import sh.kettu.kit.client.discoverMcp
 import sh.kettu.kit.client.dismissMcpNotice
@@ -81,6 +97,7 @@ import sh.kettu.kit.client.editMarketServers
 import sh.kettu.kit.client.inspectPlugin
 import sh.kettu.kit.client.marketCatalog
 import sh.kettu.kit.client.marketCommunity
+import sh.kettu.kit.client.marketConnect
 import sh.kettu.kit.client.marketConnections
 import sh.kettu.kit.client.marketKeys
 import sh.kettu.kit.client.marketPublished
@@ -112,6 +129,7 @@ import sh.kettu.kit.model.CommunityItem
 import sh.kettu.kit.model.CommunityListing
 import sh.kettu.kit.model.ConnectStart
 import sh.kettu.kit.model.InstalledKettuPlugin
+import sh.kettu.kit.model.InstalledTheme
 import sh.kettu.kit.model.MarketCatalog
 import sh.kettu.kit.model.MarketConnection
 import sh.kettu.kit.model.MarketConnectionChange
@@ -163,6 +181,9 @@ private class MarketplaceModalState {
     var confirmUrl by mutableStateOf<String?>(null)
     var snackbarState by mutableStateOf<Pair<String, (() -> Unit)?>?>(null)
     var skillAgentsTargetId by mutableStateOf<String?>(null)
+    var themeConflict by mutableStateOf<ThemeConflictPrompt?>(null)
+    var removingTheme by mutableStateOf<InstalledTheme?>(null)
+    var reinstallingBrokenTheme by mutableStateOf(false)
 }
 
 /**
@@ -200,6 +221,7 @@ fun MarketplaceScreen(
                 "skills" -> DiscoverKindFilter.Skills
                 "mcp" -> DiscoverKindFilter.Mcp
                 "workflows" -> DiscoverKindFilter.Workflows
+                "themes", "theme" -> DiscoverKindFilter.Themes
                 else -> DiscoverKindFilter.All
             },
         )
@@ -212,10 +234,13 @@ fun MarketplaceScreen(
                 "mcp" -> InstalledKindFilter.Mcp
                 "skills" -> InstalledKindFilter.Skills
                 "workflows" -> InstalledKindFilter.Workflows
+                "themes", "theme" -> InstalledKindFilter.Themes
                 else -> InstalledKindFilter.All
             },
         )
     }
+    val themeStore = app.themeStore
+    val themeState by themeStore.state.collectAsState()
 
     // Core Marketplace datasets
     var catalog by remember(activeHost.id) { mutableStateOf<MarketCatalog?>(null) }
@@ -258,6 +283,7 @@ fun MarketplaceScreen(
         DiscoverKindFilter.Skills -> "skill"
         DiscoverKindFilter.Mcp -> "mcp-server"
         DiscoverKindFilter.Workflows -> "workflow"
+        DiscoverKindFilter.Themes -> "theme"
         DiscoverKindFilter.All -> null
     }
 
@@ -280,6 +306,7 @@ fun MarketplaceScreen(
             installedPlugins = runCatching { activeHost.client.plugins() }.getOrDefault(emptyList())
             ownPlugins = runCatching { activeHost.client.ownPlugins(refresh = refreshRemote) }.getOrNull()
             workflowList = runCatching { activeHost.client.workflows() }.getOrDefault(emptyList())
+            runCatching { themeStore.refresh(activeHost) }
             reloadMcpManaged()
             catalog = runCatching { activeHost.client.marketCatalog(refresh = refreshRemote) }.getOrNull()
             skillsCatalog = runCatching { activeHost.client.marketSkills(refresh = refreshRemote) }.getOrNull()
@@ -418,12 +445,42 @@ fun MarketplaceScreen(
     }
 
     fun startOAuthConnect(serverId: String, title: String) {
+        val srv = settings.mcp.firstOrNull { it.id == serverId }
+        val agentsText = srv?.let { formatAgentScopeSummary(it.agents, agentNames) }
+            ?: KettuStrings.t("All your agents")
+        val domain = extractOAuthDisplayDomain(serverUrl = srv?.spec?.url, fallback = title)
+        // 浏览器 OAuth 需在主机打开回调，先展示统一确认弹窗（主按钮“在 <电脑> 上继续”）
+        if (srv?.spec?.oauthFlow == "browser") {
+            modals.installFlowStage = McpInstallFlowStage.ConfirmSignIn(
+                serverId = serverId,
+                title = title,
+                domain = domain,
+                agentSummary = agentsText,
+                isExpired = connections[serverId] is MarketConnection.NeedsReconnect,
+            )
+            return
+        }
         scope.launch {
-            runCatching { activeHost.client.connectServer(serverId) }
+            runCatching { activeHost.client.marketConnect(serverId, openOnHost = true) }
                 .onSuccess { start ->
                     when (start) {
                         is ConnectStart.Device -> modals.deviceAuth = DeviceAuthSession(serverId = serverId, title = title, device = start)
-                        is ConnectStart.Browser -> modals.confirmUrl = start.url
+                        is ConnectStart.Browser -> {
+                            modals.installFlowStage = McpInstallFlowStage.WaitingBrowser(
+                                serverId = serverId,
+                                title = title,
+                                loginId = start.loginId,
+                                authUrl = start.url,
+                                domain = extractOAuthDisplayDomain(
+                                    authUrl = start.url,
+                                    serverUrl = srv?.spec?.url,
+                                    fallback = title,
+                                ),
+                                agentSummary = agentsText,
+                                openedOnHost = start.openedOnHost,
+                                isInstallFlow = false,
+                            )
+                        }
                         is ConnectStart.Open -> {
                             connections = runCatching { activeHost.client.marketConnections() }.getOrDefault(connections)
                             app.showToast(KettuStrings.tf("%@ connected", title))
@@ -542,6 +599,35 @@ fun MarketplaceScreen(
                             installingKeys = installingKeys - entry.key
                         }
                     }
+                    "theme" -> {
+                        installingKeys = installingKeys + entry.key
+                        error = null
+                        scope.launch {
+                            runCatching {
+                                val res = themeStore.installMarketplace(
+                                    listingId = ci.id,
+                                    host = activeHost,
+                                    update = false,
+                                    use = true,
+                                )
+                                when (res.status) {
+                                    "installed" -> app.showToast(
+                                        KettuStrings.tf("Installed \"%@\" and switched to it.", entry.title),
+                                    )
+                                    "conflict" -> res.token?.let { tok ->
+                                        modals.themeConflict = ThemeConflictPrompt(
+                                            token = tok,
+                                            name = res.name ?: entry.title,
+                                            installedName = res.installedName ?: res.name ?: entry.title,
+                                        )
+                                    }
+                                    else -> error = res.error?.let { ThemeStore.describeThemeError(it) }
+                                        ?: KettuStrings.t("Couldn't install theme")
+                                }
+                            }.onFailure { error = it.message ?: KettuStrings.t("Couldn't install theme") }
+                            installingKeys = installingKeys - entry.key
+                        }
+                    }
                     else -> openDiscoverEntry(entry)
                 }
             }
@@ -557,6 +643,7 @@ fun MarketplaceScreen(
         mcpTerminalRows,
         workflowList,
         agentNames,
+        themeState.brokenActiveTheme,
     ) {
         buildInstalledAttentionRows(
             locale = locale,
@@ -567,6 +654,7 @@ fun MarketplaceScreen(
             terminalRows = mcpTerminalRows,
             workflows = workflowList,
             agentNames = agentNames,
+            brokenTheme = themeState.brokenActiveTheme,
         )
     }
 
@@ -576,6 +664,7 @@ fun MarketplaceScreen(
         skillUpdates,
         communityInstalledState,
         workflowList,
+        themeState.installed,
     ) {
         buildInstalledUpdates(
             plugins = installedPlugins,
@@ -583,6 +672,7 @@ fun MarketplaceScreen(
             skillUpdates = skillUpdates,
             communityInstalled = communityInstalledState,
             workflows = workflowList,
+            installedThemes = themeState.installed,
         )
     }
 
@@ -595,7 +685,7 @@ fun MarketplaceScreen(
         )
     }
 
-    val starterEntries = remember(locale, catalog, skillsCatalog, communityItems, communityInstalledState, settings, installedPlugins, workflowList) {
+    val starterEntries = remember(locale, catalog, skillsCatalog, communityItems, communityInstalledState, settings, installedPlugins, workflowList, themeState.installed) {
         buildDiscoverHomeSections(
             locale = locale,
             catalog = catalog,
@@ -605,8 +695,19 @@ fun MarketplaceScreen(
             settings = settings,
             installedPlugins = installedPlugins,
             workflows = workflowList,
+            installedThemes = themeState.installed,
         ).flatMap { it.previewItems }.distinctBy { it.key }.take(3)
     }
+
+    val launchThemeImport = rememberThemePackageImportLauncher(
+        host = activeHost,
+        themeStore = themeStore,
+        onInstalled = { name ->
+            app.showToast(KettuStrings.tf("Installed \"%@\" and switched to it.", name))
+        },
+        onConflict = { modals.themeConflict = it },
+        onError = { error = it },
+    )
 
     val installedLabel = if (attentionRows.isNotEmpty()) {
         "${KettuStrings.t("Installed")} (${attentionRows.size})"
@@ -621,6 +722,31 @@ fun MarketplaceScreen(
         ?: hostMarketAccount?.name?.takeIf { it.isNotBlank() }
         ?: hostMarketAccount?.email
     val yourPageAttentionCount = remember(published) { countYourPageAttention(published) }
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    val animationsEnabled = remember(context) { isSystemAnimationEnabled(context) }
+    val listState = rememberLazyListState()
+    val spaceReveal = remember { Animatable(1f) }
+    var previousSpace by remember(activeHost.id) { mutableStateOf(selectedTab) }
+
+    // 跨空间切换时立即归顶并播放 200ms 微模糊上浮过渡；首次挂载与关闭系统动效时保持静止。
+    LaunchedEffect(selectedTab, activeHost.id, animationsEnabled) {
+        if (previousSpace == selectedTab) return@LaunchedEffect
+        previousSpace = selectedTab
+        listState.scrollToItem(0)
+        if (!animationsEnabled) {
+            spaceReveal.snapTo(1f)
+            return@LaunchedEffect
+        }
+        spaceReveal.snapTo(0f)
+        spaceReveal.animateTo(
+            targetValue = 1f,
+            animationSpec = tween(
+                durationMillis = 200,
+                easing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f),
+            ),
+        )
+    }
 
     Box(
         modifier = Modifier
@@ -645,7 +771,19 @@ fun MarketplaceScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        if (selectedTab == MarketTabKind.Installed) {
+                        AnimatedVisibility(
+                            visible = selectedTab == MarketTabKind.Installed,
+                            enter = fadeIn(tween(if (animationsEnabled) 180 else 0)) +
+                                expandHorizontally(
+                                    animationSpec = tween(if (animationsEnabled) 180 else 0),
+                                    expandFrom = Alignment.End,
+                                ),
+                            exit = fadeOut(tween(if (animationsEnabled) 140 else 0)) +
+                                shrinkHorizontally(
+                                    animationSpec = tween(if (animationsEnabled) 140 else 0),
+                                    shrinkTowards = Alignment.End,
+                                ),
+                        ) {
                             MarketplaceTopAddMenu(
                                 expanded = modals.showAddMenu,
                                 onExpandedChange = { modals.showAddMenu = it },
@@ -654,6 +792,7 @@ fun MarketplaceScreen(
                                 onAddMcp = { modals.addSheetMode = "mcp" },
                                 onAddGitHub = { modals.addSheetMode = "skill" },
                                 onAddFolder = { modals.showFolderAddSheet = true },
+                                onImportThemeFile = launchThemeImport,
                                 onImportAgents = { modals.showImportAgentsSheet = true },
                             )
                         }
@@ -668,7 +807,7 @@ fun MarketplaceScreen(
                 },
             )
 
-            // Two spaces only: Discover / Installed (D1)
+            // 顶部分段固定条：仅保留发现 / 已安装两段
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -690,9 +829,22 @@ fun MarketplaceScreen(
             PullToRefreshBox(
                 isRefreshing = refreshing,
                 onRefresh = { scope.launch { reloadCore(refreshRemote = true) } },
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        val progress = spaceReveal.value
+                        alpha = progress
+                        translationY = with(density) { (1f - progress) * 4.dp.toPx() }
+                        renderEffect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && progress < 0.999f) {
+                            val blurPx = with(density) { ((1f - progress) * 2.dp.toPx()).coerceAtLeast(0.5f) }
+                            RenderEffect.createBlurEffect(blurPx, blurPx, Shader.TileMode.CLAMP).asComposeRenderEffect()
+                        } else {
+                            null
+                        }
+                    },
             ) {
                 LazyColumn(
+                    state = listState,
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 84.dp),
                     verticalArrangement = Arrangement.spacedBy(18.dp),
@@ -724,8 +876,50 @@ fun MarketplaceScreen(
                                 settings = settings,
                                 installedPlugins = installedPlugins,
                                 workflows = workflowList,
+                                themeState = themeState,
                                 onOpenEntry = { openDiscoverEntry(it) },
                                 onQuickInstallEntry = { quickInstallEntry(it) },
+                                onUseInstalledTheme = { theme ->
+                                    themeStore.select(theme.id, host = activeHost)
+                                    app.showToast(KettuStrings.tf("Switched to \"%@\"", theme.theme.name))
+                                },
+                                onInstallOrUpdateTheme = { ci, isUpdate ->
+                                    val key = "community:${ci.id}"
+                                    installingKeys = installingKeys + key
+                                    error = null
+                                    scope.launch {
+                                        runCatching {
+                                            val res = themeStore.installMarketplace(
+                                                listingId = ci.id,
+                                                host = activeHost,
+                                                update = isUpdate,
+                                                use = !isUpdate,
+                                            )
+                                            when (res.status) {
+                                                "installed" -> {
+                                                    val displayName = ci.shownName(locale)
+                                                    app.showToast(
+                                                        if (isUpdate) {
+                                                            KettuStrings.tf("Updated \"%@\"", displayName)
+                                                        } else {
+                                                            KettuStrings.tf("Installed \"%@\" and switched to it.", displayName)
+                                                        },
+                                                    )
+                                                }
+                                                "conflict" -> res.token?.let { tok ->
+                                                    modals.themeConflict = ThemeConflictPrompt(
+                                                        token = tok,
+                                                        name = res.name ?: ci.shownName(locale),
+                                                        installedName = res.installedName ?: res.name ?: ci.shownName(locale),
+                                                    )
+                                                }
+                                                else -> error = res.error?.let { ThemeStore.describeThemeError(it) }
+                                                    ?: KettuStrings.t("Couldn't install theme")
+                                            }
+                                        }.onFailure { error = it.message ?: KettuStrings.t("Couldn't install theme") }
+                                        installingKeys = installingKeys - key
+                                    }
+                                },
                                 onAddManually = { modals.addSheetMode = "mcp" },
                                 onLoadMoreCommunity = {
                                     val cursor = communityNext ?: return@discoverSectionItems
@@ -752,7 +946,9 @@ fun MarketplaceScreen(
                         MarketTabKind.Installed -> {
                             installedSectionItems(
                                 locale = locale,
+                                host = activeHost,
                                 hostName = hostUi.name,
+                                isOnline = activeHost.isOnline,
                                 agentNames = agentNames,
                                 selectedFilter = installedFilter,
                                 onSelectFilter = { installedFilter = it },
@@ -772,6 +968,8 @@ fun MarketplaceScreen(
                                 builtInSkills = builtInSkills,
                                 communityInstalled = communityInstalledState,
                                 workflows = workflowList,
+                                themeState = themeState,
+                                reinstallingBrokenTheme = modals.reinstallingBrokenTheme,
                                 starterEntries = starterEntries,
                                 installingKeys = installingKeys,
                                 onHandleAttention = { row ->
@@ -790,6 +988,9 @@ fun MarketplaceScreen(
                                         }
                                         is InstalledAttentionAction.ResolveTerminalDrift -> {
                                             modals.terminalSheetAction = TerminalSheetAction.ResolveDrift(act.row)
+                                        }
+                                        InstalledAttentionAction.OpenInstalledThemes -> {
+                                            installedFilter = InstalledKindFilter.Themes
                                         }
                                     }
                                 },
@@ -824,6 +1025,15 @@ fun MarketplaceScreen(
                                                         activeHost.client.addCommunityWorkflow(cand.listingId, approve = true)
                                                         updatedCount++
                                                     }
+                                                    is InstalledUpdateCandidate.ThemeUpdate -> {
+                                                        val res = themeStore.installMarketplace(
+                                                            listingId = cand.listingId,
+                                                            host = activeHost,
+                                                            update = true,
+                                                            use = false,
+                                                        )
+                                                        if (res.status == "installed") updatedCount++
+                                                    }
                                                 }
                                             }
                                         }.onFailure { err ->
@@ -849,6 +1059,7 @@ fun MarketplaceScreen(
                                     }
                                 },
                                 onOpenPluginHome = { plugin -> onNavigate(AppRoute.PluginHome(activeHost.id, plugin.id)) },
+                                onOpenPluginById = { pluginId -> onNavigate(AppRoute.PluginHome(activeHost.id, pluginId)) },
                                 onToggleSkill = { sk, on ->
                                     val next = settings.skills.map { if (it.id == sk.id) it.copy(on = on) else it }
                                     scope.launch {
@@ -875,6 +1086,48 @@ fun MarketplaceScreen(
                                     }
                                 },
                                 onOpenWorkflowDetail = { wf -> onNavigate(AppRoute.WorkflowDetail(activeHost.id, wf.id)) },
+                                onUseTheme = { themeId ->
+                                    themeStore.select(themeId, host = activeHost)
+                                },
+                                onUpdateTheme = { theme, listingId ->
+                                    scope.launch {
+                                        runCatching {
+                                            val res = themeStore.installMarketplace(
+                                                listingId = listingId,
+                                                host = activeHost,
+                                                update = true,
+                                                use = false,
+                                            )
+                                            if (res.status == "installed") {
+                                                app.showToast(KettuStrings.tf("Updated \"%@\"", theme.theme.name))
+                                            } else {
+                                                error = res.error?.let { ThemeStore.describeThemeError(it) }
+                                                    ?: KettuStrings.t("Couldn't update theme")
+                                            }
+                                        }.onFailure { error = it.message }
+                                    }
+                                },
+                                onRemoveTheme = { theme -> modals.removingTheme = theme },
+                                onImportThemeFile = launchThemeImport,
+                                onReinstallBrokenTheme = { broken ->
+                                    val listingId = broken.marketplace?.listingId ?: return@installedSectionItems
+                                    modals.reinstallingBrokenTheme = true
+                                    scope.launch {
+                                        runCatching {
+                                            val res = themeStore.installMarketplace(
+                                                listingId = listingId,
+                                                host = activeHost,
+                                                update = true,
+                                                use = true,
+                                            )
+                                            if (res.status != "installed") {
+                                                error = res.error?.let { ThemeStore.describeThemeError(it) }
+                                                    ?: KettuStrings.t("Couldn't reinstall theme")
+                                            }
+                                        }.onFailure { error = it.message }
+                                        modals.reinstallingBrokenTheme = false
+                                    }
+                                },
                                 onOpenBuiltin = { onNavigate(AppRoute.MarketBuiltin(activeHost.id)) },
                             )
                         }
@@ -929,6 +1182,7 @@ private fun MarketplaceTopAddMenu(
     onAddMcp: () -> Unit,
     onAddGitHub: () -> Unit,
     onAddFolder: () -> Unit,
+    onImportThemeFile: () -> Unit,
     onImportAgents: () -> Unit,
 ) {
     val colors = Palette.colors
@@ -997,6 +1251,27 @@ private fun MarketplaceTopAddMenu(
                     onAddFolder()
                 },
             )
+            DropdownMenuItem(
+                leadingIcon = { KettuIconView(icon = KettuIcon.Appearance, size = 18.dp, tint = colors.ink2) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                        Text(
+                            text = KettuStrings.t("A theme file"),
+                            style = KettuType.rowTitle,
+                            color = colors.ink,
+                        )
+                        Text(
+                            text = KettuStrings.t("A .json or .zip theme package"),
+                            style = KettuType.tag,
+                            color = colors.ink3,
+                        )
+                    }
+                },
+                onClick = {
+                    onExpandedChange(false)
+                    onImportThemeFile()
+                },
+            )
             HorizontalDivider(color = colors.lineSubtle)
             DropdownMenuItem(
                 leadingIcon = { KettuIconView(icon = KettuIcon.Search, size = 18.dp, tint = colors.ink2) },
@@ -1059,6 +1334,50 @@ private fun MarketplaceModalHost(
             selectedHostId = activeHost.id,
             onSelect = onSwitchHost,
             onDismiss = { modals.showHostPicker = false },
+        )
+    }
+
+    modals.themeConflict?.let { conflict ->
+        ThemeConflictDialog(
+            conflict = conflict,
+            onConfirmReplace = {
+                modals.themeConflict = null
+                scope.launch {
+                    runCatching {
+                        val res = app.themeStore.replaceConflict(
+                            token = conflict.token,
+                            host = activeHost,
+                            activate = true,
+                        )
+                        if (res.status == "installed") {
+                            app.showToast(KettuStrings.tf("Installed \"%@\" and switched to it.", conflict.name))
+                        } else {
+                            onError(
+                                res.error?.let { ThemeStore.describeThemeError(it) }
+                                    ?: KettuStrings.t("Couldn't replace this theme."),
+                            )
+                        }
+                    }.onFailure { onError(it.message) }
+                }
+            },
+            onDismiss = { modals.themeConflict = null },
+        )
+    }
+
+    modals.removingTheme?.let { theme ->
+        ThemeRemoveDialog(
+            theme = theme,
+            hostName = hostName,
+            onConfirmRemove = {
+                modals.removingTheme = null
+                scope.launch {
+                    runCatching {
+                        app.themeStore.remove(theme = theme, host = activeHost)
+                        app.showToast(KettuStrings.tf("Removed \"%@\"", theme.theme.name))
+                    }.onFailure { onError(it.message) }
+                }
+            },
+            onDismiss = { modals.removingTheme = null },
         )
     }
 

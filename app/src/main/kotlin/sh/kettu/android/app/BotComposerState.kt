@@ -27,6 +27,7 @@ import sh.kettu.kit.model.ConfigOption
 import sh.kettu.kit.model.ConfigValue
 import sh.kettu.kit.model.ContentRef
 import sh.kettu.kit.model.UserContent
+import sh.kettu.kit.model.applyConfigOptionPick
 
 /**
  * Resolves the config options displayed in a Bot conversation's model picker.
@@ -42,25 +43,34 @@ internal fun resolveBotComposerOptions(
     sessionOptions: List<ConfigOption>,
     agentOptions: List<AgentOptions>,
     preSessionPicks: Map<String, ConfigValue> = emptyMap(),
+    preSessionAgentId: String? = null,
 ): List<ConfigOption> {
     if (sessionOptions.isNotEmpty()) {
         return sessionOptions.filterNot { it.category == ConfigOption.Category.MODE }
     }
-    val entry = agentOptions.firstOrNull { it.agentId == bot.agentId } ?: return emptyList()
+    val effectiveAgentId = preSessionAgentId?.takeIf { it.isNotBlank() } ?: bot.agentId
+    val usesBotDefaults = effectiveAgentId == bot.agentId
+    val entry = agentOptions.firstOrNull { it.agentId == effectiveAgentId } ?: return emptyList()
     val picks = LinkedHashMap<String, ConfigValue>()
 
     val modelOption = entry.config.firstOrNull {
         it.category == ConfigOption.Category.MODEL && !it.isBoolean
     }
-    val botModel = bot.model?.takeIf { it.isNotBlank() }
+    val botModel = if (usesBotDefaults) bot.model?.takeIf { it.isNotBlank() } else null
     if (botModel != null && modelOption != null) {
         picks[modelOption.id] = ConfigValue.Text(botModel)
     }
 
     val pickedModel = modelOption?.id?.let { (preSessionPicks[it] as? ConfigValue.Text)?.value }
         ?.takeIf { it.isNotBlank() }
+    val rememberedModel = if (!usesBotDefaults && modelOption != null) {
+        (entry.remembered[modelOption.id] as? ConfigValue.Text)?.value?.takeIf { it.isNotBlank() }
+    } else {
+        null
+    }
     val effectiveModel = pickedModel
         ?: botModel
+        ?: rememberedModel
         ?: (modelOption?.value as? ConfigValue.Text)?.value
 
     val baseEffortOption = entry.config.firstOrNull {
@@ -69,7 +79,7 @@ internal fun resolveBotComposerOptions(
     val modelEffortOption = entry.effortOption(effectiveModel)
     val thoughtLevelIds = entry.thoughtLevelIds
 
-    val botEffort = bot.effort?.takeIf { it.isNotBlank() }
+    val botEffort = if (usesBotDefaults) bot.effort?.takeIf { it.isNotBlank() } else null
     if (botEffort != null && modelEffortOption != null) {
         val candidate = ConfigValue.Text(botEffort)
         if (modelEffortOption.takes(candidate)) {
@@ -99,13 +109,14 @@ internal fun resolveBotComposerOptions(
 
 /**
  * Formats the active model label shown inside the Bot composer's model trigger pill.
- * Falls back gracefully to the Bot's configured model or agent name when options have not loaded
- * or the computer is offline.
+ * Falls back gracefully to the Bot's configured model (when using the Bot's default agent)
+ * or the effective agent's display name when options have not loaded or the computer is offline.
  */
 internal fun resolveBotActiveModelLabel(
     bot: BotView,
     options: List<ConfigOption>,
     agentDisplayName: String?,
+    effectiveAgentId: String = bot.agentId,
 ): String {
     val modelOption = options.firstOrNull {
         it.category == ConfigOption.Category.MODEL && !it.isBoolean
@@ -116,9 +127,14 @@ internal fun resolveBotActiveModelLabel(
         val resolved = if (choice != null) splitModelChoice(choice).first else modelOption.valueName
         if (resolved.isNotBlank()) return resolved
     }
-    return bot.model?.takeIf { it.isNotBlank() }
+    val fallbackBotModel = if (effectiveAgentId == bot.agentId) {
+        bot.model?.takeIf { it.isNotBlank() }
+    } else {
+        null
+    }
+    return fallbackBotModel
         ?: agentDisplayName?.takeIf { it.isNotBlank() }
-        ?: bot.agentId
+        ?: effectiveAgentId
 }
 
 /**
@@ -132,22 +148,68 @@ internal fun resolveBotModeOption(
     sessionOptions: List<ConfigOption>,
     agentOptions: List<AgentOptions>,
     preSessionPicks: Map<String, ConfigValue> = emptyMap(),
+    preSessionAgentId: String? = null,
 ): ConfigOption? {
     val liveMode = sessionOptions.firstOrNull { it.category == ConfigOption.Category.MODE && !it.isBoolean }
     if (liveMode != null) return liveMode
-    val entry = agentOptions.firstOrNull { it.agentId == bot.agentId } ?: return null
+    val effectiveAgentId = preSessionAgentId?.takeIf { it.isNotBlank() } ?: bot.agentId
+    val entry = agentOptions.firstOrNull { it.agentId == effectiveAgentId } ?: return null
     val baseMode = entry.config.firstOrNull { it.category == ConfigOption.Category.MODE && !it.isBoolean }
         ?: return null
     val choices = baseMode.choices.orEmpty()
     val picked = (preSessionPicks[baseMode.id] as? ConfigValue.Text)?.value
     val ceiling = bot.chatCeiling(chat)
     val effectiveValue = when {
-        picked != null && BotPermissionMode.isAllowed(bot.agentId, picked, ceiling) -> picked
+        picked != null && BotPermissionMode.isAllowed(effectiveAgentId, picked, ceiling) -> picked
         else -> BotPermissionMode.defaultMode(choices, bot.effectiveChatLevel(chat))
             ?: (baseMode.value as? ConfigValue.Text)?.value
     }
     if (effectiveValue == null) return baseMode
     return baseMode.copy(value = ConfigValue.Text(effectiveValue))
+}
+
+/** Resolved `start` payload and post-creation option picks for a Bot's opening turn. */
+internal data class BotChatStartPlan(
+    val start: BotChatStart?,
+    val extraPostPicks: Map<String, ConfigValue>,
+)
+
+/**
+ * Builds the [BotChatStart] payload and any remaining non-start config picks (such as speed or
+ * feature switches) for a Bot's first message (`bots.sendMain` or `bots.sendChat`).
+ */
+internal fun buildBotChatStart(
+    bot: BotView?,
+    effectiveAgentId: String?,
+    preSessionPicks: Map<String, ConfigValue>,
+    agentOptions: List<AgentOptions>,
+): BotChatStartPlan {
+    val resolvedAgentId = effectiveAgentId?.takeIf { it.isNotBlank() } ?: bot?.agentId
+    val entry = resolvedAgentId?.let { id -> agentOptions.firstOrNull { it.agentId == id } }
+    val modelOpt = entry?.config?.firstOrNull { it.category == ConfigOption.Category.MODEL && !it.isBoolean }
+    val modeOpt = entry?.config?.firstOrNull { it.category == ConfigOption.Category.MODE && !it.isBoolean }
+    val pickedModel = modelOpt?.id?.let { (preSessionPicks[it] as? ConfigValue.Text)?.value }
+        ?.takeIf { it.isNotBlank() }
+    val pickedEffort = entry?.thoughtLevelIds
+        ?.firstNotNullOfOrNull { (preSessionPicks[it] as? ConfigValue.Text)?.value }
+        ?.takeIf { it.isNotBlank() }
+    val pickedMode = modeOpt?.id?.let { (preSessionPicks[it] as? ConfigValue.Text)?.value }
+        ?.takeIf { it.isNotBlank() }
+    val agentOverridden = resolvedAgentId != null && (bot == null || resolvedAgentId != bot.agentId)
+    val start = if (agentOverridden || pickedModel != null || pickedEffort != null || pickedMode != null) {
+        BotChatStart(
+            agentId = resolvedAgentId,
+            model = pickedModel,
+            effort = pickedEffort,
+            mode = pickedMode,
+        )
+    } else {
+        null
+    }
+    val extraPostPicks = preSessionPicks.filterKeys { key ->
+        key != modelOpt?.id && key != modeOpt?.id && key !in (entry?.thoughtLevelIds ?: emptySet())
+    }
+    return BotChatStartPlan(start = start, extraPostPicks = extraPostPicks)
 }
 
 /** Local composer state held for a Bot conversation before its first session exists. */
@@ -156,12 +218,18 @@ data class BotPreSessionState(
     val attachments: List<Attachment> = emptyList(),
     val uploading: Int = 0,
     val attachmentErrors: List<String> = emptyList(),
+    /** Optional per-conversation agent override chosen before the first message; null uses `bot.agentId`. */
+    val agentId: String? = null,
     val preSessionPicks: Map<String, ConfigValue> = emptyMap(),
     val sending: Boolean = false,
 ) {
     /** True when the composer holds text or at least one uploaded attachment ready to send. */
     val hasPayload: Boolean
         get() = draft.isNotBlank() || attachments.isNotEmpty()
+
+    /** Effective agent ID that will start this conversation when the first message is sent. */
+    fun effectiveAgentId(bot: BotView): String =
+        agentId?.takeIf { it.isNotBlank() } ?: bot.agentId
 }
 
 /**
@@ -190,6 +258,31 @@ class BotComposerController(
     }
 
     /**
+     * Switches the pre-session agent override for this Bot conversation without mutating global
+     * Bot settings, clearing incompatible model/effort/mode picks from the previous agent.
+     */
+    fun selectPreSessionAgent(
+        targetAgentId: String,
+        bot: BotView,
+        agentOptions: List<AgentOptions> = host.state.value.agentOptions,
+    ) {
+        val cleaned = targetAgentId.trim()
+        if (cleaned.isEmpty()) return
+        _state.update { cur ->
+            val currentEffective = cur.effectiveAgentId(bot)
+            if (cleaned == currentEffective) return@update cur
+            val nextOverride = cleaned.takeIf { it != bot.agentId }
+            cur.copy(
+                agentId = nextOverride,
+                preSessionPicks = emptyMap(),
+            )
+        }
+        if (host.isOnline && agentOptions.none { it.agentId == cleaned }) {
+            scope.launch { host.refreshAgentOptions() }
+        }
+    }
+
+    /**
      * Stages a temporary model or model-option override for the upcoming Bot conversation without
      * overwriting the Bot's global default configuration.
      */
@@ -200,21 +293,18 @@ class BotComposerController(
         agentOptions: List<AgentOptions>,
     ) {
         _state.update { cur ->
-            val next = LinkedHashMap(cur.preSessionPicks)
-            next[optionId] = value
-
             val entry = agentOptions.firstOrNull { it.agentId == agentId }
-            val modelOpt = entry?.config?.firstOrNull {
-                it.category == ConfigOption.Category.MODEL && !it.isBoolean
-            }
-            if (modelOpt != null && optionId == modelOpt.id && value is ConfigValue.Text) {
-                val nextEffort = entry.effortOption(value.value)
-                for (eid in entry.thoughtLevelIds) {
-                    val existing = next[eid] ?: continue
-                    if (nextEffort == null || !nextEffort.takes(existing)) {
-                        next.remove(eid)
-                    }
-                }
+            val next = if (entry != null) {
+                applyConfigOptionPick(
+                    picks = cur.preSessionPicks,
+                    options = entry.startConfig(cur.preSessionPicks),
+                    levels = entry.levels.orEmpty(),
+                    optionId = optionId,
+                    value = value,
+                    noLevels = entry.noLevels.orEmpty(),
+                )
+            } else {
+                LinkedHashMap(cur.preSessionPicks).apply { put(optionId, value) }
             }
             cur.copy(preSessionPicks = next)
         }
@@ -310,11 +400,13 @@ class BotComposerController(
     }
 
     /**
-     * Sends the Bot's opening message (text, attachments, or both) via `bots.sendMain`.
-     * Any temporary model options picked prior to sending are applied to the newly created main
-     * session via `sessions.setConfigOption` without touching the Bot's global configuration.
+     * Sends the Bot's opening message (text, attachments, or both) via `bots.sendMain`, forwarding
+     * any pre-session agent/model/effort/native-mode picks in [BotChatStart] and applying any extra
+     * switches via `sessions.setConfigOption` without touching the Bot's global configuration.
      */
     fun sendFirstMessage(
+        bot: BotView? = host.state.value.bots.firstOrNull { it.id == botId },
+        agentOptions: List<AgentOptions> = host.state.value.agentOptions,
         onSuccess: (sessionId: String) -> Unit = {},
         onFailure: (String) -> Unit = {},
     ) {
@@ -329,6 +421,13 @@ class BotComposerController(
         val savedDraft = cur.draft
         val savedAttachments = cur.attachments
         val savedPicks = cur.preSessionPicks
+        val effectiveAgentId = cur.agentId?.takeIf { it.isNotBlank() } ?: bot?.agentId
+        val startPlan = buildBotChatStart(
+            bot = bot,
+            effectiveAgentId = effectiveAgentId,
+            preSessionPicks = savedPicks,
+            agentOptions = agentOptions,
+        )
         val content = buildList {
             if (trimmed.isNotEmpty()) add(UserContent.Text(trimmed))
             savedAttachments.forEach { add(UserContent.Ref(ContentRef.AttachmentRef(it))) }
@@ -344,12 +443,23 @@ class BotComposerController(
         }
 
         scope.launch {
-            host.sendBotMain(botId = botId, text = trimmed, content = content)
+            host.sendBotMain(
+                botId = botId,
+                text = trimmed,
+                content = content,
+                start = startPlan.start,
+            )
                 .onSuccess { result ->
-                    _state.update { it.copy(sending = false, preSessionPicks = emptyMap()) }
-                    if (savedPicks.isNotEmpty()) {
+                    _state.update {
+                        it.copy(
+                            sending = false,
+                            agentId = null,
+                            preSessionPicks = emptyMap(),
+                        )
+                    }
+                    if (startPlan.extraPostPicks.isNotEmpty()) {
                         val sessionModel = host.sessionModel(result.sessionId)
-                        savedPicks.forEach { (optId, value) ->
+                        startPlan.extraPostPicks.forEach { (optId, value) ->
                             sessionModel.setConfigOption(optId, value)
                         }
                     }
@@ -396,31 +506,18 @@ class BotComposerController(
         val savedDraft = cur.draft
         val savedAttachments = cur.attachments
         val savedPicks = cur.preSessionPicks
+        val effectiveAgentId = cur.effectiveAgentId(bot)
         val content = buildList {
             if (trimmed.isNotEmpty()) add(UserContent.Text(trimmed))
             savedAttachments.forEach { add(UserContent.Ref(ContentRef.AttachmentRef(it))) }
         }
 
-        val entry = agentOptions.firstOrNull { it.agentId == bot.agentId }
-        val modelOpt = entry?.config?.firstOrNull { it.category == ConfigOption.Category.MODEL && !it.isBoolean }
-        val modeOpt = entry?.config?.firstOrNull { it.category == ConfigOption.Category.MODE && !it.isBoolean }
-        val pickedModel = modelOpt?.id?.let { (savedPicks[it] as? ConfigValue.Text)?.value }
-        val pickedEffort = entry?.thoughtLevelIds
-            ?.firstNotNullOfOrNull { (savedPicks[it] as? ConfigValue.Text)?.value }
-        val pickedMode = modeOpt?.id?.let { (savedPicks[it] as? ConfigValue.Text)?.value }
-        val start = if (pickedModel != null || pickedEffort != null || pickedMode != null) {
-            BotChatStart(
-                agentId = bot.agentId,
-                model = pickedModel,
-                effort = pickedEffort,
-                mode = pickedMode,
-            )
-        } else {
-            null
-        }
-        val extraPostPicks = savedPicks.filterKeys { key ->
-            key != modelOpt?.id && key != modeOpt?.id && key !in (entry?.thoughtLevelIds ?: emptySet())
-        }
+        val startPlan = buildBotChatStart(
+            bot = bot,
+            effectiveAgentId = effectiveAgentId,
+            preSessionPicks = savedPicks,
+            agentOptions = agentOptions,
+        )
 
         _state.update {
             it.copy(
@@ -437,13 +534,19 @@ class BotComposerController(
                 chatId = chatId,
                 text = trimmed,
                 content = content,
-                start = start,
+                start = startPlan.start,
             )
                 .onSuccess { result ->
-                    _state.update { it.copy(sending = false, preSessionPicks = emptyMap()) }
-                    if (extraPostPicks.isNotEmpty()) {
+                    _state.update {
+                        it.copy(
+                            sending = false,
+                            agentId = null,
+                            preSessionPicks = emptyMap(),
+                        )
+                    }
+                    if (startPlan.extraPostPicks.isNotEmpty()) {
                         val sessionModel = host.sessionModel(result.sessionId)
-                        extraPostPicks.forEach { (optId, value) ->
+                        startPlan.extraPostPicks.forEach { (optId, value) ->
                             sessionModel.setConfigOption(optId, value)
                         }
                     }

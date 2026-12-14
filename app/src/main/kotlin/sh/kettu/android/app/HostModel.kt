@@ -26,11 +26,14 @@ import sh.kettu.kit.account.DaemonDelegationMode
 import sh.kettu.kit.client.BotScreens
 import sh.kettu.kit.client.HostClient
 import sh.kettu.kit.client.MobileDeviceClient
+import sh.kettu.kit.client.MobileDeviceListWatcher
+import sh.kettu.kit.client.RemoteDesktopClient
 import sh.kettu.kit.client.SessionListDelta
 import sh.kettu.kit.client.TerminalClient
 import sh.kettu.kit.client.answerBotChannelGroup
 import sh.kettu.kit.client.answerBotChannelReply
 import sh.kettu.kit.client.answerBotMemoryProposal
+import sh.kettu.kit.client.answerBotTargetAccess
 import sh.kettu.kit.client.archiveBotChat
 import sh.kettu.kit.client.archiveBotRequests
 import sh.kettu.kit.client.archiveDoneBotRequests
@@ -66,6 +69,7 @@ import sh.kettu.kit.client.dismissUpdate
 import sh.kettu.kit.client.dispatchBot
 import sh.kettu.kit.client.downloadUpdate
 import sh.kettu.kit.client.exportBot
+import sh.kettu.kit.client.handoffToBot
 import sh.kettu.kit.client.moveBotHome
 import sh.kettu.kit.client.moveBotRequest
 import sh.kettu.kit.client.moveBotRequestToFront
@@ -79,7 +83,10 @@ import sh.kettu.kit.client.rotateBotWebhook
 import sh.kettu.kit.client.sendBotChat
 import sh.kettu.kit.client.setBotChatLevel
 import sh.kettu.kit.client.setBotDefaultChat
+import sh.kettu.kit.client.listAllAgentProviders
+import sh.kettu.kit.client.listProviders
 import sh.kettu.kit.client.listSshLeases
+import sh.kettu.kit.client.setAgentDefaultProvider
 import sh.kettu.kit.client.revokeSshLease
 import sh.kettu.kit.client.sshVault
 import sh.kettu.kit.client.unarchiveBotRequests
@@ -117,8 +124,14 @@ import sh.kettu.kit.client.updateStatus
 import sh.kettu.kit.client.watchLoad
 import sh.kettu.kit.core.HostChannel
 import sh.kettu.kit.core.HostRpcException
+import sh.kettu.kit.model.AgentDefaultProviderChoice
 import sh.kettu.kit.model.AgentOptions
+import sh.kettu.kit.model.AgentProviderRouting
+import sh.kettu.kit.model.AgentProvidersConfig
 import sh.kettu.kit.model.AgentStatus
+import sh.kettu.kit.model.HostModelProvider
+import sh.kettu.kit.model.ProviderProtocol
+import sh.kettu.kit.model.SessionProviderView
 import sh.kettu.kit.model.BotAvatar
 import sh.kettu.kit.model.BotChanges
 import sh.kettu.kit.model.BotChannelBinding
@@ -134,6 +147,8 @@ import sh.kettu.kit.model.BotDispatchParams
 import sh.kettu.kit.model.BotDraft
 import sh.kettu.kit.model.BotExportResult
 import sh.kettu.kit.model.BotGrantLevel
+import sh.kettu.kit.model.BotHandoffResult
+import sh.kettu.kit.model.BotHostProjectMode
 import sh.kettu.kit.model.BotHostTarget
 import sh.kettu.kit.model.BotList
 import sh.kettu.kit.model.BotMemoryProposal
@@ -142,6 +157,7 @@ import sh.kettu.kit.model.BotPairingCode
 import sh.kettu.kit.model.BotRequest
 import sh.kettu.kit.model.BotSendMainResult
 import sh.kettu.kit.model.BotSpaceList
+import sh.kettu.kit.model.BotTargetAccessDecision
 import sh.kettu.kit.model.BotView
 import sh.kettu.kit.model.BotWebhookInput
 import sh.kettu.kit.model.BotWebhookSecretResult
@@ -172,6 +188,7 @@ import sh.kettu.kit.model.PluginMentionDecl
 import sh.kettu.kit.model.PluginRefSource
 import sh.kettu.kit.model.Project
 import sh.kettu.kit.model.ProjectIcon
+import sh.kettu.kit.model.QuestionAnswer
 import sh.kettu.kit.model.SessionAttention
 import sh.kettu.kit.model.SessionDraft
 import sh.kettu.kit.model.SessionSummary
@@ -276,6 +293,10 @@ data class HostUiState(
     val noProject: NoProject? = null,
     val agents: List<AgentStatus> = emptyList(),
     val agentOptions: List<AgentOptions> = emptyList(),
+    /** Host model providers (`providers.list`), refreshed on connect and `providers.changed`. */
+    val providers: List<HostModelProvider> = emptyList(),
+    /** Per-agent model provider bindings and defaults (`agentProviders.listAll`). */
+    val agentProviders: Map<String, AgentProvidersConfig> = emptyMap(),
     /** Connection-scoped prepared session used by New Session to discover live model options. */
     val prepared: SessionSummary? = null,
     /** Increments on each fresh online connection so screens can re-open prepared sessions. */
@@ -629,9 +650,11 @@ class HostModel(
     val client = HostClient(channel)
     val terminals = TerminalClient(channel)
     val devices = MobileDeviceClient(channel)
+    val remoteDesktop = RemoteDesktopClient(channel)
 
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
     val botScreens = BotScreens(client, scope)
+    val deviceListWatcher = MobileDeviceListWatcher(devices, scope)
     private val hostCache = HostCache()
     private val browserTabsTracker = SessionBrowserTabsTracker()
     private val gitHubIssueCache = LinkedHashMap<String, IssueLookup>()
@@ -798,9 +821,11 @@ class HostModel(
             observeRemote(remote)
         } else {
             botScreens.reconnected()
+            deviceListWatcher.reconnected()
             scheduleRefresh()
             scheduleUpdateAdminRefresh()
             app?.onHostConnectedForPairing(this)
+            app?.onHostConnectedForThemes(this)
         }
     }
 
@@ -984,11 +1009,13 @@ class HostModel(
                 }
                 lastReportedShownIds = null
                 botScreens.reconnected()
+                deviceListWatcher.reconnected()
                 clearUnreadForVisibleBots()
                 scheduleRefresh()
                 scheduleUpdateAdminRefresh()
             } else {
                 botScreens.resumed()
+                deviceListWatcher.resumed()
                 clearUnreadForVisibleBots()
                 if (_state.value.updateStatus != null || _state.value.isRestartingForUpdate) {
                     scope.launch { refreshUpdateStatus() }
@@ -1007,8 +1034,10 @@ class HostModel(
             maybeBackfillDaemonAccount()
             preloadNotificationChoicesIfNeeded()
             app?.onHostConnectedForPairing(this)
+            app?.onHostConnectedForThemes(this)
         } else {
             botScreens.disconnected()
+            deviceListWatcher.disconnected()
             daemonBackfillJob?.cancel()
             daemonBackfillJob = null
             stayedOnlineSinceSync = false
@@ -1230,8 +1259,16 @@ class HostModel(
                     is HostEventMessage.McpCheckChanged,
                     is HostEventMessage.McpToolsChanged,
                     is HostEventMessage.MarketConnectionChanged,
+                    is HostEventMessage.ProvidersChanged,
+                    is HostEventMessage.AgentProvidersChanged,
                     is HostEventMessage.Other,
                     -> false
+                }
+                if (parsed is HostEventMessage.ProvidersChanged) {
+                    scope.launch { refreshProviders() }
+                }
+                if (parsed is HostEventMessage.AgentProvidersChanged) {
+                    scope.launch { refreshAgentProviders() }
                 }
                 if (parsed is HostEventMessage.BrowserTabs) {
                     browserTabsTracker.applyEvent(parsed.sessionId, parsed.tabs)
@@ -1298,6 +1335,9 @@ class HostModel(
                     runCatching { model.handleHostEvent(parsed) }
                 }
                 if (parsed is HostEventMessage.Other) {
+                    if (parsed.type == "devices.restarted") {
+                        deviceListWatcher.onDevicesRestarted()
+                    }
                     val hostLoad = HostLoad.fromEvent(parsed.json)
                     if (hostLoad != null) {
                         recordLoad(hostLoad)
@@ -1308,6 +1348,7 @@ class HostModel(
                         is HostAdminEvent.UpdatesChanged -> applyUpdateStatus(adminEvent.status)
                         is HostAdminEvent.SettingsChanged -> applyCloudEnabled(adminEvent.settings.cloudEnabled)
                         is HostAdminEvent.DiagnosticsChanged -> applyDiagnosticsStatus(adminEvent.status)
+                        is HostAdminEvent.ThemesChanged -> app?.onHostThemesChanged(this@HostModel, adminEvent.themes)
                         is HostAdminEvent.Discovery,
                         is HostAdminEvent.DeviceJoined,
                         -> app?.onHostAdminPairingEvent(this@HostModel, adminEvent)
@@ -1375,6 +1416,8 @@ class HostModel(
             val optionsDeferred = async { runCatching { client.agentOptions() } }
             val tasksDeferred = async { runCatching { client.tasks() } }
             val botsDeferred = async { runCatching { client.bots() } }
+            val providersDeferred = async { runCatching { client.listProviders() } }
+            val agentProvidersDeferred = async { runCatching { client.listAllAgentProviders() } }
             FetchedLists(
                 sessions = sessionsDeferred.await(),
                 projects = projectsDeferred.await(),
@@ -1383,6 +1426,8 @@ class HostModel(
                 options = optionsDeferred.await(),
                 tasks = tasksDeferred.await(),
                 bots = botsDeferred.await(),
+                providers = providersDeferred.await(),
+                agentProviders = agentProvidersDeferred.await(),
             )
         }
 
@@ -1452,6 +1497,16 @@ class HostModel(
                 }
             }
         }
+        val loadedProviders = fetched.providers.getOrNull()
+        val loadedAgentProviders = fetched.agentProviders.getOrNull()
+        if (loadedProviders != null || loadedAgentProviders != null) {
+            _state.update { cur ->
+                cur.copy(
+                    providers = loadedProviders ?: cur.providers,
+                    agentProviders = loadedAgentProviders ?: cur.agentProviders,
+                )
+            }
+        }
 
         hasLiveLists = true
         val syncedAt = nowMs()
@@ -1476,7 +1531,76 @@ class HostModel(
         val options: Result<List<AgentOptions>>,
         val tasks: Result<List<TaskSummary>>,
         val bots: Result<BotList>,
+        val providers: Result<List<HostModelProvider>>,
+        val agentProviders: Result<Map<String, AgentProvidersConfig>>,
     )
+
+    /** Bound provider resolved for an agent with its upstream protocol and optional legacy main model. */
+    data class BoundProvider(
+        val provider: HostModelProvider,
+        val protocol: ProviderProtocol,
+        val mainModel: String,
+    )
+
+    /** Refreshes cached model providers from `providers.list`. */
+    suspend fun refreshProviders() {
+        if (!isOnline) return
+        runCatching { client.listProviders() }.onSuccess { loaded ->
+            _state.update { it.copy(providers = loaded) }
+        }
+    }
+
+    /** Refreshes cached agent-provider bindings from `agentProviders.listAll`. */
+    suspend fun refreshAgentProviders() {
+        if (!isOnline) return
+        runCatching { client.listAllAgentProviders() }.onSuccess { loaded ->
+            _state.update { it.copy(agentProviders = loaded) }
+        }
+    }
+
+    fun providerById(providerId: String): HostModelProvider? =
+        _state.value.providers.firstOrNull { it.id == providerId }
+
+    fun agentProviderConfig(agentId: String): AgentProvidersConfig =
+        _state.value.agentProviders[agentId] ?: AgentProvidersConfig()
+
+    fun boundProviders(agentId: String): List<BoundProvider> {
+        if (!AgentProviderRouting.supportsModelProviders(agentId)) return emptyList()
+        val byId = _state.value.providers.associateBy { it.id }
+        val config = agentProviderConfig(agentId)
+        val out = mutableListOf<BoundProvider>()
+        for (binding in config.bindings) {
+            val provider = byId[binding.providerId] ?: continue
+            val proto = AgentProviderRouting.resolveRoute(agentId, provider, binding).upstreamProtocolOrNull ?: continue
+            out.add(BoundProvider(provider = provider, protocol = proto, mainModel = binding.mainModel))
+        }
+        return out
+    }
+
+    fun defaultProviderView(agentId: String): SessionProviderView? {
+        val selection = agentProviderConfig(agentId).defaultSelection ?: return null
+        if (!selection.isProvider) return null
+        val providerId = selection.providerId ?: return null
+        val bound = boundProviders(agentId).firstOrNull { it.provider.id == providerId } ?: return null
+        val model = selection.model?.takeIf { it.isNotBlank() }
+            ?: bound.mainModel.takeIf { it.isNotBlank() }
+            ?: bound.provider.models.firstOrNull { it.enabled }?.id
+            ?: bound.provider.models.firstOrNull()?.id
+            ?: return null
+        return SessionProviderView(providerId = providerId, model = model, protocol = bound.protocol)
+    }
+
+    fun rememberAgentModelSelection(agentId: String, choice: AgentDefaultProviderChoice) {
+        scope.launch {
+            runCatching { client.setAgentDefaultProvider(agentId, choice) }.onSuccess { updated ->
+                if (updated != null) {
+                    _state.update { cur ->
+                        cur.copy(agentProviders = cur.agentProviders + (agentId to updated))
+                    }
+                }
+            }
+        }
+    }
 
     private fun publishCache() {
         val visibleAgents = hostCache.agents.filter { it.disabled != true && it.hidden != true }
@@ -1585,6 +1709,24 @@ class HostModel(
      * with the notification; Deny reads the request's own options first, since agents name them
      * differently. An answer that does not get through is said in a notification of its own.
      */
+    /** Sends an inline notification question reply or concise option choice to this computer. */
+    fun answerQuestionFromNotification(sessionId: String, requestId: String, answer: QuestionAnswer) {
+        val computerName = _state.value.name
+        answers.send(
+            sessionId = sessionId,
+            requestId = requestId,
+            allows = false,
+            call = { it.respondToQuestions(sessionId, requestId, listOf(answer)) },
+            onFailed = {
+                app?.notifications?.showAnswerNotSent(
+                    hostId = id,
+                    sessionId = sessionId,
+                    text = KettuStrings.tf("%@ didn't get your answer. Open the request to answer it.", computerName),
+                )
+            },
+        )
+    }
+
     fun answerFromNotification(sessionId: String, requestId: String, allowOptionId: String?, allow: Boolean) {
         val notSent = { words: String -> app?.notifications?.showAnswerNotSent(id, sessionId, words) }
         // A notification posted before verification was turned on may still offer Allow.
@@ -2376,18 +2518,37 @@ class HostModel(
             targets
         }
 
-    /** Sends a prompt (and optional attachment content blocks) to a Bot's isolated main conversation. */
+    /** Sends a prompt (and optional attachment content blocks / start overrides) to a Bot's isolated main conversation. */
     suspend fun sendBotMain(
         botId: String,
         text: String,
         content: List<UserContent>? = null,
+        start: BotChatStart? = null,
     ): Result<BotSendMainResult> =
         runCatching {
-            val result = client.sendBotMain(botId = botId, text = text, content = content)
+            val result = client.sendBotMain(botId = botId, text = text, content = content, start = start)
             hostCache.apply(HostEventMessage.BotChanged(result.bot))
             publishCache()
             persistLists()
             result
+        }
+
+    /** Hands off a prompt from a regular session to a Bot (`bots.handoff`). */
+    suspend fun handoffToBot(
+        botId: String,
+        sessionId: String,
+        text: String,
+        contextSummary: String? = null,
+    ): Result<BotHandoffResult> =
+        runCatching {
+            client.handoffToBot(
+                botId = botId,
+                sessionId = sessionId,
+                text = text,
+                contextSummary = contextSummary,
+            )
+        }.onFailure { err ->
+            if (err is CancellationException) throw err
         }
 
     /** Pauses or resumes a Bot on this host and updates cached state immediately. */
@@ -2956,6 +3117,27 @@ class HostModel(
         publishCache()
         persistLists()
         updated
+    }
+
+    /** Answers an in-session Bot target access card (`sessions.answerBotTargetAccess`). */
+    suspend fun answerBotTargetAccess(
+        sessionId: String,
+        entryId: String,
+        decision: BotTargetAccessDecision,
+        projectMode: BotHostProjectMode? = null,
+        projectPaths: List<String>? = null,
+        level: BotGrantLevel? = null,
+        registerProject: Boolean? = null,
+    ): Result<Unit> = runCatching {
+        client.answerBotTargetAccess(
+            sessionId = sessionId,
+            entryId = entryId,
+            decision = decision,
+            projectMode = projectMode,
+            projectPaths = projectPaths,
+            level = level,
+            registerProject = registerProject,
+        )
     }
 
     /** Creates a Bot webhook and returns its one-time signing secret (`bots.webhookCreate`). */

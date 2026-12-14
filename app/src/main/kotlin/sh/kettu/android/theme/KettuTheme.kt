@@ -18,8 +18,11 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.ExperimentalTextApi
 import androidx.compose.ui.text.PlatformTextStyle
@@ -36,12 +39,21 @@ import androidx.compose.ui.unit.sp
 import sh.kettu.android.R
 import sh.kettu.android.system.KettuAppIcon
 import sh.kettu.android.ui.common.KettuPressIndication
+import sh.kettu.kit.model.KettuColorModePolicy
+import sh.kettu.kit.model.KettuColorModePreference
+import sh.kettu.kit.model.KettuResolvedRadii
 
 /** In-app appearance mode (follow system, light, or dark). */
 enum class AppearanceMode(val key: String) {
     System("system"),
     Light("light"),
     Dark("dark");
+
+    fun toPolicyPreference(): KettuColorModePreference = when (this) {
+        System -> KettuColorModePreference.SYSTEM
+        Light -> KettuColorModePreference.LIGHT
+        Dark -> KettuColorModePreference.DARK
+    }
 
     companion object {
         fun fromKey(key: String?): AppearanceMode = entries.firstOrNull { it.key == key } ?: System
@@ -214,6 +226,67 @@ val LocalLanguageVersion = staticCompositionLocalOf { 0 }
 /** Active user-selected app icon propagated to brand icon surfaces. */
 val LocalKettuAppIcon = staticCompositionLocalOf { KettuAppIcon.Default }
 
+/** True inside trust, pairing, sign-in, security, and recovery surfaces where themes never apply. */
+val LocalProtectedSurface = staticCompositionLocalOf { false }
+
+private fun kettuMaterialTypography(themeFonts: ActiveThemeFonts): Typography {
+    val uiFamily = themeFonts.ui
+    val headingFamily = themeFonts.heading ?: uiFamily
+    val proseFamily = themeFonts.prose ?: uiFamily
+    if (uiFamily == null && headingFamily == null && proseFamily == null) return KettuMaterialTypography
+    fun TextStyle.withFamily(family: FontFamily?): TextStyle =
+        if (family != null) copy(fontFamily = family) else this
+    return Typography(
+        displayLarge = KettuMaterialTypography.displayLarge.withFamily(headingFamily),
+        displayMedium = KettuMaterialTypography.displayMedium.withFamily(headingFamily),
+        displaySmall = KettuMaterialTypography.displaySmall.withFamily(headingFamily),
+        headlineLarge = KettuMaterialTypography.headlineLarge.withFamily(headingFamily),
+        headlineMedium = KettuMaterialTypography.headlineMedium.withFamily(headingFamily),
+        headlineSmall = KettuMaterialTypography.headlineSmall.withFamily(headingFamily),
+        titleLarge = KettuMaterialTypography.titleLarge.withFamily(headingFamily),
+        titleMedium = KettuMaterialTypography.titleMedium.withFamily(uiFamily),
+        titleSmall = KettuMaterialTypography.titleSmall.withFamily(uiFamily),
+        bodyLarge = KettuMaterialTypography.bodyLarge.withFamily(proseFamily),
+        bodyMedium = KettuMaterialTypography.bodyMedium.withFamily(proseFamily),
+        bodySmall = KettuMaterialTypography.bodySmall.withFamily(uiFamily),
+        labelLarge = KettuMaterialTypography.labelLarge.withFamily(uiFamily),
+        labelMedium = KettuMaterialTypography.labelMedium.withFamily(uiFamily),
+        labelSmall = KettuMaterialTypography.labelSmall.withFamily(uiFamily),
+    )
+}
+
+private fun buildMaterialColorScheme(colors: KettuColors) = if (colors.isDark) {
+    darkColorScheme(
+        primary = colors.control,
+        onPrimary = colors.onFill,
+        secondary = colors.fox,
+        background = colors.app,
+        onBackground = colors.ink,
+        surface = colors.card,
+        onSurface = colors.ink,
+        surfaceVariant = colors.subtle,
+        onSurfaceVariant = colors.ink2,
+        outline = colors.line,
+        outlineVariant = colors.lineSubtle,
+        error = colors.dangerStrong,
+    )
+} else {
+    lightColorScheme(
+        primary = colors.control,
+        onPrimary = colors.onFill,
+        secondary = colors.fox,
+        background = colors.app,
+        onBackground = colors.ink,
+        surface = colors.card,
+        onSurface = colors.ink,
+        surfaceVariant = colors.subtle,
+        onSurfaceVariant = colors.ink2,
+        outline = colors.line,
+        outlineVariant = colors.lineSubtle,
+        error = colors.dangerStrong,
+    )
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun KettuTheme(
@@ -221,47 +294,51 @@ fun KettuTheme(
     textSizeStep: TextSizeStep? = null,
     languageVersion: Int = 0,
     appIcon: KettuAppIcon = KettuAppIcon.Default,
+    themeStore: ThemeStore? = null,
     systemDarkTheme: Boolean = isSystemInDarkTheme(),
     content: @Composable () -> Unit,
 ) {
-    val isDark = when (appearance) {
-        AppearanceMode.System -> systemDarkTheme
-        AppearanceMode.Light -> false
-        AppearanceMode.Dark -> true
-    }
-    val colors = if (isDark) DarkKettuColors else LightKettuColors
-    val m3Scheme = if (isDark) {
-        darkColorScheme(
-            primary = colors.control,
-            onPrimary = colors.onFill,
-            secondary = colors.fox,
-            background = colors.app,
-            onBackground = colors.ink,
-            surface = colors.card,
-            onSurface = colors.ink,
-            surfaceVariant = colors.subtle,
-            onSurfaceVariant = colors.ink2,
-            outline = colors.line,
-            outlineVariant = colors.lineSubtle,
-            error = colors.dangerStrong,
-        )
-    } else {
-        lightColorScheme(
-            primary = colors.control,
-            onPrimary = colors.onFill,
-            secondary = colors.fox,
-            background = colors.app,
-            onBackground = colors.ink,
-            surface = colors.card,
-            onSurface = colors.ink,
-            surfaceVariant = colors.subtle,
-            onSurfaceVariant = colors.ink2,
-            outline = colors.line,
-            outlineVariant = colors.lineSubtle,
-            error = colors.dangerStrong,
-        )
-    }
+    val context = LocalContext.current
+    val resolvedStore = themeStore ?: remember(context) { ThemeStore.getInstance(context) }
+    val themeState by resolvedStore.state.collectAsState()
+    val systemDark = systemDarkTheme
 
+    // Single-mode themes pin the effective color mode while keeping user's own preference intact.
+    val modePolicy = remember(appearance, themeState.pinnedMode) {
+        KettuColorModePolicy(
+            userPreference = appearance.toPolicyPreference(),
+            pinnedMode = themeState.pinnedMode,
+        )
+    }
+    val isDark = modePolicy.isDark(systemIsDark = systemDark)
+
+    val resolvedTheme = remember(
+        isDark,
+        themeState.selectedId,
+        themeState.installed,
+        themeState.activeSnapshot,
+        themeState.brokenActiveTheme,
+        themeState.generation,
+    ) {
+        themeState.resolveTheme(isDark = isDark)
+    }
+    val colors = remember(isDark, resolvedTheme) {
+        val base = if (isDark) DarkKettuColors else LightKettuColors
+        base.withThemeOverrides(resolvedTheme.colors)
+    }
+    val activeFonts = remember(resolvedTheme.fonts, themeState.cachedAssets, themeState.fontPreference) {
+        ThemeFontLoader.resolve(
+            resolved = resolvedTheme.fonts,
+            cachedAssets = themeState.cachedAssets,
+            userFontPref = themeState.fontPreference,
+        )
+    }
+    val typography = remember(activeFonts) {
+        kettuMaterialTypography(activeFonts)
+    }
+    val m3Scheme = remember(colors) { buildMaterialColorScheme(colors) }
+
+    // Text size stays strictly controlled by the user's Appearance setting; themes never override it.
     val currentDensity = LocalDensity.current
     val effectiveDensity = if (textSizeStep != null) {
         Density(density = currentDensity.density, fontScale = textSizeStep.scale)
@@ -275,15 +352,57 @@ fun KettuTheme(
 
     CompositionLocalProvider(
         LocalKettuColors provides colors,
+        LocalKettuRadii provides resolvedTheme.radii,
+        LocalActiveThemeFonts provides activeFonts,
+        LocalThemeStore provides resolvedStore,
+        LocalFontPreference provides themeState.fontPreference,
+        LocalProtectedSurface provides false,
         LocalDensity provides effectiveDensity,
         LocalLanguageVersion provides languageVersion,
         LocalKettuAppIcon provides appIcon,
     ) {
         MaterialTheme(
             colorScheme = m3Scheme,
-            typography = KettuMaterialTypography,
+            typography = typography,
         ) {
             // Provided inside MaterialTheme so M3's default ripple does not override KettuPressIndication.
+            CompositionLocalProvider(
+                LocalIndication provides pressIndication,
+                LocalRippleConfiguration provides rippleConfig,
+                content = content,
+            )
+        }
+    }
+}
+
+/**
+ * Forces built-in Kettu palette, radii, and typography (following only light/dark color mode)
+ * for trust, pairing approval, sign-in, security lock, destructive confirmation, and broken-theme
+ * recovery surfaces so third-party themes cannot obscure or spoof critical actions.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun KettuProtectedSurface(
+    content: @Composable () -> Unit,
+) {
+    val isDark = Palette.colors.isDark
+    val builtInColors = if (isDark) DarkKettuColors else LightKettuColors
+    val m3Scheme = remember(isDark) { buildMaterialColorScheme(builtInColors) }
+    val pressIndication = remember(builtInColors.hover) { KettuPressIndication(builtInColors.hover) }
+    val rippleConfig = remember(builtInColors.ink) {
+        RippleConfiguration(color = builtInColors.ink, rippleAlpha = KettuSubtleRippleAlpha)
+    }
+
+    CompositionLocalProvider(
+        LocalProtectedSurface provides true,
+        LocalKettuColors provides builtInColors,
+        LocalKettuRadii provides KettuResolvedRadii.BUILT_IN,
+        LocalActiveThemeFonts provides ActiveThemeFonts.BUILT_IN,
+    ) {
+        MaterialTheme(
+            colorScheme = m3Scheme,
+            typography = KettuMaterialTypography,
+        ) {
             CompositionLocalProvider(
                 LocalIndication provides pressIndication,
                 LocalRippleConfiguration provides rippleConfig,

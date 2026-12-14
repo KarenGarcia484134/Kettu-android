@@ -34,6 +34,7 @@ import sh.kettu.kit.model.MarketPublishEntry
 import sh.kettu.kit.model.MarketServer
 import sh.kettu.kit.model.MarketSkill
 import sh.kettu.kit.model.McpSpec
+import sh.kettu.kit.model.MediaRead
 import sh.kettu.kit.model.MemoryDraft
 import sh.kettu.kit.model.MemoryScope
 import sh.kettu.kit.model.MobileDeviceInput
@@ -56,6 +57,7 @@ import sh.kettu.kit.model.TaskStart
 import sh.kettu.kit.model.UsageScope
 import sh.kettu.kit.model.UserContent
 import sh.kettu.kit.model.WorkflowSuggestion
+import sh.kettu.kit.remote.Base64Url
 import java.util.Base64
 
 class HostClientProtocolTest {
@@ -704,6 +706,96 @@ class HostClientProtocolTest {
         val afterPutBackState = sh.kettu.kit.model.ThreadState.fromSnapshot(afterPutBackSnap)
         assertEquals(2, afterPutBackState.entries.size)
         assertNull(afterPutBackState.session.rewound)
+    }
+
+    @Test
+    fun `MediaRead fromJson decodes RemoteChannel $bytes Base64Url stream objects, Base64 strings, and Buffer payloads`() = runTest {
+        // Bytes chosen so Base64Url.encode produces both '-' and '_' without '=' padding.
+        val expected = byteArrayOf(
+            0x89.toByte(), 0x50, 0x4E,
+            0xFB.toByte(), 0xEF.toByte(), 0xFF.toByte(),
+            0x47, 0x01,
+        )
+        val encodedUrl = Base64Url.encode(expected)
+        assertTrue('-' in encodedUrl && '_' in encodedUrl, "Expected URL-safe Base64 characters in $encodedUrl")
+
+        val streamChannel = FixtureChannel().respondJson(
+            "media.read",
+            """
+            {
+              "kind": "granted",
+              "media": { "name": "preview.png", "kind": "image", "mimeType": "image/png", "size": ${expected.size}, "width": 2, "height": 2 },
+              "offset": 0,
+              "length": ${expected.size},
+              "bytes": { "${'$'}bytes": "$encodedUrl", "size": ${expected.size} }
+            }
+            """.trimIndent(),
+        )
+        val fromStream = HostClient(streamChannel).readMedia("/work/app", "preview.png")
+        assertTrue(fromStream is MediaRead.Granted)
+        val grantedStream = fromStream as MediaRead.Granted
+        assertEquals("preview.png", grantedStream.media.name)
+        assertEquals(0, grantedStream.offset)
+        assertEquals(expected.size, grantedStream.length)
+        assertArrayEquals(expected, grantedStream.bytes)
+
+        val bufferJson = KettuJson.parseToJsonElement(
+            """
+            {
+              "kind": "granted",
+              "media": { "name": "buf.png", "kind": "image", "mimeType": "image/png", "size": 3 },
+              "offset": 0,
+              "length": 3,
+              "bytes": { "type": "Buffer", "data": [137, 80, 78] }
+            }
+            """.trimIndent(),
+        ).jsonObject
+        val fromBuffer = MediaRead.fromJson(bufferJson) as MediaRead.Granted
+        assertArrayEquals(byteArrayOf(0x89.toByte(), 0x50, 0x4E), fromBuffer.bytes)
+
+        val plainB64Json = KettuJson.parseToJsonElement(
+            """
+            {
+              "kind": "granted",
+              "media": { "name": "plain.png", "kind": "image", "mimeType": "image/png", "size": ${expected.size} },
+              "offset": 0,
+              "length": ${expected.size},
+              "bytes": "${Base64.getEncoder().encodeToString(expected)}"
+            }
+            """.trimIndent(),
+        ).jsonObject
+        val fromPlain = MediaRead.fromJson(plainB64Json) as MediaRead.Granted
+        assertArrayEquals(expected, fromPlain.bytes)
+
+        val emptyStreamJson = KettuJson.parseToJsonElement(
+            """
+            {
+              "kind": "granted",
+              "media": { "name": "empty.png", "kind": "image", "mimeType": "image/png", "size": 0 },
+              "offset": 0,
+              "length": 0,
+              "bytes": { "${'$'}bytes": "", "size": 0 }
+            }
+            """.trimIndent(),
+        ).jsonObject
+        val fromEmpty = MediaRead.fromJson(emptyStreamJson) as MediaRead.Granted
+        assertEquals(0, fromEmpty.bytes.size)
+
+        for (badBytes in listOf("""{}""", """{ "${'$'}bytes": "!!!not-base64!!!" }""", """null""", """123""")) {
+            val badJson = KettuJson.parseToJsonElement(
+                """
+                {
+                  "kind": "granted",
+                  "media": { "name": "bad.png", "kind": "image", "mimeType": "image/png", "size": 3 },
+                  "offset": 0,
+                  "length": 3,
+                  "bytes": $badBytes
+                }
+                """.trimIndent(),
+            ).jsonObject
+            val err = assertThrows(HostRpcException::class.java) { MediaRead.fromJson(badJson) }
+            assertEquals("internal", err.code)
+        }
     }
 
     private val UserContent.kindName: String

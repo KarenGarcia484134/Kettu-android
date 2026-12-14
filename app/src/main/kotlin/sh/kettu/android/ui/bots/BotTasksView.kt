@@ -1,4 +1,5 @@
 package sh.kettu.android.ui.bots
+import sh.kettu.android.ui.common.topSafeInsetPadding
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -17,7 +18,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -642,7 +642,11 @@ private fun BotGrantAskRow(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             KettuIconView(
-                icon = if (ask.ssh != null) KettuIcon.Server else KettuIcon.FolderOpen,
+                icon = when {
+                    ask.ssh != null -> KettuIcon.Server
+                    ask.registerProjectOnly -> KettuIcon.FolderAdd
+                    else -> KettuIcon.FolderOpen
+                },
                 size = 17.dp,
                 tint = colors.att,
             )
@@ -655,7 +659,11 @@ private fun BotGrantAskRow(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = KettuStrings.t("Asking for access · tap to review in chat"),
+                    text = if (ask.registerProjectOnly) {
+                        KettuStrings.t("Register folder as project · tap to review in chat")
+                    } else {
+                        KettuStrings.t("Asking for access · tap to review in chat")
+                    },
                     style = KettuType.tag,
                     color = colors.ink3,
                 )
@@ -1221,7 +1229,7 @@ fun BotDoneIssuesScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(colors.app)
-                .statusBarsPadding(),
+                .topSafeInsetPadding(),
         ) {
             Row(
                 modifier = Modifier
@@ -1377,7 +1385,7 @@ fun BotTaskDetailScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(colors.app)
-                .statusBarsPadding(),
+                .topSafeInsetPadding(),
         ) {
             Row(
                 modifier = Modifier
@@ -1793,7 +1801,7 @@ fun BotWorkRecordScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(colors.app)
-                .statusBarsPadding(),
+                .topSafeInsetPadding(),
         ) {
             Row(
                 modifier = Modifier

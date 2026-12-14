@@ -1078,6 +1078,7 @@ internal fun registerMarketplaceDemo(channel: FixtureChannel, nowMs: Double) {
 
     channel.handle("market.connect") { params ->
         val serverId = params.str("serverId").orEmpty()
+        val openOnHost = params.bool("openOnHost") == true
         if (serverId.contains("github")) {
             buildJsonObject {
                 put("loginId", "demo-login-gh")
@@ -1091,8 +1092,12 @@ internal fun registerMarketplaceDemo(channel: FixtureChannel, nowMs: Double) {
                 put("loginId", "demo-login-browser")
                 put("kind", "browser")
                 put("url", "https://figma.com/oauth")
+                if (openOnHost) put("openedOnHost", true)
             }
         }
+    }
+    channel.handle("market.openConnect") { _ ->
+        buildJsonObject { put("opened", true) }
     }
     channel.respondOk("market.cancelConnect")
     channel.respondOk("market.disconnect")
