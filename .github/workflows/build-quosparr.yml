@@ -54,11 +54,12 @@ jobs:
           SKIP_TESTS: ${{ inputs.skip_tests }}
         run: |
           set -euo pipefail
-          if [ "${SKIP_TESTS:-false}" = "true" ]; then
-            ./gradlew :app:assembleRelease --no-daemon
-          else
-            ./gradlew :kettu-kit:test :app:testDebugUnitTest :app:assembleRelease --no-daemon
+          # Run Debug unit tests and Release assembly sequentially with a larger Kotlin daemon heap
+          # so compileDebugKotlin and compileReleaseKotlin never compete for Kotlin daemon memory.
+          if [ "${SKIP_TESTS:-false}" != "true" ]; then
+            ./gradlew :kettu-kit:test :app:testDebugUnitTest --no-daemon -Dkotlin.daemon.jvmargs=-Xmx6g
           fi
+          ./gradlew :app:assembleRelease --no-daemon -Dkotlin.daemon.jvmargs=-Xmx6g
 
       - name: Align and sign APK
         env:
