@@ -1,7 +1,7 @@
 // 从桌面端 React Agent 标志自动生成 Android 端 Kotlin 矢量图层定义（AgentMarkArt.kt）
 // 用法：node tools/agent-marks/generate.mjs <Kettu 仓库路径>
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -222,7 +222,7 @@ function collectDefs(node, defs) {
             opacity: num(s.attrs['stop-opacity'], 1),
           })),
       }
-    } else if (child.name === 'mask') {
+    } else if (child.name === 'mask' || child.name === 'clipPath' || child.name === 'clippath') {
       defs.masks[a.id] = child.children.map((c) => geometry(c)).join('')
     } else if (child.name === 'filter') {
       const blur = child.children.find((c) => c.name === 'feGaussianBlur')
@@ -240,7 +240,7 @@ function flatten(svg) {
   const layers = []
 
   function walk(node, state, ctm, opacity, blur, clip) {
-    if (node.name === 'defs' || node.name === 'mask' || node.name === 'filter' || node.name === '#text') return
+    if (node.name === 'defs' || node.name === 'mask' || node.name === 'clipPath' || node.name === 'clippath' || node.name === 'filter' || node.name === '#text') return
     const a = node.attrs
     const own = { ...state }
     for (const key of Object.keys(INHERITED)) if (a[key] != null) own[key] = a[key]
@@ -257,6 +257,10 @@ function flatten(svg) {
     if (a.mask) {
       const id = a.mask.match(/^url\(#(.+)\)$/)[1]
       shapeClip = { d: defs.masks[id], m: ctm }
+    } else if (a['clip-path'] || a.clipPath) {
+      const ref = a['clip-path'] ?? a.clipPath
+      const id = ref.match(/^url\(#(.+)\)$/)[1]
+      shapeClip = { d: defs.masks[id], m: here }
     }
     if (node.name === 'svg' || node.name === 'g') {
       for (const child of node.children) walk(child, own, node.name === 'svg' ? ctm : here, alpha, shapeBlur, shapeClip)
@@ -336,7 +340,12 @@ if (allTexts.length) {
   const dir = mkdtempSync(join(tmpdir(), 'kettu-marks-'))
   const input = join(dir, 'texts.json')
   writeFileSync(input, JSON.stringify(allTexts))
-  const textSwift = resolve(root, '../../ios/tools/agent-marks/text.swift')
+  const textSwift = [
+    resolve(root, '../Kettu-ios/tools/agent-marks/text.swift'),
+    resolve(root, '../ios/tools/agent-marks/text.swift'),
+    resolve(root, '../../ios/tools/agent-marks/text.swift'),
+  ].find((p) => existsSync(p))
+  if (!textSwift) throw new Error('Could not locate iOS tools/agent-marks/text.swift')
   const outlines = JSON.parse(execFileSync('swift', [textSwift, input], { encoding: 'utf8' }))
   allTexts.forEach((item, i) => (item.d = outlines[i]))
 }
