@@ -1,17 +1,27 @@
 package sh.kettu.android.theme
 
+import android.app.UiModeManager
+import android.content.Context
+import android.database.ContentObserver
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -24,6 +34,7 @@ import androidx.compose.ui.graphics.TileMode
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -92,6 +103,8 @@ fun ThemeBackgroundLayer(
     val context = LocalContext.current
     val animationsEnabled = remember(context) { isSystemAnimationEnabled(context) }
     val reduceMotion = !animationsEnabled
+    val reduceTransparency = rememberReduceTransparencyEnabled(context)
+    val density = LocalDensity.current.density
     val mode = if (colors.isDark) KettuThemeMode.DARK else KettuThemeMode.LIGHT
 
     val resolved: KettuResolvedBackground = remember(
@@ -99,15 +112,17 @@ fun ThemeBackgroundLayer(
         themeState.installed,
         themeState.activeSnapshot,
         themeState.brokenActiveTheme,
+        themeState.optionValuesByTheme,
         themeState.generation,
         mode,
+        reduceTransparency,
         reduceMotion,
         region,
         fallbackRegion,
     ) {
         val full = themeState.resolveTheme(
             isDark = colors.isDark,
-            reduceTransparency = false,
+            reduceTransparency = reduceTransparency,
             reduceMotion = reduceMotion,
         )
         full.backgrounds[region] ?: fallbackRegion?.let { full.backgrounds[it] }
@@ -141,8 +156,13 @@ fun ThemeBackgroundLayer(
 
     Box(modifier = modifier.fillMaxSize().clipToBounds()) {
         if (resolved.fit == KettuThemeBackgroundFit.TILE) {
-            val brush = remember(loaded) {
-                ShaderBrush(ImageShader(loaded, TileMode.Repeated, TileMode.Repeated))
+            val tileScale = tiledBackgroundScale(density)
+            val brush = remember(loaded, tileScale) {
+                val shader = ImageShader(loaded, TileMode.Repeated, TileMode.Repeated)
+                if (tileScale != 1f) {
+                    shader.setLocalMatrix(Matrix().apply { setScale(tileScale, tileScale) })
+                }
+                ShaderBrush(shader)
             }
             Canvas(modifier = imageModifier) {
                 drawRect(brush = brush)
@@ -188,3 +208,49 @@ private fun parseBackgroundAlignment(position: String): Alignment =
         "bottom right", "right bottom" -> Alignment.BottomEnd
         else -> Alignment.Center
     }
+
+/**
+ * Scale factor converting logical px tile dimensions in theme manifests into physical pixels for
+ * [ImageShader] so tiled patterns render at consistent dp dimensions across display densities.
+ */
+internal fun tiledBackgroundScale(density: Float): Float =
+    if (density.isFinite() && density > 0f) density else 1f
+
+/**
+ * Checks Android accessibility and display settings indicating reduced transparency / blur or
+ * high-contrast reading preferences (`disable_window_blurs`, `accessibility_reduce_transparency`,
+ * `high_text_contrast_enabled`, or Android 14+ high UI contrast).
+ */
+internal fun isSystemReduceTransparencyEnabled(context: Context): Boolean = runCatching {
+    val cr = context.contentResolver
+    if (Settings.Global.getInt(cr, "disable_window_blurs", 0) == 1) return@runCatching true
+    if (Settings.Secure.getInt(cr, "accessibility_reduce_transparency", 0) == 1) return@runCatching true
+    if (Settings.Secure.getInt(cr, "high_text_contrast_enabled", 0) == 1) return@runCatching true
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        val contrast = context.getSystemService(UiModeManager::class.java)?.contrast ?: 0f
+        if (contrast >= 0.75f) return@runCatching true
+    }
+    false
+}.getOrDefault(false)
+
+@Composable
+private fun rememberReduceTransparencyEnabled(context: Context): Boolean {
+    var reduced by remember(context) { mutableStateOf(isSystemReduceTransparencyEnabled(context)) }
+    DisposableEffect(context) {
+        val cr = context.contentResolver
+        val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+            override fun onChange(selfChange: Boolean) {
+                reduced = isSystemReduceTransparencyEnabled(context)
+            }
+        }
+        runCatching {
+            cr.registerContentObserver(Settings.Global.getUriFor("disable_window_blurs"), false, observer)
+            cr.registerContentObserver(Settings.Secure.getUriFor("accessibility_reduce_transparency"), false, observer)
+            cr.registerContentObserver(Settings.Secure.getUriFor("high_text_contrast_enabled"), false, observer)
+        }
+        onDispose {
+            runCatching { cr.unregisterContentObserver(observer) }
+        }
+    }
+    return reduced
+}

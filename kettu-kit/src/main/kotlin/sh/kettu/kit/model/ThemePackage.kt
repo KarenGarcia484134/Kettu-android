@@ -6,6 +6,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 import java.io.ByteArrayInputStream
@@ -50,15 +51,35 @@ object KettuThemePath {
         "meta", "link", "base", "form", "input", "button", "textarea", "select", "audio",
         "video", "html", "body", "head", "handler", "listener",
     )
-    private val DANGEROUS_URI = Regex("""^(?:javascript|vbscript|data|http|https|file|blob|ftp):|^//""", RegexOption.IGNORE_CASE)
-    private val SVG_TAG_OPEN = Regex("""<\s*([A-Za-z][A-Za-z0-9:_-]*)""")
-    private val SVG_EVENT_ATTR = Regex("""\s+on[a-z]+\s*=""", RegexOption.IGNORE_CASE)
-    private val SVG_URL_ATTR = Regex(
-        """\b(?:href|xlink:href|src|action|formaction|from|to|values|by)\s*=\s*(?:"([^"]*)"|'([^']*)')""",
-        RegexOption.IGNORE_CASE,
+    private val SVG_URL_ATTRS = setOf(
+        "href", "xlink:href", "src", "action", "formaction", "from", "to", "values", "by",
     )
-    private val SVG_URL_CALL = Regex("""url\s*\(([^)]*)\)""", RegexOption.IGNORE_CASE)
+    private val ALLOWED_SVG_XMLNS = setOf(
+        "http://www.w3.org/2000/svg",
+        "http://www.w3.org/1999/xlink",
+        "http://www.w3.org/XML/1998/namespace",
+    )
+    private val ALLOWED_SVG_CSS_AT_RULES = setOf(
+        "media", "supports", "container", "keyframes", "-webkit-keyframes",
+        "font-face", "layer", "starting-style", "scope", "property",
+    )
+    private val FORBIDDEN_SVG_CSS_FUNCTIONS = setOf(
+        "src", "image-set", "-webkit-image-set", "expression", "element",
+        "-moz-element", "image-rect", "-moz-image-rect",
+    )
+    private val FORBIDDEN_SVG_CSS_PROPERTIES = setOf("behavior", "-moz-binding")
+    private val DANGEROUS_URI = Regex("""^(?:javascript|vbscript|data|http|https|file|blob|ftp):|^//""", RegexOption.IGNORE_CASE)
     private val SVG_SAFE_FRAGMENT = Regex("""^#[A-Za-z_][A-Za-z0-9_.:-]*$""")
+    private val SVG_URL_CALL = Regex("""url\s*\(([^)]*)\)""", RegexOption.IGNORE_CASE)
+    private val SVG_ANIM_UNSAFE_ATTR = Regex("""^(?:href|xlink:href|src|style|on[a-z]+)$""", RegexOption.IGNORE_CASE)
+    private val SVG_XML_PI_HEADER = Regex("""^xml(?:\s|$)""", RegexOption.IGNORE_CASE)
+    private val SVG_TAG_NAME_PREFIX = Regex("""^([A-Za-z_][A-Za-z0-9_.:-]*)""")
+    private val SVG_ATTR_PREFIX = Regex("""^([A-Za-z_:][A-Za-z0-9_.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
+    private val SVG_STYLE_CLOSE = Regex("""</\s*(?:[A-Za-z_][A-Za-z0-9_.-]*:)?style\s*>""", RegexOption.IGNORE_CASE)
+    private val SVG_CDATA_SPLIT = Regex("""(<!\[CDATA\[[\s\S]*?]]>)""")
+    private val XML_ENTITY_REGEX = Regex("""&(?:#(\d+)|#x([0-9a-fA-F]+)|([a-zA-Z]+));""")
+    private val CSS_HTML_BREAKOUT = Regex("""<\s*/?\s*(?:style|script)\b""", RegexOption.IGNORE_CASE)
+    private val WHITESPACE_RUN = Regex("""\s+""")
 
     fun isValidThemeId(id: String): Boolean = THEME_ID_REGEX.matches(id)
 
@@ -230,25 +251,430 @@ object KettuThemePath {
         else -> false
     }
 
+    private fun localXmlName(raw: String): String {
+        val colon = raw.indexOf(':')
+        return (if (colon >= 0) raw.substring(colon + 1) else raw).lowercase(Locale.ROOT)
+    }
+
+    private fun decodeXmlEntities(input: String): String =
+        XML_ENTITY_REGEX.replace(input) { m ->
+            val dec = m.groupValues[1]
+            val hex = m.groupValues[2]
+            val named = m.groupValues[3]
+            when {
+                dec.isNotEmpty() -> {
+                    val code = dec.toIntOrNull(10)
+                    if (code != null && code in 1..0x10FFFF) String(Character.toChars(code)) else ""
+                }
+                hex.isNotEmpty() -> {
+                    val code = hex.toIntOrNull(16)
+                    if (code != null && code in 1..0x10FFFF) String(Character.toChars(code)) else ""
+                }
+                else -> when (named) {
+                    "amp" -> "&"
+                    "lt" -> "<"
+                    "gt" -> ">"
+                    "quot" -> "\""
+                    "apos" -> "'"
+                    else -> m.value
+                }
+            }
+        }
+
+    private fun hasUnsafeSvgUrls(decodedValue: String): Boolean {
+        for (match in SVG_URL_CALL.findAll(decodedValue)) {
+            val inner = match.groupValues[1].trim().trim('"', '\'').trim()
+            if (!SVG_SAFE_FRAGMENT.matches(inner)) return true
+        }
+        return false
+    }
+
+    /**
+     * Strict XML/lexical validator ensuring an SVG asset stays a static image with no scripts,
+     * HTML, XXE/DOCTYPE/ENTITY, event handlers, unsafe namespaces, or external URLs/CSS imports.
+     */
     fun isSafeSvg(data: ByteArray): Boolean {
         val text = decodeUtf8Strict(data) ?: return false
-        val trimmed = text.trim()
-        if (!trimmed.contains("<svg", ignoreCase = true)) return false
-        if (SVG_EVENT_ATTR.containsMatchIn(trimmed)) return false
-        for (match in SVG_TAG_OPEN.findAll(trimmed)) {
-            val tag = match.groupValues[1].substringAfter(':').lowercase(Locale.ROOT)
-            if (tag in FORBIDDEN_SVG_TAGS) return false
+        if (text.indexOf('\u0000') >= 0) return false
+
+        var pos = if (text.isNotEmpty() && text[0] == '\uFEFF') 1 else 0
+        var sawRoot = false
+
+        while (pos < text.length) {
+            val lt = text.indexOf('<', pos)
+            if (lt < 0) break
+            if (!sawRoot && text.substring(pos, lt).trim().isNotEmpty()) return false
+            pos = lt
+
+            // XML comments
+            if (text.startsWith("<!--", pos)) {
+                val end = text.indexOf("-->", pos + 4)
+                if (end < 0) return false
+                pos = end + 3
+                continue
+            }
+            // Processing instructions (allow only <?xml ...?> before root)
+            if (text.startsWith("<?", pos)) {
+                val end = text.indexOf("?>", pos + 2)
+                if (end < 0) return false
+                val header = text.substring(pos + 2, end).trim()
+                if (sawRoot || !SVG_XML_PI_HEADER.containsMatchIn(header)) return false
+                pos = end + 2
+                continue
+            }
+            // CDATA sections
+            if (text.startsWith("<![CDATA[", pos)) {
+                val end = text.indexOf("]]>", pos + 9)
+                if (end < 0) return false
+                pos = end + 3
+                continue
+            }
+            // Reject DOCTYPE, ENTITY, ELEMENT, ATTLIST, etc.
+            if (text.startsWith("<!", pos)) return false
+            // Closing tag
+            if (text.startsWith("</", pos)) {
+                val gt = text.indexOf('>', pos + 2)
+                if (gt < 0) return false
+                pos = gt + 1
+                continue
+            }
+
+            // Opening or self-closing tag: scan until unquoted `>`.
+            var cursor = pos + 1
+            var quote: Char? = null
+            while (cursor < text.length) {
+                val ch = text[cursor]
+                if (quote != null) {
+                    if (ch == quote) quote = null
+                } else if (ch == '"' || ch == '\'') {
+                    quote = ch
+                } else if (ch == '>') {
+                    break
+                }
+                cursor++
+            }
+            if (cursor >= text.length || quote != null) return false
+
+            val tagInner = text.substring(pos + 1, cursor)
+            val selfClosing = tagInner.trimEnd().endsWith('/')
+            val nameMatch = SVG_TAG_NAME_PREFIX.find(tagInner) ?: return false
+            val localTag = localXmlName(nameMatch.groupValues[1])
+
+            if (!sawRoot) {
+                if (localTag != "svg") return false
+                sawRoot = true
+            }
+            if (localTag in FORBIDDEN_SVG_TAGS) return false
+
+            // Parse attributes strictly inside this tag.
+            var attrPos = nameMatch.value.length
+            val attrEnd = if (selfClosing) tagInner.lastIndexOf('/') else tagInner.length
+            while (attrPos < attrEnd) {
+                while (attrPos < attrEnd && tagInner[attrPos].isWhitespace()) attrPos++
+                if (attrPos >= attrEnd) break
+                val attrMatch = SVG_ATTR_PREFIX.find(tagInner.substring(attrPos, attrEnd)) ?: return false
+                attrPos += attrMatch.value.length
+
+                val attrName = attrMatch.groupValues[1].lowercase(Locale.ROOT)
+                val localAttr = localXmlName(attrName)
+                val rawVal = if (attrMatch.groups[2] != null) attrMatch.groupValues[2] else attrMatch.groupValues[3]
+                val decodedVal = decodeXmlEntities(rawVal).trim()
+
+                if (localAttr.startsWith("on")) return false
+
+                if (attrName == "xmlns" || attrName.startsWith("xmlns:")) {
+                    if (decodedVal !in ALLOWED_SVG_XMLNS) return false
+                    continue
+                }
+                if (localAttr == "attributename" && SVG_ANIM_UNSAFE_ATTR.matches(localXmlName(decodedVal))) {
+                    return false
+                }
+                val compact = decodedVal.replace(WHITESPACE_RUN, "")
+                if (attrName in SVG_URL_ATTRS || localAttr in SVG_URL_ATTRS) {
+                    if (DANGEROUS_URI.containsMatchIn(compact)) return false
+                    if ((localAttr == "href" || localAttr == "src") && !SVG_SAFE_FRAGMENT.matches(decodedVal)) {
+                        return false
+                    }
+                }
+                if (DANGEROUS_URI.containsMatchIn(compact) || hasUnsafeSvgUrls(decodedVal)) {
+                    return false
+                }
+                if (localAttr == "style" && !isSafeSvgCss("svg { $decodedVal }")) {
+                    return false
+                }
+            }
+
+            pos = cursor + 1
+
+            // Validate inline <style> blocks with the strict CSS checker.
+            if (localTag == "style" && !selfClosing) {
+                val rest = text.substring(pos)
+                val closeMatch = SVG_STYLE_CLOSE.find(rest) ?: return false
+                val rawStyle = rest.substring(0, closeMatch.range.first)
+                val cssBody = buildString(rawStyle.length) {
+                    var last = 0
+                    for (cdata in SVG_CDATA_SPLIT.findAll(rawStyle)) {
+                        if (cdata.range.first > last) {
+                            append(decodeXmlEntities(rawStyle.substring(last, cdata.range.first)))
+                        }
+                        append(cdata.value.substring(9, cdata.value.length - 3))
+                        last = cdata.range.last + 1
+                    }
+                    if (last < rawStyle.length) {
+                        append(decodeXmlEntities(rawStyle.substring(last)))
+                    }
+                }
+                if (!isSafeSvgCss(cssBody)) return false
+                pos += closeMatch.range.last + 1
+            }
         }
-        for (match in SVG_URL_ATTR.findAll(trimmed)) {
-            val raw = (match.groupValues[1].ifEmpty { match.groupValues[2] }).trim()
-            if (raw.isEmpty()) continue
-            if (DANGEROUS_URI.containsMatchIn(raw)) return false
-            if (!SVG_SAFE_FRAGMENT.matches(raw) && (raw.contains(':') || raw.startsWith('/'))) return false
+
+        return sawRoot
+    }
+
+    /**
+     * Validates CSS embedded inside an SVG `<style>` block or `style=""` attribute, rejecting
+     * `@import`, disallowed at-rules, external/non-fragment `url()`, forbidden functions/properties,
+     * CSS escape bypasses, unclosed comments/strings, HTML breakout sequences, and text injection.
+     */
+    private fun isSafeSvgCss(css: String): Boolean {
+        if (css.toByteArray(StandardCharsets.UTF_8).size > KettuThemeConstants.MAX_CSS_BYTES) return false
+        if (css.indexOf('\u0000') >= 0) return false
+        if (CSS_HTML_BREAKOUT.containsMatchIn(css)) return false
+
+        val len = css.length
+        var i = 0
+        var braceDepth = 0
+
+        fun isHex(c: Char): Boolean = c in '0'..'9' || c in 'a'..'f' || c in 'A'..'F'
+
+        fun readCssEscape(start: Int): Pair<Char, Int>? {
+            // start points to character immediately after '\'
+            if (start >= len) return null
+            val first = css[start]
+            if (first == '\n' || first == '\r' || first == '\u000C') return null
+            if (!isHex(first)) return first to (start + 1)
+            var j = start
+            var code = 0
+            var count = 0
+            while (j < len && count < 6 && isHex(css[j])) {
+                code = (code shl 4) or Character.digit(css[j], 16)
+                j++
+                count++
+            }
+            // Optional single trailing whitespace after hex escape per CSS Syntax Level 3.
+            if (j < len) {
+                when (css[j]) {
+                    '\r' -> {
+                        j++
+                        if (j < len && css[j] == '\n') j++
+                    }
+                    ' ', '\t', '\n', '\u000C' -> j++
+                }
+            }
+            val ch = if (code in 1..0xFFFF) code.toChar() else '\uFFFD'
+            return ch to j
         }
-        for (match in SVG_URL_CALL.findAll(trimmed)) {
-            val inner = match.groupValues[1].trim().trim('"', '\'')
-            if (!SVG_SAFE_FRAGMENT.matches(inner)) return false
+
+        fun isIdentChar(c: Char): Boolean =
+            c in 'a'..'z' || c in 'A'..'Z' || c in '0'..'9' || c == '-' || c == '_' || c.code >= 0x80
+
+        fun readIdent(start: Int): Pair<String, Int>? {
+            var j = start
+            val sb = StringBuilder()
+            while (j < len) {
+                val c = css[j]
+                if (c == '\\') {
+                    val esc = readCssEscape(j + 1) ?: return null
+                    sb.append(esc.first)
+                    j = esc.second
+                } else if (isIdentChar(c)) {
+                    sb.append(c)
+                    j++
+                } else {
+                    break
+                }
+            }
+            return sb.toString() to j
         }
+
+        fun skipWsAndComments(start: Int): Int? {
+            var j = start
+            while (j < len) {
+                if (css[j].isWhitespace()) {
+                    j++
+                } else if (j + 1 < len && css[j] == '/' && css[j + 1] == '*') {
+                    val end = css.indexOf("*/", j + 2)
+                    if (end < 0) return null
+                    j = end + 2
+                } else {
+                    break
+                }
+            }
+            return j
+        }
+
+        fun readCssString(start: Int): Pair<String, Int>? {
+            val quote = css[start]
+            var j = start + 1
+            val sb = StringBuilder()
+            while (j < len) {
+                val c = css[j]
+                if (c == quote) return sb.toString() to (j + 1)
+                if (c == '\n' || c == '\r' || c == '\u000C') return null
+                if (c == '\\') {
+                    if (j + 1 >= len) return null
+                    val next = css[j + 1]
+                    if (next == '\n' || next == '\u000C') {
+                        j += 2
+                        continue
+                    }
+                    if (next == '\r') {
+                        j += if (j + 2 < len && css[j + 2] == '\n') 3 else 2
+                        continue
+                    }
+                    val esc = readCssEscape(j + 1) ?: return null
+                    sb.append(esc.first)
+                    j = esc.second
+                } else {
+                    sb.append(c)
+                    j++
+                }
+            }
+            return null
+        }
+
+        while (i < len) {
+            val ch = css[i]
+            // CDO / CDC
+            if (css.startsWith("<!--", i) || css.startsWith("-->", i)) return false
+            // Comments
+            if (ch == '/' && i + 1 < len && css[i + 1] == '*') {
+                val end = css.indexOf("*/", i + 2)
+                if (end < 0) return false
+                i = end + 2
+                continue
+            }
+            // Strings
+            if (ch == '"' || ch == '\'') {
+                val str = readCssString(i) ?: return false
+                i = str.second
+                continue
+            }
+            if (ch == '{') {
+                braceDepth++
+                i++
+                continue
+            }
+            if (ch == '}') {
+                if (braceDepth == 0) return false
+                braceDepth--
+                i++
+                continue
+            }
+            // At-rules (reject @import and any non-allowlisted at-rule, including escaped forms)
+            if (ch == '@') {
+                val identRes = readIdent(i + 1) ?: return false
+                val ruleName = identRes.first.lowercase(Locale.ROOT)
+                if (ruleName.isEmpty() || ruleName !in ALLOWED_SVG_CSS_AT_RULES) return false
+                i = identRes.second
+                continue
+            }
+            // Identifiers, functions, and declaration property names
+            if (isIdentChar(ch) || ch == '\\') {
+                val identRes = readIdent(i) ?: return false
+                val decoded = identRes.first.lowercase(Locale.ROOT)
+                val next = identRes.second
+
+                // Function call: <ident>(
+                if (next < len && css[next] == '(') {
+                    if (decoded == "url") {
+                        val argStart = skipWsAndComments(next + 1) ?: return false
+                        if (argStart >= len) return false
+                        val inner: String
+                        val afterArg: Int
+                        if (css[argStart] == '"' || css[argStart] == '\'') {
+                            val str = readCssString(argStart) ?: return false
+                            inner = str.first.trim()
+                            afterArg = str.second
+                        } else {
+                            var j = argStart
+                            val sb = StringBuilder()
+                            while (j < len && css[j] != ')' && !css[j].isWhitespace()) {
+                                val c = css[j]
+                                if (c == '"' || c == '\'' || c == '(') return false
+                                if (c == '\\') {
+                                    val esc = readCssEscape(j + 1) ?: return false
+                                    sb.append(esc.first)
+                                    j = esc.second
+                                } else {
+                                    sb.append(c)
+                                    j++
+                                }
+                            }
+                            inner = sb.toString().trim()
+                            afterArg = j
+                        }
+                        val closeIdx = skipWsAndComments(afterArg) ?: return false
+                        if (closeIdx >= len || css[closeIdx] != ')') return false
+                        if (!SVG_SAFE_FRAGMENT.matches(inner)) return false
+                        i = closeIdx + 1
+                        continue
+                    }
+                    if (decoded in FORBIDDEN_SVG_CSS_FUNCTIONS) return false
+                    i = next + 1
+                    continue
+                }
+
+                // Declaration property check (always reject forbidden properties; check `content` inside blocks)
+                if (decoded.isNotEmpty()) {
+                    val afterWs = skipWsAndComments(next) ?: return false
+                    if (afterWs < len && css[afterWs] == ':') {
+                        if (decoded in FORBIDDEN_SVG_CSS_PROPERTIES) return false
+                        if (braceDepth > 0 && decoded == "content") {
+                            val valStart = skipWsAndComments(afterWs + 1) ?: return false
+                            // Scan declaration value until `;` or `}`
+                            var j = valStart
+                            val tokens = mutableListOf<String>()
+                            while (j < len && css[j] != ';' && css[j] != '}') {
+                                val c = css[j]
+                                when {
+                                    c.isWhitespace() -> j++
+                                    c == '/' && j + 1 < len && css[j + 1] == '*' -> {
+                                        val end = css.indexOf("*/", j + 2)
+                                        if (end < 0) return false
+                                        j = end + 2
+                                    }
+                                    c == '"' || c == '\'' -> {
+                                        val str = readCssString(j) ?: return false
+                                        if (str.first.isNotEmpty()) return false
+                                        tokens.add("\"\"")
+                                        j = str.second
+                                    }
+                                    isIdentChar(c) || c == '\\' -> {
+                                        val id = readIdent(j) ?: return false
+                                        val low = id.first.lowercase(Locale.ROOT)
+                                        if (id.second < len && css[id.second] == '(') return false
+                                        if (low != "none" && low != "normal" && low != "important") return false
+                                        tokens.add(low)
+                                        j = id.second
+                                    }
+                                    c == '!' -> j++
+                                    else -> return false
+                                }
+                            }
+                            if (tokens.isEmpty()) return false
+                            i = j
+                            continue
+                        }
+                    }
+                }
+                i = next
+                continue
+            }
+            i++
+        }
+
         return true
     }
 
@@ -300,20 +726,20 @@ sealed class KettuThemeValueTokenSpec {
             "border-width-strong" to Length(0.0, 4.0, 1.5),
             "border-width-focus" to Length(0.0, 4.0, 1.5),
             // Elevation / shadows.
-            "elevation-card" to Shadow("none"),
-            "elevation-control" to Shadow("none"),
-            "elevation-control-hover" to Shadow("none"),
-            "elevation-raised" to Shadow("none"),
-            "elevation-float" to Shadow("none"),
-            "elevation-popover" to Shadow("none"),
-            "elevation-dialog" to Shadow("none"),
-            "elevation-toast" to Shadow("none"),
-            "elevation-primary" to Shadow("none"),
-            "elevation-thumb" to Shadow("none"),
-            "elevation-sunk" to Shadow("none"),
-            "elevation-sheet" to Shadow("none"),
-            "elevation-tray-pop" to Shadow("none"),
-            "elevation-attention" to Shadow("none"),
+            "elevation-card" to Shadow("0 1px 1px -1px rgb(0 0 0 / 10%), 0 1px 2px rgb(0 0 0 / 5%)"),
+            "elevation-control" to Shadow("0 1px 1px -1px rgb(0 0 0 / 10%), 0 1px 2px rgb(0 0 0 / 5%)"),
+            "elevation-control-hover" to Shadow("0 1px 1px -1px rgb(0 0 0 / 12%), 0 1px 2px rgb(0 0 0 / 6%)"),
+            "elevation-raised" to Shadow("0 1px 1px -1px rgb(0 0 0 / 10%), 0 1px 2px rgb(0 0 0 / 5%)"),
+            "elevation-float" to Shadow("0 1px 2px rgb(0 0 0 / 5%), 0 10px 24px -10px rgb(0 0 0 / 14%)"),
+            "elevation-popover" to Shadow("0 12px 28px -10px rgb(0 0 0 / 16%), 0 1px 2px rgb(0 0 0 / 5%)"),
+            "elevation-dialog" to Shadow("0 24px 56px -16px rgb(0 0 0 / 22%), 0 1px 2px rgb(0 0 0 / 5%)"),
+            "elevation-toast" to Shadow("0 0 0 1px rgb(255 255 255 / 6%), 0 12px 30px -10px rgb(10 16 24 / 50%)"),
+            "elevation-primary" to Shadow("0 2px 4px rgb(0 0 0 / 10%)"),
+            "elevation-thumb" to Shadow("0 1px 3px rgb(0 0 0 / 22%)"),
+            "elevation-sunk" to Shadow("0 0 #0000"),
+            "elevation-sheet" to Shadow("0 0 #0000"),
+            "elevation-tray-pop" to Shadow("0 -14px 32px -16px rgb(0 0 0 / 22%)"),
+            "elevation-attention" to Shadow("0 16px 36px -22px rgb(30 45 70 / 25%)"),
             // Backdrop blur.
             "blur-surface" to Length(0.0, 40.0, 0.0),
             "blur-sidebar" to Length(0.0, 40.0, 0.0),
@@ -321,7 +747,8 @@ sealed class KettuThemeValueTokenSpec {
             "blur-subtle" to Length(0.0, 40.0, 6.0),
             "blur-medium" to Length(0.0, 40.0, 12.0),
             "blur-strong" to Length(0.0, 40.0, 18.0),
-            // Typography ratios and metrics (base text size stays user's own setting).
+            // Typography: step ratios, line heights, letter spacing (em), and weights.
+            // Base text size and code font size remain user settings and are never tokens here.
             "type-scale-display" to Number(0.75, 1.5, 1.0),
             "type-scale-heading" to Number(0.8, 1.4, 1.0),
             "type-scale-small" to Number(0.8, 1.2, 1.0),
@@ -331,21 +758,33 @@ sealed class KettuThemeValueTokenSpec {
             "type-ratio-h3" to Number(0.95, 1.5, 1.0),
             "type-ratio-prose-muted" to Number(0.75, 1.0, 0.88),
             "line-height-ui" to Number(1.15, 1.8, 1.4),
-            "line-height-prose" to Number(1.25, 2.1, 1.6),
-            "line-height-code" to Number(1.2, 1.9, 1.55),
-            "letter-spacing-ui" to Number(-0.04, 0.08, 0.0),
-            "letter-spacing-heading" to Number(-0.06, 0.06, -0.02),
-            "letter-spacing-mono" to Number(-0.04, 0.08, 0.0),
-            "font-weight-body" to Number(300.0, 600.0, 400.0),
-            "font-weight-medium" to Number(400.0, 700.0, 500.0),
-            "font-weight-semibold" to Number(500.0, 800.0, 600.0),
-            "font-weight-heading" to Number(500.0, 800.0, 600.0),
-            // Density & layout.
-            "density-scale" to Number(0.8, 1.3, 1.0),
-            "space-unit" to Length(2.0, 8.0, 4.0),
-            "content-max-width" to Length(560.0, 1280.0, 820.0),
-            "sidebar-width" to Length(180.0, 420.0, 260.0),
-            "panel-gap" to Length(0.0, 24.0, 8.0),
+            "line-height-prose" to Number(1.25, 2.1, 1.65),
+            "line-height-prose-user" to Number(1.2, 2.0, 1.55),
+            "line-height-code" to Number(1.2, 2.2, 1.7),
+            "line-height-heading" to Number(1.05, 1.7, 1.4),
+            "line-height-title" to Number(1.05, 1.6, 1.2),
+            "line-height-tight" to Number(1.0, 1.6, 1.35),
+            "letter-spacing-ui" to Number(-0.04, 0.08, -0.003),
+            "letter-spacing-prose" to Number(-0.04, 0.08, 0.0),
+            "letter-spacing-heading" to Number(-0.05, 0.08, -0.008),
+            "letter-spacing-title" to Number(-0.06, 0.08, -0.015),
+            "letter-spacing-code" to Number(-0.04, 0.1, 0.0),
+            "weight-normal" to Number(300.0, 500.0, 400.0),
+            "weight-medium" to Number(400.0, 650.0, 500.0),
+            "weight-semibold" to Number(500.0, 750.0, 600.0),
+            "weight-bold" to Number(600.0, 900.0, 700.0),
+            // Density: row and control heights, and spacing multiplier.
+            "spacing-scale" to Number(0.75, 1.5, 1.0),
+            "row-height" to Length(24.0, 48.0, 32.0),
+            "sidebar-row-height" to Length(24.0, 44.0, 30.0),
+            "control-height" to Length(22.0, 40.0, 28.0),
+            "control-height-sm" to Length(20.0, 36.0, 24.0),
+            "control-height-lg" to Length(28.0, 48.0, 36.0),
+            "button-height" to Length(24.0, 44.0, 32.0),
+            "card-header" to Length(28.0, 56.0, 40.0),
+            "top-bar" to Length(40.0, 68.0, 52.0),
+            "sheet-gap" to Length(0.0, 20.0, 8.0),
+            "composer-min" to Length(40.0, 120.0, 56.0),
             // Motion.
             "motion-scale" to Number(0.0, 3.0, 1.0),
             "motion-easing" to EnumValues(
@@ -363,7 +802,7 @@ sealed class KettuThemeValueTokenSpec {
                 "cubic-bezier(0.2, 0.8, 0.2, 1)",
             ),
             "motion-none" to EnumValues(setOf("off", "on"), "off"),
-            // Component slots.
+            // Component slots: message.
             "message-user-radius" to Length(0.0, 32.0, 12.0),
             "message-user-padding-x" to Length(0.0, 32.0, 14.0),
             "message-user-padding-y" to Length(0.0, 24.0, 8.0),
@@ -374,40 +813,57 @@ sealed class KettuThemeValueTokenSpec {
             "message-agent-padding-y" to Length(0.0, 24.0, 0.0),
             "message-agent-border-width" to Length(0.0, 4.0, 0.0),
             "message-agent-shadow" to Shadow("none"),
+            // Component slots: link.
             "link-weight" to Number(300.0, 700.0, 400.0),
             "link-underline" to EnumValues(setOf("always", "hover", "none"), "always"),
             "link-underline-width" to Length(0.0, 4.0, 1.0),
             "link-underline-offset" to Length(0.0, 8.0, 3.0),
             "link-icon-radius" to Length(0.0, 12.0, 3.0),
+            // Component slots: code block.
             "code-block-radius" to Length(0.0, 24.0, 9.6),
             "code-block-border-width" to Length(0.0, 4.0, 0.5),
             "code-block-header-height" to Length(24.0, 48.0, 32.0),
             "code-block-shadow" to Shadow("none"),
+            // Component slots: composer.
             "composer-radius" to Length(0.0, 32.0, 16.0),
             "composer-border-width" to Length(0.0, 4.0, 0.5),
-            "composer-shadow" to Shadow("none"),
+            "composer-shadow" to Shadow(
+                "0 0 0 0.5px rgb(0 0 0 / 6%), 0 1px 1px -1px rgb(0 0 0 / 10%), 0 1px 2px 0 rgb(0 0 0 / 5%)",
+            ),
+            // Component slots: sidebar.
             "sidebar-item-radius" to Length(0.0, 20.0, 8.0),
+            // Component slots: tabs.
             "tab-height" to Length(22.0, 44.0, 28.0),
             "tab-radius" to Length(0.0, 20.0, 8.0),
-            "tab-active-shadow" to Shadow("none"),
+            "tab-active-shadow" to Shadow(
+                "0 0 0 1px rgb(0 0 0 / 10%), 0 1px 2px rgb(0 0 0 / 4%), 0 2px 4px -2px rgb(0 0 0 / 6%)",
+            ),
+            // Component slots: buttons.
             "button-radius" to Length(0.0, 24.0, 9.6),
             "button-radius-sm" to Length(0.0, 20.0, 7.0),
             "button-font-weight" to Number(300.0, 700.0, 500.0),
             "button-shadow" to Shadow("none"),
+            // Component slots: switches.
             "switch-width" to Length(24.0, 48.0, 32.0),
             "switch-height" to Length(14.0, 28.0, 20.0),
             "switch-radius" to Length(0.0, 9999.0, 6.0),
             "switch-thumb-radius" to Length(0.0, 9999.0, 4.5),
-            "switch-thumb-shadow" to Shadow("none"),
+            "switch-thumb-shadow" to Shadow("0 1px 3px rgb(0 0 0 / 22%)"),
+            // Component slots: scrollbars.
             "scrollbar-size" to Length(4.0, 18.0, 10.0),
             "scrollbar-inset" to Length(0.0, 6.0, 3.0),
             "scrollbar-radius" to Length(0.0, 9999.0, 9999.0),
             "scrollbar-width" to EnumValues(setOf("thin", "auto", "none"), "thin"),
+            // Component slots: subagent results.
             "subagent-radius" to Length(0.0, 24.0, 10.0),
-            "subagent-shadow" to Shadow("none"),
+            "subagent-shadow" to Shadow(
+                "0 0 0 0.5px rgb(0 0 0 / 6%), 0 1px 1px -1px rgb(0 0 0 / 10%), 0 1px 2px 0 rgb(0 0 0 / 5%)",
+            ),
+            // Component slots: status dots.
             "status-dot-size" to Length(4.0, 14.0, 6.0),
             "status-dot-radius" to Length(0.0, 9999.0, 9999.0),
             "status-dot-halo" to Length(0.0, 8.0, 3.0),
+            // Terminal cursor style.
             "terminal-cursor-style" to EnumValues(setOf("bar", "block", "underline"), "bar"),
         )
     }
@@ -555,12 +1011,27 @@ object KettuThemeManifestParser {
     private const val MAX_IGNORED = 50
     private const val MAX_FONT_FACES = 16
     private const val MAX_ICON_MAP = 256
+    private const val MAX_OPTION_LABEL = 64
+    private const val MAX_OPTION_DESCRIPTION = 160
+    private const val MAX_OPTION_UNIT = 16
+    private const val MAX_OPTION_LOCALES = 16
 
     private val VERSION_REGEX = Regex("""^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$""")
     private val CODE_THEME_REGEX = Regex("""^[a-z0-9-]{1,64}$""")
     private val FONT_FAMILY_REGEX = Regex("""^[A-Za-z0-9][A-Za-z0-9 _-]{0,63}$""")
     private val ICON_KEY_REGEX = Regex("""^[A-Za-z0-9._-]{1,64}$""")
+    private val OPTION_ID_REGEX = Regex("""^[a-zA-Z0-9][a-zA-Z0-9._-]{0,47}$""")
+    private val LOCALE_KEY_REGEX = Regex("""^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8}){0,2}$""")
     private val FONT_STYLES = setOf("normal", "italic", "oblique")
+    private val OPTION_BASE_KEYS = setOf(
+        "id", "type", "label", "description", "default",
+        "choices", "whenTrue", "whenFalse", "min", "max", "step", "unit", "target",
+    )
+    private val OPTION_CHOICE_KEYS = setOf("value", "label", "swatch", "patch")
+    private val OPTION_PATCH_KEYS = setOf("fonts", "tokens", "backgrounds", "window", "light", "dark")
+    private val OPTION_VARIANT_PATCH_KEYS = setOf("colors", "tokens", "code", "backgrounds", "window")
+    private val BG_KEYS = setOf("src", "fit", "position", "overlay", "overlayOpacity", "blur", "opacity")
+    private val WINDOW_KEYS = setOf("material", "opacity")
     private val POSITION_KEYWORDS = setOf(
         "center", "top", "bottom", "left", "right",
         "top left", "top right", "bottom left", "bottom right",
@@ -572,7 +1043,7 @@ object KettuThemeManifestParser {
     private val TOP_KEYS_V1 = setOf("kettuTheme", "name", "author", "version", "fonts", "light", "dark")
     private val TOP_KEYS_V2 = setOf(
         "kettuTheme", "name", "author", "version", "license", "description", "preview",
-        "fonts", "tokens", "backgrounds", "window", "icons", "sounds", "light", "dark",
+        "fonts", "tokens", "backgrounds", "window", "icons", "sounds", "options", "light", "dark",
     )
 
     private fun fail(
@@ -761,6 +1232,17 @@ object KettuThemeManifestParser {
             parsed.first
         }
 
+        val customFontFamilies = fonts?.faces.orEmpty().map { it.family }.toSet()
+        val parsedOptions: List<KettuThemeOption>? = if (isV2) {
+            obj["options"]?.takeIf { it !is JsonNull }?.let { el ->
+                val parsed = parseOptions(el, customFontFamilies, fileName, assetRefs, ::addIgnored)
+                if (parsed.second != null) return KettuThemeParseResult.Error(parsed.second!!)
+                parsed.first.takeIf { it.isNotEmpty() }
+            }
+        } else {
+            null
+        }
+
         val definition = KettuThemeDefinition(
             format = formatNum,
             name = name,
@@ -775,6 +1257,7 @@ object KettuThemeManifestParser {
             window = topWindow,
             icons = topIcons,
             sounds = topSounds,
+            options = parsedOptions,
             light = lightVariant,
             dark = darkVariant,
         )
@@ -1001,7 +1484,7 @@ object KettuThemeManifestParser {
                     else -> prim.doubleOrNull?.takeIf { it.isFinite() }
                 } ?: return emptyMap<String, KettuThemeBackground>() to
                     ThemeFileError("invalid-field", path = "$basePath.$regionKey.blur", file = file, line = 1)
-                px.coerceIn(0.0, 40.0)
+                px.coerceIn(0.0, 64.0)
             }
             val opacity = bgObj["opacity"]?.takeIf { it !is JsonNull }?.let { opEl ->
                 val n = (opEl as? JsonPrimitive)?.takeIf { !it.isString }?.doubleOrNull?.takeIf { it.isFinite() }
@@ -1044,7 +1527,7 @@ object KettuThemeManifestParser {
         val opacity = obj["opacity"]?.takeIf { it !is JsonNull }?.let { oEl ->
             val n = (oEl as? JsonPrimitive)?.takeIf { !it.isString }?.doubleOrNull?.takeIf { it.isFinite() }
                 ?: return null to ThemeFileError("invalid-field", path = "$basePath.opacity", file = file, line = 1)
-            n.coerceIn(0.3, 1.0)
+            n.coerceIn(0.2, 1.0)
         }
         return KettuThemeWindowStyle(material = material, opacity = opacity) to null
     }
@@ -1243,6 +1726,556 @@ object KettuThemeManifestParser {
             window = variantWindow,
             icons = variantIcons,
         ) to null
+    }
+
+    private fun plainOptionText(el: JsonElement?, maxLen: Int): String? {
+        val prim = el as? JsonPrimitive ?: return null
+        if (!prim.isString) return null
+        val trimmed = prim.content.trim()
+        if (trimmed.isEmpty() || trimmed.length > maxLen || hasControlChar(trimmed)) return null
+        return trimmed
+    }
+
+    private fun parseLocalizedOptionText(
+        el: JsonElement?,
+        maxLen: Int,
+        fieldPath: String,
+        file: String,
+    ): Pair<KettuThemeLocalizedText?, ThemeFileError?> {
+        if (el == null || el is JsonNull) {
+            return null to ThemeFileError("invalid-field", path = fieldPath, file = file, line = 1)
+        }
+        if (el is JsonPrimitive) {
+            val text = plainOptionText(el, maxLen)
+                ?: return null to ThemeFileError("invalid-field", path = fieldPath, file = file, line = 1)
+            return KettuThemeLocalizedText.Plain(text) to null
+        }
+        val obj = el as? JsonObject
+            ?: return null to ThemeFileError("invalid-field", path = fieldPath, file = file, line = 1)
+        if (obj.isEmpty() || obj.size > MAX_OPTION_LOCALES) {
+            return null to ThemeFileError("invalid-field", path = fieldPath, file = file, line = 1)
+        }
+        val out = LinkedHashMap<String, String>(obj.size)
+        for ((locale, value) in obj) {
+            if (!LOCALE_KEY_REGEX.matches(locale)) {
+                return null to ThemeFileError("invalid-field", path = "$fieldPath.$locale", file = file, line = 1)
+            }
+            val text = plainOptionText(value, maxLen)
+                ?: return null to ThemeFileError("invalid-field", path = "$fieldPath.$locale", file = file, line = 1)
+            out[locale] = text
+        }
+        return KettuThemeLocalizedText.Localized(out) to null
+    }
+
+    private fun parseOptionSwatch(
+        el: JsonElement,
+        fieldPath: String,
+        file: String,
+    ): Pair<KettuThemeOptionSwatch?, ThemeFileError?> {
+        if (el is JsonPrimitive && el.isString) {
+            val trimmed = el.content.trim()
+            if (trimmed.length > MAX_COLOR || ThemeColorRGBA.parse(trimmed) == null) {
+                return null to ThemeFileError("invalid-color", path = fieldPath, file = file, line = 1)
+            }
+            return KettuThemeOptionSwatch.Single(trimmed) to null
+        }
+        val obj = el as? JsonObject
+            ?: return null to ThemeFileError("invalid-color", path = fieldPath, file = file, line = 1)
+        val light = (obj["light"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
+        if (light == null || light.length > MAX_COLOR || ThemeColorRGBA.parse(light) == null) {
+            return null to ThemeFileError("invalid-color", path = "$fieldPath.light", file = file, line = 1)
+        }
+        val dark = (obj["dark"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
+        if (dark == null || dark.length > MAX_COLOR || ThemeColorRGBA.parse(dark) == null) {
+            return null to ThemeFileError("invalid-color", path = "$fieldPath.dark", file = file, line = 1)
+        }
+        return KettuThemeOptionSwatch.Dual(light = light, dark = dark) to null
+    }
+
+    private fun parseOptionBackgrounds(
+        el: JsonElement,
+        basePath: String,
+        file: String,
+        assetRefs: MutableList<KettuThemeAssetRef>,
+        addIgnored: (String) -> Unit,
+    ): Pair<Map<String, KettuThemeOptionBackgroundPatch?>, ThemeFileError?> {
+        val obj = el as? JsonObject
+            ?: return emptyMap<String, KettuThemeOptionBackgroundPatch?>() to
+                ThemeFileError("invalid-field", path = basePath, file = file, line = 1)
+        val out = LinkedHashMap<String, KettuThemeOptionBackgroundPatch?>()
+        for ((regionKey, raw) in obj) {
+            val region = KettuThemeBackgroundRegion.fromWire(regionKey)
+            if (region == null) {
+                addIgnored("$basePath.$regionKey")
+                continue
+            }
+            if (raw is JsonNull) {
+                out[region.wireValue] = null
+                continue
+            }
+            val bgObj = raw as? JsonObject
+                ?: return emptyMap<String, KettuThemeOptionBackgroundPatch?>() to
+                    ThemeFileError("invalid-field", path = "$basePath.$regionKey", file = file, line = 1)
+            for (k in bgObj.keys) {
+                if (k !in BG_KEYS) addIgnored("$basePath.$regionKey.$k")
+            }
+            val src = bgObj["src"]?.let { sEl ->
+                val rawSrc = (sEl as? JsonPrimitive)?.takeIf { it.isString }?.content
+                    ?: return emptyMap<String, KettuThemeOptionBackgroundPatch?>() to
+                        ThemeFileError("invalid-field", path = "$basePath.$regionKey.src", file = file, line = 1)
+                val norm = KettuThemePath.normalizeAssetPath(rawSrc)
+                    ?: return emptyMap<String, KettuThemeOptionBackgroundPatch?>() to
+                        ThemeFileError("unsafe-path", path = "$basePath.$regionKey.src", file = file, line = 1)
+                assetRefs.add(
+                    KettuThemeAssetRef(
+                        asset = norm,
+                        kinds = setOf(KettuThemeAssetKind.IMAGE, KettuThemeAssetKind.SVG, KettuThemeAssetKind.VIDEO),
+                        path = "$basePath.$regionKey.src",
+                    ),
+                )
+                norm
+            }
+            val fit = bgObj["fit"]?.let { fEl ->
+                val fStr = (fEl as? JsonPrimitive)?.takeIf { it.isString }?.content
+                KettuThemeBackgroundFit.fromWire(fStr)
+                    ?: return emptyMap<String, KettuThemeOptionBackgroundPatch?>() to
+                        ThemeFileError("invalid-field", path = "$basePath.$regionKey.fit", file = file, line = 1)
+            }
+            val position = bgObj["position"]?.let { pEl ->
+                val pStr = (pEl as? JsonPrimitive)?.takeIf { it.isString }?.content
+                    ?.trim()?.lowercase(Locale.ROOT)?.replace(Regex("\\s+"), " ")
+                val valid = when {
+                    pStr == null -> null
+                    pStr in POSITION_KEYWORDS -> pStr
+                    else -> POSITION_PERCENT.matchEntire(pStr)?.let { m ->
+                        val x = m.groupValues[1].toDoubleOrNull()?.coerceIn(0.0, 100.0) ?: return@let null
+                        val y = m.groupValues[2].toDoubleOrNull()?.coerceIn(0.0, 100.0) ?: return@let null
+                        "$x% $y%"
+                    }
+                }
+                valid ?: return emptyMap<String, KettuThemeOptionBackgroundPatch?>() to
+                    ThemeFileError("invalid-field", path = "$basePath.$regionKey.position", file = file, line = 1)
+            }
+            var overlay: String? = null
+            var clearOverlay = false
+            bgObj["overlay"]?.let { oEl ->
+                if (oEl is JsonNull) {
+                    clearOverlay = true
+                } else {
+                    val oStr = (oEl as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
+                    if (oStr == null || oStr.length > MAX_COLOR || ThemeColorRGBA.parse(oStr) == null) {
+                        return emptyMap<String, KettuThemeOptionBackgroundPatch?>() to
+                            ThemeFileError("invalid-color", path = "$basePath.$regionKey.overlay", file = file, line = 1)
+                    }
+                    overlay = oStr
+                }
+            }
+            val overlayOpacity = bgObj["overlayOpacity"]?.let { opEl ->
+                val n = (opEl as? JsonPrimitive)?.takeIf { !it.isString }?.doubleOrNull?.takeIf { it.isFinite() }
+                    ?: return emptyMap<String, KettuThemeOptionBackgroundPatch?>() to
+                        ThemeFileError("invalid-field", path = "$basePath.$regionKey.overlayOpacity", file = file, line = 1)
+                n.coerceIn(0.0, 1.0)
+            }
+            val blur = bgObj["blur"]?.let { bEl ->
+                val prim = bEl as? JsonPrimitive
+                val px = when {
+                    prim == null -> null
+                    prim.isString -> KettuThemeTokenValue.Text(prim.content).lengthPx
+                    else -> prim.doubleOrNull?.takeIf { it.isFinite() }
+                } ?: return emptyMap<String, KettuThemeOptionBackgroundPatch?>() to
+                    ThemeFileError("invalid-field", path = "$basePath.$regionKey.blur", file = file, line = 1)
+                px.coerceIn(0.0, 64.0)
+            }
+            val opacity = bgObj["opacity"]?.let { opEl ->
+                val n = (opEl as? JsonPrimitive)?.takeIf { !it.isString }?.doubleOrNull?.takeIf { it.isFinite() }
+                    ?: return emptyMap<String, KettuThemeOptionBackgroundPatch?>() to
+                        ThemeFileError("invalid-field", path = "$basePath.$regionKey.opacity", file = file, line = 1)
+                n.coerceIn(0.0, 1.0)
+            }
+            val patch = KettuThemeOptionBackgroundPatch(
+                src = src,
+                fit = fit,
+                position = position,
+                overlay = overlay,
+                clearOverlay = clearOverlay,
+                overlayOpacity = overlayOpacity,
+                blur = blur,
+                opacity = opacity,
+            )
+            if (!patch.isEmpty) {
+                out[region.wireValue] = patch
+            }
+        }
+        return out to null
+    }
+
+    private fun parseOptionPatch(
+        el: JsonElement,
+        basePath: String,
+        customFontFamilies: Set<String>,
+        file: String,
+        assetRefs: MutableList<KettuThemeAssetRef>,
+        addIgnored: (String) -> Unit,
+    ): Pair<KettuThemeOptionPatch?, ThemeFileError?> {
+        val obj = el as? JsonObject
+            ?: return null to ThemeFileError("invalid-field", path = basePath, file = file, line = 1)
+        for (k in obj.keys) {
+            if (k !in OPTION_PATCH_KEYS) addIgnored("$basePath.$k")
+        }
+
+        val fonts: KettuThemeFonts? = obj["fonts"]?.let { fEl ->
+            val fObj = fEl as? JsonObject
+                ?: return null to ThemeFileError("invalid-field", path = "$basePath.fonts", file = file, line = 1)
+            var ui: String? = null
+            var prose: String? = null
+            var code: String? = null
+            var heading: String? = null
+            for ((role, rawFace) in fObj) {
+                val allowed = when (role) {
+                    "ui" -> KettuThemeConstants.bundledUiFonts
+                    "prose" -> KettuThemeConstants.bundledProseFonts
+                    "code" -> KettuThemeConstants.bundledCodeFonts
+                    "heading" -> KettuThemeConstants.bundledUiFonts
+                    else -> {
+                        addIgnored("$basePath.fonts.$role")
+                        continue
+                    }
+                }
+                val face = (rawFace as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
+                if (face == null || (face !in allowed && face !in customFontFamilies)) {
+                    return null to ThemeFileError("invalid-field", path = "$basePath.fonts.$role", file = file, line = 1)
+                }
+                when (role) {
+                    "ui" -> ui = face
+                    "prose" -> prose = face
+                    "code" -> code = face
+                    "heading" -> heading = face
+                }
+            }
+            if (ui != null || prose != null || code != null || heading != null) {
+                KettuThemeFonts(ui = ui, prose = prose, code = code, heading = heading)
+            } else {
+                null
+            }
+        }
+
+        val tokens = obj["tokens"]?.let { tEl ->
+            val parsed = parseValueTokens(tEl, "$basePath.tokens", file, addIgnored)
+            if (parsed.second != null) return null to parsed.second
+            parsed.first.takeIf { it.isNotEmpty() }
+        }
+
+        val backgrounds = obj["backgrounds"]?.let { bEl ->
+            val parsed = parseOptionBackgrounds(bEl, "$basePath.backgrounds", file, assetRefs, addIgnored)
+            if (parsed.second != null) return null to parsed.second
+            parsed.first.takeIf { it.isNotEmpty() }
+        }
+
+        var window: KettuThemeWindowStyle? = null
+        var clearWindow = false
+        obj["window"]?.let { wEl ->
+            if (wEl is JsonNull) {
+                clearWindow = true
+            } else {
+                val wObj = wEl as? JsonObject
+                    ?: return null to ThemeFileError("invalid-field", path = "$basePath.window", file = file, line = 1)
+                for (k in wObj.keys) {
+                    if (k !in WINDOW_KEYS) addIgnored("$basePath.window.$k")
+                }
+                val parsed = parseWindowStyle(wEl, "$basePath.window", file)
+                if (parsed.second != null) return null to parsed.second
+                window = parsed.first?.takeIf { it.material != null || it.opacity != null }
+            }
+        }
+
+        fun parseVariantPatch(modeName: String): Pair<KettuThemeOptionVariantPatch?, ThemeFileError?> {
+            val rawVariant = obj[modeName] ?: return null to null
+            val vPath = "$basePath.$modeName"
+            val vObj = rawVariant as? JsonObject
+                ?: return null to ThemeFileError("invalid-field", path = vPath, file = file, line = 1)
+            for (k in vObj.keys) {
+                if (k !in OPTION_VARIANT_PATCH_KEYS) addIgnored("$vPath.$k")
+            }
+            val colors = vObj["colors"]?.let { cEl ->
+                val cObj = cEl as? JsonObject
+                    ?: return null to ThemeFileError("invalid-field", path = "$vPath.colors", file = file, line = 1)
+                val map = LinkedHashMap<String, String>()
+                for ((token, rawColor) in cObj) {
+                    if (token !in KettuThemeConstants.knownColorTokens) {
+                        addIgnored("$vPath.colors.$token")
+                        continue
+                    }
+                    val str = (rawColor as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
+                        ?: return null to ThemeFileError("invalid-color", path = "$vPath.colors.$token", file = file, line = 1)
+                    val allowsGradient = token in KettuThemeConstants.backgroundColorTokens
+                    val validColor = str.length <= MAX_COLOR && ThemeColorRGBA.parse(str) != null
+                    val validGradient = allowsGradient && str.length <= MAX_GRADIENT && ThemeColorRGBA.isSafeGradient(str)
+                    if (!validColor && !validGradient) {
+                        return null to ThemeFileError("invalid-color", path = "$vPath.colors.$token", file = file, line = 1)
+                    }
+                    map[token] = str
+                }
+                map.takeIf { it.isNotEmpty() }
+            }
+
+            var code: String? = null
+            var clearCode = false
+            vObj["code"]?.let { cEl ->
+                if (cEl is JsonNull) {
+                    clearCode = true
+                } else {
+                    val raw = (cEl as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
+                        ?: return null to ThemeFileError("invalid-field", path = "$vPath.code", file = file, line = 1)
+                    if (CODE_THEME_REGEX.matches(raw)) {
+                        code = raw
+                    } else if (raw.startsWith("assets/") || raw.startsWith("./assets/")) {
+                        val norm = KettuThemePath.normalizeAssetPath(raw)
+                        if (norm == null || !norm.lowercase(Locale.ROOT).endsWith(".json")) {
+                            return null to ThemeFileError("invalid-field", path = "$vPath.code", file = file, line = 1)
+                        }
+                        assetRefs.add(KettuThemeAssetRef(norm, setOf(KettuThemeAssetKind.CODE), "$vPath.code"))
+                        code = norm
+                    } else {
+                        return null to ThemeFileError("invalid-field", path = "$vPath.code", file = file, line = 1)
+                    }
+                }
+            }
+
+            val vTokens = vObj["tokens"]?.let { tEl ->
+                val parsed = parseValueTokens(tEl, "$vPath.tokens", file, addIgnored)
+                if (parsed.second != null) return null to parsed.second
+                parsed.first.takeIf { it.isNotEmpty() }
+            }
+
+            val vBackgrounds = vObj["backgrounds"]?.let { bEl ->
+                val parsed = parseOptionBackgrounds(bEl, "$vPath.backgrounds", file, assetRefs, addIgnored)
+                if (parsed.second != null) return null to parsed.second
+                parsed.first.takeIf { it.isNotEmpty() }
+            }
+
+            var vWindow: KettuThemeWindowStyle? = null
+            var vClearWindow = false
+            vObj["window"]?.let { wEl ->
+                if (wEl is JsonNull) {
+                    vClearWindow = true
+                } else {
+                    val wObj = wEl as? JsonObject
+                        ?: return null to ThemeFileError("invalid-field", path = "$vPath.window", file = file, line = 1)
+                    for (k in wObj.keys) {
+                        if (k !in WINDOW_KEYS) addIgnored("$vPath.window.$k")
+                    }
+                    val parsed = parseWindowStyle(wEl, "$vPath.window", file)
+                    if (parsed.second != null) return null to parsed.second
+                    vWindow = parsed.first?.takeIf { it.material != null || it.opacity != null }
+                }
+            }
+
+            val vp = KettuThemeOptionVariantPatch(
+                colors = colors,
+                tokens = vTokens,
+                code = code,
+                clearCode = clearCode,
+                backgrounds = vBackgrounds,
+                window = vWindow,
+                clearWindow = vClearWindow,
+            )
+            return vp.takeIf { !it.isEmpty } to null
+        }
+
+        val (lightPatch, lightErr) = parseVariantPatch("light")
+        if (lightErr != null) return null to lightErr
+        val (darkPatch, darkErr) = parseVariantPatch("dark")
+        if (darkErr != null) return null to darkErr
+
+        val patch = KettuThemeOptionPatch(
+            fonts = fonts,
+            tokens = tokens,
+            backgrounds = backgrounds,
+            window = window,
+            clearWindow = clearWindow,
+            light = lightPatch,
+            dark = darkPatch,
+        )
+        return patch.takeIf { !it.isEmpty } to null
+    }
+
+    private fun parseOptions(
+        el: JsonElement,
+        customFontFamilies: Set<String>,
+        file: String,
+        assetRefs: MutableList<KettuThemeAssetRef>,
+        addIgnored: (String) -> Unit,
+    ): Pair<List<KettuThemeOption>, ThemeFileError?> {
+        val arr = el as? JsonArray
+            ?: return emptyList<KettuThemeOption>() to
+                ThemeFileError("invalid-field", path = "options", file = file, line = 1)
+        if (arr.size > KettuThemeConstants.MAX_OPTIONS) {
+            return emptyList<KettuThemeOption>() to
+                ThemeFileError("invalid-field", path = "options", file = file, line = 1)
+        }
+        val out = mutableListOf<KettuThemeOption>()
+        val seenOptionIds = HashSet<String>(arr.size)
+
+        for ((i, item) in arr.withIndex()) {
+            val optPath = "options[$i]"
+            val entry = item as? JsonObject
+                ?: return emptyList<KettuThemeOption>() to
+                    ThemeFileError("invalid-field", path = optPath, file = file, line = 1)
+            for (k in entry.keys) {
+                if (k !in OPTION_BASE_KEYS) addIgnored("$optPath.$k")
+            }
+            val id = (entry["id"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+            if (id == null || !OPTION_ID_REGEX.matches(id) || !seenOptionIds.add(id)) {
+                return emptyList<KettuThemeOption>() to
+                    ThemeFileError("invalid-field", path = "$optPath.id", file = file, line = 1)
+            }
+
+            val (label, labelErr) = parseLocalizedOptionText(entry["label"], MAX_OPTION_LABEL, "$optPath.label", file)
+            if (labelErr != null || label == null) {
+                return emptyList<KettuThemeOption>() to
+                    (labelErr ?: ThemeFileError("invalid-field", path = "$optPath.label", file = file, line = 1))
+            }
+
+            val description = entry["description"]?.let { descEl ->
+                val (desc, descErr) = parseLocalizedOptionText(descEl, MAX_OPTION_DESCRIPTION, "$optPath.description", file)
+                if (descErr != null) return emptyList<KettuThemeOption>() to descErr
+                desc
+            }
+
+            val type = (entry["type"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+            when (type) {
+                "choice" -> {
+                    val rawChoices = entry["choices"] as? JsonArray
+                    if (rawChoices == null || rawChoices.isEmpty() || rawChoices.size > KettuThemeConstants.MAX_OPTION_CHOICES) {
+                        return emptyList<KettuThemeOption>() to
+                            ThemeFileError("invalid-field", path = "$optPath.choices", file = file, line = 1)
+                    }
+                    val choices = mutableListOf<KettuThemeOptionChoice>()
+                    val seenValues = HashSet<String>(rawChoices.size)
+                    for ((j, cItem) in rawChoices.withIndex()) {
+                        val cPath = "$optPath.choices[$j]"
+                        val cObj = cItem as? JsonObject
+                            ?: return emptyList<KettuThemeOption>() to
+                                ThemeFileError("invalid-field", path = cPath, file = file, line = 1)
+                        for (k in cObj.keys) {
+                            if (k !in OPTION_CHOICE_KEYS) addIgnored("$cPath.$k")
+                        }
+                        val value = (cObj["value"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                        if (value == null || !OPTION_ID_REGEX.matches(value) || !seenValues.add(value)) {
+                            return emptyList<KettuThemeOption>() to
+                                ThemeFileError("invalid-field", path = "$cPath.value", file = file, line = 1)
+                        }
+                        val (cLabel, cLabelErr) = parseLocalizedOptionText(cObj["label"], MAX_OPTION_LABEL, "$cPath.label", file)
+                        if (cLabelErr != null || cLabel == null) {
+                            return emptyList<KettuThemeOption>() to
+                                (cLabelErr ?: ThemeFileError("invalid-field", path = "$cPath.label", file = file, line = 1))
+                        }
+                        val swatch = cObj["swatch"]?.let { sEl ->
+                            val (sw, swErr) = parseOptionSwatch(sEl, "$cPath.swatch", file)
+                            if (swErr != null) return emptyList<KettuThemeOption>() to swErr
+                            sw
+                        }
+                        val patch = cObj["patch"]?.let { pEl ->
+                            val (pt, ptErr) = parseOptionPatch(pEl, "$cPath.patch", customFontFamilies, file, assetRefs, addIgnored)
+                            if (ptErr != null) return emptyList<KettuThemeOption>() to ptErr
+                            pt
+                        }
+                        choices.add(KettuThemeOptionChoice(value = value, label = cLabel, swatch = swatch, patch = patch))
+                    }
+                    val defaultVal = (entry["default"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                    if (defaultVal == null || defaultVal !in seenValues) {
+                        return emptyList<KettuThemeOption>() to
+                            ThemeFileError("invalid-field", path = "$optPath.default", file = file, line = 1)
+                    }
+                    out.add(
+                        KettuThemeOption.Choice(
+                            id = id,
+                            label = label,
+                            description = description,
+                            default = defaultVal,
+                            choices = choices,
+                        ),
+                    )
+                }
+                "toggle" -> {
+                    val defaultVal = (entry["default"] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull
+                        ?: return emptyList<KettuThemeOption>() to
+                            ThemeFileError("invalid-field", path = "$optPath.default", file = file, line = 1)
+                    val whenTrue = entry["whenTrue"]?.let { pEl ->
+                        val (pt, ptErr) = parseOptionPatch(pEl, "$optPath.whenTrue", customFontFamilies, file, assetRefs, addIgnored)
+                        if (ptErr != null) return emptyList<KettuThemeOption>() to ptErr
+                        pt
+                    }
+                    val whenFalse = entry["whenFalse"]?.let { pEl ->
+                        val (pt, ptErr) = parseOptionPatch(pEl, "$optPath.whenFalse", customFontFamilies, file, assetRefs, addIgnored)
+                        if (ptErr != null) return emptyList<KettuThemeOption>() to ptErr
+                        pt
+                    }
+                    out.add(
+                        KettuThemeOption.Toggle(
+                            id = id,
+                            label = label,
+                            description = description,
+                            default = defaultVal,
+                            whenTrue = whenTrue,
+                            whenFalse = whenFalse,
+                        ),
+                    )
+                }
+                "range" -> {
+                    val target = (entry["target"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                    val bounds = target?.let { KettuThemeOptions.rangeBounds(it) }
+                    if (target == null || bounds == null) {
+                        return emptyList<KettuThemeOption>() to
+                            ThemeFileError("invalid-field", path = "$optPath.target", file = file, line = 1)
+                    }
+                    val rawMin = (entry["min"] as? JsonPrimitive)?.takeIf { !it.isString }?.doubleOrNull?.takeIf { it.isFinite() }
+                        ?: return emptyList<KettuThemeOption>() to
+                            ThemeFileError("invalid-field", path = "$optPath.min", file = file, line = 1)
+                    val rawMax = (entry["max"] as? JsonPrimitive)?.takeIf { !it.isString }?.doubleOrNull?.takeIf { it.isFinite() }
+                        ?: return emptyList<KettuThemeOption>() to
+                            ThemeFileError("invalid-field", path = "$optPath.max", file = file, line = 1)
+                    val rawDefault = (entry["default"] as? JsonPrimitive)?.takeIf { !it.isString }?.doubleOrNull?.takeIf { it.isFinite() }
+                        ?: return emptyList<KettuThemeOption>() to
+                            ThemeFileError("invalid-field", path = "$optPath.default", file = file, line = 1)
+                    val minVal = rawMin.coerceIn(bounds.start, bounds.endInclusive)
+                    val maxVal = rawMax.coerceIn(bounds.start, bounds.endInclusive)
+                    if (minVal >= maxVal) {
+                        return emptyList<KettuThemeOption>() to
+                            ThemeFileError("invalid-field", path = "$optPath.max", file = file, line = 1)
+                    }
+                    val step = entry["step"]?.let { sEl ->
+                        val s = (sEl as? JsonPrimitive)?.takeIf { !it.isString }?.doubleOrNull?.takeIf { it.isFinite() && it > 0.0 }
+                            ?: return emptyList<KettuThemeOption>() to
+                                ThemeFileError("invalid-field", path = "$optPath.step", file = file, line = 1)
+                        s
+                    }
+                    val unit = entry["unit"]?.let { uEl ->
+                        plainOptionText(uEl, MAX_OPTION_UNIT)
+                            ?: return emptyList<KettuThemeOption>() to
+                                ThemeFileError("invalid-field", path = "$optPath.unit", file = file, line = 1)
+                    }
+                    out.add(
+                        KettuThemeOption.Range(
+                            id = id,
+                            label = label,
+                            description = description,
+                            default = rawDefault.coerceIn(minVal, maxVal),
+                            min = minVal,
+                            max = maxVal,
+                            step = step,
+                            unit = unit,
+                            target = target,
+                        ),
+                    )
+                }
+                else -> {
+                    return emptyList<KettuThemeOption>() to
+                        ThemeFileError("invalid-field", path = "$optPath.type", file = file, line = 1)
+                }
+            }
+        }
+        return out to null
     }
 
     /**
@@ -1619,6 +2652,435 @@ data class KettuResolvedTheme(
     }
 }
 
+// ============================================================================
+// Declarative Theme Options Merging (`applyOptions`)
+// ============================================================================
+
+/** Pure JVM declarative option resolution and patch merging matching desktop `theme-tweaks.ts`. */
+object KettuThemeOptions {
+    private val ALL_MODES = listOf(KettuThemeMode.LIGHT, KettuThemeMode.DARK)
+
+    /** Safety bounds for a declarative `range` option target, or `null` when unsupported. */
+    fun rangeBounds(
+        target: String,
+        valueTokens: Map<String, KettuThemeValueTokenSpec> = KettuThemeValueTokenSpec.all,
+    ): ClosedFloatingPointRange<Double>? {
+        if (target == "window.opacity") return 0.2..1.0
+        if (target.startsWith("tokens.")) {
+            val token = target.removePrefix("tokens.")
+            return when (val spec = valueTokens[token]) {
+                is KettuThemeValueTokenSpec.Length -> spec.min..spec.max
+                is KettuThemeValueTokenSpec.Number -> spec.min..spec.max
+                else -> null
+            }
+        }
+        if (target.startsWith("backgrounds.")) {
+            val parts = target.split('.')
+            if (parts.size != 3) return null
+            if (KettuThemeBackgroundRegion.fromWire(parts[1]) == null) return null
+            return when (parts[2]) {
+                "overlayOpacity", "opacity" -> 0.0..1.0
+                "blur" -> 0.0..64.0
+                else -> null
+            }
+        }
+        return null
+    }
+
+    /** Returns options applicable on mobile (excluding desktop-only options like window opacity / blur). */
+    fun mobileVisibleOptions(theme: KettuThemeDefinition?): List<KettuThemeOption> =
+        theme?.options.orEmpty().filterNot { it.isDesktopOnly }
+
+    /** True when the theme declares at least one desktop-only option that mobile hides. */
+    fun hasDesktopOnlyOptions(theme: KettuThemeDefinition?): Boolean =
+        theme?.options.orEmpty().any { it.isDesktopOnly }
+
+    /**
+     * Resolves effective values for every option declared on [theme], falling back silently to
+     * each option's `default` when a stored value is missing, mismatched, or removed in a newer version.
+     */
+    fun resolveValues(
+        theme: KettuThemeDefinition?,
+        stored: Map<String, KettuThemeOptionValue>? = null,
+    ): Map<String, KettuThemeOptionValue> {
+        val options = theme?.options.orEmpty()
+        if (options.isEmpty()) return emptyMap()
+        val out = LinkedHashMap<String, KettuThemeOptionValue>(options.size)
+        for (option in options) {
+            val candidate = stored?.get(option.id)
+            out[option.id] = when (option) {
+                is KettuThemeOption.Choice -> {
+                    val str = (candidate as? KettuThemeOptionValue.Text)?.value
+                    if (str != null && option.choices.any { it.value == str }) {
+                        KettuThemeOptionValue.Text(str)
+                    } else {
+                        KettuThemeOptionValue.Text(option.default)
+                    }
+                }
+                is KettuThemeOption.Toggle -> {
+                    val bool = (candidate as? KettuThemeOptionValue.Bool)?.value
+                    KettuThemeOptionValue.Bool(bool ?: option.default)
+                }
+                is KettuThemeOption.Range -> {
+                    val num = (candidate as? KettuThemeOptionValue.Num)?.value?.takeIf { it.isFinite() }
+                    KettuThemeOptionValue.Num(num?.coerceIn(option.min, option.max) ?: option.default)
+                }
+            }
+        }
+        return out
+    }
+
+    /** True when any mobile-visible option on [theme] currently differs from its default value. */
+    fun isCustomized(
+        theme: KettuThemeDefinition?,
+        stored: Map<String, KettuThemeOptionValue>? = null,
+    ): Boolean {
+        val visible = mobileVisibleOptions(theme)
+        if (visible.isEmpty()) return false
+        val resolved = resolveValues(theme, stored)
+        return visible.any { option ->
+            val current = resolved[option.id]
+            when (option) {
+                is KettuThemeOption.Choice -> (current as? KettuThemeOptionValue.Text)?.value != option.default
+                is KettuThemeOption.Toggle -> (current as? KettuThemeOptionValue.Bool)?.value != option.default
+                is KettuThemeOption.Range -> {
+                    val v = (current as? KettuThemeOptionValue.Num)?.value ?: option.default
+                    kotlin.math.abs(v - option.default) > 1e-6
+                }
+            }
+        }
+    }
+
+    /**
+     * Applies [base]'s declarative `options` in declaration order using [stored] values (falling
+     * back to each option's `default`). Returns [base] unchanged when no options are declared.
+     */
+    fun applyOptions(
+        base: KettuThemeDefinition,
+        stored: Map<String, KettuThemeOptionValue>? = null,
+    ): KettuThemeDefinition {
+        val options = base.options.orEmpty()
+        if (options.isEmpty()) return base
+        val resolved = resolveValues(base, stored)
+        var current = base
+        for (option in options) {
+            val value = resolved[option.id] ?: continue
+            when (option) {
+                is KettuThemeOption.Choice -> {
+                    val chosen = (value as? KettuThemeOptionValue.Text)?.value ?: continue
+                    val match = option.choices.firstOrNull { it.value == chosen }
+                    if (match?.patch != null && !match.patch.isEmpty) {
+                        current = applyPatchLayer(current, match.patch)
+                    }
+                }
+                is KettuThemeOption.Toggle -> {
+                    val on = (value as? KettuThemeOptionValue.Bool)?.value ?: continue
+                    val patch = if (on) option.whenTrue else option.whenFalse
+                    if (patch != null && !patch.isEmpty) {
+                        current = applyPatchLayer(current, patch)
+                    }
+                }
+                is KettuThemeOption.Range -> {
+                    val num = (value as? KettuThemeOptionValue.Num)?.value ?: continue
+                    current = applyRangeOptionValue(current, option.target, num)
+                }
+            }
+        }
+        return current
+    }
+
+    private fun mergeBackgroundEntry(
+        base: KettuThemeBackground?,
+        patch: KettuThemeOptionBackgroundPatch?,
+        hasPatch: Boolean,
+    ): KettuThemeBackground? {
+        if (!hasPatch) return base
+        if (patch == null) return null
+        val src = patch.src ?: base?.src ?: return null
+        val overlay = when {
+            patch.clearOverlay -> null
+            patch.overlay != null -> patch.overlay
+            else -> base?.overlay
+        }
+        return KettuThemeBackground(
+            src = src,
+            fit = patch.fit ?: base?.fit,
+            position = patch.position ?: base?.position,
+            overlay = overlay,
+            overlayOpacity = patch.overlayOpacity ?: base?.overlayOpacity,
+            blur = patch.blur ?: base?.blur,
+            opacity = patch.opacity ?: base?.opacity,
+        )
+    }
+
+    private fun mergeBackgrounds(
+        base: Map<String, KettuThemeBackground>?,
+        patch: Map<String, KettuThemeOptionBackgroundPatch?>?,
+    ): Map<String, KettuThemeBackground>? {
+        if (base == null && patch == null) return null
+        val out = LinkedHashMap<String, KettuThemeBackground>()
+        for (region in KettuThemeBackgroundRegion.entries) {
+            val key = region.wireValue
+            val hasPatch = patch != null && patch.containsKey(key)
+            val merged = mergeBackgroundEntry(base?.get(key), patch?.get(key), hasPatch)
+            if (merged != null) out[key] = merged
+        }
+        return out.takeIf { it.isNotEmpty() }
+    }
+
+    private fun mergeWindow(
+        base: KettuThemeWindowStyle?,
+        patch: KettuThemeWindowStyle?,
+        clear: Boolean,
+    ): KettuThemeWindowStyle? {
+        if (clear) return null
+        if (patch == null) return base
+        val merged = KettuThemeWindowStyle(
+            material = patch.material ?: base?.material,
+            opacity = patch.opacity ?: base?.opacity,
+        )
+        return merged.takeIf { it.material != null || it.opacity != null }
+    }
+
+    private fun mergeFonts(base: KettuThemeFonts?, patch: KettuThemeFonts?): KettuThemeFonts? {
+        if (base == null && patch == null) return null
+        val ui = patch?.ui ?: base?.ui
+        val prose = patch?.prose ?: base?.prose
+        val code = patch?.code ?: base?.code
+        val heading = patch?.heading ?: base?.heading
+        val faces = LinkedHashSet<KettuThemeFontFace>().apply {
+            base?.faces?.let { addAll(it) }
+            patch?.faces?.let { addAll(it) }
+        }.take(16).takeIf { it.isNotEmpty() }
+        if (ui == null && prose == null && code == null && heading == null && faces == null) return null
+        return KettuThemeFonts(ui = ui, prose = prose, code = code, heading = heading, faces = faces)
+    }
+
+    private fun mergeVariant(
+        base: KettuThemeVariant?,
+        patch: KettuThemeOptionVariantPatch?,
+        baseSharedBackgrounds: Map<String, KettuThemeBackground>?,
+        baseSharedWindow: KettuThemeWindowStyle?,
+    ): KettuThemeVariant {
+        val colors = LinkedHashMap<String, String>()
+        base?.colors?.let { colors.putAll(it) }
+        patch?.colors?.let { colors.putAll(it) }
+
+        val tokens = if (base?.tokens != null || patch?.tokens != null) {
+            LinkedHashMap<String, KettuThemeTokenValue>().apply {
+                base?.tokens?.let { putAll(it) }
+                patch?.tokens?.let { putAll(it) }
+            }.takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+
+        val code = when {
+            patch?.clearCode == true -> null
+            patch?.code != null -> patch.code
+            else -> base?.code
+        }
+
+        val backgrounds: Map<String, KettuThemeBackground>? = if (base?.backgrounds != null || patch?.backgrounds != null) {
+            val combinedBase = LinkedHashMap<String, KettuThemeBackground>().apply {
+                baseSharedBackgrounds?.let { putAll(it) }
+                base?.backgrounds?.let { putAll(it) }
+            }
+            val next = LinkedHashMap<String, KettuThemeBackground>()
+            for (region in KettuThemeBackgroundRegion.entries) {
+                val key = region.wireValue
+                val hasRegionPatch = patch?.backgrounds != null && patch.backgrounds.containsKey(key)
+                if (!hasRegionPatch) {
+                    base?.backgrounds?.get(key)?.let { next[key] = it }
+                } else {
+                    mergeBackgroundEntry(combinedBase[key], patch?.backgrounds?.get(key), hasPatch = true)?.let {
+                        next[key] = it
+                    }
+                }
+            }
+            next.takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+
+        val window = if (patch != null && (patch.window != null || patch.clearWindow)) {
+            mergeWindow(base?.window ?: baseSharedWindow, patch.window, patch.clearWindow)
+        } else {
+            base?.window
+        }
+
+        return KettuThemeVariant(
+            colors = colors,
+            tokens = tokens,
+            code = code,
+            backgrounds = backgrounds,
+            window = window,
+            icons = base?.icons,
+        )
+    }
+
+    private fun applyPatchLayer(base: KettuThemeDefinition, patch: KettuThemeOptionPatch): KettuThemeDefinition {
+        val pinned = base.pinnedMode
+        val fonts = mergeFonts(base.fonts, patch.fonts)
+        val tokens = if (base.tokens != null || patch.tokens != null) {
+            LinkedHashMap<String, KettuThemeTokenValue>().apply {
+                base.tokens?.let { putAll(it) }
+                patch.tokens?.let { putAll(it) }
+            }.takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+
+        val baseSharedBgs = base.backgrounds
+        fun hasModeBgClear(regionKey: String): Boolean {
+            val lightClear = patch.light?.backgrounds?.containsKey(regionKey) == true &&
+                patch.light.backgrounds[regionKey] == null
+            val darkClear = patch.dark?.backgrounds?.containsKey(regionKey) == true &&
+                patch.dark.backgrounds[regionKey] == null
+            return lightClear || darkClear
+        }
+
+        val sharedBgs = mergeBackgrounds(baseSharedBgs, patch.backgrounds)?.let { merged ->
+            val kept = LinkedHashMap<String, KettuThemeBackground>()
+            for ((k, v) in merged) {
+                if (!hasModeBgClear(k)) kept[k] = v
+            }
+            kept.takeIf { it.isNotEmpty() }
+        }
+
+        val hasModeWinClear = patch.light?.clearWindow == true || patch.dark?.clearWindow == true
+        val sharedWin = if (hasModeWinClear) null else mergeWindow(base.window, patch.window, patch.clearWindow)
+
+        val modesToEmit = if (pinned != null) listOf(pinned) else ALL_MODES
+        var nextLight: KettuThemeVariant? = null
+        var nextDark: KettuThemeVariant? = null
+
+        for (mode in modesToEmit) {
+            val modeBaseBgs = baseSharedBgs?.let { bgs ->
+                val map = LinkedHashMap<String, KettuThemeBackground>()
+                for ((k, v) in bgs) {
+                    if (hasModeBgClear(k)) map[k] = v
+                }
+                map.takeIf { it.isNotEmpty() }
+            }
+            val modeBaseWin = if (hasModeWinClear) mergeWindow(base.window, patch.window, patch.clearWindow) else null
+            val existingVariant = if (mode == KettuThemeMode.LIGHT) base.light else base.dark
+            val variantBase = when {
+                existingVariant != null -> {
+                    if (modeBaseBgs != null) {
+                        val mergedBg = LinkedHashMap<String, KettuThemeBackground>().apply {
+                            putAll(modeBaseBgs)
+                            existingVariant.backgrounds?.let { putAll(it) }
+                        }
+                        existingVariant.copy(backgrounds = mergedBg)
+                    } else {
+                        existingVariant
+                    }
+                }
+                modeBaseBgs != null -> KettuThemeVariant(colors = emptyMap(), backgrounds = modeBaseBgs)
+                else -> null
+            }
+            val modePatch = if (mode == KettuThemeMode.LIGHT) patch.light else patch.dark
+            val resolvedVariant = mergeVariant(
+                base = variantBase,
+                patch = modePatch,
+                baseSharedBackgrounds = baseSharedBgs,
+                baseSharedWindow = modeBaseWin ?: base.window,
+            )
+            if (mode == KettuThemeMode.LIGHT) nextLight = resolvedVariant else nextDark = resolvedVariant
+        }
+
+        return base.copy(
+            format = KettuThemeConstants.FORMAT_V2,
+            fonts = fonts,
+            tokens = tokens,
+            backgrounds = sharedBgs,
+            window = sharedWin,
+            light = nextLight,
+            dark = nextDark,
+        )
+    }
+
+    private fun applyRangeOptionValue(
+        theme: KettuThemeDefinition,
+        target: String,
+        value: Double,
+    ): KettuThemeDefinition {
+        val bounds = rangeBounds(target) ?: return theme
+        val clamped = value.coerceIn(bounds.start, bounds.endInclusive)
+
+        if (target.startsWith("tokens.")) {
+            val token = target.removePrefix("tokens.")
+            val nextVal = KettuThemeTokenValue.Number(clamped)
+            val topTokens = LinkedHashMap<String, KettuThemeTokenValue>().apply {
+                theme.tokens?.let { putAll(it) }
+                put(token, nextVal)
+            }
+            fun updateVariant(v: KettuThemeVariant?): KettuThemeVariant? {
+                if (v?.tokens == null || !v.tokens.containsKey(token)) return v
+                return v.copy(tokens = LinkedHashMap(v.tokens).apply { put(token, nextVal) })
+            }
+            return theme.copy(
+                tokens = topTokens,
+                light = updateVariant(theme.light),
+                dark = updateVariant(theme.dark),
+            )
+        }
+
+        if (target == "window.opacity") {
+            var updatedAny = false
+            val nextWin = theme.window?.let {
+                updatedAny = true
+                it.copy(opacity = clamped)
+            }
+            val nextLight = theme.light?.let { v ->
+                if (v.window != null) {
+                    updatedAny = true
+                    v.copy(window = v.window.copy(opacity = clamped))
+                } else {
+                    v
+                }
+            }
+            val nextDark = theme.dark?.let { v ->
+                if (v.window != null) {
+                    updatedAny = true
+                    v.copy(window = v.window.copy(opacity = clamped))
+                } else {
+                    v
+                }
+            }
+            return theme.copy(
+                window = if (updatedAny) nextWin else KettuThemeWindowStyle(opacity = clamped),
+                light = nextLight,
+                dark = nextDark,
+            )
+        }
+
+        if (target.startsWith("backgrounds.")) {
+            val parts = target.split('.')
+            if (parts.size != 3) return theme
+            val regionKey = parts[1]
+            val prop = parts[2]
+            fun updateBgMap(map: Map<String, KettuThemeBackground>?): Map<String, KettuThemeBackground>? {
+                val existing = map?.get(regionKey) ?: return map
+                val updated = when (prop) {
+                    "overlayOpacity" -> existing.copy(overlayOpacity = clamped)
+                    "opacity" -> existing.copy(opacity = clamped)
+                    "blur" -> existing.copy(blur = clamped)
+                    else -> existing
+                }
+                return LinkedHashMap(map).apply { put(regionKey, updated) }
+            }
+            return theme.copy(
+                backgrounds = updateBgMap(theme.backgrounds),
+                light = theme.light?.let { v -> v.copy(backgrounds = updateBgMap(v.backgrounds)) },
+                dark = theme.dark?.let { v -> v.copy(backgrounds = updateBgMap(v.backgrounds)) },
+            )
+        }
+        return theme
+    }
+}
+
 /** Pure JVM theme resolver mapping a format 1 or 2 [InstalledTheme] to Android tokens and assets. */
 object KettuThemeResolver {
     fun resolve(
@@ -1626,11 +3088,12 @@ object KettuThemeResolver {
         mode: KettuThemeMode,
         reduceTransparency: Boolean = false,
         reduceMotion: Boolean = false,
+        optionValues: Map<String, KettuThemeOptionValue> = emptyMap(),
     ): KettuResolvedTheme {
         if (installed == null || installed.id == KettuThemeConstants.BUILTIN_ID) {
             return KettuResolvedTheme.BUILT_IN
         }
-        val def = installed.theme
+        val def = KettuThemeOptions.applyOptions(installed.theme, optionValues)
         val effectiveMode = def.pinnedMode ?: mode
 
         // Colors: parse CSS colors and gradient fallbacks; unmapped tokens fall back to built-in palette.
@@ -1664,7 +3127,7 @@ object KettuThemeResolver {
                     fit = bg.fit ?: KettuThemeBackgroundFit.COVER,
                     position = bg.position ?: "center",
                     opacity = (bg.opacity ?: 1.0).coerceIn(0.0, 1.0),
-                    blur = (bg.blur ?: 0.0).coerceIn(0.0, 40.0),
+                    blur = (bg.blur ?: 0.0).coerceIn(0.0, 64.0),
                     overlay = overlayColor,
                     overlayOpacity = (bg.overlayOpacity ?: 1.0).coerceIn(0.0, 1.0),
                     staticOnly = reduceMotion,

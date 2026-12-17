@@ -197,9 +197,41 @@ internal fun registerRichDemoFixtures(
           "projects": [
             { "path": "$projectPath", "name": "KettuApp", "count": 2 }
           ],
-          "importable": 0
+          "importable": 0,
+          "providers": { "defaultBackend": "builtin" },
+          "availableBackends": [],
+          "layers": {
+            "global": { "backendId": "builtin", "overridden": false, "state": "ready", "capabilities": { "semanticSearch": false, "write": true, "update": true, "delete": true, "sessionContext": true } },
+            "project": { "backendId": "builtin", "overridden": false, "state": "ready", "capabilities": { "semanticSearch": false, "write": true, "update": true, "delete": true, "sessionContext": true } },
+            "bot": { "backendId": "builtin", "overridden": false, "state": "ready", "capabilities": { "semanticSearch": false, "write": true, "update": true, "delete": true, "sessionContext": true } }
+          }
         }
         """.trimIndent(),
+    )
+    channel.respondJson(
+        "memory.query",
+        """
+        {
+          "items": [
+            { "id": "mem-1", "title": "Release signing gate", "description": "Required Gradle test and lint checks before release.", "body": "Never tag or push release builds without running :kettu-kit:test and :app:lintDebug.", "createdAt": ${nowMs - 86_400_000.0 * 3}, "updatedAt": ${nowMs - 86_400_000.0} },
+            { "id": "mem-2", "title": "Android l10n rule", "description": "Always regenerate KettuStrings.kt via l10n script.", "body": "Re-run tools/l10n/generate.mjs rather than hand-editing KettuStrings.kt.", "createdAt": ${nowMs - 86_400_000.0 * 2}, "updatedAt": ${nowMs - 43_200_000.0} }
+          ],
+          "hasMore": false,
+          "total": 2,
+          "mode": "keyword"
+        }
+        """.trimIndent(),
+    )
+    channel.respondJson(
+        "memory.get",
+        """
+        { "id": "mem-1", "title": "Release signing gate", "description": "Required Gradle test and lint checks before release.", "body": "Never tag or push release builds without running :kettu-kit:test and :app:lintDebug.", "createdAt": ${nowMs - 86_400_000.0 * 3}, "updatedAt": ${nowMs - 86_400_000.0} }
+        """.trimIndent(),
+    )
+    channel.respondJson("memory.setProviders", """{ "defaultBackend": "builtin" }""")
+    channel.respondJson(
+        "memory.backendStatus",
+        """{ "backendId": "builtin", "state": "ready", "healthy": true }""",
     )
 
     // 2. Artifacts (3 rich items across Page, Document, Canvas; return empty for deleted trash query)

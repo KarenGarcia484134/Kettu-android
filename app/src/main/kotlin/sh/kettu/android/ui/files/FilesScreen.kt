@@ -344,6 +344,7 @@ fun FilesPanelScreen(
                         cacheRoot = context.cacheDir,
                         path = target.path,
                         projectPath = projectPath,
+                        hostId = host.id,
                     )
                     shareOrOpenExportedFile(context, file, mime, preferOpen = false)
                 }
@@ -1390,6 +1391,7 @@ fun FileViewerScreen(
                     cacheRoot = context.cacheDir,
                     path = filePath,
                     projectPath = projectPath,
+                    hostId = host.id,
                 )
                 shareOrOpenExportedFile(context, file, mime, preferOpen = preferOpen)
             }.onFailure { err ->
@@ -1484,6 +1486,7 @@ fun FileViewerScreen(
                                 cacheRoot = context.cacheDir,
                                 path = filePath,
                                 projectPath = projectPath,
+                                hostId = host.id,
                             ).first
                         }.getOrNull()
                         localMediaFile = downloaded

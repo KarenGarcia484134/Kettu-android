@@ -969,6 +969,10 @@ data class BotDelivery(
     val isMerged: Boolean
         get() = steps.any { it.kind == BotDeliveryStepKind.MERGE && it.state == BotDeliveryStepState.DONE }
 
+    /** Pull request number opened by this delivery, from its `pr` step. */
+    val prNumber: Int?
+        get() = steps.firstOrNull { it.kind == BotDeliveryStepKind.PR }?.pr
+
     /**
      * First non-cleanup step that failed, or (once `stoppedAt` is set) remains unfinished while
      * not intentionally held at `merge`. Matches desktop `botDeliveryStuck`.
@@ -994,6 +998,20 @@ data class BotDelivery(
     /** True when no automatic delivery rule exists and the owner has not chosen or merged yet. */
     val awaitsChoice: Boolean
         get() = !isMerged && rule == null && choice == null && empty != true && cleanedAt == null
+
+    /**
+     * Whether this delivery is waiting on a user decision (`Merge` / `Push & open PR` / `Discard` / `Continue`),
+     * matching desktop `isBotDeliveryPendingDecision`.
+     */
+    val isPendingDecision: Boolean
+        get() {
+            if (empty == true) return false
+            if (cleanedAt != null || choice == BotDeliveryChoice.DISCARD) return false
+            if (isMerged) return false
+            if (held == true) return true
+            val awaitingChoice = choice == null && (rule == null || steps.isEmpty())
+            return awaitingChoice || stuck != null
+        }
 
     /** True while an automatic delivery rule is progressing and can still be held. */
     val canHold: Boolean

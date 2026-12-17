@@ -6,6 +6,7 @@ import kotlinx.serialization.json.decodeFromJsonElement
 import org.junit.jupiter.api.Assertions.assertArrayEquals
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertThrows
@@ -387,7 +388,7 @@ class ThemePackagesTest {
                         src = "assets/bg/hero.png",
                         fit = KettuThemeBackgroundFit.COVER,
                         opacity = 0.7,
-                        blur = 100.0, // clamped to 40
+                        blur = 100.0, // clamped to 64
                         overlay = "#000000",
                         overlayOpacity = 0.25,
                     ),
@@ -448,7 +449,7 @@ class ThemePackagesTest {
         val windowBg = resolved.backgrounds[KettuThemeBackgroundRegion.WINDOW]
         assertNotNull(windowBg)
         assertEquals("assets/bg/hero.png", windowBg!!.assetPath)
-        assertEquals(40.0, windowBg.blur, 1e-6)
+        assertEquals(64.0, windowBg.blur, 1e-6)
         assertTrue(windowBg.staticOnly)
         assertNull(resolved.backgrounds[KettuThemeBackgroundRegion.THREAD])
 
@@ -542,6 +543,108 @@ class ThemePackagesTest {
         // Prune and remove clean up cached package folders.
         cache.prunePackages(keeping = emptySet())
         assertFalse(snapshotFile.exists())
+    }
+
+    @Test
+    fun `KettuThemeCache revision digest and invalidation evict stale assets on version or content update`(
+        @TempDir tempDir: Path,
+    ) {
+        val cache = KettuThemeCache(tempDir.toFile())
+        val baseV1 = InstalledTheme(
+            id = "paper",
+            theme = KettuThemeDefinition(
+                format = 2,
+                name = "Paper",
+                version = "1.0.6",
+                backgrounds = mapOf(
+                    "window" to KettuThemeBackground(src = "assets/paper-grain-dark.png", opacity = 0.4),
+                ),
+                dark = KettuThemeVariant(
+                    colors = mapOf("bg-app" to "#111111", "text-primary" to "#eeeeee"),
+                ),
+            ),
+            marketplace = ThemeMarketplaceSource(listingId = "listing-paper", version = "1.0.6"),
+            assets = listOf("assets/paper-grain-dark.png", "assets/font.ttf"),
+        )
+        // Reordered colors/assets and equivalent defaults must yield the exact same revision digest.
+        val equivalentV1 = baseV1.copy(
+            theme = baseV1.theme.copy(
+                dark = KettuThemeVariant(
+                    colors = mapOf("text-primary" to "#eeeeee", "bg-app" to "#111111"),
+                ),
+            ),
+            hasCss = false,
+            assets = listOf("./assets/font.ttf", "assets/paper-grain-dark.png"),
+        )
+        assertEquals(KettuThemeCache.revisionFor(baseV1), KettuThemeCache.revisionFor(equivalentV1))
+
+        val v2VersionBump = baseV1.copy(
+            theme = baseV1.theme.copy(version = "1.0.7"),
+        )
+        val v2MarketplaceBump = baseV1.copy(
+            marketplace = baseV1.marketplace!!.copy(version = "1.0.7"),
+        )
+        val v2ContentEdit = baseV1.copy(
+            theme = baseV1.theme.copy(
+                backgrounds = mapOf(
+                    "window" to KettuThemeBackground(src = "assets/paper-grain-dark.png", opacity = 0.65),
+                ),
+            ),
+        )
+        assertNotEquals(KettuThemeCache.revisionFor(baseV1), KettuThemeCache.revisionFor(v2VersionBump))
+        assertNotEquals(KettuThemeCache.revisionFor(baseV1), KettuThemeCache.revisionFor(v2MarketplaceBump))
+        assertNotEquals(KettuThemeCache.revisionFor(baseV1), KettuThemeCache.revisionFor(v2ContentEdit))
+
+        val pngV1 = fakePngBytes()
+        val pngV2 = fakePngBytes().copyOf().also { it[it.lastIndex] = 0x02 }
+
+        cache.saveThemeSnapshot(baseV1)
+        val savedV1 = cache.saveAsset(
+            data = pngV1,
+            themeId = "paper",
+            relativePath = "assets/paper-grain-dark.png",
+            revision = KettuThemeCache.revisionFor(baseV1),
+        )
+        assertTrue(savedV1.isFile)
+        assertEquals(KettuThemeCache.revisionFor(baseV1), cache.assetRevision("paper"))
+
+        // Unchanged revision keeps existing cached assets intact.
+        assertFalse(cache.invalidateAssetsIfChanged(equivalentV1, previous = baseV1))
+        assertArrayEquals(pngV1, cache.assetFile("paper", "assets/paper-grain-dark.png")?.readBytes())
+
+        // Version change invalidates cached assets while leaving the snapshot file intact.
+        assertTrue(cache.invalidateAssetsIfChanged(v2VersionBump, previous = baseV1))
+        assertNull(cache.assetFile("paper", "assets/paper-grain-dark.png"))
+        assertFalse(cache.hasCachedAssets("paper"))
+        assertNotNull(cache.loadThemeSnapshot("paper"))
+
+        // Re-saving under the new revision writes to a distinct path so downstream caches reload.
+        val savedV2 = cache.saveAsset(
+            data = pngV2,
+            themeId = "paper",
+            relativePath = "assets/paper-grain-dark.png",
+            revision = KettuThemeCache.revisionFor(v2VersionBump),
+        )
+        assertNotEquals(savedV1.absolutePath, savedV2.absolutePath)
+        assertArrayEquals(pngV2, cache.assetFile("paper", "assets/paper-grain-dark.png")?.readBytes())
+
+        // Legacy flat `packages/<id>/assets/...` caches remain readable when unchanged and evict on update.
+        val legacyDir = File(tempDir.toFile(), "packages/legacy-paper")
+        val legacyAsset = File(legacyDir, "assets/paper-grain-dark.png")
+        legacyAsset.parentFile.mkdirs()
+        legacyAsset.writeBytes(pngV1)
+        val legacyV1 = baseV1.copy(id = "legacy-paper")
+        val legacyV2 = v2VersionBump.copy(id = "legacy-paper")
+        cache.saveThemeSnapshot(legacyV1)
+
+        assertArrayEquals(pngV1, cache.assetFile("legacy-paper", "assets/paper-grain-dark.png")?.readBytes())
+        assertFalse(cache.invalidateAssetsIfChanged(legacyV1, previous = legacyV1))
+        assertEquals(KettuThemeCache.revisionFor(legacyV1), cache.assetRevision("legacy-paper"))
+        assertTrue(legacyAsset.isFile)
+
+        assertTrue(cache.invalidateAssetsIfChanged(legacyV2, previous = legacyV1))
+        assertFalse(legacyAsset.exists())
+        assertNull(cache.assetFile("legacy-paper", "assets/paper-grain-dark.png"))
     }
 
     @Test
@@ -642,5 +745,321 @@ class ThemePackagesTest {
         val decodedEvent = ModelJson.decodeFromJsonElement<HostThemes>(changedPayload)
         assertEquals(1, decodedEvent.failed.size)
         assertEquals("bad", decodedEvent.failed.first().id)
+    }
+
+    @Test
+    fun `value token spec table aligns to all 121 desktop tokens with legacy names removed`() {
+        assertEquals(121, KettuThemeValueTokenSpec.all.size)
+
+        val expectedAdded = listOf(
+            "line-height-prose-user",
+            "line-height-heading",
+            "line-height-title",
+            "line-height-tight",
+            "letter-spacing-prose",
+            "letter-spacing-title",
+            "letter-spacing-code",
+            "weight-normal",
+            "weight-medium",
+            "weight-semibold",
+            "weight-bold",
+            "spacing-scale",
+            "row-height",
+            "sidebar-row-height",
+            "control-height",
+            "control-height-sm",
+            "control-height-lg",
+            "button-height",
+            "card-header",
+            "top-bar",
+            "sheet-gap",
+            "composer-min",
+        )
+        for (key in expectedAdded) {
+            assertNotNull(KettuThemeValueTokenSpec.all[key], "Expected value token '$key'")
+        }
+
+        val removedLegacy = listOf(
+            "letter-spacing-mono",
+            "font-weight-body",
+            "font-weight-medium",
+            "font-weight-semibold",
+            "font-weight-heading",
+            "density-scale",
+            "space-unit",
+            "content-max-width",
+            "sidebar-width",
+            "panel-gap",
+        )
+        for (key in removedLegacy) {
+            assertNull(KettuThemeValueTokenSpec.all[key], "Legacy token '$key' should be removed")
+        }
+
+        assertEquals(
+            KettuThemeValueTokenSpec.Number(1.25, 2.1, 1.65),
+            KettuThemeValueTokenSpec.all["line-height-prose"],
+        )
+        assertEquals(
+            KettuThemeValueTokenSpec.Number(1.2, 2.2, 1.7),
+            KettuThemeValueTokenSpec.all["line-height-code"],
+        )
+        assertEquals(
+            KettuThemeValueTokenSpec.Number(-0.04, 0.08, -0.003),
+            KettuThemeValueTokenSpec.all["letter-spacing-ui"],
+        )
+        assertEquals(
+            KettuThemeValueTokenSpec.Number(-0.05, 0.08, -0.008),
+            KettuThemeValueTokenSpec.all["letter-spacing-heading"],
+        )
+    }
+
+    @Test
+    fun `isSafeSvg performs strict XML and CSS lexical validation and blocks bypasses`() {
+        fun safe(svg: String): Boolean = KettuThemePath.isSafeSvg(svg.toByteArray(Charsets.UTF_8))
+
+        // Valid static SVG with <?xml?> PI, comments, W3C namespaces, fragment url(#grad), and safe inline CSS.
+        assertTrue(
+            safe(
+                """
+                <?xml version="1.0" encoding="UTF-8"?>
+                <!-- Static mark -->
+                <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 24 24">
+                  <defs>
+                    <linearGradient id="grad-1"><stop offset="0%" stop-color="#ff6b35"/></linearGradient>
+                    <style>.mark { fill: url(#grad-1); stroke-width: 1.5px; }</style>
+                  </defs>
+                  <path class="mark" style="opacity: 0.9; fill: url('#grad-1')" d="M0 0h24v24H0z"/>
+                  <use xlink:href="#grad-1"/>
+                </svg>
+                """.trimIndent(),
+            ),
+        )
+
+        // NUL byte, non-root text, non-xml PI, PI after root, DOCTYPE, ENTITY.
+        assertFalse(safe("<svg>\u0000</svg>"))
+        assertFalse(safe("junk<svg/>"))
+        assertFalse(safe("""<?xml-stylesheet type="text/xsl" href="evil.xsl"?><svg/>"""))
+        assertFalse(safe("""<?xml version="1.0"?><svg><?xml version="1.0"?></svg>"""))
+        assertFalse(safe("""<!DOCTYPE svg [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><svg>&xxe;</svg>"""))
+        assertFalse(safe("""<!ENTITY foo "bar"><svg/>"""))
+        assertFalse(safe("""<not-svg/>"""))
+
+        // All 23 forbidden tags blocked (including namespaced variants).
+        val forbiddenTags = listOf(
+            "script", "foreignObject", "iframe", "object", "embed", "applet", "frame", "frameset",
+            "meta", "link", "base", "form", "input", "button", "textarea", "select", "audio",
+            "video", "html", "body", "head", "handler", "listener",
+        )
+        for (tag in forbiddenTags) {
+            assertFalse(safe("<svg><$tag/></svg>"), "Tag <$tag> must be rejected")
+            assertFalse(safe("<svg><x:$tag/></svg>"), "Namespaced tag <x:$tag> must be rejected")
+        }
+
+        // Event handlers, entity-encoded URIs, unsafe href/src, unsafe xmlns, animation attributeName.
+        assertFalse(safe("""<svg onload="alert(1)"/>"""))
+        assertFalse(safe("""<svg><a href="&#x6a;avascript:alert(1)"/></svg>"""))
+        assertFalse(safe("""<svg><a href="java&#10;script:alert(1)"/></svg>"""))
+        assertFalse(safe("""<svg><use xlink:href="https://evil.example/sprite.svg#a"/></svg>"""))
+        assertFalse(safe("""<svg xmlns:evil="https://evil.example/ns"/>"""))
+        assertFalse(safe("""<svg><set attributeName="href" to="https://evil.example/x"/></svg>"""))
+        assertFalse(safe("""<svg><set attributeName="&#111;nload" to="x"/></svg>"""))
+        assertFalse(safe("""<svg fill="url(https://evil.example/a.png)"/>"""))
+
+        // Inline <style> and style="" attacks: @import, CSS escapes, CDATA, external url(), breakout.
+        assertFalse(safe("""<svg><style>@import url("https://evil.example/a.css");</style></svg>"""))
+        assertFalse(safe("""<svg><style>@\69 mport "https://evil.example/a.css";</style></svg>"""))
+        assertFalse(safe("""<svg><style>&#64;import "https://evil.example/a.css";</style></svg>"""))
+        assertFalse(safe("""<svg><style><![CDATA[@import "https://evil.example/a.css";]]></style></svg>"""))
+        assertFalse(safe("""<svg><style>path { fill: url(https://evil.example/bg.png); }</style></svg>"""))
+        assertFalse(safe("""<svg><style>path { fill: \75 rl(https://evil.example/bg.png); }</style></svg>"""))
+        assertFalse(safe("""<svg><style>path { behavior: url(#x); }</style></svg>"""))
+        assertFalse(safe("""<svg style="fill: url(https://evil.example/x.png)"/>"""))
+        assertFalse(safe("""<svg style="} @import 'https://evil.example/x.css'; {"/>"""))
+        assertFalse(safe("""<svg style="} behavior: none; {"/>"""))
+        assertFalse(safe("""<svg><style>/* unclosed comment</style></svg>"""))
+    }
+
+    @Test
+    fun `Format 2 declarative options parse, validate, classify desktop-only, and apply patches in order`() {
+        val manifest = """
+        {
+          "kettuTheme": 2,
+          "name": "Catppuccin",
+          "version": "2.0.0",
+          "backgrounds": {
+            "window": { "src": "assets/bg-base.png", "opacity": 0.4, "overlay": "#000000", "overlayOpacity": 0.5 }
+          },
+          "light": {
+            "colors": { "bg-app": "#eff1f5", "text-primary": "#4c4f69", "control-on": "#1e66f5" }
+          },
+          "dark": {
+            "colors": { "bg-app": "#1e1e2e", "text-primary": "#cdd6f4", "control-on": "#89b4fa" }
+          },
+          "options": [
+            {
+              "id": "accent",
+              "type": "choice",
+              "label": { "en": "Accent", "zh-CN": "点缀色" },
+              "default": "mauve",
+              "choices": [
+                {
+                  "value": "mauve",
+                  "label": { "en": "Mauve", "zh-CN": "藕紫" },
+                  "swatch": { "light": "#8839ef", "dark": "#cba6f7" },
+                  "patch": {
+                    "light": { "colors": { "control-on": "#8839ef" } },
+                    "dark": { "colors": { "control-on": "#cba6f7" } }
+                  }
+                },
+                {
+                  "value": "peach",
+                  "label": { "en": "Peach", "zh-CN": "蜜桃" },
+                  "swatch": "#fab387",
+                  "patch": {
+                    "light": { "colors": { "control-on": "#fe640b" } },
+                    "dark": { "colors": { "control-on": "#fab387" } }
+                  }
+                }
+              ]
+            },
+            {
+              "id": "showBg",
+              "type": "toggle",
+              "label": { "en": "Show texture", "zh-CN": "显示纹理背景" },
+              "default": true,
+              "whenTrue": {
+                "backgrounds": { "window": { "src": "assets/bg-alt.png" } }
+              },
+              "whenFalse": {
+                "backgrounds": { "window": null }
+              }
+            },
+            {
+              "id": "dim",
+              "type": "range",
+              "label": { "en": "Dimming", "zh-CN": "遮罩浓度" },
+              "default": 0.5,
+              "min": 0,
+              "max": 1,
+              "step": 0.05,
+              "unit": "%",
+              "target": "backgrounds.window.overlayOpacity"
+            },
+            {
+              "id": "windowOpacity",
+              "type": "range",
+              "label": "Window opacity",
+              "default": 0.85,
+              "min": 0.2,
+              "max": 1,
+              "target": "window.opacity"
+            }
+          ]
+        }
+        """.trimIndent()
+
+        val parsed = KettuThemeManifestParser.parseManifest(manifest)
+        assertTrue(parsed is KettuThemeParseResult.Ok, "Expected valid manifest with options: $parsed")
+        val ok = (parsed as KettuThemeParseResult.Ok).manifest
+        val options = ok.theme.options
+        assertNotNull(options)
+        assertEquals(4, options!!.size)
+
+        // Localized labels resolve cleanly.
+        assertEquals("点缀色", options[0].label.resolve("zh-CN"))
+        assertEquals("Accent", options[0].label.resolve("en"))
+
+        // Desktop-only classification hides `window.opacity` on mobile while keeping the other 3.
+        assertFalse(options[0].isDesktopOnly)
+        assertFalse(options[1].isDesktopOnly)
+        assertFalse(options[2].isDesktopOnly)
+        assertTrue(options[3].isDesktopOnly)
+        assertEquals(3, KettuThemeOptions.mobileVisibleOptions(ok.theme).size)
+        assertTrue(KettuThemeOptions.hasDesktopOnlyOptions(ok.theme))
+
+        // Option background asset refs are tracked and included in Android applicable assets.
+        assertTrue(ok.assetRefs.any { it.asset == "assets/bg-alt.png" })
+        assertTrue("assets/bg-alt.png" in ok.theme.androidApplicableAssetPaths())
+
+        // Serialization round-trip preserves explicit null in `whenFalse.backgrounds.window = null`.
+        val encoded = ModelJson.encodeToString(KettuThemeDefinition.serializer(), ok.theme)
+        val roundTripped = ModelJson.decodeFromString(KettuThemeDefinition.serializer(), encoded)
+        assertEquals(ok.theme, roundTripped)
+
+        // Default values apply choice "mauve" + whenTrue ("assets/bg-alt.png") + dim 0.5.
+        val installed = InstalledTheme(id = "catppuccin", theme = roundTripped)
+        val resolvedDefault = KettuThemeResolver.resolve(installed, KettuThemeMode.DARK)
+        assertEquals(ThemeColorRGBA.parse("#cba6f7"), resolvedDefault.colors["control-on"])
+        assertEquals("assets/bg-alt.png", resolvedDefault.backgrounds[KettuThemeBackgroundRegion.WINDOW]?.assetPath)
+        assertEquals(0.5, resolvedDefault.backgrounds[KettuThemeBackgroundRegion.WINDOW]?.overlayOpacity ?: -1.0, 1e-6)
+
+        // Overriding accent -> peach, showBg -> false (clears window bg), dim -> 0.8.
+        val customValues = mapOf(
+            "accent" to KettuThemeOptionValue.Text("peach"),
+            "showBg" to KettuThemeOptionValue.Bool(false),
+            "dim" to KettuThemeOptionValue.Num(0.8),
+        )
+        val resolvedCustom = KettuThemeResolver.resolve(installed, KettuThemeMode.DARK, optionValues = customValues)
+        assertEquals(ThemeColorRGBA.parse("#fab387"), resolvedCustom.colors["control-on"])
+        assertNull(resolvedCustom.backgrounds[KettuThemeBackgroundRegion.WINDOW])
+
+        // Re-enabling showBg with dim = 0.8 updates overlayOpacity cleanly.
+        val resolvedDimmed = KettuThemeResolver.resolve(
+            installed,
+            KettuThemeMode.DARK,
+            optionValues = mapOf("dim" to KettuThemeOptionValue.Num(0.8)),
+        )
+        assertEquals(0.8, resolvedDimmed.backgrounds[KettuThemeBackgroundRegion.WINDOW]?.overlayOpacity ?: -1.0, 1e-6)
+
+        // Rejects more than 8 options.
+        val nineOptions = (1..9).joinToString(",") { i ->
+            """{"id":"opt$i","type":"toggle","label":"Opt $i","default":false}"""
+        }
+        val tooMany = KettuThemeManifestParser.parseManifest(
+            """{"kettuTheme":2,"name":"TooMany","dark":{"colors":{"bg-app":"#000"}},"options":[$nineOptions]}""",
+        )
+        assertTrue(tooMany is KettuThemeParseResult.Error)
+    }
+
+    @Test
+    fun `PluginSetting deserializes both plain strings and localized object maps for title, description, and options`() {
+        val localizedJson = """
+        {
+          "key": "region",
+          "type": "select",
+          "title": { "en": "Region", "zh-CN": "区域" },
+          "description": { "en": "Pick nearest endpoint", "zh-CN": "选择最近的接入区域" },
+          "default": "us",
+          "required": true,
+          "options": [
+            { "value": "us", "title": { "en": "United States", "zh-CN": "美国" } },
+            { "value": "eu", "title": "Europe", "titles": { "zh-CN": "欧洲" } }
+          ]
+        }
+        """.trimIndent()
+
+        val setting = ModelJson.decodeFromString(PluginSetting.serializer(), localizedJson)
+        assertEquals("region", setting.key)
+        assertEquals("Region", setting.shownTitle("en"))
+        assertEquals("区域", setting.shownTitle("zh-CN"))
+        assertEquals("Pick nearest endpoint", setting.shownDescription("en"))
+        assertEquals("选择最近的接入区域", setting.shownDescription("zh-CN"))
+        assertEquals("United States", setting.options!![0].shownTitle("en"))
+        assertEquals("美国", setting.options!![0].shownTitle("zh-CN"))
+        assertEquals("Europe", setting.options!![1].shownTitle("en"))
+        assertEquals("欧洲", setting.options!![1].shownTitle("zh-CN"))
+
+        // Plain string format continues to deserialize identically.
+        val plainJson = """
+        {
+          "key": "token",
+          "type": "secret",
+          "title": "API Token",
+          "description": "Personal token"
+        }
+        """.trimIndent()
+        val plain = ModelJson.decodeFromString(PluginSetting.serializer(), plainJson)
+        assertEquals("API Token", plain.shownTitle("zh-CN"))
+        assertEquals("Personal token", plain.shownDescription("en"))
     }
 }

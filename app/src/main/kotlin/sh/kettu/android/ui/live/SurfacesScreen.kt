@@ -24,11 +24,13 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -62,6 +64,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
@@ -71,13 +74,23 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
@@ -114,6 +127,7 @@ import sh.kettu.android.ui.common.KettuTag
 import sh.kettu.android.ui.common.ModalBottomSheet
 import sh.kettu.android.ui.devices.DeviceVideoDecoder
 import sh.kettu.android.ui.main.SecondaryTopBar
+import sh.kettu.android.ui.terminal.TERMINAL_CTRL_C
 import sh.kettu.android.ui.terminal.TerminalCanvasView
 import sh.kettu.android.ui.terminal.TerminalGridSize
 import sh.kettu.android.ui.terminal.applyStickyModifiers
@@ -190,6 +204,9 @@ fun SurfacesPanelScreen(
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val haptic = LocalHapticFeedback.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val density = LocalDensity.current
+    val imeOpen = WindowInsets.ime.getBottom(density) > 0
     val scope = rememberCoroutineScope()
 
     val hostUi by host.state.collectAsState()
@@ -222,6 +239,7 @@ fun SurfacesPanelScreen(
     var viewportGridSize by remember(host.id) { mutableStateOf<TerminalGridSize?>(null) }
     var resizeJob by remember(host.id) { mutableStateOf<Job?>(null) }
     var ctrlSticky by remember { mutableStateOf(false) }
+    var shiftSticky by remember { mutableStateOf(false) }
     var altSticky by remember { mutableStateOf(false) }
     var hiddenImeText by remember { mutableStateOf("") }
     var renamingTerminal by remember { mutableStateOf<TerminalInfo?>(null) }
@@ -537,13 +555,34 @@ fun SurfacesPanelScreen(
         }
     }
 
+    fun showTerminalKeyboard() {
+        runCatching { terminalFocusRequester.requestFocus() }
+        keyboardController?.show()
+    }
+
     fun sendTerminalBytes(raw: String) {
         val term = activeTerminal ?: return
-        val transformed = applyStickyModifiers(raw, ctrlSticky, altSticky)
+        val transformed = applyStickyModifiers(
+            input = raw,
+            ctrl = ctrlSticky,
+            alt = altSticky,
+            shift = shiftSticky,
+        )
         ctrlSticky = false
+        shiftSticky = false
         altSticky = false
         scope.launch {
             runCatching { host.terminals.input(term.id, transformed) }
+        }
+    }
+
+    fun sendTerminalRawImmediate(raw: String) {
+        val term = activeTerminal ?: return
+        ctrlSticky = false
+        shiftSticky = false
+        altSticky = false
+        scope.launch {
+            runCatching { host.terminals.input(term.id, raw) }
         }
     }
 
@@ -970,7 +1009,7 @@ fun SurfacesPanelScreen(
                             if (heldByAgent) {
                                 showTapGuard = true
                             } else if (!isStale) {
-                                runCatching { terminalFocusRequester.requestFocus() }
+                                showTerminalKeyboard()
                             }
                         },
                 ) {
@@ -989,6 +1028,15 @@ fun SurfacesPanelScreen(
                         customTypeface = themeCodeTypeface,
                         scrollOffset = offset,
                         onScrollOffsetChange = { next -> scrollOffsets[term.id] = next },
+                        onTap = {
+                            if (!terminalLocked) {
+                                if (heldByAgent) {
+                                    showTapGuard = true
+                                } else if (!isStale) {
+                                    showTerminalKeyboard()
+                                }
+                            }
+                        },
                         onGridSizeChanged = { cols, rows ->
                             val next = TerminalGridSize(cols, rows)
                             if (viewportGridSize != next) {
@@ -1026,11 +1074,34 @@ fun SurfacesPanelScreen(
                                 }
                             },
                             singleLine = true,
-                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                            textStyle = TextStyle(color = Color.Transparent),
+                            cursorBrush = SolidColor(Color.Transparent),
+                            keyboardOptions = KeyboardOptions(
+                                autoCorrectEnabled = false,
+                                imeAction = ImeAction.Send,
+                            ),
                             keyboardActions = KeyboardActions(onSend = { sendTerminalBytes("\r") }),
                             modifier = Modifier
                                 .size(1.dp)
-                                .focusRequester(terminalFocusRequester),
+                                .alpha(0f)
+                                .focusRequester(terminalFocusRequester)
+                                .onPreviewKeyEvent { event ->
+                                    if (event.type == KeyEventType.KeyDown && hiddenImeText.isEmpty()) {
+                                        when (event.key) {
+                                            Key.Backspace -> {
+                                                sendTerminalBytes("\u007F")
+                                                true
+                                            }
+                                            Key.Enter -> {
+                                                sendTerminalBytes("\r")
+                                                true
+                                            }
+                                            else -> false
+                                        }
+                                    } else {
+                                        false
+                                    }
+                                },
                         )
                     }
 
@@ -1135,28 +1206,57 @@ fun SurfacesPanelScreen(
                     }
                 }
 
-                // Compact hi-fi terminal special-key bar (esc tab ctrl alt ← ↓ ↑ →) — NO legacy command bar or A-/A+/clear
+                // Single compact dark auxiliary keybar:
+                // [⌨] | esc · tab · ^C · ctrl · shift · alt · ← · ↓ · ↑ · → · ↵
                 if (canType) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .background(LiveTermSurface)
                             .border(0.5.dp, LiveTermLine)
-                            .horizontalScroll(rememberScrollState())
                             .padding(horizontal = 8.dp, vertical = 6.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        val arrow: (Char) -> String = { dir -> coordinatorOf(term.id).encodeArrowKey(dir) }
-                        CompactTermKey("esc") { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); sendTerminalBytes("\u001B") }
-                        CompactTermKey("tab") { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); sendTerminalBytes("\t") }
-                        CompactTermKey("ctrl", active = ctrlSticky) { ctrlSticky = !ctrlSticky }
-                        CompactTermKey("alt", active = altSticky) { altSticky = !altSticky }
-                        CompactTermKey("←") { sendTerminalBytes(arrow('D')) }
-                        CompactTermKey("↓") { sendTerminalBytes(arrow('B')) }
-                        CompactTermKey("↑") { sendTerminalBytes(arrow('A')) }
-                        CompactTermKey("→") { sendTerminalBytes(arrow('C')) }
-                        CompactTermKey("↵") { sendTerminalBytes("\r") }
+                        CompactTermIconKey(
+                            icon = KettuIcon.Keyboard,
+                            contentDescription = if (imeOpen) KettuStrings.t("Hide keyboard") else KettuStrings.t("Show keyboard"),
+                            active = imeOpen,
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                if (imeOpen) {
+                                    keyboardController?.hide()
+                                } else {
+                                    showTerminalKeyboard()
+                                }
+                            },
+                        )
+                        Box(
+                            modifier = Modifier
+                                .padding(horizontal = 6.dp)
+                                .width(1.dp)
+                                .height(18.dp)
+                                .background(LiveTermLine),
+                        )
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            val arrow: (Char) -> String = { dir -> coordinatorOf(term.id).encodeArrowKey(dir) }
+                            CompactTermKey("esc") { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); sendTerminalBytes("\u001B") }
+                            CompactTermKey("tab") { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); sendTerminalBytes("\t") }
+                            CompactTermKey("^C") { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); sendTerminalRawImmediate(TERMINAL_CTRL_C) }
+                            CompactTermKey("ctrl", active = ctrlSticky) { ctrlSticky = !ctrlSticky }
+                            CompactTermKey("shift", active = shiftSticky) { shiftSticky = !shiftSticky }
+                            CompactTermKey("alt", active = altSticky) { altSticky = !altSticky }
+                            CompactTermKey("←") { sendTerminalBytes(arrow('D')) }
+                            CompactTermKey("↓") { sendTerminalBytes(arrow('B')) }
+                            CompactTermKey("↑") { sendTerminalBytes(arrow('A')) }
+                            CompactTermKey("→") { sendTerminalBytes(arrow('C')) }
+                            CompactTermKey("↵") { sendTerminalBytes("\r") }
+                        }
                     }
                 }
 
@@ -1623,6 +1723,32 @@ fun SurfacesPanelScreen(
                     Text(KettuStrings.t("Cancel"), color = colors.ink2)
                 }
             },
+        )
+    }
+}
+
+@Composable
+private fun CompactTermIconKey(
+    icon: KettuIcon,
+    contentDescription: String,
+    active: Boolean = false,
+    onClick: () -> Unit,
+) {
+    val colors = Palette.colors
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(7.dp))
+            .background(if (active) colors.control else Color(0xFF252A36))
+            .border(0.5.dp, if (active) colors.control else LiveTermLine, RoundedCornerShape(7.dp))
+            .clickable(onClick = onClick)
+            .semantics { this.contentDescription = contentDescription }
+            .padding(horizontal = 9.dp, vertical = 6.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        KettuIconView(
+            icon = icon,
+            size = 15.dp,
+            tint = if (active) Color.White else LiveTermFg,
         )
     }
 }

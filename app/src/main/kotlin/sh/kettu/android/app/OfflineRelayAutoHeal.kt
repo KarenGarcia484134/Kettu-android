@@ -28,7 +28,8 @@ object OfflineRelayAutoHeal {
         isOfficialOrigin: (String) -> Boolean = { Relay.isTrusted(it, main) },
     ): Pair<HostRelay, String?> {
         val normalizedMain = Relay.origin(main) ?: main
-        val preservedOwn = existing?.ownEndpoint(normalizedMain, isOfficialOrigin)
+        val preservedOwns = existing?.ownEndpoints(normalizedMain, isOfficialOrigin).orEmpty()
+        val preservedOwn = preservedOwns.firstOrNull()
         val discoveredOrigins = discovered.relays.mapNotNull { Relay.origin(it) }.distinct()
         val trustedUrls = discoveredOrigins.filter { Relay.isTrusted(it, normalizedMain) }
         val officialUrls = (trustedUrls + normalizedMain).distinct().take(4)
@@ -37,6 +38,9 @@ object OfflineRelayAutoHeal {
             urls = officialUrls,
             pin = null,
             own = preservedOwn,
+            owns = preservedOwns.takeIf { it.isNotEmpty() },
+            groups = existing?.groups,
+            policy = existing?.policy,
         )
         val preferredLast = discoveredOrigins.firstOrNull { it != normalizedMain }
             ?: discoveredOrigins.firstOrNull()

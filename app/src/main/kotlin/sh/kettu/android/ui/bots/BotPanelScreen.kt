@@ -19,6 +19,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -60,6 +61,7 @@ fun BotPanelScreen(
     val isOnline = hostState.effectiveLinkVisual() == HostLinkVisual.Online
 
     var addMemoryTrigger by remember { mutableIntStateOf(0) }
+    var canAddMemory by remember(host.id, botId) { mutableStateOf(true) }
     var uploadSpaceTrigger by remember { mutableIntStateOf(0) }
 
     Column(
@@ -120,17 +122,18 @@ fun BotPanelScreen(
                     }
 
                     BotPanelSection.Memory -> {
+                        val canTapAdd = isOnline && canAddMemory
                         Box(
                             modifier = Modifier
                                 .size(38.dp)
                                 .clip(CircleShape)
-                                .clickable(enabled = isOnline) { addMemoryTrigger++ },
+                                .clickable(enabled = canTapAdd) { addMemoryTrigger++ },
                             contentAlignment = Alignment.Center,
                         ) {
                             KettuIconView(
                                 icon = KettuIcon.Plus,
                                 size = 19.dp,
-                                tint = if (isOnline) colors.ink2 else colors.faint,
+                                tint = if (canTapAdd) colors.ink2 else colors.faint,
                             )
                         }
                     }
@@ -187,6 +190,7 @@ fun BotPanelScreen(
                 bot = bot,
                 addTrigger = addMemoryTrigger,
                 onNavigate = onNavigate,
+                onCanWriteChanged = { canAddMemory = it },
             )
 
             BotPanelSection.Space -> BotSpaceView(

@@ -104,6 +104,7 @@ import sh.kettu.kit.model.CommunityListing
 import sh.kettu.kit.model.CommunityWorkflow
 import sh.kettu.kit.model.ConnectStart
 import sh.kettu.kit.model.InstalledKettuPlugin
+import sh.kettu.kit.model.KettuThemeMode
 import sh.kettu.kit.model.MarketAgents
 import sh.kettu.kit.model.MarketConnection
 import sh.kettu.kit.model.MarketConnectionChange
@@ -482,6 +483,7 @@ fun MarketItemScreen(
                 scope.launch {
                     runCatching {
                         activeHost.client.addSkill(SkillSource.Catalog(sk.id))
+                        activeHost.marketplaceState.markInstalledDirty()
                         reload()
                         snackbarState = KettuStrings.tf("%@ is installed · all your agents can use it", sk.shownName(locale)) to {
                             showSkillAgentsSheet = sk.id
@@ -497,6 +499,7 @@ fun MarketItemScreen(
                 scope.launch {
                     runCatching {
                         activeHost.client.addSkill(SkillSource.Kettu(itemId))
+                        activeHost.marketplaceState.markInstalledDirty()
                         reload()
                         val keptId = CommunityIds.kept(itemId)
                         snackbarState = KettuStrings.tf("%@ is installed · all your agents can use it", title) to {
@@ -513,6 +516,7 @@ fun MarketItemScreen(
                 scope.launch {
                     runCatching {
                         val addedWf = activeHost.client.addCommunityWorkflow(itemId, approve = true)
+                        activeHost.marketplaceState.markInstalledDirty()
                         reload()
                         snackbarState = KettuStrings.tf("%@ is installed · all your agents can use it", addedWf.name) to {
                             onNavigate(AppRoute.WorkflowDetail(activeHost.id, addedWf.id))
@@ -615,6 +619,7 @@ fun MarketItemScreen(
                                             error = null
                                             runCatching {
                                                 activeHost.client.addCommunityWorkflow(itemId, approve = false)
+                                                activeHost.marketplaceState.markInstalledDirty()
                                                 reload()
                                                 app.showToast(KettuStrings.t("Workflow added"))
                                             }.onFailure { error = it.message }
@@ -825,13 +830,31 @@ fun MarketItemScreen(
                     }
                 }
 
-                // 1.5 Theme interactive Light/Dark preview and amber contrast warning
+                // 1.5 Theme interactive Light/Dark preview, live options (when installed), and amber contrast warning
                 if (resolvedKindFilter == DiscoverKindFilter.Themes && themeSummary != null) {
                     item(key = "item_theme_preview") {
                         ThemeDetailPreviewCard(
                             summary = themeSummary,
                             imageUrl = themeImageUrl,
                         )
+                    }
+                    if (installedTheme != null && !installedTheme.theme.options.isNullOrEmpty()) {
+                        item(key = "item_theme_options") {
+                            val currentMode = installedTheme.theme.pinnedMode
+                                ?: if (colors.isDark) KettuThemeMode.DARK else KettuThemeMode.LIGHT
+                            ThemeOptionsSection(
+                                installed = installedTheme,
+                                storedValues = themeState.optionValuesFor(installedTheme.id),
+                                locale = locale,
+                                previewMode = currentMode,
+                                onSetOption = { optionId, value ->
+                                    themeStore.setThemeOption(installedTheme.id, optionId, value)
+                                },
+                                onReset = {
+                                    themeStore.resetThemeOptions(installedTheme.id)
+                                },
+                            )
+                        }
                     }
                     if (themeSummary.totalContrastIssues > 0) {
                         item(key = "item_theme_contrast_warn") {
@@ -1087,7 +1110,10 @@ fun MarketItemScreen(
             stage = stage,
             currentServers = settings.mcp,
             onStageChange = { installFlowStage = it },
-            onSettingsUpdated = { settings = it },
+            onSettingsUpdated = {
+                settings = it
+                activeHost.marketplaceState.markInstalledDirty()
+            },
             onDismiss = { installFlowStage = null },
             onTryInNewSession = { prompt ->
                 installFlowStage = null
@@ -1110,6 +1136,7 @@ fun MarketItemScreen(
             onInstalled = { updated ->
                 bundlePlan = null
                 settings = updated
+                activeHost.marketplaceState.markInstalledDirty()
                 app.showToast(KettuStrings.tf("%@ installed", ci.name))
                 scope.launch { reload() }
             },
@@ -1127,6 +1154,7 @@ fun MarketItemScreen(
             },
             onInstalled = { installed ->
                 pluginPlan = null
+                activeHost.marketplaceState.markInstalledDirty()
                 app.showToast(KettuStrings.t("Plugin installed"))
                 scope.launch { reload() }
                 onNavigate(AppRoute.PluginHome(activeHost.id, installed.id))
@@ -1178,6 +1206,7 @@ fun MarketItemScreen(
                                 if (it.id == skId) it.copy(agents = nextAgents) else it
                             }
                             settings = activeHost.client.setMarketSkills(updatedList)
+                            activeHost.marketplaceState.markInstalledDirty()
                             app.showToast(KettuStrings.t("Saved"))
                         }.onFailure { error = it.message }
                     }

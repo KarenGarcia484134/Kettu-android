@@ -96,6 +96,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -162,9 +163,10 @@ import sh.kettu.android.ui.live.SurfacesPanelScreen
 import sh.kettu.android.ui.newsession.NewSessionScreen
 import sh.kettu.android.ui.overview.OverviewDetailScreen
 import sh.kettu.android.ui.overview.OverviewScreen
-import sh.kettu.android.ui.overview.OverviewBadgeTone
-import sh.kettu.android.ui.overview.computeOverviewBadgeState
-import sh.kettu.android.ui.overview.computeOverviewReadyCount
+import sh.kettu.android.ui.overview.computeOverviewBlockingBadgeState
+import sh.kettu.android.ui.overview.countOverviewBlockingEntries
+import sh.kettu.android.ui.overview.resolveScopedHosts
+import sh.kettu.android.ui.overview.scopeWaitingEntries
 import sh.kettu.android.ui.requests.FloatingRequestBar
 import sh.kettu.android.ui.requests.RequestSheetHost
 import sh.kettu.android.ui.requests.RequestStoreObserver
@@ -1171,17 +1173,22 @@ private fun OverviewGlassActionButton(
     touchSize: Dp = 48.dp,
     iconSize: Dp = 18.dp,
 ) {
-    val colors = Palette.colors
-    val hostPairs = hosts.map { it to it.state.collectAsState().value }
-    val (waitingEntries, _) = rememberGlobalWaitingEntries(app)
-    val readyCount = remember(hostPairs) { computeOverviewReadyCount(hostPairs) }
-    val badge = remember(waitingEntries.size, readyCount) {
-        computeOverviewBadgeState(
-            waitingRequestCount = waitingEntries.size,
-            readyItemCount = readyCount,
-        )
+    val hostFilter by app.state.collectSliceAsState { it.hostFilter }
+    val (_, effectiveHostFilter) = remember(hosts, hostFilter) {
+        resolveScopedHosts(hosts, hostFilter) { it.id }
     }
-    val readyBg = if (colors.isDark) colors.raised else Color(0xFFE4E4E7)
+    val (globalWaitingEntries, _) = rememberGlobalWaitingEntries(app)
+    val scopedWaitingEntries = remember(globalWaitingEntries, effectiveHostFilter) {
+        scopeWaitingEntries(globalWaitingEntries, effectiveHostFilter)
+    }
+    // Strictly blocking-only orange attention badge: non-blocking deliveries, agentInbox
+    // messages, ready items, and unattended failures never inflate or trigger the badge.
+    val blockingCount = remember(scopedWaitingEntries) {
+        countOverviewBlockingEntries(scopedWaitingEntries)
+    }
+    val badge = remember(blockingCount) {
+        computeOverviewBlockingBadgeState(blockingCount)
+    }
     KettuGlassIconButton(
         icon = KettuIcon.Overview,
         contentDescription = KettuStrings.t("Overview"),
@@ -1190,8 +1197,6 @@ private fun OverviewGlassActionButton(
         touchSize = touchSize,
         iconSize = iconSize,
         badgeCount = if (badge.visible) badge.count else 0,
-        badgeContainerColor = if (badge.tone == OverviewBadgeTone.Ready) readyBg else Color.Unspecified,
-        badgeContentColor = if (badge.tone == OverviewBadgeTone.Ready) colors.ink2 else Color.Unspecified,
     )
 }
 
@@ -1580,7 +1585,7 @@ private fun TabletMainShell(
             val botName = app.hostById(detailRoute.hostId)?.state?.value?.bot(detailRoute.botId)?.name
             TabletColumn3Context.Bot(hostId = detailRoute.hostId, botId = detailRoute.botId, name = botName)
         }
-        is AppRoute.Overview -> TabletColumn3Context.Overview
+        is AppRoute.Overview -> TabletColumn3Context.None
         else -> TabletColumn3Context.None
     }
 
@@ -2044,11 +2049,16 @@ private fun TabletSidebarPane(
                     .fillMaxSize()
                     .kettuHazeSource(hazeState),
             ) {
+                ThemeBackgroundLayer(
+                    region = KettuThemeBackgroundRegion.SIDEBAR,
+                    fallbackRegion = KettuThemeBackgroundRegion.WINDOW,
+                )
                 saveableStateHolder.SaveableStateProvider("tablet_sidebar:sessions") {
                     HomeScreen(
                         app = app,
                         onNavigate = onNavigate,
                         hideGreeting = true,
+                        transparentBackground = true,
                         topHeaderContent = {
                             TabletSidebarSectionRows(
                                 selectedSection = selectedSection,

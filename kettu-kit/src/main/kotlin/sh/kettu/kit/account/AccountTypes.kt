@@ -14,6 +14,8 @@ import sh.kettu.kit.core.primOrNull
 import sh.kettu.kit.core.str
 import sh.kettu.kit.remote.Base64Url
 import sh.kettu.kit.remote.CryptoPrimitives
+import sh.kettu.kit.remote.Relay
+import sh.kettu.kit.remote.RelayGroup
 import java.net.URI
 import java.time.Instant
 
@@ -55,7 +57,17 @@ data class SignedInAccount(
     val subscription: String,
     val plan: AccountPlan? = null,
     val usage: AccountUsage? = null,
-)
+    /** Relay node groups entitled for this account (`official` and/or `community`); null defaults to `[COMMUNITY]`. */
+    val relayGroups: List<RelayGroup>? = null,
+) {
+    /** Effective relay groups entitled for this account (defaults to community-only when omitted). */
+    val effectiveRelayGroups: List<RelayGroup>
+        get() = relayGroups?.takeIf { it.isNotEmpty() } ?: listOf(RelayGroup.COMMUNITY)
+
+    /** True when this account is entitled to use paid Official Relay nodes (Pro tier). */
+    val hasOfficialRelayEntitlement: Boolean
+        get() = RelayGroup.OFFICIAL in effectiveRelayGroups
+}
 
 /** 账号基本资料。 */
 @Serializable
@@ -172,6 +184,7 @@ data class AccountReading(
             val name = accountObj.str("name")?.takeIf { it.isNotEmpty() }
             val avatarRaw = accountObj.str("avatarUrl")?.takeIf { it.isNotEmpty() }
             val avatarUrl = avatarRaw?.let { resolveUrl(baseUrl, it) }
+            val relayGroups = parseRelayGroups(json)
 
             return AccountReading(
                 account = SignedInAccount(
@@ -179,8 +192,20 @@ data class AccountReading(
                     subscription = subscription,
                     plan = parsePlan(json.obj("plan")),
                     usage = parseUsage(json.obj("usage")),
+                    relayGroups = relayGroups,
                 ),
             )
+        }
+
+        internal fun parseRelayGroups(json: JsonElement?): List<RelayGroup>? {
+            val obj = json as? JsonObject ?: return null
+            val raw = obj["relayGroups"]
+                ?: obj["relay_groups"]
+                ?: obj.obj("account")?.get("relayGroups")
+                ?: obj.obj("account")?.get("relay_groups")
+                ?: obj.obj("subscription")?.get("relayGroups")
+                ?: obj.obj("subscription")?.get("relay_groups")
+            return Relay.parseRelayGroups(raw)?.takeIf { it.isNotEmpty() }
         }
 
         private fun resolveUrl(baseUrl: String, relative: String): String? = try {
@@ -292,11 +317,19 @@ data class PKCE(
 /** 生成指定随机字节数的无填充 base64url 令牌（用于 state、PKCE verifier 等）。 */
 fun randomToken(bytes: Int): String = Base64Url.encode(CryptoPrimitives.randomBytes(bytes))
 
-/** 仅限中继使用的短期令牌，有效期约 1 小时，不具备账号管理权限。 */
+/** Short-lived relay-only token (~1h TTL) without account management privileges. */
 data class RelayToken(
     val token: String,
     val expiresAtMs: Long,
-)
+    /** Relay node groups entitled by this token (`official` and/or `community`); null defaults to `[COMMUNITY]`. */
+    val relayGroups: List<RelayGroup>? = null,
+) {
+    /** Effective relay groups entitled by this token (defaults to community-only when omitted). */
+    val effectiveRelayGroups: List<RelayGroup>
+        get() = relayGroups?.takeIf { it.isNotEmpty() }
+            ?: Relay.relayTokenGroups(token)
+            ?: listOf(RelayGroup.COMMUNITY)
+}
 
 /** OAuth 令牌交换/刷新返回的访问令牌与轮换刷新令牌。 */
 data class TokenSet(

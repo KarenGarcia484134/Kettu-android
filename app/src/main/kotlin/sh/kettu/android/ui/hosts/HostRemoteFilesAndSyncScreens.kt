@@ -1,5 +1,6 @@
 package sh.kettu.android.ui.hosts
 
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import androidx.compose.foundation.background
@@ -32,6 +33,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -69,6 +71,7 @@ import sh.kettu.android.ui.common.KettuTag
 import sh.kettu.android.ui.common.ModalBottomSheet
 import sh.kettu.android.ui.settings.formatByteSize
 import sh.kettu.android.ui.settings.formatPlanStorage
+import sh.kettu.kit.client.RemoteDownloadCache
 import sh.kettu.kit.client.approveSyncKeyHandoff
 import sh.kettu.kit.client.archiveFiles
 import sh.kettu.kit.client.downloadFileToDir
@@ -114,10 +117,14 @@ internal fun shareOrOpenExportedFile(
     if (preferOpen && resolvedMime != "application/octet-stream" && resolvedMime != "*/*") {
         val viewIntent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, resolvedMime)
+            clipData = ClipData.newRawUri(file.name, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         val opened = runCatching {
-            context.startActivity(Intent.createChooser(viewIntent, file.name).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            context.startActivity(
+                Intent.createChooser(viewIntent, file.name)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION),
+            )
         }.isSuccess
         if (opened) return
     }
@@ -125,10 +132,12 @@ internal fun shareOrOpenExportedFile(
         type = resolvedMime
         putExtra(Intent.EXTRA_STREAM, uri)
         putExtra(Intent.EXTRA_TITLE, file.name)
+        clipData = ClipData.newRawUri(file.name, uri)
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }
     context.startActivity(
-        Intent.createChooser(sendIntent, file.name).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        Intent.createChooser(sendIntent, file.name)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION),
     )
 }
 
@@ -184,9 +193,9 @@ internal fun HostFileBrowserScreen(
         runCatching {
             val res = host.client.fsRoots()
             roots = res.roots
-            val first = res.roots.firstOrNull()
-            if (first != null && currentDir == null) {
-                currentDir = host.client.fsListDir(first.path, includeHidden = includeHidden)
+            val initialPath = res.roots.firstOrNull()?.path ?: res.home.takeIf { it.isNotBlank() }
+            if (initialPath != null && currentDir == null) {
+                currentDir = host.client.fsListDir(initialPath, includeHidden = includeHidden)
             }
         }.onFailure { error = it.message ?: KettuStrings.t("Host file browsing is not supported by this host.") }
         loading = false
@@ -266,20 +275,22 @@ internal fun HostFileBrowserScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         roots.take(4).forEach { root ->
-                            val selected = currentDir?.path == root.path
-                            Text(
-                                text = root.label,
-                                style = KettuType.tag.copy(fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal),
-                                color = if (selected) colors.primaryInk else colors.ink2,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .background(if (selected) colors.primaryBg else colors.card)
-                                    .border(0.5.dp, colors.line, RoundedCornerShape(999.dp))
-                                    .clickable { scope.launch { openDir(root.path) } }
-                                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                            )
+                            key(root.stableId) {
+                                val selected = currentDir?.path == root.path
+                                Text(
+                                    text = root.label,
+                                    style = KettuType.tag.copy(fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal),
+                                    color = if (selected) colors.primaryInk else colors.ink2,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(if (selected) colors.primaryBg else colors.card)
+                                        .border(0.5.dp, colors.line, RoundedCornerShape(999.dp))
+                                        .clickable { scope.launch { openDir(root.path) } }
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                )
+                            }
                         }
                     }
                 }
@@ -326,6 +337,9 @@ internal fun HostFileBrowserScreen(
                                                             val (file, _, mime) = host.client.downloadFileToDir(
                                                                 cacheRoot = context.cacheDir,
                                                                 path = entry.path,
+                                                                hostId = host.id,
+                                                                expectedSize = entry.size,
+                                                                expectedMtimeMs = entry.mtimeMs,
                                                             )
                                                             shareOrOpenExportedFile(context, file, mime, preferOpen = true)
                                                         }
@@ -378,6 +392,9 @@ internal fun HostFileBrowserScreen(
                                                         val (file, _, mime) = host.client.downloadFileToDir(
                                                             cacheRoot = context.cacheDir,
                                                             path = entry.path,
+                                                            hostId = host.id,
+                                                            expectedSize = entry.size,
+                                                            expectedMtimeMs = entry.mtimeMs,
                                                         )
                                                         shareOrOpenExportedFile(context, file, mime, preferOpen = false)
                                                     }
@@ -492,6 +509,12 @@ internal fun HostFileBrowserScreen(
                             busy = true
                             runCatching {
                                 host.client.fsDelete(entry.path, trash = true)
+                                withContext(Dispatchers.IO) {
+                                    RemoteDownloadCache(context.cacheDir).evictLogicalFile(
+                                        hostId = host.id,
+                                        remotePath = entry.path,
+                                    )
+                                }
                                 if (dirPath != null) openDir(dirPath)
                             }.onFailure { error = it.message }
                             busy = false

@@ -7,6 +7,7 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -39,6 +40,8 @@ import sh.kettu.kit.model.KettuThemeCache
 import sh.kettu.kit.model.KettuThemeConstants
 import sh.kettu.kit.model.KettuThemeManifestParser
 import sh.kettu.kit.model.KettuThemeMode
+import sh.kettu.kit.model.KettuThemeOptionValue
+import sh.kettu.kit.model.KettuThemeOptions
 import sh.kettu.kit.model.KettuThemePackageResult
 import sh.kettu.kit.model.KettuThemeParseResult
 import sh.kettu.kit.model.KettuThemePath
@@ -52,6 +55,7 @@ import sh.kettu.kit.model.ThemeLoadFailure
 import sh.kettu.kit.model.ThemeMarketplaceSource
 import java.io.File
 import java.util.Base64
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Local typography preference applied when the active theme does not override UI/prose fonts.
@@ -120,6 +124,7 @@ data class ThemeStoreState(
     val sourceHostId: String? = null,
     val sourceHostName: String? = null,
     val fontPreference: ThemeFontPreference = ThemeFontPreference.Default,
+    val optionValuesByTheme: Map<String, Map<String, KettuThemeOptionValue>> = emptyMap(),
     val generation: Int = 0,
 ) {
     /** Currently active installed theme, or `null` when built-in Kettu is active or broken. */
@@ -150,17 +155,25 @@ data class ThemeStoreState(
     fun installedForListing(listingId: String): InstalledTheme? =
         installed.firstOrNull { it.marketplace?.listingId == listingId }
 
+    /** Returns persisted option overrides for [themeId], or an empty map when defaults apply. */
+    fun optionValuesFor(themeId: String): Map<String, KettuThemeOptionValue> =
+        optionValuesByTheme[themeId].orEmpty()
+
     /** Resolves complete mapped theme tokens, radii, fonts, backgrounds, and sounds for [isDark]. */
     fun resolveTheme(
         isDark: Boolean,
         reduceTransparency: Boolean = false,
         reduceMotion: Boolean = false,
-    ): KettuResolvedTheme = KettuThemeResolver.resolve(
-        installed = activeInstalledTheme,
-        mode = if (isDark) KettuThemeMode.DARK else KettuThemeMode.LIGHT,
-        reduceTransparency = reduceTransparency,
-        reduceMotion = reduceMotion,
-    )
+    ): KettuResolvedTheme {
+        val active = activeInstalledTheme
+        return KettuThemeResolver.resolve(
+            installed = active,
+            mode = if (isDark) KettuThemeMode.DARK else KettuThemeMode.LIGHT,
+            reduceTransparency = reduceTransparency,
+            reduceMotion = reduceMotion,
+            optionValues = active?.let { optionValuesFor(it.id) }.orEmpty(),
+        )
+    }
 
     /** Resolves the effective [KettuColors] palette for light or dark mode. */
     fun resolveColors(isDark: Boolean): KettuColors {
@@ -189,9 +202,12 @@ class ThemeStore(
     private val persistence: ThemePersistence,
     private val cache: KettuThemeCache? = null,
     val soundManager: ThemeSoundManager = ThemeSoundManager(),
+    ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
-    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val ioScope = CoroutineScope(SupervisorJob() + ioDispatcher)
+    @Volatile
     private var assetSyncJob: Job? = null
+    private val assetCacheEpoch = AtomicLong(0L)
     private val _state: MutableStateFlow<ThemeStoreState>
 
     val state: StateFlow<ThemeStoreState>
@@ -199,6 +215,7 @@ class ThemeStore(
 
     init {
         val savedFont = ThemeFontPreference.fromKey(persistence.getString(KEY_FONT_PREF))
+        val savedOptions = loadPersistedOptionValues()
         if (cache != null) {
             var loaded = cache.load()
             // One-time migration from v1 SharedPreferences storage when the disk cache is empty.
@@ -247,8 +264,14 @@ class ThemeStore(
                 null
             }
             val initialActive = if (broken == null) loaded.resolvedActiveTheme else null
+            if (initialActive != null) {
+                val storedRevision = runCatching { diskCache.assetRevision(initialActive.id) }.getOrNull()
+                if (storedRevision != null && storedRevision != KettuThemeCache.revisionFor(initialActive)) {
+                    runCatching { diskCache.clearAssets(initialActive.id) }
+                }
+            }
             val initialAssets = if (initialActive != null) {
-                cache.cachedAssets(initialActive.id, initialActive.theme.androidApplicableAssetPaths())
+                diskCache.cachedAssets(initialActive.id, initialActive.theme.androidApplicableAssetPaths())
             } else {
                 emptyMap()
             }
@@ -264,6 +287,7 @@ class ThemeStore(
                     sourceHostId = loaded.selection.sourceHostId,
                     sourceHostName = loaded.selection.sourceHostName,
                     fontPreference = savedFont,
+                    optionValuesByTheme = savedOptions,
                 ),
             )
             applyAudioForCurrentState()
@@ -286,6 +310,7 @@ class ThemeStore(
                     activeSnapshot = cachedInstalled.firstOrNull { it.id == effectiveId },
                     sourceHostName = savedHostName,
                     fontPreference = savedFont,
+                    optionValuesByTheme = savedOptions,
                 ),
             )
         }
@@ -312,6 +337,7 @@ class ThemeStore(
         try {
             val result = host.client.hostThemes()
             applyHostThemesSnapshot(result, hostId = host.id, hostName = host.state.value.name)
+            assetSyncJob?.cancel()
             fetchMissingAssetsForActiveTheme(host)
         } catch (_: Throwable) {
             // Older hosts without `themes.get` keep the local offline cache intact.
@@ -335,13 +361,56 @@ class ThemeStore(
         val installed = themes.installed
         val failed = themes.failed
         val failedPlugins = themes.failedPlugins
+        val current = _state.value
+        val currentSelected = current.selectedId
+        val previousById = current.installed.associateBy { it.id }
+        val previousFailedIds = buildSet {
+            current.failed.forEach { add(it.id) }
+            current.failedPlugins.forEach { add(it.id) }
+        }
+
+        // Invalidate cached assets for any installed theme whose version/revision changed or that
+        // recovered from a failed state before persisting the updated host snapshot.
+        var invalidatedActiveOrCached = false
+        val diskCache = cache
+        if (diskCache != null) {
+            for (nextTheme in installed) {
+                val previousTheme = previousById[nextTheme.id]
+                    ?: current.activeSnapshot?.takeIf { it.id == nextTheme.id }
+                val recoveredFromFailure = nextTheme.id in previousFailedIds
+                val invalidated = if (recoveredFromFailure) {
+                    val removed = runCatching { diskCache.clearAssets(nextTheme.id) }.getOrDefault(false)
+                    if (nextTheme.id != currentSelected) {
+                        runCatching { diskCache.removePackage(nextTheme.id) }
+                    }
+                    removed || nextTheme.id == currentSelected
+                } else {
+                    val hadAssets = runCatching { diskCache.hasCachedAssets(nextTheme.id) }.getOrDefault(false)
+                    val changed = runCatching {
+                        diskCache.invalidateAssetsIfChanged(nextTheme, previous = previousTheme)
+                    }.getOrDefault(false)
+                    if (changed && nextTheme.id != currentSelected) {
+                        runCatching { diskCache.removePackage(nextTheme.id) }
+                    }
+                    changed && (hadAssets || nextTheme.id == currentSelected)
+                }
+                if (invalidated) {
+                    invalidatedActiveOrCached = true
+                }
+            }
+        }
+        if (invalidatedActiveOrCached) {
+            assetCacheEpoch.incrementAndGet()
+            assetSyncJob?.cancel()
+            ThemeBackgroundImageCache.clear()
+            ThemeFontLoader.clear()
+        }
+
         persistHostThemes(themes)
         if (!hostName.isNullOrBlank()) {
             persistence.putString(KEY_SOURCE_HOST_NAME, hostName)
         }
 
-        val current = _state.value
-        val currentSelected = current.selectedId
         var nextSelected = currentSelected
         var nextSnapshot = current.activeSnapshot
         var nextBroken: BrokenThemeNotice? = null
@@ -385,6 +454,12 @@ class ThemeStore(
         val keepIds = installed.map { it.id }.toMutableSet()
         if (nextSelected != KettuThemeConstants.BUILTIN_ID) keepIds.add(nextSelected)
         runCatching { cache?.prunePackages(keepIds) }
+        if (nextSelected == KettuThemeConstants.BUILTIN_ID && currentSelected != KettuThemeConstants.BUILTIN_ID) {
+            assetCacheEpoch.incrementAndGet()
+            assetSyncJob?.cancel()
+            ThemeBackgroundImageCache.clear()
+            ThemeFontLoader.clear()
+        }
 
         val activeForAssets = if (nextBroken == null && nextSelected != KettuThemeConstants.BUILTIN_ID) {
             installed.firstOrNull { it.id == nextSelected } ?: nextSnapshot
@@ -414,6 +489,8 @@ class ThemeStore(
     fun select(id: String, host: HostModel? = null) {
         val cur = _state.value
         if (id == KettuThemeConstants.BUILTIN_ID) {
+            assetCacheEpoch.incrementAndGet()
+            assetSyncJob?.cancel()
             persistSelection(KettuThemeConstants.BUILTIN_ID, cur.sourceHostId, cur.sourceHostName)
             _state.update {
                 it.copy(
@@ -434,7 +511,20 @@ class ThemeStore(
             select(KettuThemeConstants.BUILTIN_ID)
             return
         }
-        runCatching { cache?.saveThemeSnapshot(match) }
+        if (match.id != cur.selectedId) {
+            assetSyncJob?.cancel()
+        }
+        val diskCache = cache
+        if (diskCache != null) {
+            val invalidated = runCatching { diskCache.invalidateAssetsIfChanged(match) }.getOrDefault(false)
+            if (invalidated) {
+                assetCacheEpoch.incrementAndGet()
+                assetSyncJob?.cancel()
+                ThemeBackgroundImageCache.clear()
+                ThemeFontLoader.clear()
+            }
+            runCatching { diskCache.saveThemeSnapshot(match) }
+        }
         val nextHostId = host?.id ?: cur.sourceHostId
         val nextHostName = host?.state?.value?.name ?: cur.sourceHostName
         persistSelection(match.id, nextHostId, nextHostName)
@@ -467,6 +557,42 @@ class ThemeStore(
         _state.update { it.copy(fontPreference = preference, generation = it.generation + 1) }
     }
 
+    /** Updates one declarative theme option value for [themeId], persists it, and applies immediately. */
+    fun setThemeOption(themeId: String, optionId: String, value: KettuThemeOptionValue) {
+        if (themeId.isBlank() || optionId.isBlank()) return
+        val nextAll = LinkedHashMap(_state.value.optionValuesByTheme)
+        val nextForTheme = LinkedHashMap(nextAll[themeId].orEmpty())
+        nextForTheme[optionId] = value
+        nextAll[themeId] = nextForTheme.toMap()
+        val immutable = nextAll.toMap()
+        persistOptionValues(immutable)
+        _state.update { cur ->
+            cur.copy(
+                optionValuesByTheme = immutable,
+                generation = cur.generation + 1,
+            )
+        }
+        if (_state.value.selectedId == themeId) {
+            applyAudioForCurrentState()
+        }
+    }
+
+    /** Resets all persisted declarative option overrides for [themeId] back to their theme defaults. */
+    fun resetThemeOptions(themeId: String) {
+        if (themeId !in _state.value.optionValuesByTheme) return
+        val nextAll = LinkedHashMap(_state.value.optionValuesByTheme).apply { remove(themeId) }.toMap()
+        persistOptionValues(nextAll)
+        _state.update { cur ->
+            cur.copy(
+                optionValuesByTheme = nextAll,
+                generation = cur.generation + 1,
+            )
+        }
+        if (_state.value.selectedId == themeId) {
+            applyAudioForCurrentState()
+        }
+    }
+
     /** Installs or updates a Marketplace theme package on [host] (`themes.installMarketplace`). */
     suspend fun installMarketplace(
         listingId: String,
@@ -482,10 +608,12 @@ class ThemeStore(
                 use = use,
             )
             if (response.status == "installed" && !response.id.isNullOrBlank()) {
+                val installedId = response.id!!
+                invalidateCachedAssets(installedId)
                 refresh(host)
                 val shouldActivate = use || response.show == true
                 if (shouldActivate) {
-                    select(response.id!!, host = host)
+                    select(installedId, host = host)
                 }
             }
             response
@@ -507,9 +635,11 @@ class ThemeStore(
         }
         val response = host.client.addTheme(file = fileName, text = text)
         if (response.status == "installed" && !response.id.isNullOrBlank()) {
+            val installedId = response.id!!
+            invalidateCachedAssets(installedId)
             refresh(host)
             if (activate) {
-                select(response.id!!, host = host)
+                select(installedId, host = host)
             }
         }
         return response
@@ -572,6 +702,7 @@ class ThemeStore(
         if (response.status == "installed" && !response.id.isNullOrBlank()) {
             // Seed offline cache immediately with extracted applicable assets before host roundtrip.
             val installedId = response.id!!
+            invalidateCachedAssets(installedId)
             val diskCache = cache
             if (diskCache != null) {
                 val byPath = files.associate { it.path to it.data }
@@ -597,9 +728,11 @@ class ThemeStore(
     ): ThemeInstallResponse {
         val response = host.client.replaceTheme(token = token)
         if (response.status == "installed" && !response.id.isNullOrBlank()) {
+            val installedId = response.id!!
+            invalidateCachedAssets(installedId)
             refresh(host)
             if (activate) {
-                select(response.id!!, host = host)
+                select(installedId, host = host)
             }
         }
         return response
@@ -615,13 +748,26 @@ class ThemeStore(
             failedPlugins = _state.value.failedPlugins,
         )
         persistHostThemes(nextHostThemes)
-        runCatching { cache?.removePackage(theme.id) }
-
         val wasSelected = _state.value.selectedId == theme.id
+        assetCacheEpoch.incrementAndGet()
+        if (wasSelected) {
+            assetSyncJob?.cancel()
+        }
+        runCatching { cache?.removePackage(theme.id) }
+        ThemeBackgroundImageCache.clear()
+        ThemeFontLoader.clear()
+
         val nextSelected = if (wasSelected) KettuThemeConstants.BUILTIN_ID else _state.value.selectedId
         if (wasSelected) {
             persistSelection(nextSelected, _state.value.sourceHostId, _state.value.sourceHostName)
             soundManager.clear()
+        }
+        val nextOptions = if (theme.id in _state.value.optionValuesByTheme) {
+            LinkedHashMap(_state.value.optionValuesByTheme).apply { remove(theme.id) }.toMap().also {
+                persistOptionValues(it)
+            }
+        } else {
+            _state.value.optionValuesByTheme
         }
         _state.update { cur ->
             cur.copy(
@@ -631,8 +777,34 @@ class ThemeStore(
                 activeSnapshot = if (wasSelected) null else cur.activeSnapshot,
                 brokenActiveTheme = if (cur.brokenActiveTheme?.id == theme.id) null else cur.brokenActiveTheme,
                 cachedAssets = if (wasSelected) emptyMap() else cur.cachedAssets,
+                optionValuesByTheme = nextOptions,
                 generation = cur.generation + 1,
             )
+        }
+    }
+
+    /**
+     * Invalidates cached assets for [themeId] on disk and in memory so the next refresh or
+     * selection downloads fresh package assets from the host.
+     */
+    internal fun invalidateCachedAssets(themeId: String) {
+        assetCacheEpoch.incrementAndGet()
+        assetSyncJob?.cancel()
+        runCatching { cache?.clearAssets(themeId) }
+        ThemeBackgroundImageCache.clear()
+        ThemeFontLoader.clear()
+        if (_state.value.selectedId == themeId) {
+            _state.update { cur ->
+                if (cur.selectedId != themeId) {
+                    cur
+                } else {
+                    cur.copy(
+                        cachedAssets = emptyMap(),
+                        generation = cur.generation + 1,
+                    )
+                }
+            }
+            soundManager.clear()
         }
     }
 
@@ -651,25 +823,37 @@ class ThemeStore(
         val requiredPaths = active.theme.androidApplicableAssetPaths()
         if (requiredPaths.isEmpty()) return
 
+        val startEpoch = assetCacheEpoch.get()
+        val expectedRevision = KettuThemeCache.revisionFor(active)
         val existing = diskCache.cachedAssets(active.id, requiredPaths).toMutableMap()
         var downloadedAny = false
         for (assetPath in requiredPaths) {
+            if (assetCacheEpoch.get() != startEpoch || _state.value.selectedId != active.id) return
             if (assetPath in existing) continue
             val classified = KettuThemePath.classifyAsset(assetPath) ?: continue
             val payload = runCatching { host.client.themeAsset(active.id, assetPath) }.getOrNull() ?: continue
+            if (assetCacheEpoch.get() != startEpoch || _state.value.selectedId != active.id) return
             val bytes = payload.decodedBytes() ?: continue
             if (bytes.size > KettuThemePath.maxBytes(classified.first)) continue
             if (!KettuThemePath.validAssetMagic(classified.first, classified.second, bytes)) continue
-            val saved = runCatching { diskCache.saveAsset(bytes, active.id, assetPath) }.getOrNull() ?: continue
+            val saved = runCatching {
+                diskCache.saveAsset(bytes, active.id, assetPath, revision = expectedRevision)
+            }.getOrNull() ?: continue
             existing[assetPath] = saved
             downloadedAny = true
         }
-        if (downloadedAny && _state.value.selectedId == active.id) {
+        if (downloadedAny && assetCacheEpoch.get() == startEpoch && _state.value.selectedId == active.id) {
+            ThemeBackgroundImageCache.clear()
+            ThemeFontLoader.clear()
             _state.update { cur ->
-                cur.copy(
-                    cachedAssets = existing.toMap(),
-                    generation = cur.generation + 1,
-                )
+                if (cur.selectedId != active.id || assetCacheEpoch.get() != startEpoch) {
+                    cur
+                } else {
+                    cur.copy(
+                        cachedAssets = existing.toMap(),
+                        generation = cur.generation + 1,
+                    )
+                }
             }
             applyAudioForCurrentState()
         }
@@ -718,6 +902,22 @@ class ThemeStore(
         runCatching { cache?.saveHostThemes(themes) }
     }
 
+    private fun loadPersistedOptionValues(): Map<String, Map<String, KettuThemeOptionValue>> {
+        val raw = persistence.getString(KEY_THEME_OPTIONS) ?: return emptyMap()
+        return runCatching {
+            ThemeJson.decodeFromString<Map<String, Map<String, KettuThemeOptionValue>>>(raw)
+        }.getOrDefault(emptyMap())
+    }
+
+    private fun persistOptionValues(values: Map<String, Map<String, KettuThemeOptionValue>>) {
+        if (values.isEmpty()) {
+            persistence.putString(KEY_THEME_OPTIONS, null)
+            return
+        }
+        val encoded = runCatching { ThemeJson.encodeToString(values) }.getOrNull()
+        persistence.putString(KEY_THEME_OPTIONS, encoded)
+    }
+
     companion object {
         private val ThemeJson = Json {
             ignoreUnknownKeys = true
@@ -727,6 +927,7 @@ class ThemeStore(
         private const val KEY_INSTALLED_CACHE = "kettu.theme.installedCache.v1"
         private const val KEY_SOURCE_HOST_NAME = "kettu.theme.sourceHostName.v1"
         private const val KEY_FONT_PREF = "kettu.theme.fontPref.v1"
+        private const val KEY_THEME_OPTIONS = "kettu.theme.options.v1"
 
         @Volatile
         private var instance: ThemeStore? = null
@@ -846,10 +1047,15 @@ data class ThemePreviewColors(
             )
         }
 
-        fun from(installed: InstalledTheme?, dark: Boolean): ThemePreviewColors {
+        fun from(
+            installed: InstalledTheme?,
+            dark: Boolean,
+            optionValues: Map<String, KettuThemeOptionValue> = emptyMap(),
+        ): ThemePreviewColors {
             if (installed == null) return kettu(dark)
             val mode = if (dark) KettuThemeMode.DARK else KettuThemeMode.LIGHT
-            return from(installed.theme.resolvedColors(mode), dark)
+            val effective = KettuThemeOptions.applyOptions(installed.theme, optionValues)
+            return from(effective.resolvedColors(mode), dark)
         }
 
         fun from(summary: MarketThemeSummary?, dark: Boolean): ThemePreviewColors {

@@ -77,6 +77,7 @@ import sh.kettu.android.ui.common.HostLinkVisual
 import sh.kettu.android.ui.common.KettuButton
 import sh.kettu.android.ui.common.KettuButtonStyle
 import sh.kettu.android.ui.common.KettuTag
+import sh.kettu.android.ui.common.LazyListKeyUtils
 import sh.kettu.android.ui.common.LocalDustCoordinator
 import sh.kettu.android.ui.common.DashedFolderMark
 import sh.kettu.android.ui.common.ProjectIconMark
@@ -585,8 +586,12 @@ fun ArchivedSessionsRedesignScreen(
                         .fillMaxWidth(),
                     contentPadding = PaddingValues(bottom = if (selecting) 104.dp else 28.dp),
                 ) {
-                    groups.forEach { group: ArchivedDateGroup ->
-                        item(key = "grp_${group.bucket}") {
+                    val uniqueGroups = LazyListKeyUtils.deduplicateAcrossSections(
+                        sections = groups.map { it.bucket to it.sessions },
+                        keyOf = { it.id },
+                    )
+                    uniqueGroups.forEach { (bucket, groupSessions) ->
+                        item(key = "grp_$bucket") {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -594,19 +599,19 @@ fun ArchivedSessionsRedesignScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Text(
-                                    text = archivedBucketTitle(group.bucket),
+                                    text = archivedBucketTitle(bucket),
                                     style = KettuType.section.copy(fontSize = 14.sp),
                                     color = colors.ink2,
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(
-                                    text = group.sessions.size.toString(),
+                                    text = groupSessions.size.toString(),
                                     style = KettuType.facts,
                                     color = colors.ink3,
                                 )
                                 Spacer(modifier = Modifier.weight(1f))
                                 if (selecting) {
-                                    val groupIds = group.sessions.map { it.id }.toSet()
+                                    val groupIds = groupSessions.map { it.id }.toSet()
                                     val allInGroup = groupIds.all { it in selectedIds }
                                     Text(
                                         text = if (allInGroup) KettuStrings.t("Deselect") else KettuStrings.t("Select"),
@@ -628,8 +633,8 @@ fun ArchivedSessionsRedesignScreen(
                         }
 
                         itemsIndexed(
-                            items = group.sessions,
-                            key = { _, s -> s.id },
+                            items = groupSessions,
+                            key = { _, s -> "arch_${bucket}_${s.id}" },
                         ) { idx, summary ->
                             val isSelected = summary.id in selectedIds
                             ArchivedSessionRowItem(

@@ -511,6 +511,7 @@ private fun BotSpaceFilePreviewSheet(
                                         cacheRoot = File(context.cacheDir, "bot-space"),
                                         path = entry.path,
                                         projectPath = wsRoot,
+                                        hostId = host.id,
                                     ).first.readBytes()
                                 }.getOrNull()
                             } else {
@@ -533,6 +534,7 @@ private fun BotSpaceFilePreviewSheet(
                                         cacheRoot = File(context.cacheDir, "bot-space"),
                                         path = entry.path,
                                         projectPath = wsRoot,
+                                        hostId = host.id,
                                     ).first
                                 }.getOrNull()
                                 localMediaFile = downloaded
@@ -566,6 +568,7 @@ private fun BotSpaceFilePreviewSheet(
                         cacheRoot = File(context.cacheDir, "bot-space"),
                         path = entry.path,
                         projectPath = wsRoot,
+                        hostId = host.id,
                     )
                     downloaded to (serverMime.ifBlank { resolvedMime })
                 }

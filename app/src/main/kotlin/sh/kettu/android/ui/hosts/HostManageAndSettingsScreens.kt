@@ -9,6 +9,7 @@ import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -32,9 +33,13 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -54,6 +59,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
@@ -77,6 +83,7 @@ import sh.kettu.android.app.HostModel
 import sh.kettu.android.app.KettuStrings
 import sh.kettu.android.app.RelayDisplay
 import sh.kettu.android.theme.AgentMark
+import sh.kettu.android.theme.agentColorValue
 import sh.kettu.android.theme.KettuIcon
 import sh.kettu.android.theme.KettuIconView
 import sh.kettu.android.theme.KettuType
@@ -85,6 +92,7 @@ import sh.kettu.android.theme.Palette
 import sh.kettu.android.ui.common.AlertDialog
 import sh.kettu.android.ui.common.ConnectionStatusDot
 import sh.kettu.android.ui.common.DotMatrix
+import sh.kettu.android.ui.common.DropdownMenu
 import sh.kettu.android.ui.common.HostLinkVisual
 import sh.kettu.android.ui.common.KettuButton
 import sh.kettu.android.ui.common.KettuButtonStyle
@@ -133,9 +141,11 @@ import sh.kettu.kit.client.logOut
 import sh.kettu.kit.client.logOutProvider
 import sh.kettu.kit.client.measureRelays
 import sh.kettu.kit.client.memoryEntries
+import sh.kettu.kit.client.memoryEntry
 import sh.kettu.kit.client.memoryImportScan
 import sh.kettu.kit.client.memoryOverview
 import sh.kettu.kit.client.moveMemoryToGlobal
+import sh.kettu.kit.client.queryMemory
 import sh.kettu.kit.client.newShareCode
 import sh.kettu.kit.client.openPairing
 import sh.kettu.kit.client.openSharedLink
@@ -165,6 +175,7 @@ import sh.kettu.kit.client.setAutoCompact
 import sh.kettu.kit.client.setAutoPublish
 import sh.kettu.kit.client.setClaudeSetting
 import sh.kettu.kit.client.setMemoryEnabled
+import sh.kettu.kit.client.setMemoryProviders
 import sh.kettu.kit.client.setProviderKey
 import sh.kettu.kit.client.setShareAccess
 import sh.kettu.kit.client.setShellPath
@@ -208,12 +219,21 @@ import sh.kettu.kit.model.HostSettingsPatch
 import sh.kettu.kit.model.HostUpdateStatus
 import sh.kettu.kit.model.HostUpdateTracker
 import sh.kettu.kit.model.LightAgent
+import sh.kettu.kit.model.BUILTIN_MEMORY_BACKEND_ID
 import sh.kettu.kit.model.MemoryDraft
 import sh.kettu.kit.model.MemoryEntry
 import sh.kettu.kit.model.MemoryImportScan
+import sh.kettu.kit.model.MemoryLayer
+import sh.kettu.kit.model.MemoryLayerBackendStatus
 import sh.kettu.kit.model.MemoryOverview
+import sh.kettu.kit.model.MemoryProvidersConfig
 import sh.kettu.kit.model.MemoryRefusal
 import sh.kettu.kit.model.MemoryScope
+import sh.kettu.kit.model.PluginMemoryBackendInfo
+import sh.kettu.kit.model.buildDefaultProviderUpdate
+import sh.kettu.kit.model.buildLayerOverrideUpdate
+import sh.kettu.kit.model.isValidExternalMemoryUrl
+import sh.kettu.kit.model.memoryBackendDisplayName
 import sh.kettu.kit.model.OwnRelayCheck
 import sh.kettu.kit.model.OwnRelayProblem
 import sh.kettu.kit.model.OwnRelayReport
@@ -274,7 +294,7 @@ fun HostManageScreen(
         HostManagePage.HostFiles -> HostFileBrowserScreen(app, host, onBack)
         HostManagePage.CloudSync -> HostCloudSyncScreen(app, host, onBack)
         HostManagePage.Updates -> HostUpdatesPage(app, host, onBack, onNavigate)
-        HostManagePage.Memory -> HostMemoryPage(app, host, onBack)
+        HostManagePage.Memory -> HostMemoryPage(app, host, onBack, onNavigate)
         HostManagePage.Sharing -> HostSharingPage(app, host, onBack)
         HostManagePage.ComputerUse -> HostComputerUsePage(host, onBack)
         HostManagePage.ReportProblem -> {
@@ -393,6 +413,8 @@ private fun HostAgentsManagePage(
                                 if (idx > 0) HostCardDivider(startIndent = 56.dp)
                                 AgentSummaryRow(
                                     agent = agent,
+                                    officialDisabled = hostUi.isOfficialDisabled(agent.id),
+                                    boundProviderNames = hostUi.boundProviders(agent.id).map { it.provider.name },
                                     onClick = { onNavigate(AppRoute.AgentDetail(host.id, agent.id)) },
                                 )
                             }
@@ -414,6 +436,8 @@ private fun HostAgentsManagePage(
                                 AgentSummaryRow(
                                     agent = agent,
                                     muted = true,
+                                    officialDisabled = hostUi.isOfficialDisabled(agent.id),
+                                    boundProviderNames = hostUi.boundProviders(agent.id).map { it.provider.name },
                                     onClick = { onNavigate(AppRoute.AgentDetail(host.id, agent.id)) },
                                 )
                             }
@@ -456,22 +480,31 @@ private fun HostAgentsManagePage(
 private fun AgentSummaryRow(
     agent: AgentStatus,
     muted: Boolean = false,
+    officialDisabled: Boolean = false,
+    boundProviderNames: List<String> = emptyList(),
     onClick: () -> Unit,
 ) {
     val colors = Palette.colors
     val hasUpdate = (agent.update != null || agent.cli?.update != null) && agent.updateSkipped != true
+    val showSignInWarning = agent.signIn == "required" && boundProviderNames.isEmpty() && !officialDisabled
+    val showNoSourcesWarning = officialDisabled && boundProviderNames.isEmpty() && agent.disabled != true && agent.listedInstalled
     val statusText = when {
         agent.disabled == true -> KettuStrings.t("Disabled")
         agent.task?.state == "running" -> if (agent.task?.kind == "install") KettuStrings.t("Installing…") else KettuStrings.t("Updating…")
         !agent.listedInstalled -> KettuStrings.t("Not installed")
-        agent.signIn == "required" -> KettuStrings.t("Sign in required")
+        officialDisabled && boundProviderNames.isNotEmpty() -> boundProviderNames.joinToString(" · ")
+        officialDisabled -> KettuStrings.t("No sources")
+        showSignInWarning -> KettuStrings.t("Sign in required")
+        agent.signIn == "required" && boundProviderNames.isNotEmpty() -> boundProviderNames.joinToString(" · ")
         agent.account != null -> agent.account?.email ?: agent.account?.label ?: KettuStrings.t("Signed in")
         else -> KettuStrings.t("Ready")
     }
     val subtitle = buildList {
         add(statusText)
         agent.version?.takeIf { it.isNotBlank() }?.let { add("v$it") }
-        agent.account?.tier?.takeIf { it.isNotBlank() }?.let { add(it) }
+        if (!officialDisabled) {
+            agent.account?.tier?.takeIf { it.isNotBlank() }?.let { add(it) }
+        }
     }.joinToString(" · ")
 
     Row(
@@ -528,7 +561,7 @@ private fun AgentSummaryRow(
             Text(
                 text = subtitle,
                 style = KettuType.facts,
-                color = if (agent.signIn == "required") colors.warning else colors.ink3,
+                color = if (showSignInWarning || showNoSourcesWarning) colors.warning else colors.ink3,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -2160,9 +2193,17 @@ private fun HostRemoteAccessPage(
             } else {
                 val st = status
                 val cfg = settings
-                val isDualRelay = details?.dualRelay == true || cfg?.remote?.ownRelayEnabled != null
+                val isMultiRelay = details?.multiRelay == true ||
+                    cfg?.remote?.ownRelays != null ||
+                    cfg?.remote?.relayOrder != null ||
+                    cfg?.remote?.officialRelay != null ||
+                    cfg?.remote?.communityRelay != null
+                val isDualRelay = isMultiRelay || details?.dualRelay == true || cfg?.remote?.ownRelayEnabled != null
                 val officialOn = cfg?.remote?.kettuRelayEnabled ?: (st?.relay is RelayReport.On)
-                val ownOn = cfg?.remote?.isOwnRelayEnabled ?: (st?.ownRelay != null)
+                val ownOn = cfg?.remote?.isOwnRelayEnabled ?: (st?.allOwnRelays?.isNotEmpty() == true)
+                val accountStatusSnap = app.account.status.value
+                val hasOfficialEntitlement = (accountStatusSnap as? sh.kettu.kit.account.AccountStatus.SignedIn)
+                    ?.account?.hasOfficialRelayEntitlement == true
                 val currentChoice = cfg?.remote?.choice ?: if (st?.ownRelay != null) {
                     HostSettings.RelayChoice.OWN
                 } else {
@@ -2375,8 +2416,67 @@ private fun HostRemoteAccessPage(
                     }
                 }
 
-                // Relays section: read-only indicators for official and own relays, D3 offline-device warning, and automatic regions.
-                if (isDualRelay && cfg != null) {
+                // Three-tier multi-relay combination UI for newer hosts; falls back to dual/legacy UI for older hosts.
+                if (isMultiRelay && cfg != null) {
+                    item(key = "multi_relay_host_section") {
+                        MultiRelayHostSection(
+                            host = host,
+                            displayHostName = displayHostName,
+                            remote = cfg.remote,
+                            status = st,
+                            hasOfficialEntitlement = hasOfficialEntitlement,
+                            isOwner = isOwner,
+                            busy = busy,
+                            thisDeviceId = thisDeviceId,
+                            regionSnapshot = regionSnapshot,
+                            relayMain = app.regions.main,
+                            onPatchSettings = { patch -> updateSettings(patch) },
+                            onReload = { reload() },
+                            onToast = { msg -> app.showToast(msg) },
+                        )
+                    }
+                    if (officialOn && (st?.relay is RelayReport.On || st?.relay is RelayReport.SignedOut)) {
+                        item(key = "multi_relay_regions_section") {
+                            val canMeasure = st.relay is RelayReport.On && details?.relayMeasure != false
+                            KettuSectionHeader(
+                                title = KettuStrings.t("Cloud relay nodes"),
+                                trailing = if (canMeasure) {
+                                    {
+                                        Row(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .clickable(enabled = !measuringRelays && !busy) { triggerMeasureRelays() }
+                                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                        ) {
+                                            if (measuringRelays) {
+                                                DotMatrix(size = 13.dp, color = colors.control)
+                                            } else {
+                                                KettuIconView(icon = KettuIcon.Refresh, size = 14.dp, tint = colors.control)
+                                            }
+                                            Text(
+                                                text = if (measuringRelays) KettuStrings.t("Testing…") else KettuStrings.t("Test"),
+                                                style = KettuType.buttonSmall.copy(fontSize = 13.sp),
+                                                color = colors.control,
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    null
+                                },
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            AutomaticRelayRegionsCard(
+                                relay = st.relay,
+                                busy = busy,
+                                regionSnapshot = regionSnapshot,
+                                relayMain = app.regions.main,
+                                onRetry = ::retryHostRelay,
+                            )
+                        }
+                    }
+                } else if (isDualRelay && cfg != null) {
                     val offlineRelayWarning = if (st != null) {
                         evaluateRelayDisableWarning(
                             target = RelayDisableWarning.Target.OFFICIAL,
@@ -3534,6 +3634,14 @@ private fun OwnRelayConfigSheet(
                                                 KettuStrings.t("The server certificate does not match the pin.")
                                             OwnRelayProblem.NOT_KETTU, OwnRelayProblem.PROTOCOL ->
                                                 KettuStrings.t("That address is not a Kettu relay.")
+                                            OwnRelayProblem.DUPLICATE ->
+                                                KettuStrings.t("A self-hosted relay with this URL is already configured.")
+                                            OwnRelayProblem.LIMIT_REACHED ->
+                                                KettuStrings.t("Maximum number of self-hosted relays reached.")
+                                            OwnRelayProblem.NOT_FOUND ->
+                                                KettuStrings.t("This self-hosted relay entry no longer exists on the computer.")
+                                            OwnRelayProblem.INVALID_NAME ->
+                                                KettuStrings.t("Display name must be 1–64 characters without control characters.")
                                             OwnRelayProblem.OTHER ->
                                                 KettuStrings.t("Could not verify your relay.")
                                         }
@@ -3900,13 +4008,13 @@ private fun AutomaticRelayRegionsContent(
                     }
                 }
             }
-            RelayReport.SignedOut -> {
+            is RelayReport.SignedOut -> {
                 HostBanner(
                     text = KettuStrings.t("Sign in to a Kettu account on this computer to use Kettu Relay."),
                     tone = "warn",
                 )
             }
-            RelayReport.Off, null -> {
+            is RelayReport.Off, null -> {
                 Text(
                     text = KettuStrings.t("Relay is off. Connections only work over your local network."),
                     style = KettuType.facts,
@@ -5402,8 +5510,11 @@ private fun hostUpdateFooterText(
 }
 
 // ============================================================================
-// 1.5 Memory 管理页（全局/项目记忆总览、增删改查、移至全局与 Scan & Import）
+// 1.5 Memory Management Page (providers, per-layer routing, search, pagination, CRUD & import)
 // ============================================================================
+
+private const val MEMORY_QUERY_PAGE_SIZE = 30
+private const val MEMORY_INHERIT_OPTION = "__inherit__"
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -5411,52 +5522,160 @@ private fun HostMemoryPage(
     app: AppModel,
     host: HostModel,
     onBack: () -> Unit,
+    onNavigate: (AppRoute) -> Unit,
 ) {
     val _lang = LocalLanguageVersion.current
     val hostUi by host.state.collectAsState()
     val colors = Palette.colors
     val scope = rememberCoroutineScope()
 
-    var overview by remember { mutableStateOf<MemoryOverview?>(null) }
-    var currentScope by remember { mutableStateOf<MemoryScope>(MemoryScope.Global) }
-    var entries by remember { mutableStateOf<List<MemoryEntry>>(emptyList()) }
-    var search by remember { mutableStateOf("") }
-    var loading by remember { mutableStateOf(true) }
-    var error by remember { mutableStateOf<String?>(null) }
+    var overview by remember(host.id) { mutableStateOf<MemoryOverview?>(null) }
+    var currentScope by remember(host.id) { mutableStateOf<MemoryScope>(MemoryScope.Global) }
+    var entries by remember(host.id) { mutableStateOf<List<MemoryEntry>>(emptyList()) }
+    var hasMore by remember(host.id) { mutableStateOf(false) }
+    var totalCount by remember(host.id) { mutableStateOf<Int?>(null) }
+    var queryMode by remember(host.id) { mutableStateOf<String?>(null) }
+    var loadingMore by remember(host.id) { mutableStateOf(false) }
+    var search by remember(host.id) { mutableStateOf("") }
+    var loading by remember(host.id) { mutableStateOf(true) }
+    var error by remember(host.id) { mutableStateOf<String?>(null) }
+    var refreshNonce by remember(host.id) { mutableLongStateOf(0L) }
+    var lastExternalQueryKey by remember(host.id) { mutableStateOf<String?>(null) }
 
-    // 编辑/阅读/新建弹窗状态
+    // Provider configuration UI state
+    var perLayerUserToggle by remember(host.id) { mutableStateOf<Boolean?>(null) }
+    var providerBusy by remember(host.id) { mutableStateOf(false) }
+
+    // Entry detail/editor & scan/import sheet state
     var editorOpen by remember { mutableStateOf(false) }
     var editingEntry by remember { mutableStateOf<MemoryEntry?>(null) }
-
-    // 扫描导入弹窗状态
     var showImportSheet by remember { mutableStateOf(false) }
 
-    suspend fun reloadScope(target: MemoryScope = currentScope) {
+    suspend fun fetchScopeEntries(
+        ov: MemoryOverview,
+        target: MemoryScope,
+        queryText: String,
+    ) {
+        val layerStatus = ov.layerStatus(target.layer)
+        if (layerStatus.isDegraded) {
+            entries = emptyList()
+            hasMore = false
+            totalCount = null
+            queryMode = null
+            return
+        }
+        if (!layerStatus.isBuiltin) {
+            val trimmed = queryText.trim()
+            val queryKey = "${target.layer.rawValue}:${target.project.orEmpty()}:$trimmed:${layerStatus.backendId}:${layerStatus.state}"
+            val result = host.client.queryMemory(
+                scope = target,
+                query = trimmed.ifEmpty { null },
+                offset = 0,
+                limit = MEMORY_QUERY_PAGE_SIZE,
+            )
+            entries = result.items
+            hasMore = result.hasMore
+            totalCount = result.total
+            queryMode = result.mode
+            lastExternalQueryKey = queryKey
+        } else {
+            val list = when (target) {
+                MemoryScope.Global -> ov.global
+                is MemoryScope.Project -> host.client.memoryEntries(target)
+                is MemoryScope.Bot -> host.client.memoryEntries(target)
+            }
+            entries = list
+            hasMore = false
+            totalCount = list.size
+            queryMode = null
+        }
+    }
+
+    suspend fun reloadOverviewAndScope(target: MemoryScope = currentScope, queryText: String = search) {
         loading = true
         error = null
         runCatching {
             val ov = host.client.memoryOverview()
             overview = ov
-            entries = when (target) {
-                MemoryScope.Global -> ov.global
-                is MemoryScope.Project -> host.client.memoryEntries(target)
-                is MemoryScope.Bot -> host.client.memoryEntries(target)
-            }
+            fetchScopeEntries(ov, target, queryText)
         }.onFailure { error = memoryErrorText(it) }
         loading = false
     }
 
-    LaunchedEffect(host.id, currentScope) { reloadScope(currentScope) }
+    suspend fun loadMoreExternal() {
+        val ov = overview ?: return
+        val status = ov.layerStatus(currentScope.layer)
+        if (status.isBuiltin || status.isDegraded || !hasMore || loadingMore) return
+        loadingMore = true
+        error = null
+        runCatching {
+            val trimmed = search.trim()
+            val page = host.client.queryMemory(
+                scope = currentScope,
+                query = trimmed.ifEmpty { null },
+                offset = entries.size,
+                limit = MEMORY_QUERY_PAGE_SIZE,
+            )
+            val seen = entries.mapTo(HashSet(entries.size)) { it.id }
+            val appended = page.items.filter { seen.add(it.id) }
+            entries = entries + appended
+            hasMore = page.hasMore && appended.isNotEmpty()
+            if (page.total != null) totalCount = page.total
+            if (page.mode != null) queryMode = page.mode
+        }.onFailure { error = memoryErrorText(it) }
+        loadingMore = false
+    }
 
-    val filtered = remember(entries, search) {
+    // Initial load & reload on host/scope/explicit refresh
+    LaunchedEffect(host.id, currentScope, refreshNonce) {
+        reloadOverviewAndScope(currentScope, search)
+    }
+
+    // Debounced remote search when active layer is an external memory provider
+    val activeLayerStatus = overview?.layerStatus(currentScope.layer) ?: MemoryLayerBackendStatus.BUILTIN
+    LaunchedEffect(host.id, currentScope, search, activeLayerStatus.backendId, activeLayerStatus.state) {
+        val ov = overview ?: return@LaunchedEffect
+        val st = ov.layerStatus(currentScope.layer)
+        if (st.isBuiltin || st.isDegraded) return@LaunchedEffect
+        val key = "${currentScope.layer.rawValue}:${currentScope.project.orEmpty()}:${search.trim()}:${st.backendId}:${st.state}"
+        if (key == lastExternalQueryKey) return@LaunchedEffect
+        if (search.isNotEmpty()) delay(280)
+        loading = true
+        error = null
+        runCatching { fetchScopeEntries(ov, currentScope, search) }
+            .onFailure { error = memoryErrorText(it) }
+        loading = false
+    }
+
+    // Refresh when host broadcasts memory or plugin state updates
+    LaunchedEffect(host.id) {
+        host.channel.events.collect { raw ->
+            val obj = raw.payload as? JsonObject ?: return@collect
+            when (HostAdminEvent.fromJson(obj)) {
+                HostAdminEvent.MemoryChanged,
+                HostAdminEvent.PluginsChanged,
+                -> refreshNonce++
+                else -> Unit
+            }
+        }
+    }
+
+    val filtered = remember(entries, search, activeLayerStatus.isBuiltin) {
         val q = search.trim()
-        if (q.isEmpty()) entries
+        if (!activeLayerStatus.isBuiltin || q.isEmpty()) entries
         else entries.filter {
             it.title.contains(q, ignoreCase = true) ||
                 it.description.contains(q, ignoreCase = true) ||
                 it.body.contains(q, ignoreCase = true)
         }
     }
+
+    val globalStatus = overview?.layerStatus(MemoryLayer.GLOBAL) ?: MemoryLayerBackendStatus.BUILTIN
+    val projectStatus = overview?.layerStatus(MemoryLayer.PROJECT) ?: MemoryLayerBackendStatus.BUILTIN
+    val anySemanticSearchReady = globalStatus.supportsSemanticSearch ||
+        projectStatus.supportsSemanticSearch ||
+        queryMode == "semantic"
+    val canAddInCurrentScope = overview?.enabled != false && activeLayerStatus.canWrite
 
     Column(
         modifier = Modifier
@@ -5476,14 +5695,16 @@ private fun HostMemoryPage(
                         contentDescription = KettuStrings.t("Scan & Import"),
                         onClick = { showImportSheet = true },
                     )
-                    HostTopBarIconButton(
-                        icon = KettuIcon.Plus,
-                        enabled = overview?.enabled != false,
-                        onClick = {
-                            editingEntry = null
-                            editorOpen = true
-                        },
-                    )
+                    if (canAddInCurrentScope) {
+                        HostTopBarIconButton(
+                            icon = KettuIcon.Plus,
+                            enabled = !loading,
+                            onClick = {
+                                editingEntry = null
+                                editorOpen = true
+                            },
+                        )
+                    }
                 }
             },
         )
@@ -5494,12 +5715,17 @@ private fun HostMemoryPage(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             if (!error.isNullOrBlank()) {
-                item { HostBanner(text = error!!, tone = "danger") }
+                item(key = "memory_error") { HostBanner(text = error!!, tone = "danger") }
             }
 
-            // 总开关与 Scan & Import 横幅
+            // Master switch, provider controls, and Scan & Import banner
             overview?.let { ov ->
-                item {
+                val providers = ov.effectiveProviders
+                val backends = ov.availableBackends.orEmpty()
+                val overrideCount = providers.layerOverrides?.activeCount ?: 0
+                val perLayerExpanded = perLayerUserToggle ?: (overrideCount > 0)
+
+                item(key = "memory_controls_card") {
                     KettuCard(modifier = Modifier.fillMaxWidth()) {
                         HostSwitchRow(
                             title = KettuStrings.t("Enable host memory"),
@@ -5509,13 +5735,114 @@ private fun HostMemoryPage(
                                 scope.launch {
                                     runCatching {
                                         host.client.setMemoryEnabled(on)
-                                        reloadScope()
+                                        reloadOverviewAndScope()
                                     }.onFailure { error = memoryErrorText(it) }
                                 }
                             },
                         )
+
+                        if (ov.enabled) {
+                            Spacer(Modifier.height(12.dp))
+                            HostCardDivider(startIndent = 0.dp)
+                            Spacer(Modifier.height(12.dp))
+
+                            if (backends.isEmpty() && !hasConfiguredExternalMemory(providers)) {
+                                // Lightweight single row when no memory plugins are installed
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = KettuStrings.t("Memory provider"),
+                                            style = KettuType.rowTitle,
+                                            color = colors.ink,
+                                        )
+                                        Spacer(Modifier.height(2.dp))
+                                        Text(
+                                            text = KettuStrings.t("Using Kettu built-in (Markdown)"),
+                                            style = KettuType.facts,
+                                            color = colors.ink3,
+                                        )
+                                    }
+                                    KettuButton(
+                                        text = KettuStrings.t("Browse memory plugins"),
+                                        style = KettuButtonStyle.Subtle,
+                                        compact = true,
+                                        onClick = { openMemoryPluginsMarketplace(host.id, onNavigate) },
+                                    )
+                                }
+                            } else {
+                                // Default provider selector + Configure plugin / More plugins
+                                MemoryDefaultProviderSection(
+                                    hostId = host.id,
+                                    providers = providers,
+                                    backends = backends,
+                                    busy = providerBusy,
+                                    onSelectDefault = { selectedId ->
+                                        providerBusy = true
+                                        error = null
+                                        scope.launch {
+                                            val result = buildDefaultProviderUpdate(providers, selectedId, backends)
+                                            runCatching {
+                                                host.client.setMemoryProviders(result.next)
+                                            }.onSuccess {
+                                                result.routedPartial?.let { routed ->
+                                                    perLayerUserToggle = true
+                                                    val layersText = formatMemoryLayerEnumsList(routed.layers)
+                                                    val fallbackName = memoryBackendDisplayName(
+                                                        result.next.defaultBackend,
+                                                        backends,
+                                                        memoryBuiltinDisplayName(),
+                                                    )
+                                                    app.showToast(
+                                                        KettuStrings.tf(
+                                                            "%@ supports %@ only — routed there while other layers stay on %@",
+                                                            routed.backend.name,
+                                                            layersText,
+                                                            fallbackName,
+                                                        ),
+                                                    )
+                                                }
+                                                reloadOverviewAndScope()
+                                            }.onFailure { error = memoryErrorText(it) }
+                                            providerBusy = false
+                                        }
+                                    },
+                                    onNavigate = onNavigate,
+                                )
+
+                                Spacer(Modifier.height(12.dp))
+                                HostCardDivider(startIndent = 0.dp)
+                                Spacer(Modifier.height(10.dp))
+
+                                // Collapsible per-layer overrides section
+                                MemoryPerLayerOverridesSection(
+                                    overview = ov,
+                                    providers = providers,
+                                    backends = backends,
+                                    expanded = perLayerExpanded,
+                                    busy = providerBusy,
+                                    onToggle = { perLayerUserToggle = !perLayerExpanded },
+                                    onSelectLayerOverride = { layer, nextBackendId ->
+                                        providerBusy = true
+                                        error = null
+                                        scope.launch {
+                                            val next = buildLayerOverrideUpdate(providers, layer, nextBackendId)
+                                            runCatching {
+                                                host.client.setMemoryProviders(next)
+                                                reloadOverviewAndScope()
+                                            }.onFailure { error = memoryErrorText(it) }
+                                            providerBusy = false
+                                        }
+                                    },
+                                )
+                            }
+                        }
+
                         if (ov.importable > 0) {
-                            Spacer(Modifier.height(10.dp))
+                            Spacer(Modifier.height(12.dp))
                             HostBanner(
                                 text = KettuStrings.tf("%lld memories found in other tools", ov.importable),
                                 icon = KettuIcon.Sparkles,
@@ -5527,100 +5854,217 @@ private fun HostMemoryPage(
                     }
                 }
 
-                // 作用域胶囊切换（Global + 各项目）
-                item {
+                // Scope selector chips (Global + projects)
+                item(key = "memory_scope_chips") {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
+                        val globalChipLabel = if (globalStatus.isDegraded) {
+                            KettuStrings.t("Global")
+                        } else if (!globalStatus.isBuiltin && currentScope is MemoryScope.Global && totalCount != null) {
+                            "${KettuStrings.t("Global")} ($totalCount)"
+                        } else if (!globalStatus.isBuiltin && ov.global.isEmpty()) {
+                            KettuStrings.t("Global")
+                        } else {
+                            "${KettuStrings.t("Global")} (${ov.global.size})"
+                        }
                         MemoryScopeChip(
-                            label = "${KettuStrings.t("Global")} (${ov.global.size})",
+                            label = globalChipLabel,
                             selected = currentScope is MemoryScope.Global,
                             onClick = { currentScope = MemoryScope.Global },
                         )
                         ov.projects.forEach { proj ->
+                            val projLabel = if (proj.countUnknown == true) {
+                                proj.displayName
+                            } else {
+                                "${proj.displayName} (${proj.count})"
+                            }
                             MemoryScopeChip(
-                                label = "${proj.displayName} (${proj.count})",
+                                label = projLabel,
                                 selected = (currentScope as? MemoryScope.Project)?.path == proj.path,
                                 onClick = { currentScope = MemoryScope.Project(proj.path) },
                             )
                         }
                     }
                 }
-            }
 
-            // 搜索框
-            item {
-                HostTextField(
-                    value = search,
-                    onValueChange = { search = it },
-                    placeholder = KettuStrings.t("Search memories…"),
-                )
-            }
-
-            if (loading && entries.isEmpty()) {
-                item { HostLoadingCard(KettuStrings.t("Loading memories…")) }
-            } else if (filtered.isEmpty()) {
-                item {
-                    KettuCard(modifier = Modifier.fillMaxWidth()) {
+                // Active layer heading + clickable external provider source pill
+                item(key = "memory_layer_header") {
+                    val activeProjectName = (currentScope as? MemoryScope.Project)?.let { projScope ->
+                        ov.projects.firstOrNull { it.path == projScope.path }?.displayName
+                            ?: projScope.path.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\')
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
                         Text(
-                            text = if (search.isBlank()) KettuStrings.t("No memories in this scope yet.")
-                            else KettuStrings.t("No matching memories."),
-                            style = KettuType.facts,
+                            text = if (currentScope is MemoryScope.Global) {
+                                KettuStrings.t("Global memory")
+                            } else {
+                                activeProjectName ?: KettuStrings.t("Project memory")
+                            },
+                            style = KettuType.section,
                             color = colors.ink3,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (!activeLayerStatus.isBuiltin) {
+                            Spacer(Modifier.width(8.dp))
+                            MemorySourcePill(
+                                status = activeLayerStatus,
+                                backends = backends,
+                                onClick = {
+                                    openMemoryBackendPlugin(
+                                        hostId = host.id,
+                                        backendId = activeLayerStatus.backendId,
+                                        state = activeLayerStatus.state,
+                                        onNavigate = onNavigate,
+                                    )
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Degraded external backend guide card (never silently falls back to builtin)
+            if (activeLayerStatus.isDegraded) {
+                overview?.let { ov ->
+                    item(key = "memory_degraded_card") {
+                        MemoryDegradedLayerCard(
+                            app = app,
+                            host = host,
+                            layer = currentScope.layer,
+                            status = activeLayerStatus,
+                            providers = ov.effectiveProviders,
+                            backends = ov.availableBackends,
+                            onNavigate = onNavigate,
+                            onSwitchedToBuiltin = {
+                                scope.launch { reloadOverviewAndScope() }
+                            },
                         )
                     }
                 }
             } else {
-                items(filtered, key = { it.id }) { entry ->
-                    KettuCard(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable {
-                                editingEntry = entry
-                                editorOpen = true
-                            },
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
+                // Search bar with optional semantic search hint/badge
+                item(key = "memory_search") {
+                    MemorySearchBar(
+                        value = search,
+                        onValueChange = { search = it },
+                        placeholder = if (activeLayerStatus.supportsSemanticSearch) {
+                            KettuStrings.t("Semantic search memories…")
+                        } else {
+                            KettuStrings.t("Search memories…")
+                        },
+                        showSemanticBadge = anySemanticSearchReady,
+                    )
+                }
+
+                if (loading && entries.isEmpty()) {
+                    item(key = "memory_loading") { HostLoadingCard(KettuStrings.t("Loading memories…")) }
+                } else if (filtered.isEmpty()) {
+                    item(key = "memory_empty") {
+                        KettuCard(modifier = Modifier.fillMaxWidth()) {
                             Text(
-                                text = entry.title,
-                                style = KettuType.rowTitle,
-                                color = colors.ink,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f),
-                            )
-                            Text(
-                                text = formatRelativeMs(entry.updatedAt.takeIf { it > 0 } ?: entry.createdAt),
-                                style = KettuType.tag,
+                                text = if (search.isBlank()) KettuStrings.t("No memories in this scope yet.")
+                                else KettuStrings.t("No matching memories."),
+                                style = KettuType.facts,
                                 color = colors.ink3,
                             )
                         }
-                        if (entry.description.isNotBlank()) {
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                text = entry.description,
-                                style = KettuType.facts,
-                                color = colors.ink2,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
+                    }
+                } else {
+                    items(filtered, key = { it.id }) { entry ->
+                        KettuCard(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    editingEntry = entry
+                                    editorOpen = true
+                                },
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = entry.title,
+                                    style = KettuType.rowTitle,
+                                    color = colors.ink,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Text(
+                                    text = formatRelativeMs(entry.updatedAt.takeIf { it > 0 } ?: entry.createdAt),
+                                    style = KettuType.tag,
+                                    color = colors.ink3,
+                                )
+                            }
+                            if (entry.description.isNotBlank()) {
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    text = entry.description,
+                                    style = KettuType.facts,
+                                    color = colors.ink2,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            val srcAgent = entry.source.agentId
+                            if (!srcAgent.isNullOrBlank() || entry.isReadOnly) {
+                                Spacer(Modifier.height(6.dp))
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    if (!srcAgent.isNullOrBlank()) {
+                                        KettuTag(
+                                            text = srcAgent,
+                                            color = colors.ink2,
+                                            background = colors.subtle,
+                                        )
+                                    }
+                                    if (entry.isReadOnly) {
+                                        KettuTag(
+                                            text = KettuStrings.t("Read-only"),
+                                            color = colors.ink3,
+                                            background = colors.subtle,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (!activeLayerStatus.isBuiltin && hasMore) {
+                        item(key = "memory_load_more") {
+                            KettuButton(
+                                text = if (loadingMore) KettuStrings.t("Loading…") else KettuStrings.t("Load more"),
+                                style = KettuButtonStyle.Subtle,
+                                enabled = !loadingMore,
+                                modifier = Modifier.fillMaxWidth(),
+                                onClick = { scope.launch { loadMoreExternal() } },
                             )
                         }
-                        val srcAgent = entry.source.agentId
-                        if (!srcAgent.isNullOrBlank()) {
-                            Spacer(Modifier.height(6.dp))
-                            KettuTag(
-                                text = srcAgent,
-                                color = colors.ink2,
-                                background = colors.subtle,
-                            )
-                        }
+                    }
+                }
+
+                // Concise E2EE Cloud Sync boundary footer when hosted by an external provider
+                if (!activeLayerStatus.isBuiltin) {
+                    item(key = "memory_sync_boundary") {
+                        Text(
+                            text = KettuStrings.t("Entries hosted by external providers stay in that provider and are not synced via Kettu Cloud Sync."),
+                            style = KettuType.tag,
+                            color = colors.ink3,
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                        )
                     }
                 }
             }
@@ -5628,26 +6072,51 @@ private fun HostMemoryPage(
     }
 
     if (editorOpen) {
+        val activeProviderName = if (activeLayerStatus.isBuiltin) {
+            null
+        } else {
+            memoryBackendDisplayName(
+                activeLayerStatus.backendId,
+                overview?.availableBackends,
+                memoryBuiltinDisplayName(),
+            )
+        }
         MemoryEditorSheet(
             host = host,
             scope = currentScope,
             existing = editingEntry,
+            layerStatus = activeLayerStatus,
+            globalLayerStatus = globalStatus,
+            providerName = activeProviderName,
+            onOpenProvider = if (!activeLayerStatus.isBuiltin) {
+                {
+                    editorOpen = false
+                    openMemoryBackendPlugin(
+                        hostId = host.id,
+                        backendId = activeLayerStatus.backendId,
+                        state = activeLayerStatus.state,
+                        onNavigate = onNavigate,
+                    )
+                }
+            } else {
+                null
+            },
             onDismiss = { editorOpen = false },
             onSaved = {
                 editorOpen = false
                 app.showToast(KettuStrings.t("Memory saved"))
-                scope.launch { reloadScope() }
+                scope.launch { reloadOverviewAndScope() }
             },
             onDeleted = {
                 editorOpen = false
                 app.showToast(KettuStrings.t("Memory deleted"))
-                scope.launch { reloadScope() }
+                scope.launch { reloadOverviewAndScope() }
             },
             onMovedToGlobal = {
                 editorOpen = false
                 app.showToast(KettuStrings.t("Moved to Global memory"))
                 currentScope = MemoryScope.Global
-                scope.launch { reloadScope(MemoryScope.Global) }
+                scope.launch { reloadOverviewAndScope(MemoryScope.Global) }
             },
         )
     }
@@ -5655,13 +6124,424 @@ private fun HostMemoryPage(
     if (showImportSheet) {
         MemoryImportSheet(
             host = host,
+            overview = overview,
             onDismiss = { showImportSheet = false },
             onImported = { count ->
                 showImportSheet = false
                 app.showToast(KettuStrings.tf("Imported %lld memories", count))
-                scope.launch { reloadScope() }
+                scope.launch { reloadOverviewAndScope() }
             },
         )
+    }
+}
+
+private data class MemoryDropdownOption(
+    val id: String,
+    val label: String,
+    val subtitle: String? = null,
+    val state: String? = null,
+    val dividerBefore: Boolean = false,
+)
+
+@Composable
+private fun MemoryDefaultProviderSection(
+    hostId: String,
+    providers: MemoryProvidersConfig,
+    backends: List<PluginMemoryBackendInfo>,
+    busy: Boolean,
+    onSelectDefault: (String) -> Unit,
+    onNavigate: (AppRoute) -> Unit,
+) {
+    val colors = Palette.colors
+    val builtinLabel = memoryBuiltinDisplayName()
+    val selectedPlugin = backends.firstOrNull { it.id == providers.defaultBackend }
+    val options = remember(providers.defaultBackend, backends, builtinLabel) {
+        buildList {
+            add(MemoryDropdownOption(id = BUILTIN_MEMORY_BACKEND_ID, label = builtinLabel))
+            backends.forEach { backend ->
+                val hint = if (!backend.coversAllLayers) {
+                    KettuStrings.tf("Supports %@", formatMemoryLayersList(backend.layers))
+                } else {
+                    backend.description?.takeIf { it.isNotBlank() }
+                }
+                add(
+                    MemoryDropdownOption(
+                        id = backend.id,
+                        label = memoryBackendOptionLabel(backend),
+                        subtitle = hint,
+                        state = backend.state,
+                    ),
+                )
+            }
+            if (providers.defaultBackend != BUILTIN_MEMORY_BACKEND_ID &&
+                none { it.id == providers.defaultBackend }
+            ) {
+                val missingName = memoryBackendDisplayName(providers.defaultBackend, backends, builtinLabel)
+                add(
+                    MemoryDropdownOption(
+                        id = providers.defaultBackend,
+                        label = "$missingName (${KettuStrings.t("Not installed")})",
+                        state = "missing",
+                    ),
+                )
+            }
+        }
+    }
+    val selectedOption = options.firstOrNull { it.id == providers.defaultBackend }
+        ?: options.first()
+
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = KettuStrings.t("Default provider"),
+                style = KettuType.rowTitle,
+                color = colors.ink,
+            )
+            Text(
+                text = KettuStrings.t("Used for Global, Project, and Bot memory unless overridden below."),
+                style = KettuType.facts,
+                color = colors.ink3,
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            MemoryProviderPickerButton(
+                selected = selectedOption,
+                options = options,
+                enabled = !busy,
+                onSelect = onSelectDefault,
+                modifier = Modifier.weight(1f),
+            )
+            if (selectedPlugin != null) {
+                KettuButton(
+                    text = KettuStrings.t("Configure plugin"),
+                    style = KettuButtonStyle.Subtle,
+                    compact = true,
+                    onClick = { onNavigate(AppRoute.PluginHome(hostId, selectedPlugin.pluginId)) },
+                )
+            } else {
+                KettuButton(
+                    text = KettuStrings.t("More plugins"),
+                    style = KettuButtonStyle.Subtle,
+                    compact = true,
+                    onClick = { openMemoryPluginsMarketplace(hostId, onNavigate) },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MemoryPerLayerOverridesSection(
+    overview: MemoryOverview,
+    providers: MemoryProvidersConfig,
+    backends: List<PluginMemoryBackendInfo>,
+    expanded: Boolean,
+    busy: Boolean,
+    onToggle: () -> Unit,
+    onSelectLayerOverride: (MemoryLayer, String?) -> Unit,
+) {
+    val colors = Palette.colors
+    val builtinLabel = memoryBuiltinDisplayName()
+    val overrideCount = providers.layerOverrides?.activeCount ?: 0
+    val defaultPlugin = backends.firstOrNull { it.id == providers.defaultBackend }
+
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .clickable(onClick = onToggle)
+                .padding(vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = KettuStrings.t("Per-layer provider"),
+                        style = KettuType.rowTitle,
+                        color = colors.ink,
+                    )
+                    if (overrideCount > 0) {
+                        KettuTag(
+                            text = KettuStrings.tf("%lld overridden", overrideCount.toLong()),
+                            color = colors.primaryInk,
+                            background = colors.primaryBg,
+                        )
+                    }
+                }
+                Text(
+                    text = KettuStrings.t("Route Global, Project, or Bot memory to a specific provider"),
+                    style = KettuType.facts,
+                    color = colors.ink3,
+                )
+            }
+            KettuIconView(
+                icon = if (expanded) KettuIcon.ChevronUp else KettuIcon.ChevronDown,
+                size = 15.dp,
+                tint = colors.ink3,
+            )
+        }
+
+        if (expanded) {
+            MemoryLayer.CANONICAL.forEachIndexed { idx, layer ->
+                if (idx > 0) HostCardDivider(startIndent = 0.dp)
+                val overrideId = providers.layerOverrides?.get(layer)
+                val layerStatus = overview.layerStatus(layer)
+                val inheritedSupported = providers.defaultBackend == BUILTIN_MEMORY_BACKEND_ID ||
+                    (defaultPlugin != null && defaultPlugin.supports(layer))
+                val inheritedName = if (inheritedSupported) {
+                    memoryBackendDisplayName(providers.defaultBackend, backends, builtinLabel)
+                } else {
+                    builtinLabel
+                }
+                val compatible = backends.filter { it.supports(layer) }
+                val options = buildList {
+                    add(
+                        MemoryDropdownOption(
+                            id = MEMORY_INHERIT_OPTION,
+                            label = KettuStrings.tf("Follow default (%@)", inheritedName),
+                        ),
+                    )
+                    add(
+                        MemoryDropdownOption(
+                            id = BUILTIN_MEMORY_BACKEND_ID,
+                            label = builtinLabel,
+                            dividerBefore = true,
+                        ),
+                    )
+                    compatible.forEach { backend ->
+                        add(
+                            MemoryDropdownOption(
+                                id = backend.id,
+                                label = memoryBackendOptionLabel(backend),
+                                subtitle = backend.description?.takeIf { it.isNotBlank() },
+                                state = backend.state,
+                            ),
+                        )
+                    }
+                    if (!overrideId.isNullOrBlank() && none { it.id == overrideId }) {
+                        val installed = backends.firstOrNull { it.id == overrideId }
+                        val state = if (installed != null) layerStatus.state else "missing"
+                        val note = memoryBackendStateAnnotation(state)
+                        val name = memoryBackendDisplayName(overrideId, backends, builtinLabel)
+                        add(
+                            MemoryDropdownOption(
+                                id = overrideId,
+                                label = if (note != null) "$name ($note)" else name,
+                                state = state,
+                            ),
+                        )
+                    }
+                }
+                val currentValue = overrideId ?: MEMORY_INHERIT_OPTION
+                val selectedOption = options.firstOrNull { it.id == currentValue } ?: options.first()
+                val overriddenToPlugin = !overrideId.isNullOrBlank() && overrideId != BUILTIN_MEMORY_BACKEND_ID
+                val layerIcon = when (layer) {
+                    MemoryLayer.GLOBAL -> KettuIcon.User
+                    MemoryLayer.PROJECT -> KettuIcon.Folder
+                    MemoryLayer.BOT -> KettuIcon.Bot
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        KettuIconView(icon = layerIcon, size = 15.dp, tint = colors.ink2)
+                        Text(
+                            text = memoryLayerShortLabel(layer),
+                            style = KettuType.facts.copy(fontWeight = FontWeight.Medium),
+                            color = colors.ink,
+                            modifier = Modifier.weight(1f),
+                        )
+                        MemoryProviderPickerButton(
+                            selected = selectedOption,
+                            options = options,
+                            enabled = !busy,
+                            onSelect = { picked ->
+                                onSelectLayerOverride(layer, if (picked == MEMORY_INHERIT_OPTION) null else picked)
+                            },
+                            modifier = Modifier.weight(1.7f),
+                        )
+                    }
+                    if (overriddenToPlugin) {
+                        Text(
+                            text = KettuStrings.t("External provider entries are not included in Kettu Cloud Sync."),
+                            style = KettuType.tag,
+                            color = colors.ink3,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MemoryProviderPickerButton(
+    selected: MemoryDropdownOption,
+    options: List<MemoryDropdownOption>,
+    enabled: Boolean,
+    onSelect: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = Palette.colors
+    var expanded by remember { mutableStateOf(false) }
+
+    Box(modifier = modifier) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .clickable(enabled = enabled) { expanded = true },
+            shape = RoundedCornerShape(10.dp),
+            color = colors.subtle,
+            border = BorderStroke(0.5.dp, colors.line),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                selected.state?.let { st ->
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(memoryBackendStatusColor(st)),
+                    )
+                }
+                Text(
+                    text = selected.label,
+                    style = KettuType.facts,
+                    color = if (enabled) colors.ink else colors.ink3,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                KettuIconView(icon = KettuIcon.ChevronDown, size = 14.dp, tint = colors.ink3)
+            }
+        }
+
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+            containerColor = colors.raised,
+        ) {
+            options.forEach { option ->
+                if (option.dividerBefore) {
+                    HorizontalDivider(thickness = 0.5.dp, color = colors.line)
+                }
+                DropdownMenuItem(
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                option.state?.let { st ->
+                                    Box(
+                                        modifier = Modifier
+                                            .size(6.dp)
+                                            .clip(CircleShape)
+                                            .background(memoryBackendStatusColor(st)),
+                                    )
+                                }
+                                Text(
+                                    text = option.label,
+                                    style = KettuType.facts.copy(
+                                        fontWeight = if (option.id == selected.id) FontWeight.SemiBold else FontWeight.Normal,
+                                    ),
+                                    color = if (option.id == selected.id) colors.control else colors.ink,
+                                )
+                            }
+                            if (!option.subtitle.isNullOrBlank()) {
+                                Text(
+                                    text = option.subtitle,
+                                    style = KettuType.tag,
+                                    color = colors.ink3,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    },
+                    trailingIcon = if (option.id == selected.id) {
+                        { KettuIconView(icon = KettuIcon.Check, size = 15.dp, tint = colors.control) }
+                    } else null,
+                    onClick = {
+                        expanded = false
+                        if (option.id != selected.id) onSelect(option.id)
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MemorySearchBar(
+    value: String,
+    onValueChange: (String) -> Unit,
+    placeholder: String,
+    showSemanticBadge: Boolean,
+) {
+    val colors = Palette.colors
+    val shape = RoundedCornerShape(12.dp)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(42.dp)
+            .clip(shape)
+            .background(colors.card)
+            .border(0.5.dp, colors.line, shape)
+            .padding(horizontal = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        KettuIconView(icon = KettuIcon.Search, size = 15.dp, tint = colors.faint)
+        Box(modifier = Modifier.weight(1f)) {
+            if (value.isEmpty()) {
+                Text(
+                    text = placeholder,
+                    style = KettuType.facts,
+                    color = colors.faint,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            BasicTextField(
+                value = value,
+                onValueChange = onValueChange,
+                singleLine = true,
+                textStyle = KettuType.facts.copy(color = colors.ink),
+                cursorBrush = SolidColor(colors.control),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        if (showSemanticBadge) {
+            SemanticSearchBadge()
+        }
+        if (value.isNotEmpty()) {
+            KettuIconView(
+                icon = KettuIcon.XCircle,
+                size = 15.dp,
+                tint = colors.faint,
+                modifier = Modifier.clickable { onValueChange("") },
+            )
+        }
     }
 }
 
@@ -5691,17 +6571,68 @@ internal fun MemoryEditorSheet(
     scope: MemoryScope,
     existing: MemoryEntry?,
     initialEditMode: Boolean = false,
+    layerStatus: MemoryLayerBackendStatus = MemoryLayerBackendStatus.BUILTIN,
+    globalLayerStatus: MemoryLayerBackendStatus = MemoryLayerBackendStatus.BUILTIN,
+    providerName: String? = null,
+    onOpenProvider: (() -> Unit)? = null,
     onDismiss: () -> Unit,
     onSaved: () -> Unit,
     onDeleted: () -> Unit,
     onMovedToGlobal: () -> Unit,
 ) {
     val colors = Palette.colors
+    val context = LocalContext.current
     val coroutines = rememberCoroutineScope()
+
+    var loadedEntry by remember(existing?.id) { mutableStateOf(existing) }
+    var loadingEntry by remember(existing?.id) { mutableStateOf(false) }
     var title by remember(existing?.id) { mutableStateOf(existing?.title.orEmpty()) }
     var description by remember(existing?.id) { mutableStateOf(existing?.description.orEmpty()) }
     var body by remember(existing?.id) { mutableStateOf(existing?.body.orEmpty()) }
-    var previewMode by remember(existing?.id, initialEditMode) { mutableStateOf(existing != null && !initialEditMode) }
+    var userEdited by remember(existing?.id) { mutableStateOf(false) }
+
+    // Fetch full entry via memory.get when viewing an existing entry (silently falls back on older hosts)
+    LaunchedEffect(host.id, scope, existing?.id) {
+        val target = existing ?: return@LaunchedEffect
+        if (layerStatus.isBuiltin && target.body.isNotBlank()) return@LaunchedEffect
+        loadingEntry = true
+        runCatching { host.client.memoryEntry(scope, target.id) }
+            .onSuccess { fresh ->
+                if (fresh != null) {
+                    loadedEntry = fresh
+                    if (!userEdited) {
+                        title = fresh.title
+                        description = fresh.description
+                        body = fresh.body
+                    }
+                }
+            }
+        loadingEntry = false
+    }
+
+    val activeEntry = loadedEntry ?: existing
+    val canEdit = if (activeEntry == null) {
+        layerStatus.canWrite
+    } else {
+        layerStatus.canUpdate && !activeEntry.isReadOnly
+    }
+    val canDelete = activeEntry != null && layerStatus.canDelete && !activeEntry.isReadOnly
+    val canMoveToGlobal = activeEntry != null &&
+        scope is MemoryScope.Project &&
+        canDelete &&
+        globalLayerStatus.canWrite
+    val entryReadOnly = activeEntry != null && (activeEntry.isReadOnly || (!layerStatus.canUpdate && !layerStatus.canDelete))
+    val validExternalUrl = activeEntry?.externalUrl?.takeIf { isValidExternalMemoryUrl(it) }
+
+    var previewMode by remember(existing?.id, initialEditMode, canEdit) {
+        mutableStateOf(
+            when {
+                activeEntry == null -> false
+                !canEdit -> true
+                else -> !initialEditMode
+            },
+        )
+    }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var confirmDelete by remember { mutableStateOf(false) }
@@ -5725,11 +6656,11 @@ internal fun MemoryEditorSheet(
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Text(
-                    text = if (existing == null) KettuStrings.t("New memory") else KettuStrings.t("Memory"),
+                    text = if (activeEntry == null) KettuStrings.t("New memory") else KettuStrings.t("Memory"),
                     style = KettuType.navTitle,
                     color = colors.ink,
                 )
-                if (existing != null) {
+                if (activeEntry != null && canEdit) {
                     KettuSegmentedControl(
                         options = listOf(true to KettuStrings.t("Read (preview)"), false to KettuStrings.t("Edit")),
                         selected = previewMode,
@@ -5739,27 +6670,93 @@ internal fun MemoryEditorSheet(
                 }
             }
 
-            if (previewMode && existing != null) {
-                Text(text = existing.title, style = KettuType.rowTitle, color = colors.ink)
-                if (existing.description.isNotBlank()) {
-                    Text(text = existing.description, style = KettuType.facts, color = colors.ink3)
+            if (activeEntry != null && (providerName != null || entryReadOnly)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (providerName != null) {
+                        Surface(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .then(
+                                    if (onOpenProvider != null) Modifier.clickable(onClick = onOpenProvider)
+                                    else Modifier,
+                                ),
+                            shape = RoundedCornerShape(999.dp),
+                            color = colors.subtle,
+                            border = BorderStroke(0.5.dp, colors.line),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(memoryBackendStatusColor(layerStatus.state)),
+                                )
+                                Text(
+                                    text = providerName,
+                                    style = KettuType.tag.copy(fontWeight = FontWeight.Medium),
+                                    color = colors.ink2,
+                                )
+                                if (onOpenProvider != null) {
+                                    KettuIconView(icon = KettuIcon.OpenLink, size = 11.dp, tint = colors.ink3)
+                                }
+                            }
+                        }
+                    }
+                    if (entryReadOnly) {
+                        KettuTag(
+                            text = KettuStrings.t("Read-only"),
+                            color = colors.ink3,
+                            background = colors.subtle,
+                        )
+                    }
+                }
+            }
+
+            if (loadingEntry && activeEntry != null && activeEntry.body.isBlank()) {
+                HostLoadingCard(KettuStrings.t("Loading memory…"))
+            } else if (previewMode && activeEntry != null) {
+                Text(text = activeEntry.title, style = KettuType.rowTitle, color = colors.ink)
+                if (activeEntry.description.isNotBlank()) {
+                    Text(text = activeEntry.description, style = KettuType.facts, color = colors.ink3)
                 }
                 HostCardDivider(startIndent = 0.dp)
-                KettuMarkdown(markdown = existing.body.ifBlank { "_Empty_" }, modifier = Modifier.fillMaxWidth())
-            } else {
+                KettuMarkdown(markdown = activeEntry.body.ifBlank { "_Empty_" }, modifier = Modifier.fillMaxWidth())
+            } else if (canEdit) {
                 HostTextField(
                     value = title,
-                    onValueChange = { if (it.length <= MemoryDraft.TITLE_CHARS) title = it },
+                    onValueChange = {
+                        if (it.length <= MemoryDraft.TITLE_CHARS) {
+                            userEdited = true
+                            title = it
+                        }
+                    },
                     placeholder = KettuStrings.t("Title (max 80 chars)"),
                 )
                 HostTextField(
                     value = description,
-                    onValueChange = { if (it.length <= MemoryDraft.DESCRIPTION_CHARS) description = it },
+                    onValueChange = {
+                        if (it.length <= MemoryDraft.DESCRIPTION_CHARS) {
+                            userEdited = true
+                            description = it
+                        }
+                    },
                     placeholder = KettuStrings.t("One-line index description"),
                 )
                 HostTextField(
                     value = body,
-                    onValueChange = { if (it.length <= MemoryDraft.BODY_CHARS) body = it },
+                    onValueChange = {
+                        if (it.length <= MemoryDraft.BODY_CHARS) {
+                            userEdited = true
+                            body = it
+                        }
+                    },
                     placeholder = KettuStrings.t("Markdown details…"),
                     singleLine = false,
                     minLines = 5,
@@ -5771,7 +6768,17 @@ internal fun MemoryEditorSheet(
                 HostBanner(text = error!!, tone = "danger")
             }
 
-            if (!previewMode) {
+            if (validExternalUrl != null) {
+                KettuButton(
+                    text = KettuStrings.t("Open externally"),
+                    icon = KettuIcon.OpenLink,
+                    style = KettuButtonStyle.Subtle,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = { openExternalMemoryUrl(context, validExternalUrl) },
+                )
+            }
+
+            if (!previewMode && canEdit) {
                 KettuButton(
                     text = if (busy) KettuStrings.t("Saving…") else KettuStrings.t("Save memory"),
                     enabled = !busy && title.trim().isNotEmpty() && body.trim().isNotEmpty(),
@@ -5783,7 +6790,7 @@ internal fun MemoryEditorSheet(
                             runCatching {
                                 host.client.saveMemory(
                                     scope = scope,
-                                    id = existing?.id,
+                                    id = activeEntry?.id,
                                     draft = MemoryDraft(
                                         title = title.trim(),
                                         description = description.trim(),
@@ -5798,12 +6805,12 @@ internal fun MemoryEditorSheet(
                 )
             }
 
-            if (existing != null) {
+            if (activeEntry != null && (canMoveToGlobal || canDelete)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    if (scope is MemoryScope.Project) {
+                    if (canMoveToGlobal && scope is MemoryScope.Project) {
                         KettuButton(
                             text = KettuStrings.t("Move to Global"),
                             style = KettuButtonStyle.Subtle,
@@ -5812,7 +6819,7 @@ internal fun MemoryEditorSheet(
                             onClick = {
                                 busy = true
                                 coroutines.launch {
-                                    runCatching { host.client.moveMemoryToGlobal(scope.path, existing.id) }
+                                    runCatching { host.client.moveMemoryToGlobal(scope.path, activeEntry.id) }
                                         .onSuccess { onMovedToGlobal() }
                                         .onFailure { error = memoryErrorText(it) }
                                     busy = false
@@ -5820,33 +6827,35 @@ internal fun MemoryEditorSheet(
                             },
                         )
                     }
-                    KettuButton(
-                        text = KettuStrings.t("Delete"),
-                        icon = KettuIcon.Trash,
-                        style = KettuButtonStyle.Danger,
-                        modifier = Modifier.weight(1f),
-                        enabled = !busy,
-                        onClick = { confirmDelete = true },
-                    )
+                    if (canDelete) {
+                        KettuButton(
+                            text = KettuStrings.t("Delete"),
+                            icon = KettuIcon.Trash,
+                            style = KettuButtonStyle.Danger,
+                            modifier = Modifier.weight(1f),
+                            enabled = !busy,
+                            onClick = { confirmDelete = true },
+                        )
+                    }
                 }
             }
             Spacer(Modifier.height(10.dp))
         }
     }
 
-    if (confirmDelete && existing != null) {
+    if (confirmDelete && activeEntry != null) {
         AlertDialog(
             onDismissRequest = { confirmDelete = false },
             containerColor = colors.card,
             title = { Text(KettuStrings.t("Delete this memory?"), style = KettuType.navTitle, color = colors.ink) },
-            text = { Text(existing.title, style = KettuType.facts, color = colors.ink2) },
+            text = { Text(activeEntry.title, style = KettuType.facts, color = colors.ink2) },
             confirmButton = {
                 TextButton(
                     onClick = {
                         confirmDelete = false
                         busy = true
                         coroutines.launch {
-                            runCatching { host.client.removeMemory(scope, existing.id) }
+                            runCatching { host.client.removeMemory(scope, activeEntry.id) }
                                 .onSuccess { onDeleted() }
                                 .onFailure { error = memoryErrorText(it) }
                             busy = false
@@ -5869,6 +6878,7 @@ internal fun MemoryEditorSheet(
 @Composable
 private fun MemoryImportSheet(
     host: HostModel,
+    overview: MemoryOverview?,
     onDismiss: () -> Unit,
     onImported: (Int) -> Unit,
 ) {
@@ -5881,7 +6891,29 @@ private fun MemoryImportSheet(
     val selectedSources = remember { mutableStateListOf<String>() }
     val globalKeys = remember { mutableStateListOf<String>() }
 
-    LaunchedEffect(host.id) {
+    val builtinLabel = memoryBuiltinDisplayName()
+    val backends = overview?.availableBackends
+    val projectStatus = overview?.layerStatus(MemoryLayer.PROJECT) ?: MemoryLayerBackendStatus.BUILTIN
+    val globalStatus = overview?.layerStatus(MemoryLayer.GLOBAL) ?: MemoryLayerBackendStatus.BUILTIN
+    val projectProviderName = memoryBackendDisplayName(projectStatus.backendId, backends, builtinLabel)
+    val globalProviderName = memoryBackendDisplayName(globalStatus.backendId, backends, builtinLabel)
+    val projectWritable = projectStatus.canWrite
+    val globalWritable = globalStatus.canWrite
+
+    fun targetIssueNote(status: MemoryLayerBackendStatus, providerName: String): String? = when {
+        !status.isReady -> KettuStrings.tf(
+            "%@ is unavailable (%@).",
+            providerName,
+            memoryBackendStateAnnotation(status.state) ?: KettuStrings.t("Error"),
+        )
+        !status.canWrite -> KettuStrings.tf("%@ is read-only.", providerName)
+        else -> null
+    }
+
+    val projectIssue = targetIssueNote(projectStatus, projectProviderName)
+    val globalIssue = targetIssueNote(globalStatus, globalProviderName)
+
+    LaunchedEffect(host.id, globalWritable) {
         loading = true
         runCatching {
             val res = host.client.memoryImportScan()
@@ -5889,7 +6921,9 @@ private fun MemoryImportSheet(
             selectedSources.clear()
             selectedSources.addAll(res.sources.map { it.id })
             globalKeys.clear()
-            globalKeys.addAll(res.sources.flatMap { it.entries }.filter { it.aboutUser }.map { it.key })
+            if (globalWritable) {
+                globalKeys.addAll(res.sources.flatMap { it.entries }.filter { it.aboutUser }.map { it.key })
+            }
         }.onFailure { error = memoryErrorText(it) }
         loading = false
     }
@@ -5921,6 +6955,41 @@ private fun MemoryImportSheet(
                         color = colors.ink3,
                     )
                 } else {
+                    val chosenSources = sources.filter { it.id in selectedSources }
+                    val aboutUserEntries = chosenSources.flatMap { it.entries }.filter { it.aboutUser }
+                    val activeGlobalKeys = aboutUserEntries.filter { globalWritable && it.key in globalKeys }.map { it.key }
+                    val totalEntries = chosenSources.sumOf { it.entries.size }
+                    val projectEntryCount = (totalEntries - activeGlobalKeys.size).coerceAtLeast(0)
+                    val blockedByTarget = (projectEntryCount > 0 && !projectWritable) ||
+                        (activeGlobalKeys.isNotEmpty() && !globalWritable)
+
+                    // Target provider disclosure card
+                    KettuCard(modifier = Modifier.fillMaxWidth(), backgroundColor = colors.subtle) {
+                        Text(
+                            text = KettuStrings.t("Target providers"),
+                            style = KettuType.tag.copy(fontWeight = FontWeight.SemiBold),
+                            color = colors.ink2,
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        MemoryImportTargetRow(
+                            layerLabel = KettuStrings.t("Project"),
+                            providerName = projectProviderName,
+                            state = projectStatus.state,
+                            issueNote = projectIssue,
+                        )
+                        if (aboutUserEntries.isNotEmpty() || globalIssue != null) {
+                            Spacer(Modifier.height(8.dp))
+                            HostCardDivider(startIndent = 0.dp)
+                            Spacer(Modifier.height(8.dp))
+                            MemoryImportTargetRow(
+                                layerLabel = KettuStrings.t("Global"),
+                                providerName = globalProviderName,
+                                state = globalStatus.state,
+                                issueNote = globalIssue,
+                            )
+                        }
+                    }
+
                     sources.forEach { src ->
                         val picked = src.id in selectedSources
                         KettuCard(modifier = Modifier.fillMaxWidth(), backgroundColor = colors.subtle) {
@@ -5952,17 +7021,74 @@ private fun MemoryImportSheet(
                         }
                     }
 
+                    if (aboutUserEntries.isNotEmpty()) {
+                        KettuCard(modifier = Modifier.fillMaxWidth(), backgroundColor = colors.subtle) {
+                            Text(
+                                text = KettuStrings.t("Save to Global memory"),
+                                style = KettuType.tag.copy(fontWeight = FontWeight.SemiBold),
+                                color = colors.ink2,
+                            )
+                            Spacer(Modifier.height(6.dp))
+                            aboutUserEntries.forEachIndexed { idx, entry ->
+                                if (idx > 0) {
+                                    Spacer(Modifier.height(6.dp))
+                                    HostCardDivider(startIndent = 0.dp)
+                                    Spacer(Modifier.height(6.dp))
+                                }
+                                val toGlobal = globalWritable && entry.key in globalKeys
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = entry.title,
+                                            style = KettuType.facts.copy(fontWeight = FontWeight.Medium),
+                                            color = if (globalWritable) colors.ink else colors.ink3,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        if (entry.description.isNotBlank()) {
+                                            Text(
+                                                text = entry.description,
+                                                style = KettuType.tag,
+                                                color = colors.ink3,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                    KettuSwitch(
+                                        checked = toGlobal,
+                                        enabled = !importing && globalWritable,
+                                        onCheckedChange = { on ->
+                                            if (on && entry.key !in globalKeys) globalKeys.add(entry.key)
+                                            else if (!on) globalKeys.remove(entry.key)
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (blockedByTarget) {
+                        HostBanner(
+                            text = KettuStrings.t("One or more target memory providers are read-only or unavailable. Configure or switch them before importing."),
+                            tone = "warn",
+                        )
+                    }
+
                     KettuButton(
                         text = if (importing) KettuStrings.t("Importing…") else KettuStrings.t("Import selected"),
-                        enabled = !importing && selectedSources.isNotEmpty(),
+                        enabled = !importing && selectedSources.isNotEmpty() && !blockedByTarget,
                         modifier = Modifier.fillMaxWidth(),
                         onClick = {
                             importing = true
                             error = null
                             scope.launch {
                                 runCatching {
-                                    val chosen = sources.filter { it.id in selectedSources }
-                                    host.client.importMemory(chosen, globalKeys.toList())
+                                    host.client.importMemory(chosenSources, activeGlobalKeys)
                                 }.onSuccess { res ->
                                     onImported(res.imported)
                                 }.onFailure { error = memoryErrorText(it) }
@@ -5977,6 +7103,52 @@ private fun MemoryImportSheet(
     }
 }
 
+@Composable
+private fun MemoryImportTargetRow(
+    layerLabel: String,
+    providerName: String,
+    state: String,
+    issueNote: String?,
+) {
+    val colors = Palette.colors
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = layerLabel,
+                style = KettuType.facts.copy(fontWeight = FontWeight.Medium),
+                color = colors.ink,
+            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(memoryBackendStatusColor(state)),
+                )
+                Text(
+                    text = providerName,
+                    style = KettuType.facts,
+                    color = colors.ink2,
+                )
+            }
+        }
+        if (!issueNote.isNullOrBlank()) {
+            Text(
+                text = issueNote,
+                style = KettuType.tag,
+                color = colors.warning,
+            )
+        }
+    }
+}
+
 private fun memoryErrorText(error: Throwable): String = when (MemoryRefusal.fromError(error)) {
     MemoryRefusal.SECRET -> KettuStrings.t("Secrets or tokens cannot be saved in memory.")
     MemoryRefusal.FULL -> KettuStrings.t("Memory is full. Remove older entries first.")
@@ -5985,6 +7157,7 @@ private fun memoryErrorText(error: Throwable): String = when (MemoryRefusal.from
     MemoryRefusal.NOT_FOUND, MemoryRefusal.GONE -> KettuStrings.t("This memory no longer exists.")
     MemoryRefusal.CONFLICT -> KettuStrings.t("A memory with this title already exists.")
     MemoryRefusal.INVALID -> KettuStrings.t("Please check the title and body.")
+    MemoryRefusal.READ_ONLY -> KettuStrings.t("This memory is read-only and cannot be changed.")
     null -> error.message ?: KettuStrings.t("Memory operation failed")
 }
 
@@ -8430,10 +9603,15 @@ fun HostSettingsScreen(
                                 )
                             }
                             HostCardDivider()
+                            val allBuiltinCountsKnown = ov.layerStatus(MemoryLayer.GLOBAL).isBuiltin &&
+                                ov.layerStatus(MemoryLayer.PROJECT).isBuiltin &&
+                                ov.projects.none { it.countUnknown == true }
                             HostNavRow(
                                 title = KettuStrings.t("Browse & import memories"),
                                 icon = KettuIcon.Brain,
-                                value = "${ov.global.size + ov.projects.sumOf { it.count }}",
+                                value = if (allBuiltinCountsKnown) {
+                                    "${ov.global.size + ov.projects.sumOf { it.count }}"
+                                } else null,
                                 onClick = { onNavigate(AppRoute.HostManage(host.id, HostManagePage.Memory)) },
                             )
                         }
@@ -9222,7 +10400,7 @@ private fun HostReadOnlyStatusRow(
 
 /** Read-only label/value row for host-only configuration values such as port or relay mode. */
 @Composable
-private fun HostReadOnlyValueRow(
+internal fun HostReadOnlyValueRow(
     title: String,
     value: String,
     subtitle: String? = null,
@@ -9263,16 +10441,6 @@ internal fun HostLoadingCard(text: String) {
             Text(text = text, style = KettuType.facts, color = colors.ink2)
         }
     }
-}
-
-private fun agentColorValue(name: String?): Color? = when (name?.lowercase(Locale.ROOT)) {
-    "teal" -> Color(0xFF14B8A6)
-    "violet" -> Color(0xFF8B5CF6)
-    "amber" -> Color(0xFFF59E0B)
-    "rose" -> Color(0xFFF43F5E)
-    "green" -> Color(0xFF22C55E)
-    "slate" -> Color(0xFF64748B)
-    else -> null
 }
 
 /** 将主机环境变量解析来源映射为双语文案。 */

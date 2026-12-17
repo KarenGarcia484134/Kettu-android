@@ -16,6 +16,7 @@ import sh.kettu.kit.core.int
 import sh.kettu.kit.core.long
 import sh.kettu.kit.core.obj
 import sh.kettu.kit.core.str
+import sh.kettu.kit.remote.DataLaneRouteKind
 
 /** Stream quality tier negotiated with the host remote desktop service. */
 enum class RemoteDesktopQuality(val rawValue: String) {
@@ -49,6 +50,109 @@ enum class RemoteDesktopCodec(val rawValue: String) {
     companion object {
         fun fromRaw(raw: String?): RemoteDesktopCodec =
             entries.firstOrNull { it.rawValue == raw } ?: H264
+    }
+}
+
+/** Effective viewer transport route classification for telemetry and diagnostics HUD. */
+enum class RemoteDesktopRouteKind(val rawValue: String) {
+    LAN_DIRECT("lan-direct"),
+    DIRECT("direct"),
+    P2P("p2p"),
+    OWN_RELAY("own-relay"),
+    OFFICIAL_RELAY("official-relay"),
+    SSH("ssh"),
+    LOCAL("local"),
+    RELAY("relay");
+
+    companion object {
+        fun fromRaw(raw: String?): RemoteDesktopRouteKind? =
+            entries.firstOrNull { it.rawValue == raw }
+
+        fun fromDataLaneRoute(route: DataLaneRouteKind): RemoteDesktopRouteKind = when (route) {
+            DataLaneRouteKind.LAN_DIRECT -> LAN_DIRECT
+            DataLaneRouteKind.DIRECT -> DIRECT
+            DataLaneRouteKind.P2P -> P2P
+            DataLaneRouteKind.OWN_RELAY -> OWN_RELAY
+            DataLaneRouteKind.OFFICIAL_RELAY -> OFFICIAL_RELAY
+            DataLaneRouteKind.COMMUNITY_RELAY, DataLaneRouteKind.MAIN_RELAY -> RELAY
+        }
+    }
+}
+
+/** Breakdown of IDR keyframe generation reasons reported in `session.stats`. */
+data class RemoteDesktopIdrReasons(
+    val initial: Int = 0,
+    val reconfigure: Int = 0,
+    val viewerRequest: Int = 0,
+    val postEncodeDrop: Int = 0,
+) {
+    companion object {
+        fun fromJson(obj: JsonObject?): RemoteDesktopIdrReasons = RemoteDesktopIdrReasons(
+            initial = obj.int("initial") ?: 0,
+            reconfigure = obj.int("reconfigure") ?: 0,
+            viewerRequest = obj.int("viewerRequest") ?: 0,
+            postEncodeDrop = obj.int("postEncodeDrop") ?: 0,
+        )
+    }
+}
+
+/** Per-stage frame pipeline timings (milliseconds) reported by the host encoder in `session.stats`. */
+data class RemoteDesktopFrameTiming(
+    val captureToEncodeMs: Double = 0.0,
+    val encodeMs: Double = 0.0,
+    val encodeToSendMs: Double = 0.0,
+    val sendMs: Double = 0.0,
+) {
+    companion object {
+        fun fromJson(obj: JsonObject?): RemoteDesktopFrameTiming = RemoteDesktopFrameTiming(
+            captureToEncodeMs = obj.double("captureToEncodeMs") ?: 0.0,
+            encodeMs = obj.double("encodeMs") ?: 0.0,
+            encodeToSendMs = obj.double("encodeToSendMs") ?: 0.0,
+            sendMs = obj.double("sendMs") ?: 0.0,
+        )
+    }
+}
+
+/** Periodic (~1 Hz) encoder and transport diagnostics emitted by the Remote Desktop host plugin. */
+data class RemoteDesktopSessionStats(
+    val fps: Double = 0.0,
+    val bitrateBps: Double = 0.0,
+    val estimatedBandwidthBps: Double = 0.0,
+    val width: Int = 0,
+    val height: Int = 0,
+    val rttMs: Double = 0.0,
+    val minRttMs: Double = 0.0,
+    val queueDelayMs: Double = 0.0,
+    val decodeMs: Double = 0.0,
+    val inFlightFrames: Int = 0,
+    val inFlightBytes: Int = 0,
+    val droppedFrames: Int = 0,
+    val keyframesLastMinute: Int = 0,
+    val idrReasons: RemoteDesktopIdrReasons = RemoteDesktopIdrReasons(),
+    val timing: RemoteDesktopFrameTiming = RemoteDesktopFrameTiming(),
+    val hardware: Boolean = false,
+    val localCursor: Boolean = false,
+) {
+    companion object {
+        fun fromJson(obj: JsonObject): RemoteDesktopSessionStats = RemoteDesktopSessionStats(
+            fps = obj.double("fps") ?: 0.0,
+            bitrateBps = obj.double("bitrateBps") ?: 0.0,
+            estimatedBandwidthBps = obj.double("estimatedBandwidthBps") ?: 0.0,
+            width = obj.int("width") ?: 0,
+            height = obj.int("height") ?: 0,
+            rttMs = obj.double("rttMs") ?: 0.0,
+            minRttMs = obj.double("minRttMs") ?: 0.0,
+            queueDelayMs = obj.double("queueDelayMs") ?: 0.0,
+            decodeMs = obj.double("decodeMs") ?: 0.0,
+            inFlightFrames = obj.int("inFlightFrames") ?: 0,
+            inFlightBytes = obj.int("inFlightBytes") ?: 0,
+            droppedFrames = obj.int("droppedFrames") ?: 0,
+            keyframesLastMinute = obj.int("keyframesLastMinute") ?: 0,
+            idrReasons = RemoteDesktopIdrReasons.fromJson(obj.obj("idrReasons")),
+            timing = RemoteDesktopFrameTiming.fromJson(obj.obj("timing")),
+            hardware = obj.bool("hardware") ?: false,
+            localCursor = obj.bool("localCursor") ?: false,
+        )
     }
 }
 
@@ -446,6 +550,11 @@ sealed class RemoteDesktopEvent {
         val message: String,
     ) : RemoteDesktopEvent()
 
+    data class Stats(
+        val viewerId: String,
+        val stats: RemoteDesktopSessionStats,
+    ) : RemoteDesktopEvent()
+
     data class Closed(
         val viewerId: String,
         val reason: String,
@@ -460,6 +569,7 @@ sealed class RemoteDesktopEvent {
             is Displays -> viewerId
             is ModeChanged -> viewerId
             is Notice -> viewerId
+            is Stats -> viewerId
             is Closed -> viewerId
         }
 
@@ -542,6 +652,15 @@ sealed class RemoteDesktopEvent {
                         viewerId = viewerId,
                         code = code,
                         message = json.str("message") ?: "",
+                    )
+                }
+
+                "remoteDesktop.stats" -> {
+                    val viewerId = json.str("viewerId") ?: return null
+                    val statsObj = json.obj("stats") ?: json
+                    Stats(
+                        viewerId = viewerId,
+                        stats = RemoteDesktopSessionStats.fromJson(statsObj),
                     )
                 }
 
@@ -713,5 +832,91 @@ class RemoteDesktopOpenEventBuffer(
 
     companion object {
         const val DEFAULT_MAX_BUFFERED = 64
+    }
+}
+
+/**
+ * Per-frame input coalescer for fire-and-forget `rd/control` input events.
+ *
+ * Continuous events (`MouseMove`, `MouseMoveRel`, `Wheel`) coalesce within a display frame:
+ * - Consecutive `MouseMove` events keep only the latest normalized `(x, y)`.
+ * - Consecutive `MouseMoveRel` events sum `(dx, dy)`.
+ * - Consecutive `Wheel` events sum `(deltaX, deltaY)` at the latest `(x, y)`.
+ * Discrete edge events (`MouseButton`, `Key`, `Text`) flush any queued continuous motion first
+ * so button/key down-up edges are never dropped or reordered relative to pointer location.
+ */
+class RemoteDesktopInputCoalescer {
+    private val lock = Any()
+    private var pendingMove: RemoteDesktopInputEvent.MouseMove? = null
+    private var pendingRel: RemoteDesktopInputEvent.MouseMoveRel? = null
+    private var pendingWheel: RemoteDesktopInputEvent.Wheel? = null
+
+    /**
+     * Enqueues [event]. Returns events that must be dispatched immediately (non-empty for discrete
+     * edge events like `MouseButton`, `Key`, `Text`, which flush any pending motion first).
+     */
+    fun push(event: RemoteDesktopInputEvent): List<RemoteDesktopInputEvent> = synchronized(lock) {
+        when (event) {
+            is RemoteDesktopInputEvent.MouseMove -> {
+                pendingMove = event
+                emptyList()
+            }
+            is RemoteDesktopInputEvent.MouseMoveRel -> {
+                val cur = pendingRel
+                pendingRel = if (cur == null) {
+                    event
+                } else {
+                    RemoteDesktopInputEvent.MouseMoveRel(cur.dx + event.dx, cur.dy + event.dy)
+                }
+                emptyList()
+            }
+            is RemoteDesktopInputEvent.Wheel -> {
+                val cur = pendingWheel
+                pendingWheel = if (cur == null) {
+                    event
+                } else {
+                    RemoteDesktopInputEvent.Wheel(
+                        deltaX = cur.deltaX + event.deltaX,
+                        deltaY = cur.deltaY + event.deltaY,
+                        x = event.x ?: cur.x,
+                        y = event.y ?: cur.y,
+                    )
+                }
+                emptyList()
+            }
+            is RemoteDesktopInputEvent.MouseButton,
+            is RemoteDesktopInputEvent.Key,
+            is RemoteDesktopInputEvent.Text,
+            -> {
+                val out = drainContinuousLocked()
+                out.add(event)
+                out
+            }
+        }
+    }
+
+    /** Drains all coalesced continuous motion/scroll events for the current display frame. */
+    fun flush(): List<RemoteDesktopInputEvent> = synchronized(lock) {
+        drainContinuousLocked()
+    }
+
+    /** True when there are coalesced pointer/scroll events waiting for the next frame flush. */
+    val hasPending: Boolean
+        get() = synchronized(lock) {
+            pendingMove != null || pendingRel != null || pendingWheel != null
+        }
+
+    fun reset() = synchronized(lock) {
+        pendingMove = null
+        pendingRel = null
+        pendingWheel = null
+    }
+
+    private fun drainContinuousLocked(): MutableList<RemoteDesktopInputEvent> {
+        val out = ArrayList<RemoteDesktopInputEvent>(3)
+        pendingMove?.let { out.add(it); pendingMove = null }
+        pendingRel?.let { out.add(it); pendingRel = null }
+        pendingWheel?.let { out.add(it); pendingWheel = null }
+        return out
     }
 }

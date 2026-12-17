@@ -5,6 +5,7 @@ import sh.kettu.kit.model.RoundState
 import sh.kettu.kit.model.SessionSummary
 import sh.kettu.kit.model.StepState
 import sh.kettu.kit.model.TaskStatus
+import sh.kettu.kit.model.TaskSummary
 import sh.kettu.kit.model.TaskView
 
 /** View mode tabs on [TaskScreen]. */
@@ -181,6 +182,62 @@ class TaskScreenStateStore(
         val key = taskStateKey(ref)
         inMemoryStates.remove(key)
         if (persistedViewModes.remove(key) != null) {
+            backend.writeTaskViewModes(persistedViewModes.mapValues { it.value.rawValue })
+        }
+    }
+
+    /**
+     * Drops a stale cached [TaskView] snapshot when a live [TaskSummary] reports a status,
+     * archive, or timestamp change (including archive-only updates that leave `updatedAt` unchanged).
+     */
+    fun syncTaskSummary(ref: TaskRef, summary: TaskSummary) = synchronized(lock) {
+        val key = taskStateKey(ref)
+        val existing = inMemoryStates[key] ?: return@synchronized
+        val cached = existing.cachedView ?: return@synchronized
+        val changed = cached.summary.archivedAt != summary.archivedAt ||
+            cached.summary.status != summary.status ||
+            cached.summary.end != summary.end ||
+            cached.summary.updatedAt != summary.updatedAt
+        if (changed) {
+            inMemoryStates[key] = existing.copy(
+                cachedView = null,
+                cachedSessions = emptyList(),
+            )
+        }
+    }
+
+    /** Reconciles cached task views for [hostId] against an authoritative `tasks.list` snapshot. */
+    fun reconcileHostTasks(hostId: String, liveTasks: Map<String, TaskSummary>) = synchronized(lock) {
+        val prefix = "$hostId/"
+        val missingKeys = ArrayList<String>()
+        for ((key, state) in inMemoryStates) {
+            if (!key.startsWith(prefix)) continue
+            val taskId = key.removePrefix(prefix)
+            val summary = liveTasks[taskId]
+            if (summary == null) {
+                missingKeys.add(key)
+                continue
+            }
+            val cached = state.cachedView ?: continue
+            val changed = cached.summary.archivedAt != summary.archivedAt ||
+                cached.summary.status != summary.status ||
+                cached.summary.end != summary.end ||
+                cached.summary.updatedAt != summary.updatedAt
+            if (changed) {
+                inMemoryStates[key] = state.copy(
+                    cachedView = null,
+                    cachedSessions = emptyList(),
+                )
+            }
+        }
+        var persistedRemoved = false
+        for (key in missingKeys) {
+            inMemoryStates.remove(key)
+            if (persistedViewModes.remove(key) != null) {
+                persistedRemoved = true
+            }
+        }
+        if (persistedRemoved) {
             backend.writeTaskViewModes(persistedViewModes.mapValues { it.value.rawValue })
         }
     }

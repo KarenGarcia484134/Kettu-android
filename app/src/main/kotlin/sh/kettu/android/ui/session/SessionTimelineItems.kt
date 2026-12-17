@@ -4632,9 +4632,14 @@ internal fun WorkflowSuggestionTimelineCard(
         is WorkflowSuggestion.Answer.Starting -> KettuStrings.t("Starting…") to HistoryTone.Waiting
         is WorkflowSuggestion.Answer.Started -> KettuStrings.t("Started") to HistoryTone.Positive
         is WorkflowSuggestion.Answer.Saved -> KettuStrings.t("Saved") to HistoryTone.Positive
-        WorkflowSuggestion.Answer.Declined, WorkflowSuggestion.Answer.NotSaved -> KettuStrings.t("Declined") to HistoryTone.Neutral
+        WorkflowSuggestion.Answer.Declined,
+        WorkflowSuggestion.Answer.NotSaved,
+        -> KettuStrings.t("Declined") to HistoryTone.Neutral
         is WorkflowSuggestion.Answer.Failed -> KettuStrings.t("Failed") to HistoryTone.Negative
-        WorkflowSuggestion.Answer.Unknown -> KettuStrings.t("Workflow") to HistoryTone.Neutral
+        is WorkflowSuggestion.Answer.Superseded,
+        is WorkflowSuggestion.Answer.Revoked,
+        WorkflowSuggestion.Answer.Unknown,
+        -> KettuStrings.t("Workflow") to HistoryTone.Neutral
     }
     val startedTaskId = (suggestion.answer as? WorkflowSuggestion.Answer.Started)?.taskId
     RequestTimelineCardFrame(

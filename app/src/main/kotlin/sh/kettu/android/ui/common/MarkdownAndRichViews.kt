@@ -51,6 +51,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -59,6 +60,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -774,6 +776,19 @@ fun KettuMarkdown(
     }
 }
 
+private fun containsInlineMath(nodes: List<InlineMdNode>): Boolean {
+    for (node in nodes) {
+        when (node) {
+            is InlineMdNode.Math -> return true
+            is InlineMdNode.Bold -> if (containsInlineMath(node.children)) return true
+            is InlineMdNode.Italic -> if (containsInlineMath(node.children)) return true
+            is InlineMdNode.Strike -> if (containsInlineMath(node.children)) return true
+            else -> Unit
+        }
+    }
+    return false
+}
+
 @Composable
 private fun InlineMarkdownText(
     text: String,
@@ -787,249 +802,306 @@ private fun InlineMarkdownText(
     val context = LocalContext.current
     val density = LocalDensity.current
     val screenWidthDp = LocalConfiguration.current.screenWidthDp
+    val latestOnLinkClick by rememberUpdatedState(onLinkClick)
+    val hasLinkClick = onLinkClick != null
     val codeBg = if (colors.isDark) Color(0x26F27642) else Color(0x16F2581B)
     val codeBorder = if (colors.isDark) Color(0x2EF27642) else Color(0x1CF2581B)
 
     val nodes = remember(text) { parseInlineMarkdown(text) }
+    val hasMath = remember(nodes) { containsInlineMath(nodes) }
     val fontSizeDp = (style.fontSize.value * density.fontScale).coerceAtLeast(10f)
     val fontSizeCss = fontSizeDp.roundToInt().coerceIn(10, 48)
     val densityBucket = (density.density * 100f).roundToInt()
-    val mathColorHex = remember(color, colors.isDark) { colorToRgbHex(color, colors.isDark) }
-    val boldMathColorHex = remember(colors.threadInk, colors.isDark) { colorToRgbHex(colors.threadInk, colors.isDark) }
+    val mathColorHex = remember(hasMath, color, colors.isDark) {
+        if (hasMath) colorToRgbHex(color, colors.isDark) else ""
+    }
+    val boldMathColorHex = remember(hasMath, colors.threadInk, colors.isDark) {
+        if (hasMath) colorToRgbHex(colors.threadInk, colors.isDark) else ""
+    }
 
-    val inlineMathKeys = remember(nodes, colors.isDark, mathColorHex, boldMathColorHex, fontSizeCss, densityBucket) {
-        val keys = LinkedHashSet<RichRenderKey>()
-        fun collect(list: List<InlineMdNode>, inBold: Boolean) {
-            for (node in list) {
-                when (node) {
-                    is InlineMdNode.Math -> keys.add(
-                        RichRenderKey(
-                            kind = RichRenderKind.INLINE_MATH,
-                            source = node.latex,
-                            dark = colors.isDark,
-                            colorHex = if (inBold) boldMathColorHex else mathColorHex,
-                            fontSizeCss = fontSizeCss,
-                            densityBucket = densityBucket,
-                        ),
-                    )
-                    is InlineMdNode.Bold -> collect(node.children, inBold = true)
-                    is InlineMdNode.Italic -> collect(node.children, inBold = inBold)
-                    is InlineMdNode.Strike -> collect(node.children, inBold = inBold)
-                    else -> Unit
+    val inlineMathKeys = remember(hasMath, nodes, colors.isDark, mathColorHex, boldMathColorHex, fontSizeCss, densityBucket) {
+        if (!hasMath) {
+            emptyList()
+        } else {
+            val keys = LinkedHashSet<RichRenderKey>()
+            fun collect(list: List<InlineMdNode>, inBold: Boolean) {
+                for (node in list) {
+                    when (node) {
+                        is InlineMdNode.Math -> keys.add(
+                            RichRenderKey(
+                                kind = RichRenderKind.INLINE_MATH,
+                                source = node.latex,
+                                dark = colors.isDark,
+                                colorHex = if (inBold) boldMathColorHex else mathColorHex,
+                                fontSizeCss = fontSizeCss,
+                                densityBucket = densityBucket,
+                            ),
+                        )
+                        is InlineMdNode.Bold -> collect(node.children, inBold = true)
+                        is InlineMdNode.Italic -> collect(node.children, inBold = inBold)
+                        is InlineMdNode.Strike -> collect(node.children, inBold = inBold)
+                        else -> Unit
+                    }
                 }
             }
-        }
-        collect(nodes, inBold = false)
-        keys.toList()
-    }
-
-    LaunchedEffect(inlineMathKeys) {
-        for (key in inlineMathKeys) {
-            RichBlockRenderer.request(context, key)
+            collect(nodes, inBold = false)
+            keys.toList()
         }
     }
 
-    // Observe only the inline formulas present in this paragraph so unrelated renders never recompose it.
-    val renderedMath = inlineMathKeys.associateWith { RichBlockRenderer.peek(it) }
+    val inlineMathSlots = remember(inlineMathKeys) {
+        if (inlineMathKeys.isEmpty()) {
+            emptyList()
+        } else {
+            inlineMathKeys.map { key -> key to RichBlockRenderer.slotFor(key) }
+        }
+    }
+
+    if (inlineMathKeys.isNotEmpty()) {
+        DisposableEffect(inlineMathKeys) {
+            RichBlockRenderer.acquireAll(context, inlineMathKeys)
+            onDispose {
+                RichBlockRenderer.releaseAll(inlineMathKeys)
+            }
+        }
+    }
+
+    // Observe only the per-key State slots for this paragraph so unrelated renders never recompose it.
+    val renderedMath = if (inlineMathSlots.isEmpty()) {
+        emptyMap()
+    } else {
+        buildMap(inlineMathSlots.size) {
+            for ((key, slot) in inlineMathSlots) {
+                put(key, slot.value)
+            }
+        }
+    }
     val maxInlineWidthDp = (screenWidthDp - 48).coerceAtLeast(160).toFloat()
 
-    val inlineContent = HashMap<String, InlineTextContent>()
-    var mathIndex = 0
-    val annotated = buildAnnotatedString {
-        fun appendNodes(list: List<InlineMdNode>, inBold: Boolean) {
-            for (node in list) {
-                when (node) {
-                    is InlineMdNode.Text -> append(node.text)
-                    is InlineMdNode.Code -> {
-                        append("\u2009")
-                        val codeStart = length
-                        pushStringAnnotation("INLINE_CODE", "1")
-                        withStyle(
-                            SpanStyle(
-                                fontFamily = KettuMonoFont,
-                                fontSize = (style.fontSize.value - 1.7f).coerceAtLeast(12f).sp,
-                                color = colors.codeInline,
-                            ),
-                        ) {
-                            append("\u2009${node.code}\u2009")
-                        }
-                        pop()
-                        if (length > codeStart) {
+    val (annotated, inlineContent) = remember(
+        nodes,
+        renderedMath,
+        colors,
+        style,
+        color,
+        highlightQuery,
+        maxInlineWidthDp,
+        fontSizeDp,
+        density,
+        hasLinkClick,
+        mathColorHex,
+        boldMathColorHex,
+        fontSizeCss,
+        densityBucket,
+    ) {
+        val inlineMap = if (hasMath) HashMap<String, InlineTextContent>() else emptyMap<String, InlineTextContent>()
+        val mutableInlineMap = inlineMap as? HashMap<String, InlineTextContent>
+        var mathIndex = 0
+        val built = buildAnnotatedString {
+            fun appendNodes(list: List<InlineMdNode>, inBold: Boolean) {
+                for (node in list) {
+                    when (node) {
+                        is InlineMdNode.Text -> append(node.text)
+                        is InlineMdNode.Code -> {
                             append("\u2009")
-                        }
-                    }
-                    is InlineMdNode.Math -> {
-                        val key = RichRenderKey(
-                            kind = RichRenderKind.INLINE_MATH,
-                            source = node.latex,
-                            dark = colors.isDark,
-                            colorHex = if (inBold) boldMathColorHex else mathColorHex,
-                            fontSizeCss = fontSizeCss,
-                            densityBucket = densityBucket,
-                        )
-                        val result = renderedMath[key]
-                        if (result is RichRenderResult.Drawn) {
-                            val id = "math_${mathIndex++}"
-                            val fitScale = if (result.widthDp > maxInlineWidthDp) {
-                                maxInlineWidthDp / result.widthDp
-                            } else {
-                                1f
-                            }
-                            val displayW = (result.widthDp * fitScale).coerceAtLeast(4f)
-                            val displayH = (result.heightDp * fitScale).coerceAtLeast(8f)
-                            val displayBaseline = result.baselineDp * fitScale
-                            val shiftDp = computeInlineMathVerticalShiftDp(
-                                heightDp = displayH,
-                                baselineDp = displayBaseline,
-                                fontSizeDp = fontSizeDp,
-                            )
-                            appendInlineContent(id = id, alternateText = node.latex)
-                            inlineContent[id] = InlineTextContent(
-                                placeholder = Placeholder(
-                                    width = with(density) { displayW.dp.toSp() },
-                                    height = with(density) { displayH.dp.toSp() },
-                                    placeholderVerticalAlign = PlaceholderVerticalAlign.TextCenter,
-                                ),
-                            ) {
-                                Image(
-                                    bitmap = result.bitmap,
-                                    contentDescription = node.latex,
-                                    contentScale = ContentScale.Fit,
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .graphicsLayer {
-                                            translationY = with(density) { shiftDp.dp.toPx() }
-                                        },
-                                )
-                            }
-                        } else if (result is RichRenderResult.Failed) {
-                            val (fine, wrong) = splitMathErrorSource(node.latex, result.errorStart)
-                            val monoStyle = SpanStyle(
-                                fontFamily = KettuMonoFont,
-                                fontSize = (style.fontSize.value - 1.5f).coerceAtLeast(12f).sp,
-                            )
-                            if (fine.isNotEmpty()) {
-                                withStyle(monoStyle.copy(color = colors.ink)) { append(fine) }
-                            }
-                            if (wrong.isNotEmpty()) {
-                                withStyle(monoStyle.copy(color = colors.dangerStrong)) { append(wrong) }
-                            }
-                        } else {
-                            // Pending off-screen KaTeX render: show faint mono source until ready.
+                            val codeStart = length
+                            pushStringAnnotation("INLINE_CODE", "1")
                             withStyle(
                                 SpanStyle(
                                     fontFamily = KettuMonoFont,
-                                    fontSize = (style.fontSize.value - 1.5f).coerceAtLeast(12f).sp,
-                                    color = colors.ink3,
+                                    fontSize = (style.fontSize.value - 1.7f).coerceAtLeast(12f).sp,
+                                    color = colors.codeInline,
                                 ),
                             ) {
-                                append(node.latex)
+                                append("\u2009${node.code}\u2009")
+                            }
+                            pop()
+                            if (length > codeStart) {
+                                append("\u2009")
                             }
                         }
-                    }
-                    is InlineMdNode.Bold -> {
-                        withStyle(SpanStyle(fontWeight = FontWeight.SemiBold, color = colors.threadInk)) {
-                            appendNodes(node.children, inBold = true)
-                        }
-                    }
-                    is InlineMdNode.Italic -> {
-                        withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
-                            appendNodes(node.children, inBold = inBold)
-                        }
-                    }
-                    is InlineMdNode.Strike -> {
-                        withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough, color = colors.ink3)) {
-                            appendNodes(node.children, inBold = inBold)
-                        }
-                    }
-                    is InlineMdNode.Link -> {
-                        val isBare = node.label == node.url
-                        val linkColor = if (isBare) colors.control else colors.ink
-                        val linkSpanStyle = SpanStyle(
-                            color = linkColor,
-                            textDecoration = TextDecoration.Underline,
-                        )
-                        if (onLinkClick != null) {
-                            val link = LinkAnnotation.Url(
-                                url = node.url,
-                                styles = TextLinkStyles(style = linkSpanStyle),
-                                linkInteractionListener = { onLinkClick(node.url) },
+                        is InlineMdNode.Math -> {
+                            val key = RichRenderKey(
+                                kind = RichRenderKind.INLINE_MATH,
+                                source = node.latex,
+                                dark = colors.isDark,
+                                colorHex = if (inBold) boldMathColorHex else mathColorHex,
+                                fontSizeCss = fontSizeCss,
+                                densityBucket = densityBucket,
                             )
-                            pushLink(link)
-                            append(node.label)
-                            pop()
-                        } else {
-                            withStyle(linkSpanStyle) {
+                            val result = renderedMath[key]
+                            if (result is RichRenderResult.Drawn) {
+                                val id = "math_${mathIndex++}"
+                                val fitScale = if (result.widthDp > maxInlineWidthDp) {
+                                    maxInlineWidthDp / result.widthDp
+                                } else {
+                                    1f
+                                }
+                                val displayW = (result.widthDp * fitScale).coerceAtLeast(4f)
+                                val displayH = (result.heightDp * fitScale).coerceAtLeast(8f)
+                                val displayBaseline = result.baselineDp * fitScale
+                                val shiftDp = computeInlineMathVerticalShiftDp(
+                                    heightDp = displayH,
+                                    baselineDp = displayBaseline,
+                                    fontSizeDp = fontSizeDp,
+                                )
+                                val shiftPx = with(density) { shiftDp.dp.toPx() }
+                                appendInlineContent(id = id, alternateText = node.latex)
+                                mutableInlineMap?.put(
+                                    id,
+                                    InlineTextContent(
+                                        placeholder = Placeholder(
+                                            width = with(density) { displayW.dp.toSp() },
+                                            height = with(density) { displayH.dp.toSp() },
+                                            placeholderVerticalAlign = PlaceholderVerticalAlign.TextCenter,
+                                        ),
+                                    ) {
+                                        Image(
+                                            bitmap = result.bitmap,
+                                            contentDescription = node.latex,
+                                            contentScale = ContentScale.Fit,
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .graphicsLayer {
+                                                    translationY = shiftPx
+                                                },
+                                        )
+                                    },
+                                )
+                            } else if (result is RichRenderResult.Failed) {
+                                val (fine, wrong) = splitMathErrorSource(node.latex, result.errorStart)
+                                val monoStyle = SpanStyle(
+                                    fontFamily = KettuMonoFont,
+                                    fontSize = (style.fontSize.value - 1.5f).coerceAtLeast(12f).sp,
+                                )
+                                if (fine.isNotEmpty()) {
+                                    withStyle(monoStyle.copy(color = colors.ink)) { append(fine) }
+                                }
+                                if (wrong.isNotEmpty()) {
+                                    withStyle(monoStyle.copy(color = colors.dangerStrong)) { append(wrong) }
+                                }
+                            } else {
+                                // Pending off-screen KaTeX render: show faint mono source until ready.
+                                withStyle(
+                                    SpanStyle(
+                                        fontFamily = KettuMonoFont,
+                                        fontSize = (style.fontSize.value - 1.5f).coerceAtLeast(12f).sp,
+                                        color = colors.ink3,
+                                    ),
+                                ) {
+                                    append(node.latex)
+                                }
+                            }
+                        }
+                        is InlineMdNode.Bold -> {
+                            withStyle(SpanStyle(fontWeight = FontWeight.SemiBold, color = colors.threadInk)) {
+                                appendNodes(node.children, inBold = true)
+                            }
+                        }
+                        is InlineMdNode.Italic -> {
+                            withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
+                                appendNodes(node.children, inBold = inBold)
+                            }
+                        }
+                        is InlineMdNode.Strike -> {
+                            withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough, color = colors.ink3)) {
+                                appendNodes(node.children, inBold = inBold)
+                            }
+                        }
+                        is InlineMdNode.Link -> {
+                            val isBare = node.label == node.url
+                            val linkColor = if (isBare) colors.control else colors.ink
+                            val linkSpanStyle = SpanStyle(
+                                color = linkColor,
+                                textDecoration = TextDecoration.Underline,
+                            )
+                            if (hasLinkClick) {
+                                val link = LinkAnnotation.Url(
+                                    url = node.url,
+                                    styles = TextLinkStyles(style = linkSpanStyle),
+                                    linkInteractionListener = { latestOnLinkClick?.invoke(node.url) },
+                                )
+                                pushLink(link)
                                 append(node.label)
+                                pop()
+                            } else {
+                                withStyle(linkSpanStyle) {
+                                    append(node.label)
+                                }
                             }
                         }
                     }
                 }
             }
-        }
-        appendNodes(nodes, inBold = false)
+            appendNodes(nodes, inBold = false)
 
-        if (highlightQuery.length >= 2) {
-            val plain = toString()
-            val lowerPlain = plain.lowercase()
-            val lowerQuery = highlightQuery.lowercase()
-            var idx = lowerPlain.indexOf(lowerQuery)
-            while (idx >= 0) {
-                addStyle(SpanStyle(background = colors.searchMark), idx, idx + lowerQuery.length)
-                idx = lowerPlain.indexOf(lowerQuery, idx + lowerQuery.length)
+            if (highlightQuery.length >= 2) {
+                val plain = toString()
+                val lowerPlain = plain.lowercase()
+                val lowerQuery = highlightQuery.lowercase()
+                var idx = lowerPlain.indexOf(lowerQuery)
+                while (idx >= 0) {
+                    addStyle(SpanStyle(background = colors.searchMark), idx, idx + lowerQuery.length)
+                    idx = lowerPlain.indexOf(lowerQuery, idx + lowerQuery.length)
+                }
             }
         }
+        built to inlineMap
     }
 
-    var textLayoutResult by remember(annotated) { mutableStateOf<TextLayoutResult?>(null) }
     val codeAnnotations = remember(annotated) {
         annotated.getStringAnnotations("INLINE_CODE", 0, annotated.length)
     }
+    val hasCodePills = codeAnnotations.isNotEmpty()
+    var textLayoutResult by remember(annotated, hasCodePills) { mutableStateOf<TextLayoutResult?>(null) }
 
-    val drawCodePillsModifier = modifier.drawBehind {
-        val layout = textLayoutResult ?: return@drawBehind
-        if (codeAnnotations.isEmpty()) return@drawBehind
-        val radius = CornerRadius(5.dp.toPx(), 5.dp.toPx())
-        val padX = 2.dp.toPx()
-        val insetY = 2.dp.toPx()
-        val strokeWidth = 0.5.dp.toPx()
-        val maxIdx = annotated.length - 1
-        if (maxIdx < 0) return@drawBehind
+    val drawCodePillsModifier = if (!hasCodePills) {
+        modifier
+    } else {
+        modifier.drawBehind {
+            val layout = textLayoutResult ?: return@drawBehind
+            val radius = CornerRadius(5.dp.toPx(), 5.dp.toPx())
+            val padX = 2.dp.toPx()
+            val insetY = 2.dp.toPx()
+            val strokeWidth = 0.5.dp.toPx()
+            val maxIdx = annotated.length - 1
+            if (maxIdx < 0) return@drawBehind
 
-        for (ann in codeAnnotations) {
-            val start = ann.start.coerceIn(0, maxIdx)
-            val endExclusive = ann.end.coerceIn(start + 1, annotated.length)
-            val startLine = layout.getLineForOffset(start)
-            val endLine = layout.getLineForOffset((endExclusive - 1).coerceAtLeast(start))
+            for (ann in codeAnnotations) {
+                val start = ann.start.coerceIn(0, maxIdx)
+                val endExclusive = ann.end.coerceIn(start + 1, annotated.length)
+                val startLine = layout.getLineForOffset(start)
+                val endLine = layout.getLineForOffset((endExclusive - 1).coerceAtLeast(start))
 
-            for (line in startLine..endLine) {
-                val segStart = if (line == startLine) start else layout.getLineStart(line)
-                val segEndExclusive = if (line == endLine) endExclusive else layout.getLineEnd(line, visibleEnd = true)
-                if (segEndExclusive <= segStart) continue
+                for (line in startLine..endLine) {
+                    val segStart = if (line == startLine) start else layout.getLineStart(line)
+                    val segEndExclusive = if (line == endLine) endExclusive else layout.getLineEnd(line, visibleEnd = true)
+                    if (segEndExclusive <= segStart) continue
 
-                val firstBox = layout.getBoundingBox(segStart.coerceIn(0, maxIdx))
-                val lastBox = layout.getBoundingBox((segEndExclusive - 1).coerceIn(0, maxIdx))
-                val left = (minOf(firstBox.left, lastBox.left) - padX).coerceAtLeast(0f)
-                val right = (maxOf(firstBox.right, lastBox.right) + padX).coerceAtMost(size.width)
-                val lineTop = layout.getLineTop(line)
-                val lineBottom = layout.getLineBottom(line)
-                val boxTop = (lineTop + insetY).coerceAtMost(lineBottom - 2f)
-                val boxHeight = (lineBottom - lineTop - insetY * 2f).coerceAtLeast(10f)
-                val boxWidth = (right - left).coerceAtLeast(4f)
+                    val firstBox = layout.getBoundingBox(segStart.coerceIn(0, maxIdx))
+                    val lastBox = layout.getBoundingBox((segEndExclusive - 1).coerceIn(0, maxIdx))
+                    val left = (minOf(firstBox.left, lastBox.left) - padX).coerceAtLeast(0f)
+                    val right = (maxOf(firstBox.right, lastBox.right) + padX).coerceAtMost(size.width)
+                    val lineTop = layout.getLineTop(line)
+                    val lineBottom = layout.getLineBottom(line)
+                    val boxTop = (lineTop + insetY).coerceAtMost(lineBottom - 2f)
+                    val boxHeight = (lineBottom - lineTop - insetY * 2f).coerceAtLeast(10f)
+                    val boxWidth = (right - left).coerceAtLeast(4f)
 
-                drawRoundRect(
-                    color = codeBg,
-                    topLeft = Offset(left, boxTop),
-                    size = Size(boxWidth, boxHeight),
-                    cornerRadius = radius,
-                )
-                drawRoundRect(
-                    color = codeBorder,
-                    topLeft = Offset(left, boxTop),
-                    size = Size(boxWidth, boxHeight),
-                    cornerRadius = radius,
-                    style = Stroke(width = strokeWidth),
-                )
+                    drawRoundRect(
+                        color = codeBg,
+                        topLeft = Offset(left, boxTop),
+                        size = Size(boxWidth, boxHeight),
+                        cornerRadius = radius,
+                    )
+                    drawRoundRect(
+                        color = codeBorder,
+                        topLeft = Offset(left, boxTop),
+                        size = Size(boxWidth, boxHeight),
+                        cornerRadius = radius,
+                        style = Stroke(width = strokeWidth),
+                    )
+                }
             }
         }
     }
@@ -1040,7 +1112,11 @@ private fun InlineMarkdownText(
         style = style,
         color = color,
         modifier = drawCodePillsModifier,
-        onTextLayout = { textLayoutResult = it },
+        onTextLayout = if (hasCodePills) {
+            { textLayoutResult = it }
+        } else {
+            {}
+        },
     )
 }
 
@@ -1564,12 +1640,18 @@ fun RichRenderCard(
         )
     }
 
-    LaunchedEffect(renderKey, showSource) {
+    val renderSlot = remember(renderKey) { RichBlockRenderer.slotFor(renderKey) }
+    DisposableEffect(renderKey, showSource) {
         if (!showSource) {
-            RichBlockRenderer.request(context, renderKey)
+            RichBlockRenderer.acquire(context, renderKey)
+            onDispose {
+                RichBlockRenderer.release(renderKey)
+            }
+        } else {
+            onDispose { }
         }
     }
-    val rendered = RichBlockRenderer.peek(renderKey)
+    val rendered = renderSlot.value
 
     if (showSource) {
         val shape = RoundedCornerShape(12.dp)

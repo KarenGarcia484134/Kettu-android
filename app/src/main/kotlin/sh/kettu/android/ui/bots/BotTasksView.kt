@@ -70,6 +70,7 @@ import sh.kettu.android.ui.common.HostLinkVisual
 import sh.kettu.android.ui.common.KettuButton
 import sh.kettu.android.ui.common.KettuButtonStyle
 import sh.kettu.android.ui.common.KettuSegmentedControl
+import sh.kettu.android.ui.common.LazyListKeyUtils
 import sh.kettu.android.ui.common.ModalBottomSheet
 import sh.kettu.android.ui.common.SwipeRevealRow
 import sh.kettu.android.ui.common.SwipeRowAction
@@ -259,7 +260,7 @@ fun BotTasksView(
                         tint = colors.att,
                     )
                 }
-                items(grantAsks, key = { "grant_${it.id}" }) { ask ->
+                items(LazyListKeyUtils.deduplicateByKey(grantAsks) { it.id }, key = { "grant_${it.id}" }) { ask ->
                     BotGrantAskRow(
                         ask = ask,
                         onClick = {
@@ -272,13 +273,13 @@ fun BotTasksView(
                         },
                     )
                 }
-                items(channelReplies, key = { "creply_${it.id}" }) { reply ->
+                items(LazyListKeyUtils.deduplicateByKey(channelReplies) { it.id }, key = { "creply_${it.id}" }) { reply ->
                     BotChannelReplyWaitRow(
                         wait = reply,
                         onClick = { onNavigate(AppRoute.BotChat(host.id, bot.id, reply.chatId)) },
                     )
                 }
-                items(sections.needsYou, key = { "needs_${it.id}" }) { req ->
+                items(LazyListKeyUtils.deduplicateByKey(sections.needsYou) { it.id }, key = { "needs_${it.id}" }) { req ->
                     BotTaskRequestRow(
                         req = req,
                         highlight = true,
@@ -296,13 +297,13 @@ fun BotTasksView(
                         tint = colors.fox,
                     )
                 }
-                items(sections.running, key = { "run_${it.id}" }) { req ->
+                items(LazyListKeyUtils.deduplicateByKey(sections.running) { it.id }, key = { "run_${it.id}" }) { req ->
                     BotTaskRequestRow(
                         req = req,
                         onClick = { onNavigate(AppRoute.BotTaskDetail(host.id, bot.id, req.id)) },
                     )
                 }
-                items(runningHandoffs, key = { "ho_${it.id}" }) { handoff ->
+                items(LazyListKeyUtils.deduplicateByKey(runningHandoffs) { it.id }, key = { "ho_${it.id}" }) { handoff ->
                     BotRunningHandoffRow(
                         handoff = handoff,
                         targetBotName = hostState.bot(handoff.toBotId)?.name ?: handoff.toBotId,
@@ -320,7 +321,7 @@ fun BotTasksView(
                 item(key = "sec_queued") {
                     BotTaskSectionHeader(title = KettuStrings.t("Queued"), count = sections.queued.size)
                 }
-                items(sections.queued, key = { "q_${it.id}" }) { req ->
+                items(LazyListKeyUtils.deduplicateByKey(sections.queued) { it.id }, key = { "q_${it.id}" }) { req ->
                     BotTaskRequestRow(
                         req = req,
                         onClick = { onNavigate(AppRoute.BotTaskDetail(host.id, bot.id, req.id)) },
@@ -359,7 +360,7 @@ fun BotTasksView(
                         count = sections.waitingHost.size,
                     )
                 }
-                items(sections.waitingHost, key = { "wh_${it.id}" }) { req ->
+                items(LazyListKeyUtils.deduplicateByKey(sections.waitingHost) { it.id }, key = { "wh_${it.id}" }) { req ->
                     BotTaskRequestRow(
                         req = req,
                         onClick = { onNavigate(AppRoute.BotTaskDetail(host.id, bot.id, req.id)) },
@@ -397,7 +398,7 @@ fun BotTasksView(
                 item(key = "sec_done_today") {
                     BotTaskSectionHeader(title = KettuStrings.t("Done today"), count = sections.todayDone.size)
                 }
-                items(sections.todayDone, key = { "done_${it.id}" }) { req ->
+                items(LazyListKeyUtils.deduplicateByKey(sections.todayDone) { it.id }, key = { "done_${it.id}" }) { req ->
                     val cardShape = RoundedCornerShape(14.dp)
                     val actions = if (isOnline && req.canArchive) {
                         listOf(
@@ -1031,7 +1032,7 @@ private fun BotNotDoneSheet(
                     .height(340.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                items(items, key = { it.id }) { req ->
+                items(LazyListKeyUtils.deduplicateByKey(items) { it.id }, key = { "waiting_host_${it.id}" }) { req ->
                     BotTaskRequestRow(
                         req = req,
                         onClick = { onOpenTask(req) },
@@ -1307,7 +1308,7 @@ fun BotDoneIssuesScreen(
                             count = sec.requests.size,
                         )
                     }
-                    items(sec.requests, key = { it.id }) { req ->
+                    items(LazyListKeyUtils.deduplicateByKey(sec.requests) { it.id }, key = { "day_${sec.dayStartMs}_${it.id}" }) { req ->
                         BotTaskRequestRow(
                             req = req,
                             onClick = { onNavigate(AppRoute.BotTaskDetail(host.id, botId, req.id)) },
@@ -1332,7 +1333,7 @@ fun BotDoneIssuesScreen(
                     item(key = "chatgrp_${sec.id}") {
                         BotTaskSectionHeader(title = sec.title, count = sec.requests.size)
                     }
-                    items(sec.requests, key = { it.id }) { req ->
+                    items(LazyListKeyUtils.deduplicateByKey(sec.requests) { it.id }, key = { "chatgrp_${sec.id}_${it.id}" }) { req ->
                         BotTaskRequestRow(
                             req = req,
                             onClick = { onNavigate(AppRoute.BotTaskDetail(host.id, botId, req.id)) },
@@ -1916,7 +1917,7 @@ fun BotWorkRecordScreen(
                     )
                 }
             } else {
-                items(filtered, key = { it.id }) { req ->
+                items(LazyListKeyUtils.deduplicateByKey(filtered) { it.id }, key = { "rec_${it.id}" }) { req ->
                     val earlierCount = earlierMap[req.id]?.size ?: 0
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         BotTaskRequestRow(

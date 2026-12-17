@@ -55,6 +55,7 @@ import sh.kettu.android.ui.common.DotMatrix
 import sh.kettu.android.ui.common.KettuButton
 import sh.kettu.android.ui.common.KettuButtonStyle
 import sh.kettu.android.ui.common.KettuTag
+import sh.kettu.android.ui.common.LazyListKeyUtils
 import sh.kettu.android.ui.common.ModalBottomSheet
 import sh.kettu.android.ui.home.formatRelativeClock
 import sh.kettu.kit.client.importSession
@@ -109,7 +110,7 @@ fun ImportSessionsSheet(
                     runCatching { host.client.importableSessions(agent.id, project.path) }
                         .onSuccess { page ->
                             lists[agent.id] = ImportAgentListState(
-                                sessions = page.sessions,
+                                sessions = LazyListKeyUtils.deduplicateImportableSessions(page.sessions),
                                 nextCursor = page.nextCursor,
                                 loading = false,
                                 error = null,
@@ -368,7 +369,11 @@ fun ImportSessionsSheet(
                             }
                         }
                         else -> {
-                            items(st.sessions, key = { "${shownAgentId}_${it.acpSessionId}" }) { session ->
+                            val uniqueSessions = LazyListKeyUtils.deduplicateImportableSessions(st.sessions)
+                            items(
+                                items = uniqueSessions,
+                                key = { LazyListKeyUtils.scopedKey("import_$shownAgentId", it.acpSessionId) },
+                            ) { session ->
                                 val key = itemKey(shownAgentId, session.acpSessionId)
                                 val checked = key in selectedKeys
                                 val errText = failedByKey[key]
@@ -477,7 +482,10 @@ fun ImportSessionsSheet(
                                                             )
                                                         }.onSuccess { more ->
                                                             lists[shownAgentId] = st.copy(
-                                                                sessions = st.sessions + more.sessions,
+                                                                sessions = LazyListKeyUtils.deduplicateImportableSessions(
+                                                                    existing = st.sessions,
+                                                                    incoming = more.sessions,
+                                                                ),
                                                                 nextCursor = more.nextCursor,
                                                                 loading = false,
                                                             )

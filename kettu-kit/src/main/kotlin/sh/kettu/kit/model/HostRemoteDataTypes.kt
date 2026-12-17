@@ -234,29 +234,38 @@ data class FileArchiveResult(
 
 @Serializable
 data class HostFsRoot(
-    val id: String,
+    val id: String? = null,
     val label: String,
     val path: String,
     val kind: String = "folder",
-)
+) {
+    /** Stable identity key for UI selection and lists; falls back to [path] when hosts omit `id`. */
+    val stableId: String get() = id?.takeIf { it.isNotBlank() } ?: path
+}
 
 @Serializable
 data class HostFsRootsResult(
     val roots: List<HostFsRoot> = emptyList(),
+    val home: String = "",
+    val sep: String = "",
     val platform: String = "",
     val separator: String = "/",
-)
+) {
+    /** Path separator reported by the host (`sep`, falling back to legacy `separator`). */
+    val effectiveSeparator: String get() = sep.ifBlank { separator.ifBlank { "/" } }
+}
 
 @Serializable
 data class HostFsEntry(
     val name: String,
     val path: String,
     val kind: String = "file",
+    val targetKind: String? = null,
     val size: Long = 0L,
     val mtimeMs: Double = 0.0,
     val hidden: Boolean = false,
 ) {
-    val isDirectory: Boolean get() = kind == "dir"
+    val isDirectory: Boolean get() = kind == "dir" || (kind == "symlink" && targetKind == "dir")
 }
 
 @Serializable

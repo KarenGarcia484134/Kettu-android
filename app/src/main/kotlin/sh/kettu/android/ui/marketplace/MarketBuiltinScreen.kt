@@ -237,6 +237,7 @@ fun MarketBuiltinScreen(
                                                 runCatching {
                                                     val nextOff = if (on) offSet - sk.name else offSet + sk.name
                                                     settings = host.client.setBuiltInSkillsOff(nextOff.toList().sorted())
+                                                    host.marketplaceState.markInstalledDirty()
                                                 }.onFailure { error = it.message }
                                                 busy = false
                                             }

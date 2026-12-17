@@ -812,6 +812,7 @@ internal fun AcknowledgementsSettingsSubScreen(
             Triple("Jetpack Compose & AndroidX", "Apache-2.0", "https://developer.android.com/jetpack/compose"),
             Triple("Kotlin Coroutines & Serialization", "Apache-2.0", "https://github.com/Kotlin/kotlinx.coroutines"),
             Triple("OkHttp", "Apache-2.0", "https://square.github.io/okhttp/"),
+            Triple("WebRTC (stream-webrtc-android)", "Apache-2.0 / BSD-3-Clause", "https://github.com/GetStream/stream-webrtc-android"),
             Triple("Coil", "Apache-2.0", "https://github.com/coil-kt/coil"),
             Triple("ZXing", "Apache-2.0", "https://github.com/zxing/zxing"),
             Triple("KaTeX", "MIT", "https://github.com/KaTeX/KaTeX"),

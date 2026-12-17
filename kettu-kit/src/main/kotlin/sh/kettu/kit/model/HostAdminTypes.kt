@@ -30,6 +30,10 @@ import sh.kettu.kit.core.str
 import sh.kettu.kit.core.strVal
 import sh.kettu.kit.remote.DiscoveryTranscript
 import sh.kettu.kit.remote.PairGroup
+import sh.kettu.kit.remote.Relay
+import sh.kettu.kit.remote.RelayGroup
+import sh.kettu.kit.remote.RelayRoutingMode
+import java.net.URI
 import java.util.Locale
 import kotlin.math.ceil
 import kotlin.math.floor
@@ -271,6 +275,18 @@ data class HostSettings(
         val discoverable: Boolean? = null,
         val relayChoice: RelayChoice? = null,
         val ownRelay: OwnRelaySettings? = null,
+        /** Multi-relay routing mode (`priority` or `auto`); absent on legacy hosts. */
+        val relayMode: RelayRoutingMode? = null,
+        /** Whether the paid Official Relay tier is enabled on multi-relay hosts. */
+        val officialRelay: Boolean? = null,
+        /** Whether the free Community Sponsored Pool tier is enabled on multi-relay hosts. */
+        val communityRelay: Boolean? = null,
+        /** Configured self-hosted relays (up to 8 saved, 5 enabled) on multi-relay hosts. */
+        val ownRelays: List<OwnRelayConfig>? = null,
+        /** Priority routing order of slot tokens (`"official"`, `"community"`, `"own:<id>"`). */
+        val relayOrder: List<String>? = null,
+        /** Optional self-hosted relay ID designated for Bot webhooks. */
+        val webhookRelayId: String? = null,
         val allowUserForwards: Boolean? = null,
         val allowLanForwards: Boolean? = null,
         val inbox: RemoteInboxSettings? = null,
@@ -286,17 +302,74 @@ data class HostSettings(
             val addresses: List<DirectAddress> = emptyList(),
         )
 
-        /** Whether the official Kettu relay is enabled, across dual-relay and legacy hosts. */
+        /** Whether any Kettu cloud relay (official or community) is enabled across multi/dual/legacy hosts. */
         val kettuRelayEnabled: Boolean
-            get() = if (ownRelayEnabled != null) relay else relayChoice?.let { it == RelayChoice.KETTU } ?: relay
+            get() = when {
+                officialRelay != null || communityRelay != null -> (officialRelay == true) || (communityRelay == true)
+                ownRelayEnabled != null -> relay
+                else -> relayChoice?.let { it == RelayChoice.KETTU } ?: relay
+            }
 
-        /** Whether the configured owner-hosted relay is active, across dual-relay and legacy hosts. */
+        /** Whether at least one self-hosted relay is enabled across multi/dual/legacy hosts. */
         val isOwnRelayEnabled: Boolean
-            get() = if (ownRelayEnabled != null) ownRelayEnabled && ownRelay != null else relayChoice == RelayChoice.OWN && ownRelay != null
+            get() = when {
+                ownRelays != null -> ownRelays.any { it.enabled }
+                ownRelayEnabled != null -> ownRelayEnabled && ownRelay != null
+                else -> relayChoice == RelayChoice.OWN && ownRelay != null
+            }
+
+        /** Effective self-hosted relay list across multi-relay and legacy single-own hosts. */
+        val effectiveOwnRelays: List<OwnRelayConfig>
+            get() = ownRelays ?: ownRelay?.let { legacy ->
+                listOf(
+                    OwnRelayConfig(
+                        id = "own",
+                        url = legacy.url,
+                        pin = legacy.pin,
+                        enabled = isOwnRelayEnabled,
+                    ),
+                )
+            } ?: emptyList()
+
+        /** Normalized slot order containing every configured slot exactly once. */
+        val effectiveRelayOrder: List<String>
+            get() = normalizeRelayOrder(relayOrder, effectiveOwnRelays)
 
         /** Legacy mutually exclusive relay summary for compatibility. */
         val choice: RelayChoice
-            get() = relayChoice ?: if (relay) RelayChoice.KETTU else if (isOwnRelayEnabled) RelayChoice.OWN else RelayChoice.OFF
+            get() = relayChoice ?: if (kettuRelayEnabled) RelayChoice.KETTU else if (isOwnRelayEnabled) RelayChoice.OWN else RelayChoice.OFF
+    }
+
+    /** Multi-relay self-hosted relay configuration entry (never contains access keys). */
+    @Serializable
+    data class OwnRelayConfig(
+        val id: String,
+        val name: String? = null,
+        val url: String,
+        val pin: String? = null,
+        val enabled: Boolean = true,
+    )
+
+    companion object {
+        /** Normalizes a host `relayOrder` list against configured [ownRelays], preserving valid slots and appending missing ones. */
+        fun normalizeRelayOrder(
+            order: List<String>?,
+            ownRelays: List<OwnRelayConfig>,
+        ): List<String> {
+            val validOwnSlots = ownRelays.map { "own:${it.id}" }.toSet()
+            val out = ArrayList<String>(ownRelays.size + 2)
+            for (slot in order.orEmpty()) {
+                val valid = slot == "official" || slot == "community" || slot in validOwnSlots
+                if (valid && slot !in out) out.add(slot)
+            }
+            for (own in ownRelays) {
+                val slot = "own:${own.id}"
+                if (slot !in out) out.add(slot)
+            }
+            if ("official" !in out) out.add("official")
+            if ("community" !in out) out.add("community")
+            return out
+        }
     }
 
     /** 主机所使用的中继模式。 */
@@ -586,6 +659,15 @@ data class HostSettingsPatch(
     fun relay(on: Boolean): HostSettingsPatch = remote(buildJsonObject { put("relay", on) })
     fun ownRelayEnabled(on: Boolean): HostSettingsPatch = remote(buildJsonObject { put("ownRelayEnabled", on) })
     fun relay(choice: HostSettings.RelayChoice): HostSettingsPatch = remote(buildJsonObject { put("relay", choice.rawValue) })
+    fun officialRelay(on: Boolean): HostSettingsPatch = remote(buildJsonObject { put("officialRelay", on) })
+    fun communityRelay(on: Boolean): HostSettingsPatch = remote(buildJsonObject { put("communityRelay", on) })
+    fun relayMode(mode: RelayRoutingMode): HostSettingsPatch = remote(buildJsonObject { put("relayMode", mode.rawValue) })
+    fun relayOrder(order: List<String>): HostSettingsPatch = remote(
+        buildJsonObject { put("relayOrder", JsonArray(order.map { JsonPrimitive(it) })) },
+    )
+    fun webhookRelayId(id: String?): HostSettingsPatch = remote(
+        buildJsonObject { put("webhookRelayId", id?.let { JsonPrimitive(it) } ?: JsonNull) },
+    )
     fun discoverable(on: Boolean): HostSettingsPatch = remote(buildJsonObject { put("discoverable", on) })
     fun preventSleep(mode: String): HostSettingsPatch = remote(buildJsonObject { put("preventSleep", mode) })
     fun directEnabled(on: Boolean): HostSettingsPatch = direct(buildJsonObject { put("enabled", on) })
@@ -658,6 +740,8 @@ data class RelayRegionStatus(
     val name: String? = null,
     val names: Map<String, String> = emptyMap(),
     val rtt: Int? = null,
+    /** Cloud relay group (`official` or `community`), or null when omitted/main. */
+    val group: RelayGroup? = null,
 ) {
     /**
      * Resolves the host-reported localized region label for [languageTag], falling back to [name].
@@ -675,20 +759,53 @@ data class RelayRegionStatus(
     }
 }
 
-/** Overall official relay state reported by the host. */
+/** Overall relay status reported by the host across legacy, dual-relay, and multi-relay combinations. */
 sealed class RelayReport {
-    data object Off : RelayReport()
-    data object SignedOut : RelayReport()
+    abstract val mode: RelayRoutingMode?
+    abstract val order: List<String>?
+    abstract val officialEnabled: Boolean?
+    abstract val communityEnabled: Boolean?
+    abstract val officialRelays: List<RelayRegionStatus>
+    abstract val communityRelays: List<RelayRegionStatus>
+    abstract val ownRelays: List<OwnRelayReport>
+
+    data class Off(
+        override val mode: RelayRoutingMode? = null,
+        override val order: List<String>? = null,
+        override val officialEnabled: Boolean? = null,
+        override val communityEnabled: Boolean? = null,
+        override val officialRelays: List<RelayRegionStatus> = emptyList(),
+        override val communityRelays: List<RelayRegionStatus> = emptyList(),
+        override val ownRelays: List<OwnRelayReport> = emptyList(),
+    ) : RelayReport()
+
+    data class SignedOut(
+        override val mode: RelayRoutingMode? = null,
+        override val order: List<String>? = null,
+        override val officialEnabled: Boolean? = null,
+        override val communityEnabled: Boolean? = null,
+        override val officialRelays: List<RelayRegionStatus> = emptyList(),
+        override val communityRelays: List<RelayRegionStatus> = emptyList(),
+        override val ownRelays: List<OwnRelayReport> = emptyList(),
+    ) : RelayReport()
+
     data class On(
         val relays: List<RelayRegionStatus>,
         val available: List<RelayRegionStatus> = emptyList(),
+        override val mode: RelayRoutingMode? = null,
+        override val order: List<String>? = null,
+        override val officialEnabled: Boolean? = null,
+        override val communityEnabled: Boolean? = null,
+        override val officialRelays: List<RelayRegionStatus> = emptyList(),
+        override val communityRelays: List<RelayRegionStatus> = emptyList(),
+        override val ownRelays: List<OwnRelayReport> = emptyList(),
     ) : RelayReport()
 
     /** 汇总后的单一状态标识。 */
     val summary: String
         get() = when (this) {
-            Off -> "off"
-            SignedOut -> "signed_out"
+            is Off -> "off"
+            is SignedOut -> "signed_out"
             is On -> {
                 val states = relays.map { it.connection.state }
                 when {
@@ -701,7 +818,7 @@ sealed class RelayReport {
         }
 }
 
-/** Own relay runtime report, with independent control link status on dual-relay hosts. */
+/** Own relay runtime report, with independent control link status on dual/multi-relay hosts. */
 data class OwnRelayReport(
     val url: String,
     val pinned: Boolean = false,
@@ -710,6 +827,10 @@ data class OwnRelayReport(
     val web: Boolean = false,
     val keyEnd: String? = null,
     val connection: RelayLink? = null,
+    val id: String? = null,
+    val name: String? = null,
+    val enabled: Boolean? = null,
+    val features: List<String>? = null,
 ) {
     companion object {
         fun fromJson(json: JsonElement?): OwnRelayReport? {
@@ -719,6 +840,7 @@ data class OwnRelayReport(
             val connection = connObj?.str("state")?.let { state ->
                 RelayLink(state = state, error = connObj.str("error"))
             }
+            val features = (obj["features"] as? JsonArray)?.mapNotNull { it.strVal() }
             return OwnRelayReport(
                 url = url,
                 pinned = obj.bool("pinned") ?: false,
@@ -727,6 +849,10 @@ data class OwnRelayReport(
                 web = obj.bool("web") ?: false,
                 keyEnd = obj.str("keyEnd"),
                 connection = connection,
+                id = obj.str("id")?.takeIf { Relay.isOwnRelayId(it) },
+                name = obj.str("name")?.takeIf { it.isNotBlank() },
+                enabled = obj.bool("enabled"),
+                features = features,
             )
         }
     }
@@ -744,6 +870,10 @@ enum class OwnRelayProblem(val rawValue: String) {
     PROTOCOL("protocol"),
     NO_ACCESS_KEY("no_access_key"),
     KEY_REFUSED("key_refused"),
+    DUPLICATE("duplicate"),
+    LIMIT_REACHED("limit_reached"),
+    NOT_FOUND("not_found"),
+    INVALID_NAME("invalid_name"),
     OTHER("other");
 
     companion object {
@@ -754,7 +884,13 @@ enum class OwnRelayProblem(val rawValue: String) {
 
 /** 校验自建中继的返回结果。 */
 sealed class OwnRelayCheck {
-    data class Ok(val url: String, val pin: String?, val version: String?) : OwnRelayCheck()
+    data class Ok(
+        val url: String,
+        val pin: String?,
+        val version: String?,
+        val id: String? = null,
+        val features: List<String>? = null,
+    ) : OwnRelayCheck()
     data class Failed(val problem: OwnRelayProblem) : OwnRelayCheck()
 }
 
@@ -777,6 +913,10 @@ data class RemoteAccessStatus(
     /** 主机已保存的自建中继密钥末尾字符（即便当前切到其他中继模式也会保留）。 */
     val ownRelayKeyEnd: String? = null,
 ) {
+    /** All reported self-hosted relays (multi-relay list when present, else legacy single [ownRelay]). */
+    val allOwnRelays: List<OwnRelayReport>
+        get() = relay?.ownRelays?.takeIf { it.isNotEmpty() } ?: listOfNotNull(ownRelay)
+
     /** Returns whether [device] belongs to a different Kettu account than this host. */
     fun isOtherAccount(device: PairedDevice): Boolean {
         val mine = account ?: return false
@@ -879,46 +1019,83 @@ private object RemoteAccessStatusSerializer : KSerializer<RemoteAccessStatus> {
 
         val relayObj = obj["relay"] as? JsonObject
         val ownRelay: OwnRelayReport? = OwnRelayReport.fromJson(relayObj?.get("own"))
-        val relay = when (relayObj?.str("state")) {
-            "off" -> RelayReport.Off
-            "signed_out" -> RelayReport.SignedOut
-            "on" -> {
-                fun parseRegionList(array: JsonArray?, requireConnection: Boolean): List<RelayRegionStatus> =
-                    array?.mapNotNull { item ->
-                        val itemObj = item as? JsonObject ?: return@mapNotNull null
-                        val id = itemObj.str("id") ?: return@mapNotNull null
-                        val conn = itemObj["connection"] as? JsonObject
-                        val connState = conn?.str("state")
-                        if (requireConnection && connState == null) return@mapNotNull null
-                        val localizedNames = LinkedHashMap<String, String>()
-                        val rawNames = itemObj["names"] as? JsonObject
-                        if (rawNames != null) {
-                            for ((locale, value) in rawNames) {
-                                val label = (value as? JsonPrimitive)?.takeIf { it.isString }?.content
-                                if (locale.isNotBlank() && !label.isNullOrBlank()) {
-                                    localizedNames[locale] = label
-                                }
-                            }
+        fun parseRegionList(array: JsonArray?, requireConnection: Boolean): List<RelayRegionStatus> =
+            array?.mapNotNull { item ->
+                val itemObj = item as? JsonObject ?: return@mapNotNull null
+                val id = itemObj.str("id") ?: return@mapNotNull null
+                val conn = itemObj["connection"] as? JsonObject
+                val connState = conn?.str("state")
+                if (requireConnection && connState == null) return@mapNotNull null
+                val localizedNames = LinkedHashMap<String, String>()
+                val rawNames = itemObj["names"] as? JsonObject
+                if (rawNames != null) {
+                    for ((locale, value) in rawNames) {
+                        val label = (value as? JsonPrimitive)?.takeIf { it.isString }?.content
+                        if (locale.isNotBlank() && !label.isNullOrBlank()) {
+                            localizedNames[locale] = label
                         }
-                        RelayRegionStatus(
-                            id = id,
-                            url = itemObj.str("url") ?: "",
-                            connection = RelayLink(state = connState ?: "off", error = conn?.str("error")),
-                            name = itemObj.str("name")?.takeIf { it.isNotBlank() },
-                            names = localizedNames,
-                            rtt = itemObj.double("rtt")?.let { round(it).toInt() },
-                        )
-                    } ?: emptyList()
+                    }
+                }
+                RelayRegionStatus(
+                    id = id,
+                    url = itemObj.str("url") ?: "",
+                    connection = RelayLink(state = connState ?: "off", error = conn?.str("error")),
+                    name = itemObj.str("name")?.takeIf { it.isNotBlank() },
+                    names = localizedNames,
+                    rtt = itemObj.double("rtt")?.let { round(it).toInt() },
+                    group = RelayGroup.fromRawValue(itemObj.str("group")),
+                )
+            } ?: emptyList()
 
+        val reportMode = RelayRoutingMode.fromRawValue(relayObj?.str("mode"))
+        val reportOrder = (relayObj?.get("order") as? JsonArray)?.mapNotNull { it.strVal() }
+        val reportOfficialEnabled = relayObj?.bool("officialEnabled")
+        val reportCommunityEnabled = relayObj?.bool("communityEnabled")
+        val reportOfficialRelays = parseRegionList(relayObj?.get("officialRelays") as? JsonArray, requireConnection = true)
+        val reportCommunityRelays = parseRegionList(relayObj?.get("communityRelays") as? JsonArray, requireConnection = true)
+        val reportOwnRelays = (relayObj?.get("ownRelays") as? JsonArray)
+            ?.mapNotNull { OwnRelayReport.fromJson(it) }
+            ?: emptyList()
+
+        val relay = when (relayObj?.str("state")) {
+            "off" -> RelayReport.Off(
+                mode = reportMode,
+                order = reportOrder,
+                officialEnabled = reportOfficialEnabled,
+                communityEnabled = reportCommunityEnabled,
+                officialRelays = reportOfficialRelays,
+                communityRelays = reportCommunityRelays,
+                ownRelays = reportOwnRelays,
+            )
+            "signed_out" -> RelayReport.SignedOut(
+                mode = reportMode,
+                order = reportOrder,
+                officialEnabled = reportOfficialEnabled,
+                communityEnabled = reportCommunityEnabled,
+                officialRelays = reportOfficialRelays,
+                communityRelays = reportCommunityRelays,
+                ownRelays = reportOwnRelays,
+            )
+            "on" -> {
                 val list = parseRegionList(relayObj["relays"] as? JsonArray, requireConnection = true)
                 val available = parseRegionList(relayObj["available"] as? JsonArray, requireConnection = false)
-                RelayReport.On(relays = list, available = available)
+                RelayReport.On(
+                    relays = list,
+                    available = available,
+                    mode = reportMode,
+                    order = reportOrder,
+                    officialEnabled = reportOfficialEnabled,
+                    communityEnabled = reportCommunityEnabled,
+                    officialRelays = reportOfficialRelays,
+                    communityRelays = reportCommunityRelays,
+                    ownRelays = reportOwnRelays,
+                )
             }
             else -> null
         }
 
         val account = obj.str("account")
-        val ownRelayKeyEnd = obj.str("ownRelayKeyEnd") ?: ownRelay?.keyEnd
+        val ownRelayKeyEnd = obj.str("ownRelayKeyEnd") ?: ownRelay?.keyEnd ?: reportOwnRelays.firstOrNull()?.keyEnd
 
         return RemoteAccessStatus(
             state = state,
@@ -1139,6 +1316,8 @@ data class HostDetails(
     val remoteReset: Boolean = false,
     val ownRelay: Boolean? = null,
     val dualRelay: Boolean? = null,
+    /** Whether the host supports three-tier multi-relay combinations (`remote.addOwnRelay`, `remote.reorderRelays`, etc.). */
+    val multiRelay: Boolean? = null,
     val relayMeasure: Boolean? = null,
     /** Whether the host supports `paths.drives`; absent from older hosts. */
     val drives: Boolean? = null,
@@ -1952,6 +2131,8 @@ sealed class HostAdminEvent {
     data class SyncChanged(val state: HostConfigSyncState) : HostAdminEvent()
     data class ThemesChanged(val themes: HostThemes) : HostAdminEvent()
     data class SshVaultChanged(val snapshot: SshVaultFullSnapshot) : HostAdminEvent()
+    data object MemoryChanged : HostAdminEvent()
+    data object PluginsChanged : HostAdminEvent()
 
     companion object {
         fun fromJson(json: JsonObject): HostAdminEvent? = when (json.str("type")) {
@@ -1993,6 +2174,8 @@ sealed class HostAdminEvent {
             "sshVault.changed" -> json["snapshot"]
                 ?.let { runCatching { ModelJson.decodeFromJsonElement<SshVaultFullSnapshot>(it) }.getOrNull() }
                 ?.let { SshVaultChanged(it) }
+            "memory.changed" -> MemoryChanged
+            "plugins.changed" -> PluginsChanged
             else -> null
         }
     }
@@ -2134,11 +2317,40 @@ data class HarnessUninstall(
 // 主机记忆系统（MemoryTypes.swift）
 // ============================================================================
 
+/** Built-in local Markdown memory backend identifier. */
+const val BUILTIN_MEMORY_BACKEND_ID: String = "builtin"
+
+/** Logical memory layer: global, project, or bot. */
+@Serializable
+enum class MemoryLayer(val rawValue: String) {
+    @SerialName("global")
+    GLOBAL("global"),
+
+    @SerialName("project")
+    PROJECT("project"),
+
+    @SerialName("bot")
+    BOT("bot");
+
+    companion object {
+        val CANONICAL: List<MemoryLayer> = listOf(GLOBAL, PROJECT, BOT)
+
+        fun fromRaw(raw: String?): MemoryLayer? = entries.firstOrNull { it.rawValue == raw }
+    }
+}
+
 /** Memory storage scope: user-wide global memory, a project directory, or a Bot's own memory. */
 sealed class MemoryScope {
     data object Global : MemoryScope()
     data class Project(val path: String) : MemoryScope()
     data class Bot(override val botId: String) : MemoryScope()
+
+    val layer: MemoryLayer
+        get() = when (this) {
+            Global -> MemoryLayer.GLOBAL
+            is Project -> MemoryLayer.PROJECT
+            is Bot -> MemoryLayer.BOT
+        }
 
     val project: String? get() = (this as? Project)?.path
     open val botId: String? get() = null
@@ -2155,6 +2367,172 @@ sealed class MemoryScope {
         }
     }
 }
+
+/** Declared feature flags of a pluggable memory backend. */
+@Serializable
+data class PluginMemoryCapabilities(
+    val semanticSearch: Boolean = false,
+    val write: Boolean = false,
+    val update: Boolean = false,
+    val delete: Boolean = false,
+    val sessionContext: Boolean = false,
+) {
+    companion object {
+        val BUILTIN = PluginMemoryCapabilities(
+            semanticSearch = false,
+            write = true,
+            update = true,
+            delete = true,
+            sessionContext = true,
+        )
+    }
+}
+
+/** Manifest declaration for a plugin providing a pluggable memory backend. */
+@Serializable
+data class PluginMemoryBackendDecl(
+    val id: String,
+    val title: Map<String, String> = emptyMap(),
+    val description: Map<String, String>? = null,
+    val layers: List<String> = emptyList(),
+    val capabilities: PluginMemoryCapabilities = PluginMemoryCapabilities(),
+) {
+    fun shownTitle(locale: String): String = PluginText.pick(title, id, locale)
+
+    fun shownDescription(locale: String): String? =
+        description?.let { PluginText.pick(it, "", locale).ifBlank { null } }
+
+    fun supports(layer: MemoryLayer): Boolean = layer.rawValue in layers
+}
+
+/** Live host-evaluated summary of an installed memory backend plugin. */
+@Serializable
+data class PluginMemoryBackendInfo(
+    val id: String,
+    val pluginId: String,
+    val backendId: String,
+    val name: String,
+    val description: String? = null,
+    val layers: List<String> = emptyList(),
+    val capabilities: PluginMemoryCapabilities = PluginMemoryCapabilities(),
+    val state: String = "ready",
+    val statusText: String? = null,
+) {
+    fun supports(layer: MemoryLayer): Boolean = layer.rawValue in layers
+
+    val coversAllLayers: Boolean
+        get() = MemoryLayer.CANONICAL.all { supports(it) }
+}
+
+/** Optional per-layer backend overrides; omitted or null follows defaultBackend. */
+@Serializable
+data class MemoryLayerOverrides(
+    val global: String? = null,
+    val project: String? = null,
+    val bot: String? = null,
+) {
+    operator fun get(layer: MemoryLayer): String? = when (layer) {
+        MemoryLayer.GLOBAL -> global
+        MemoryLayer.PROJECT -> project
+        MemoryLayer.BOT -> bot
+    }
+
+    fun with(layer: MemoryLayer, backendId: String?): MemoryLayerOverrides = when (layer) {
+        MemoryLayer.GLOBAL -> copy(global = backendId)
+        MemoryLayer.PROJECT -> copy(project = backendId)
+        MemoryLayer.BOT -> copy(bot = backendId)
+    }
+
+    val isEmpty: Boolean get() = global == null && project == null && bot == null
+
+    val activeCount: Int
+        get() = listOf(global, project, bot).count { !it.isNullOrBlank() }
+
+    fun toJson(): JsonObject = buildJsonObject {
+        global?.takeIf { it.isNotBlank() }?.let { put("global", it) }
+        project?.takeIf { it.isNotBlank() }?.let { put("project", it) }
+        bot?.takeIf { it.isNotBlank() }?.let { put("bot", it) }
+    }
+}
+
+/** Routing configuration selecting which backend handles each memory layer. */
+@Serializable
+data class MemoryProvidersConfig(
+    val defaultBackend: String = BUILTIN_MEMORY_BACKEND_ID,
+    val layerOverrides: MemoryLayerOverrides? = null,
+) {
+    fun toJson(): JsonObject = buildJsonObject {
+        put("defaultBackend", defaultBackend)
+        val cleaned = layerOverrides?.takeUnless { it.isEmpty }
+        if (cleaned != null) {
+            put("layerOverrides", cleaned.toJson())
+        }
+    }
+}
+
+/** Effective backend resolution and availability state for one memory layer. */
+@Serializable
+data class MemoryLayerBackendStatus(
+    val backendId: String = BUILTIN_MEMORY_BACKEND_ID,
+    val overridden: Boolean = false,
+    val state: String = "ready",
+    val capabilities: PluginMemoryCapabilities? = null,
+    val error: String? = null,
+    val statusText: String? = null,
+) {
+    val isBuiltin: Boolean get() = backendId == BUILTIN_MEMORY_BACKEND_ID
+    val isReady: Boolean get() = state == "ready"
+    val isDegraded: Boolean get() = !isBuiltin && !isReady
+    val canWrite: Boolean get() = isReady && (capabilities?.write ?: true)
+    val canUpdate: Boolean get() = isReady && (capabilities?.update ?: true)
+    val canDelete: Boolean get() = isReady && (capabilities?.delete ?: true)
+    val supportsSemanticSearch: Boolean get() = isReady && capabilities?.semanticSearch == true
+
+    companion object {
+        val BUILTIN = MemoryLayerBackendStatus(
+            backendId = BUILTIN_MEMORY_BACKEND_ID,
+            overridden = false,
+            state = "ready",
+            capabilities = PluginMemoryCapabilities.BUILTIN,
+        )
+    }
+}
+
+/** Paged memory query result returned by `memory.query`. */
+@Serializable
+data class MemoryListResult(
+    val items: List<MemoryEntry> = emptyList(),
+    val hasMore: Boolean = false,
+    val total: Int? = null,
+    val mode: String? = null,
+)
+
+/** Optional per-layer entry counts reported by `memory.backendStatus`. */
+@Serializable
+data class MemoryBackendCounts(
+    val global: Int? = null,
+    val project: Int? = null,
+    val bot: Int? = null,
+)
+
+/** Optional quota usage reported by `memory.backendStatus`. */
+@Serializable
+data class MemoryBackendQuota(
+    val used: Int? = null,
+    val limit: Int? = null,
+)
+
+/** Live backend health probe returned by `memory.backendStatus`. */
+@Serializable
+data class MemoryBackendStatusResponse(
+    val backendId: String,
+    val state: String = "ready",
+    val healthy: Boolean = false,
+    val summary: String? = null,
+    val counts: MemoryBackendCounts? = null,
+    val quota: MemoryBackendQuota? = null,
+    val error: String? = null,
+)
 
 /** 记忆最后一次写入来源（Agent 会话，或两者皆 null 表示用户手写）。 */
 @Serializable
@@ -2173,10 +2551,14 @@ data class MemoryEntry(
     val createdAt: Double = 0.0,
     val updatedAt: Double = 0.0,
     val source: MemorySource = MemorySource(),
+    val readOnly: Boolean? = null,
+    val externalUrl: String? = null,
 ) {
     /** 创建后是否被再次编辑过（间隔超过 1 分钟）。 */
     val changedSinceWritten: Boolean
         get() = updatedAt - (if (createdAt > 0.0) createdAt else updatedAt) > 60_000.0
+
+    val isReadOnly: Boolean get() = readOnly == true
 }
 
 /** 写入或更新记忆的表单草稿。 */
@@ -2204,6 +2586,7 @@ data class MemoryProject(
     val path: String,
     val name: String = "",
     val count: Int = 0,
+    val countUnknown: Boolean? = null,
 ) {
     val id: String get() = path
     val displayName: String get() = name.ifEmpty { path.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\') }
@@ -2216,7 +2599,192 @@ data class MemoryOverview(
     val global: List<MemoryEntry> = emptyList(),
     val projects: List<MemoryProject> = emptyList(),
     val importable: Int = 0,
+    val providers: MemoryProvidersConfig? = null,
+    val availableBackends: List<PluginMemoryBackendInfo>? = null,
+    val layers: Map<String, MemoryLayerBackendStatus>? = null,
+) {
+    val effectiveProviders: MemoryProvidersConfig
+        get() = providers ?: MemoryProvidersConfig()
+
+    fun layerStatus(layer: MemoryLayer): MemoryLayerBackendStatus =
+        layers?.get(layer.rawValue) ?: MemoryLayerBackendStatus.BUILTIN
+
+    fun backendById(backendId: String): PluginMemoryBackendInfo? =
+        if (backendId == BUILTIN_MEMORY_BACKEND_ID) null
+        else availableBackends?.firstOrNull { it.id == backendId }
+}
+
+/** Parsed components of a normalized `plugin:<pluginId>:<backendId>` backend identifier. */
+data class ParsedMemoryBackendId(
+    val pluginId: String,
+    val backendId: String,
 )
+
+private val INSTALLED_PLUGIN_ID_REGEX = Regex("^p[0-9a-f]{12}$")
+private val PLUGIN_MEMORY_BACKEND_ID_REGEX = Regex("^[a-z][a-z0-9-]{0,39}$")
+private const val MAX_EXTERNAL_MEMORY_URL_CHARS = 2_048
+
+/** Parses a normalized `plugin:<pluginId>:<backendId>` ID, returning null if invalid. */
+fun parsePluginMemoryBackendId(fullId: String): ParsedMemoryBackendId? {
+    if (!fullId.startsWith("plugin:")) return null
+    val rest = fullId.removePrefix("plugin:")
+    val colon = rest.indexOf(':')
+    if (colon <= 0) return null
+    val pluginId = rest.substring(0, colon)
+    val backendId = rest.substring(colon + 1)
+    if (!INSTALLED_PLUGIN_ID_REGEX.matches(pluginId) || !PLUGIN_MEMORY_BACKEND_ID_REGEX.matches(backendId)) {
+        return null
+    }
+    return ParsedMemoryBackendId(pluginId = pluginId, backendId = backendId)
+}
+
+/** Returns true when `value` is `"builtin"` or a valid normalized plugin backend ID. */
+fun isValidMemoryBackendId(value: String?): Boolean {
+    if (value == null) return false
+    return value == BUILTIN_MEMORY_BACKEND_ID || parsePluginMemoryBackendId(value) != null
+}
+
+/**
+ * Validates an external memory link before opening it outside the app.
+ * Allows only well-formed `https://` URLs without embedded credentials, whitespace, or control chars.
+ */
+fun isValidExternalMemoryUrl(url: String?): Boolean {
+    if (url.isNullOrEmpty() || url.length > MAX_EXTERNAL_MEMORY_URL_CHARS) return false
+    if (url.any { it.isWhitespace() || Character.isISOControl(it) }) return false
+    val uri = runCatching { URI(url) }.getOrNull() ?: return false
+    if (!uri.scheme.equals("https", ignoreCase = true)) return false
+    if (uri.host.isNullOrBlank()) return false
+    if (!uri.rawUserInfo.isNullOrEmpty()) return false
+    return true
+}
+
+/** Human-readable display name for a memory backend ID. */
+fun memoryBackendDisplayName(
+    backendId: String,
+    backends: List<PluginMemoryBackendInfo>?,
+    builtinLabel: String,
+): String {
+    if (backendId == BUILTIN_MEMORY_BACKEND_ID) return builtinLabel
+    backends?.firstOrNull { it.id == backendId }?.let { return it.name }
+    return parsePluginMemoryBackendId(backendId)?.backendId ?: backendId
+}
+
+/** Metadata returned when selecting a partial-layer plugin routes it via layer overrides. */
+data class RoutedPartialBackend(
+    val backend: PluginMemoryBackendInfo,
+    val layers: List<MemoryLayer>,
+)
+
+/** Result of computing a default provider change in Settings › Memory. */
+data class DefaultProviderUpdateResult(
+    val next: MemoryProvidersConfig,
+    val routedPartial: RoutedPartialBackend? = null,
+)
+
+private fun cleanMemoryOverrides(raw: MemoryLayerOverrides?): MemoryLayerOverrides? {
+    if (raw == null) return null
+    val cleaned = MemoryLayerOverrides(
+        global = raw.global?.takeIf { it.isNotBlank() },
+        project = raw.project?.takeIf { it.isNotBlank() },
+        bot = raw.bot?.takeIf { it.isNotBlank() },
+    )
+    return cleaned.takeUnless { it.isEmpty }
+}
+
+/**
+ * Computes the next `MemoryProvidersConfig` when selecting a default provider.
+ * When a plugin only supports a strict subset of layers, routes it via `layerOverrides`
+ * for its supported layers so unsupported layers keep their default provider.
+ */
+fun buildDefaultProviderUpdate(
+    current: MemoryProvidersConfig,
+    selected: String,
+    backends: List<PluginMemoryBackendInfo>,
+): DefaultProviderUpdateResult {
+    val existingOverrides = cleanMemoryOverrides(current.layerOverrides)
+    if (selected == BUILTIN_MEMORY_BACKEND_ID) {
+        return DefaultProviderUpdateResult(
+            next = MemoryProvidersConfig(
+                defaultBackend = BUILTIN_MEMORY_BACKEND_ID,
+                layerOverrides = existingOverrides,
+            ),
+        )
+    }
+    val backend = backends.firstOrNull { it.id == selected }
+    if (backend != null && !backend.coversAllLayers) {
+        val supportedLayers = MemoryLayer.CANONICAL.filter { backend.supports(it) }
+        var updatedOverrides = existingOverrides ?: MemoryLayerOverrides()
+        for (layer in supportedLayers) {
+            updatedOverrides = updatedOverrides.with(layer, backend.id)
+        }
+        val nextDefault = if (current.defaultBackend == backend.id) {
+            BUILTIN_MEMORY_BACKEND_ID
+        } else {
+            current.defaultBackend
+        }
+        return DefaultProviderUpdateResult(
+            next = MemoryProvidersConfig(
+                defaultBackend = nextDefault,
+                layerOverrides = updatedOverrides.takeUnless { it.isEmpty },
+            ),
+            routedPartial = RoutedPartialBackend(backend = backend, layers = supportedLayers),
+        )
+    }
+    return DefaultProviderUpdateResult(
+        next = MemoryProvidersConfig(
+            defaultBackend = selected,
+            layerOverrides = existingOverrides,
+        ),
+    )
+}
+
+/** Computes the next `MemoryProvidersConfig` when updating one layer override (`null` = follow default). */
+fun buildLayerOverrideUpdate(
+    current: MemoryProvidersConfig,
+    layer: MemoryLayer,
+    nextBackendId: String?,
+): MemoryProvidersConfig {
+    val base = cleanMemoryOverrides(current.layerOverrides) ?: MemoryLayerOverrides()
+    val updated = base.with(layer, nextBackendId?.takeIf { it.isNotBlank() })
+    return MemoryProvidersConfig(
+        defaultBackend = current.defaultBackend,
+        layerOverrides = updated.takeUnless { it.isEmpty },
+    )
+}
+
+/**
+ * Resets a single degraded layer back to Kettu built-in without disturbing other external layers,
+ * collapsing redundant overrides if every layer now resolves to built-in.
+ */
+fun buildResetLayerProviders(
+    current: MemoryProvidersConfig,
+    layer: MemoryLayer,
+    backends: List<PluginMemoryBackendInfo>?,
+): MemoryProvidersConfig {
+    val base = cleanMemoryOverrides(current.layerOverrides) ?: MemoryLayerOverrides()
+    val updated = if (current.defaultBackend == BUILTIN_MEMORY_BACKEND_ID) {
+        base.with(layer, null)
+    } else {
+        base.with(layer, BUILTIN_MEMORY_BACKEND_ID)
+    }
+    val defaultInfo = backends?.firstOrNull { it.id == current.defaultBackend }
+    val allBuiltin = MemoryLayer.CANONICAL.all { candidate ->
+        val override = updated[candidate]
+        val chosen = override ?: current.defaultBackend
+        when {
+            chosen == BUILTIN_MEMORY_BACKEND_ID -> true
+            override == null && defaultInfo != null && !defaultInfo.supports(candidate) -> true
+            else -> false
+        }
+    }
+    if (allBuiltin) {
+        return MemoryProvidersConfig(defaultBackend = BUILTIN_MEMORY_BACKEND_ID, layerOverrides = null)
+    }
+    return MemoryProvidersConfig(
+        defaultBackend = current.defaultBackend,
+        layerOverrides = updated.takeUnless { it.isEmpty },
+    )
+}
 
 /** 可从外部 Harness 导入的单条记忆候选。 */
 @Serializable
@@ -2268,7 +2836,8 @@ enum class MemoryRefusal(val rawValue: String) {
     OFF("memory_off"),
     NOT_FOUND("memory_not_found"),
     CONFLICT("memory_conflict"),
-    INVALID("memory_invalid");
+    INVALID("memory_invalid"),
+    READ_ONLY("memory_read_only");
 
     companion object {
         fun fromRaw(raw: String?): MemoryRefusal? = entries.firstOrNull { it.rawValue == raw }

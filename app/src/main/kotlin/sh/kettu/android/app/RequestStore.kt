@@ -21,6 +21,7 @@ import sh.kettu.kit.client.task
 import sh.kettu.kit.core.KettuJson
 import sh.kettu.kit.core.obj
 import sh.kettu.kit.core.str
+import sh.kettu.kit.model.BotStatus
 import sh.kettu.kit.model.BotView
 import sh.kettu.kit.model.OpenRequests
 import sh.kettu.kit.model.Routine
@@ -38,17 +39,19 @@ import sh.kettu.kit.model.WorkflowSuggestion
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 
-/** The Bot that owns a waiting `bot_work` session, resolved on its home computer. */
+/** The Bot that owns a waiting `bot_main` or `bot_work` session, resolved on its home computer. */
 data class NeedBot(
     val hostId: String,
     val botId: String,
     val bot: BotView?,
     val name: String,
+    val chatId: String? = null,
 )
 
 /**
- * A pending request awaiting user action across any paired computer: a regular/subagent/bot_work
- * session, a workflow task needing review/input/unstuck, or a waiting routine run.
+ * A pending request awaiting user action across any paired computer: a regular/subagent/bot_work/
+ * bot_main session, a waiting Bot main session reported by `bots.list`, a workflow task needing
+ * review/input/unstuck, or a waiting routine run.
  */
 internal data class NeedItem(
     val host: HostModel,
@@ -60,6 +63,11 @@ internal data class NeedItem(
 ) {
     sealed class Kind {
         data class Session(val summary: SessionSummary) : Kind()
+        data class BotMain(
+            val bot: BotView,
+            val sessionId: String?,
+            val chatId: String?,
+        ) : Kind()
         data class Task(val task: TaskSummary) : Kind()
         data class Run(
             val routine: Routine,
@@ -71,6 +79,7 @@ internal data class NeedItem(
     val id: String
         get() = when (kind) {
             is Kind.Session -> "${host.id}/${kind.summary.id}"
+            is Kind.BotMain -> "${host.id}/bot_main/${kind.bot.id}"
             is Kind.Task -> "${host.id}/task/${kind.task.id}"
             is Kind.Run -> "${host.id}/run/${kind.run.id}"
         }
@@ -78,6 +87,7 @@ internal data class NeedItem(
     val sessionId: String?
         get() = when (kind) {
             is Kind.Session -> kind.summary.id
+            is Kind.BotMain -> kind.sessionId
             is Kind.Run -> kind.sessionId
             is Kind.Task -> null
         }
@@ -85,6 +95,7 @@ internal data class NeedItem(
     val folder: String?
         get() = when (kind) {
             is Kind.Session -> kind.summary.projectPath
+            is Kind.BotMain -> null
             is Kind.Run -> kind.routine.projectPath
             is Kind.Task -> null
         }
@@ -92,6 +103,7 @@ internal data class NeedItem(
     val title: String
         get() = when (kind) {
             is Kind.Session -> kind.summary.displayTitle
+            is Kind.BotMain -> kind.bot.name
             is Kind.Task -> kind.task.title.ifBlank { kind.task.workflowName }
             is Kind.Run -> kind.routine.name
         }
@@ -99,33 +111,68 @@ internal data class NeedItem(
     val agentIds: List<String>
         get() = when (kind) {
             is Kind.Session -> listOf(kind.summary.agentId)
+            is Kind.BotMain -> listOf(kind.bot.agentId)
             is Kind.Task -> kind.task.steps.filter { it.state == StepState.NEEDS_YOU }.mapNotNull { it.agentId }
             is Kind.Run -> listOf(kind.routine.agentId)
         }
 
-    /** Resolves the owning Bot when this request comes from a `bot_work` session. */
+    /** Resolves the owning Bot when this request comes from a `bot_main` or `bot_work` session. */
     fun bot(hostStatesById: Map<String, HostUiState>): NeedBot? {
+        if (kind is Kind.BotMain) {
+            return NeedBot(
+                hostId = host.id,
+                botId = kind.bot.id,
+                bot = kind.bot,
+                name = kind.bot.name,
+                chatId = kind.chatId ?: kind.bot.defaultChat?.id,
+            )
+        }
         val summary = (kind as? Kind.Session)?.summary ?: return null
-        if (!summary.isBotWork) return null
-        val ref = summary.bot ?: return null
-        val homeId = ref.homeHostId ?: host.id
-        val bot = hostStatesById[homeId]?.bot(ref.botId) ?: hostState.bot(ref.botId)
-        val displayName = bot?.name ?: ref.botName ?: KettuStrings.t("Bot")
-        return NeedBot(hostId = homeId, botId = ref.botId, bot = bot, name = displayName)
+        if (!summary.isBotWork && !summary.isBotMain) return null
+        val ref = summary.bot
+        if (ref != null) {
+            val homeId = ref.homeHostId ?: host.id
+            val bot = hostStatesById[homeId]?.bot(ref.botId) ?: hostState.bot(ref.botId)
+            val displayName = bot?.name ?: ref.botName ?: KettuStrings.t("Bot")
+            val chatId = if (summary.isBotMain) {
+                bot?.chatForSessionId(summary.id)?.id ?: bot?.defaultChat?.id
+            } else {
+                null
+            }
+            return NeedBot(hostId = homeId, botId = ref.botId, bot = bot, name = displayName, chatId = chatId)
+        }
+        if (summary.isBotMain) {
+            val matched = hostState.bots.firstOrNull { b ->
+                b.mainSessionId == summary.id || b.chatForSessionId(summary.id) != null
+            } ?: return null
+            val chatId = matched.chatForSessionId(summary.id)?.id ?: matched.defaultChat?.id
+            return NeedBot(hostId = host.id, botId = matched.id, bot = matched, name = matched.name, chatId = chatId)
+        }
+        return null
     }
 
-    /** Display name shown in the RequestBar and sheet header (uses Bot name for Bot work). */
+    /** Display name shown in the RequestBar and sheet header (uses Bot name for Bot sessions). */
     fun name(hostStatesById: Map<String, HostUiState>): String =
         bot(hostStatesById)?.name ?: title
 
     /** Destination route for "Open session" / "Open <Bot>" / "Open run". */
     fun openRoute(hostStatesById: Map<String, HostUiState>): AppRoute = when (kind) {
+        is Kind.BotMain -> AppRoute.BotChat(
+            hostId = host.id,
+            botId = kind.bot.id,
+            chatId = kind.chatId ?: kind.bot.defaultChat?.id ?: "main",
+        )
         is Kind.Session -> {
             val needBot = bot(hostStatesById)
-            if (needBot != null && hostStatesById.containsKey(needBot.hostId)) {
-                AppRoute.BotPage(needBot.hostId, needBot.botId)
-            } else {
-                AppRoute.Session(SessionRef(host.id, kind.summary.id))
+            when {
+                kind.summary.isBotMain && needBot != null -> AppRoute.BotChat(
+                    hostId = needBot.hostId,
+                    botId = needBot.botId,
+                    chatId = needBot.chatId ?: needBot.bot?.defaultChat?.id ?: "main",
+                )
+                needBot != null && hostStatesById.containsKey(needBot.hostId) ->
+                    AppRoute.BotPage(needBot.hostId, needBot.botId)
+                else -> AppRoute.Session(SessionRef(host.id, kind.summary.id))
             }
         }
         is Kind.Task -> AppRoute.Task(TaskRef(host.id, kind.task.id))
@@ -179,8 +226,9 @@ internal fun expandWaitingRequestEntries(
     for (item in needItems) {
         val sid = item.sessionId
         if (sid == null) {
-            // Workflow task need (review / stuck / person / blocked / end_merge).
-            val id = "${item.id}::task"
+            // Workflow task need or unhydrated Bot main wait without a sessionId yet.
+            val suffix = if (item.kind is NeedItem.Kind.BotMain) "bot" else "task"
+            val id = "${item.id}::$suffix"
             if (seenIds.add(id)) {
                 out.add(
                     WaitingRequestEntry(
@@ -219,7 +267,11 @@ internal fun expandWaitingRequestEntries(
         val liveBotRequests = item.host.state.value.botRequests
         val waiting = snapshot.waitingRequestsFor(item.host.id, sid, sessionAnswers, liveBotRequests)
         val waitingSuggestions = open.suggestions
-            ?.filter { it.answer is WorkflowSuggestion.Answer.Waiting }
+            ?.filter {
+                it.purpose != WorkflowSuggestion.Purpose.UNKNOWN &&
+                    it.answer is WorkflowSuggestion.Answer.Waiting &&
+                    !sessionAnswers.hides(ThreadRequest.WorkflowProposal(it))
+            }
             .orEmpty()
         val requestSuggestionIds = waiting
             .filterIsInstance<ThreadRequest.WorkflowProposal>()
@@ -316,7 +368,10 @@ class RequestStore(
 
         fun suggestionFor(hostId: String, sessionId: String): WorkflowSuggestion? =
             asksByKey["$hostId/$sessionId"]?.suggestions
-                ?.firstOrNull { it.answer is WorkflowSuggestion.Answer.Waiting }
+                ?.firstOrNull {
+                    it.purpose != WorkflowSuggestion.Purpose.UNKNOWN &&
+                        it.answer is WorkflowSuggestion.Answer.Waiting
+                }
 
         fun askedAtFor(hostId: String, sessionId: String): Double? {
             val open = asksByKey["$hostId/$sessionId"] ?: return null
@@ -341,8 +396,14 @@ class RequestStore(
         ): Boolean {
             if (answers.hidden.isEmpty()) return false
             val open = asksByKey["$hostId/$sessionId"] ?: return false
-            if (open.suggestions?.any { it.answer is WorkflowSuggestion.Answer.Waiting } == true) return false
-            val raw = waitingRequests(open.entries.map { ThreadEntry.fromJson(it) }, botRequests)
+            val rawSuggestions = open.suggestions
+                .orEmpty()
+                .filter {
+                    it.purpose != WorkflowSuggestion.Purpose.UNKNOWN &&
+                        it.answer is WorkflowSuggestion.Answer.Waiting
+                }
+                .map { ThreadRequest.WorkflowProposal(it) }
+            val raw = waitingRequests(open.entries.map { ThreadEntry.fromJson(it) }, botRequests) + rawSuggestions
             return raw.isNotEmpty() && answers.showing(raw).isEmpty()
         }
     }
@@ -401,6 +462,7 @@ class RequestStore(
         scope.launch {
             try {
                 val outputs = host.client.sessionOutputs(sessionId)
+                host.recordSessionOutputs(sessionId, outputs, stamp)
                 fetchedLastAgentStamp[key] = stamp
                 val reply = outputs.reply?.trim()?.takeIf { it.isNotEmpty() }
                 if (reply != null) {
@@ -427,6 +489,57 @@ class RequestStore(
     fun invalidateSession(hostId: String, sessionId: String) {
         val key = "$hostId/$sessionId"
         fetchedAskStamp.remove(key)
+    }
+
+    /**
+     * Evicts or invalidates a cached [TaskView] when its live [TaskSummary] changes.
+     * Archiving a workflow on desktop does not bump `updatedAt`, so closed/archived tasks must
+     * be evicted immediately instead of remaining cached under the old stamp.
+     */
+    fun onTaskChanged(hostId: String, task: TaskSummary) {
+        val key = "$hostId/${task.id}"
+        if (!task.isActiveWorkflowTask || !task.needsYou) {
+            evictTask(hostId, task.id)
+        } else {
+            fetchedTaskStamp.remove(key)
+        }
+    }
+
+    /** Evicts a cached [TaskView] and its fetch stamp (e.g. when a task is archived, closed, or removed). */
+    fun evictTask(hostId: String, taskId: String) {
+        val key = "$hostId/$taskId"
+        fetchedTaskStamp.remove(key)
+        _state.update { cur ->
+            if (!cur.taskViewsByKey.containsKey(key)) cur
+            else cur.copy(taskViewsByKey = cur.taskViewsByKey - key)
+        }
+    }
+
+    /** Reconciles cached [TaskView] snapshots for [hostId] against an authoritative `tasks.list`. */
+    fun reconcileHostTasks(hostId: String, liveTasks: Map<String, TaskSummary>) {
+        val prefix = "$hostId/"
+        val staleKeys = HashSet<String>()
+        for (key in _state.value.taskViewsByKey.keys) {
+            if (!key.startsWith(prefix)) continue
+            val taskId = key.removePrefix(prefix)
+            val live = liveTasks[taskId]
+            if (live == null || !live.isActiveWorkflowTask || !live.needsYou) {
+                staleKeys.add(key)
+            }
+        }
+        for (key in fetchedTaskStamp.keys.toList()) {
+            if (!key.startsWith(prefix)) continue
+            val taskId = key.removePrefix(prefix)
+            val live = liveTasks[taskId]
+            if (live == null || !live.isActiveWorkflowTask || !live.needsYou) {
+                fetchedTaskStamp.remove(key)
+            }
+        }
+        if (staleKeys.isNotEmpty()) {
+            _state.update { cur ->
+                cur.copy(taskViewsByKey = cur.taskViewsByKey - staleKeys)
+            }
+        }
     }
 
     /** Fetches `sessions.requests` for waiting sessions that haven't been loaded at [updatedAt]. */
@@ -599,6 +712,9 @@ class RequestStore(
         collectAllRawItems(hosts, hostStates, snapshot).mapNotNull { item ->
             when (val kind = item.kind) {
                 is NeedItem.Kind.Session -> Triple(item.host, kind.summary.id, kind.summary.updatedAt)
+                is NeedItem.Kind.BotMain -> kind.sessionId?.let { sid ->
+                    Triple(item.host, sid, kind.bot.sortTimestamp)
+                }
                 is NeedItem.Kind.Run -> Triple(
                     item.host,
                     kind.sessionId,
@@ -690,8 +806,55 @@ class RequestStore(
             }
 
             // Active waiting bot_work sessions across every paired computer
+            val waitingWorkCountByBot = HashMap<String, Int>()
             for (botSession in st.waitingBotWorkSessions) {
                 addSession(host, st, node = null, summary = botSession, parentTitle = null)
+                botSession.bot?.botId?.let { bid ->
+                    waitingWorkCountByBot[bid] = (waitingWorkCountByBot[bid] ?: 0) + 1
+                }
+            }
+
+            // Active waiting bot_main sessions hydrated in `sessions`
+            val coveredBotMainIds = HashSet<String>()
+            for (botMainSession in st.waitingBotMainSessions) {
+                val matchedBot = botMainSession.bot?.botId?.let { st.bot(it) }
+                    ?: st.bots.firstOrNull { b ->
+                        b.mainSessionId == botMainSession.id || b.chatForSessionId(botMainSession.id) != null
+                    }
+                if (matchedBot?.chatForSessionId(botMainSession.id)?.archived == true) continue
+                addSession(host, st, node = null, summary = botMainSession, parentTitle = null)
+                (botMainSession.bot?.botId ?: matchedBot?.id)?.let { coveredBotMainIds.add(it) }
+            }
+
+            // Waiting Bot main sessions reported by `bots.list` (`needsYouCount > 0` / `NEEDS_YOU`)
+            // even when `bot_main` is not yet hydrated in `sessions` (e.g. entered waiting while offline).
+            for (bot in st.bots) {
+                val isWaitingBot = bot.needsYouCount > 0 || bot.effectiveStatus == BotStatus.NEEDS_YOU
+                if (!isWaitingBot) continue
+                if (bot.id in coveredBotMainIds) continue
+                val mainChat = bot.defaultChat
+                if (mainChat?.archived == true) continue
+                val mainSid = mainChat?.sessionId ?: bot.mainSessionId
+                if (mainSid != null && "${host.id}/$mainSid" in seenIds) continue
+                val workCovered = waitingWorkCountByBot[bot.id] ?: 0
+                if (workCovered > 0 && workCovered >= bot.needsYouCount) continue
+                val botKey = "${host.id}/bot_main/${bot.id}"
+                if (!seenIds.add(botKey)) continue
+                val askedAt = mainSid?.let { snapshot.askedAtFor(host.id, it) } ?: bot.sortTimestamp
+                out.add(
+                    NeedItem(
+                        host = host,
+                        hostState = st,
+                        node = null,
+                        kind = NeedItem.Kind.BotMain(
+                            bot = bot,
+                            sessionId = mainSid,
+                            chatId = mainChat?.id,
+                        ),
+                        parentTitle = null,
+                        askedAt = askedAt,
+                    ),
+                )
             }
 
             // Waiting routine runs

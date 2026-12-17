@@ -9,11 +9,20 @@ import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
 import kotlinx.serialization.descriptors.SerialDescriptor
 import kotlinx.serialization.encoding.Decoder
 import kotlinx.serialization.encoding.Encoder
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonDecoder
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonEncoder
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
 import java.util.Base64
 import java.util.Locale
 import kotlin.math.PI
@@ -41,6 +50,8 @@ object KettuThemeConstants {
     const val MAX_FONT_BYTES = 4 * 1024 * 1024
     const val MAX_AUDIO_BYTES = 2 * 1024 * 1024
     const val MAX_CODE_BYTES = 512 * 1024
+    const val MAX_OPTIONS = 8
+    const val MAX_OPTION_CHOICES = 12
 
     /** Tokens drawn in Marketplace theme preview cards (`PREVIEW_TOKENS`). */
     val previewTokens: List<String> = listOf(
@@ -401,6 +412,655 @@ data class KettuThemeIcons(
     val folders: Map<String, String>? = null,
 )
 
+// ============================================================================
+// Format 2 Declarative Theme Options (`options` in theme.json)
+// ============================================================================
+
+/** Localized option text: either a single plain string or a locale-keyed map (`{ "en": ..., "zh-CN": ... }`). */
+@Serializable(with = KettuThemeLocalizedTextSerializer::class)
+sealed class KettuThemeLocalizedText {
+    data class Plain(val text: String) : KettuThemeLocalizedText()
+    data class Localized(val locales: Map<String, String>) : KettuThemeLocalizedText()
+
+    /** Resolves localized text for the active UI [locale] with language-prefix and English fallbacks. */
+    fun resolve(locale: String): String = when (this) {
+        is Plain -> text
+        is Localized -> {
+            locales[locale]?.takeIf { it.isNotEmpty() }
+                ?: run {
+                    val normalized = locale.replace('_', '-')
+                    locales[normalized]?.takeIf { it.isNotEmpty() }
+                        ?: run {
+                            val lang = normalized.substringBefore('-').lowercase(Locale.ROOT)
+                            if (lang.isNotEmpty()) {
+                                locales[lang]?.takeIf { it.isNotEmpty() }
+                                    ?: locales.entries.firstOrNull { (k, v) ->
+                                        k.replace('_', '-').lowercase(Locale.ROOT).startsWith("$lang-") && v.isNotEmpty()
+                                    }?.value
+                            } else {
+                                null
+                            }
+                        }
+                }
+                ?: locales["en"]?.takeIf { it.isNotEmpty() }
+                ?: locales["zh-CN"]?.takeIf { it.isNotEmpty() }
+                ?: locales.values.firstOrNull { it.isNotEmpty() }
+                ?: ""
+        }
+    }
+}
+
+private object KettuThemeLocalizedTextSerializer : KSerializer<KettuThemeLocalizedText> {
+    override val descriptor: SerialDescriptor =
+        PrimitiveSerialDescriptor("KettuThemeLocalizedText", PrimitiveKind.STRING)
+
+    override fun serialize(encoder: Encoder, value: KettuThemeLocalizedText) {
+        val jsonEncoder = encoder as? JsonEncoder
+            ?: throw SerializationException("KettuThemeLocalizedText requires JSON")
+        val el: JsonElement = when (value) {
+            is KettuThemeLocalizedText.Plain -> JsonPrimitive(value.text)
+            is KettuThemeLocalizedText.Localized -> buildJsonObject {
+                value.locales.forEach { (k, v) -> put(k, v) }
+            }
+        }
+        jsonEncoder.encodeJsonElement(el)
+    }
+
+    override fun deserialize(decoder: Decoder): KettuThemeLocalizedText {
+        val jsonDecoder = decoder as? JsonDecoder
+            ?: throw SerializationException("KettuThemeLocalizedText requires JSON")
+        return when (val el = jsonDecoder.decodeJsonElement()) {
+            is JsonPrimitive -> {
+                if (!el.isString) throw SerializationException("Expected string or localized map")
+                KettuThemeLocalizedText.Plain(el.content)
+            }
+            is JsonObject -> {
+                val map = LinkedHashMap<String, String>(el.size)
+                for ((k, v) in el) {
+                    val p = v as? JsonPrimitive
+                    if (p != null && p.isString) map[k] = p.content
+                }
+                KettuThemeLocalizedText.Localized(map)
+            }
+            else -> throw SerializationException("Expected string or localized map")
+        }
+    }
+}
+
+/** Optional swatch color dot shown next to a `choice` option value (single or light/dark pair). */
+@Serializable(with = KettuThemeOptionSwatchSerializer::class)
+sealed class KettuThemeOptionSwatch {
+    data class Single(val color: String) : KettuThemeOptionSwatch()
+    data class Dual(val light: String, val dark: String) : KettuThemeOptionSwatch()
+
+    fun colorFor(mode: KettuThemeMode): String = when (this) {
+        is Single -> color
+        is Dual -> if (mode == KettuThemeMode.DARK) dark else light
+    }
+}
+
+private object KettuThemeOptionSwatchSerializer : KSerializer<KettuThemeOptionSwatch> {
+    override val descriptor: SerialDescriptor =
+        PrimitiveSerialDescriptor("KettuThemeOptionSwatch", PrimitiveKind.STRING)
+
+    override fun serialize(encoder: Encoder, value: KettuThemeOptionSwatch) {
+        val jsonEncoder = encoder as? JsonEncoder
+            ?: throw SerializationException("KettuThemeOptionSwatch requires JSON")
+        val el: JsonElement = when (value) {
+            is KettuThemeOptionSwatch.Single -> JsonPrimitive(value.color)
+            is KettuThemeOptionSwatch.Dual -> buildJsonObject {
+                put("light", value.light)
+                put("dark", value.dark)
+            }
+        }
+        jsonEncoder.encodeJsonElement(el)
+    }
+
+    override fun deserialize(decoder: Decoder): KettuThemeOptionSwatch {
+        val jsonDecoder = decoder as? JsonDecoder
+            ?: throw SerializationException("KettuThemeOptionSwatch requires JSON")
+        return when (val el = jsonDecoder.decodeJsonElement()) {
+            is JsonPrimitive -> {
+                if (!el.isString) throw SerializationException("Expected swatch string or {light,dark}")
+                KettuThemeOptionSwatch.Single(el.content)
+            }
+            is JsonObject -> {
+                val light = (el["light"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                    ?: throw SerializationException("Missing swatch.light")
+                val dark = (el["dark"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                    ?: throw SerializationException("Missing swatch.dark")
+                KettuThemeOptionSwatch.Dual(light = light, dark = dark)
+            }
+            else -> throw SerializationException("Expected swatch string or {light,dark}")
+        }
+    }
+}
+
+/** Partial background patch inside a declarative option (`clearOverlay = true` encodes `"overlay": null`). */
+@Serializable(with = KettuThemeOptionBackgroundPatchSerializer::class)
+data class KettuThemeOptionBackgroundPatch(
+    val src: String? = null,
+    val fit: KettuThemeBackgroundFit? = null,
+    val position: String? = null,
+    val overlay: String? = null,
+    val clearOverlay: Boolean = false,
+    val overlayOpacity: Double? = null,
+    val blur: Double? = null,
+    val opacity: Double? = null,
+) {
+    val isEmpty: Boolean
+        get() = src == null && fit == null && position == null && overlay == null && !clearOverlay &&
+            overlayOpacity == null && blur == null && opacity == null
+}
+
+private object KettuThemeOptionBackgroundPatchSerializer : KSerializer<KettuThemeOptionBackgroundPatch> {
+    override val descriptor: SerialDescriptor =
+        PrimitiveSerialDescriptor("KettuThemeOptionBackgroundPatch", PrimitiveKind.STRING)
+
+    override fun serialize(encoder: Encoder, value: KettuThemeOptionBackgroundPatch) {
+        val jsonEncoder = encoder as? JsonEncoder
+            ?: throw SerializationException("KettuThemeOptionBackgroundPatch requires JSON")
+        val obj = buildJsonObject {
+            value.src?.let { put("src", it) }
+            value.fit?.let { put("fit", it.wireValue) }
+            value.position?.let { put("position", it) }
+            if (value.clearOverlay) {
+                put("overlay", JsonNull)
+            } else {
+                value.overlay?.let { put("overlay", it) }
+            }
+            value.overlayOpacity?.let { put("overlayOpacity", it) }
+            value.blur?.let { put("blur", it) }
+            value.opacity?.let { put("opacity", it) }
+        }
+        jsonEncoder.encodeJsonElement(obj)
+    }
+
+    override fun deserialize(decoder: Decoder): KettuThemeOptionBackgroundPatch {
+        val jsonDecoder = decoder as? JsonDecoder
+            ?: throw SerializationException("KettuThemeOptionBackgroundPatch requires JSON")
+        val obj = jsonDecoder.decodeJsonElement() as? JsonObject
+            ?: throw SerializationException("Expected object for background patch")
+        val src = (obj["src"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+        val fit = (obj["fit"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.let {
+            KettuThemeBackgroundFit.fromWire(it)
+        }
+        val position = (obj["position"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+        val overlayEl = obj["overlay"]
+        val clearOverlay = overlayEl is JsonNull
+        val overlay = (overlayEl as? JsonPrimitive)?.takeIf { it.isString }?.content
+        val overlayOpacity = (obj["overlayOpacity"] as? JsonPrimitive)?.takeIf { !it.isString }?.doubleOrNull
+        val blur = (obj["blur"] as? JsonPrimitive)?.let { p ->
+            if (p.isString) KettuThemeTokenValue.Text(p.content).lengthPx else p.doubleOrNull
+        }
+        val opacity = (obj["opacity"] as? JsonPrimitive)?.takeIf { !it.isString }?.doubleOrNull
+        return KettuThemeOptionBackgroundPatch(
+            src = src,
+            fit = fit,
+            position = position,
+            overlay = overlay,
+            clearOverlay = clearOverlay,
+            overlayOpacity = overlayOpacity,
+            blur = blur,
+            opacity = opacity,
+        )
+    }
+}
+
+/** Mode-specific variant patch inside a declarative option (`clearCode`/`clearWindow` preserve explicit `null`). */
+@Serializable(with = KettuThemeOptionVariantPatchSerializer::class)
+data class KettuThemeOptionVariantPatch(
+    val colors: Map<String, String>? = null,
+    val tokens: Map<String, KettuThemeTokenValue>? = null,
+    val code: String? = null,
+    val clearCode: Boolean = false,
+    val backgrounds: Map<String, KettuThemeOptionBackgroundPatch?>? = null,
+    val window: KettuThemeWindowStyle? = null,
+    val clearWindow: Boolean = false,
+) {
+    val isEmpty: Boolean
+        get() = colors.isNullOrEmpty() && tokens.isNullOrEmpty() && code == null && !clearCode &&
+            backgrounds.isNullOrEmpty() && window == null && !clearWindow
+}
+
+private object KettuThemeOptionVariantPatchSerializer : KSerializer<KettuThemeOptionVariantPatch> {
+    override val descriptor: SerialDescriptor =
+        PrimitiveSerialDescriptor("KettuThemeOptionVariantPatch", PrimitiveKind.STRING)
+
+    override fun serialize(encoder: Encoder, value: KettuThemeOptionVariantPatch) {
+        val jsonEncoder = encoder as? JsonEncoder
+            ?: throw SerializationException("KettuThemeOptionVariantPatch requires JSON")
+        val json = jsonEncoder.json
+        val obj = buildJsonObject {
+            value.colors?.takeIf { it.isNotEmpty() }?.let { map ->
+                put("colors", buildJsonObject { map.forEach { (k, v) -> put(k, v) } })
+            }
+            value.tokens?.takeIf { it.isNotEmpty() }?.let { map ->
+                put("tokens", buildJsonObject { map.forEach { (k, v) -> put(k, json.encodeToJsonElement(v)) } })
+            }
+            if (value.clearCode) {
+                put("code", JsonNull)
+            } else {
+                value.code?.let { put("code", it) }
+            }
+            value.backgrounds?.takeIf { it.isNotEmpty() }?.let { map ->
+                put(
+                    "backgrounds",
+                    buildJsonObject {
+                        map.forEach { (k, v) ->
+                            put(k, if (v == null) JsonNull else json.encodeToJsonElement(v))
+                        }
+                    },
+                )
+            }
+            if (value.clearWindow) {
+                put("window", JsonNull)
+            } else {
+                value.window?.let { put("window", json.encodeToJsonElement(it)) }
+            }
+        }
+        jsonEncoder.encodeJsonElement(obj)
+    }
+
+    override fun deserialize(decoder: Decoder): KettuThemeOptionVariantPatch {
+        val jsonDecoder = decoder as? JsonDecoder
+            ?: throw SerializationException("KettuThemeOptionVariantPatch requires JSON")
+        val json = jsonDecoder.json
+        val obj = jsonDecoder.decodeJsonElement() as? JsonObject
+            ?: throw SerializationException("Expected object for variant patch")
+        val colors = (obj["colors"] as? JsonObject)?.let { cObj ->
+            val out = LinkedHashMap<String, String>(cObj.size)
+            cObj.forEach { (k, v) -> (v as? JsonPrimitive)?.takeIf { it.isString }?.content?.let { out[k] = it } }
+            out.takeIf { it.isNotEmpty() }
+        }
+        val tokens = (obj["tokens"] as? JsonObject)?.let { tObj ->
+            val out = LinkedHashMap<String, KettuThemeTokenValue>(tObj.size)
+            tObj.forEach { (k, v) ->
+                if (v !is JsonNull) {
+                    runCatching { json.decodeFromJsonElement<KettuThemeTokenValue>(v) }.getOrNull()?.let { out[k] = it }
+                }
+            }
+            out.takeIf { it.isNotEmpty() }
+        }
+        val codeEl = obj["code"]
+        val clearCode = codeEl is JsonNull
+        val code = (codeEl as? JsonPrimitive)?.takeIf { it.isString }?.content
+        val backgrounds = (obj["backgrounds"] as? JsonObject)?.let { bObj ->
+            val out = LinkedHashMap<String, KettuThemeOptionBackgroundPatch?>(bObj.size)
+            bObj.forEach { (k, v) ->
+                if (v is JsonNull) {
+                    out[k] = null
+                } else if (v is JsonObject) {
+                    runCatching { json.decodeFromJsonElement<KettuThemeOptionBackgroundPatch>(v) }.getOrNull()
+                        ?.let { out[k] = it }
+                }
+            }
+            out.takeIf { it.isNotEmpty() }
+        }
+        val winEl = obj["window"]
+        val clearWindow = winEl is JsonNull
+        val window = if (winEl is JsonObject) {
+            runCatching { json.decodeFromJsonElement<KettuThemeWindowStyle>(winEl) }.getOrNull()
+        } else {
+            null
+        }
+        return KettuThemeOptionVariantPatch(
+            colors = colors,
+            tokens = tokens,
+            code = code,
+            clearCode = clearCode,
+            backgrounds = backgrounds,
+            window = window,
+            clearWindow = clearWindow,
+        )
+    }
+}
+
+/** Static style patch applied when a declarative option choice or toggle state is active. */
+@Serializable(with = KettuThemeOptionPatchSerializer::class)
+data class KettuThemeOptionPatch(
+    val fonts: KettuThemeFonts? = null,
+    val tokens: Map<String, KettuThemeTokenValue>? = null,
+    val backgrounds: Map<String, KettuThemeOptionBackgroundPatch?>? = null,
+    val window: KettuThemeWindowStyle? = null,
+    val clearWindow: Boolean = false,
+    val light: KettuThemeOptionVariantPatch? = null,
+    val dark: KettuThemeOptionVariantPatch? = null,
+) {
+    val isEmpty: Boolean
+        get() = fonts == null && tokens.isNullOrEmpty() && backgrounds.isNullOrEmpty() &&
+            window == null && !clearWindow && (light == null || light.isEmpty) && (dark == null || dark.isEmpty)
+
+    /** True when this patch only affects desktop-only properties (`window` or `tokens.blur-*`). */
+    val isDesktopOnly: Boolean
+        get() {
+            var hasAny = false
+            fun isDesktopToken(key: String): Boolean = key.startsWith("blur-")
+            if (fonts != null && (fonts.ui != null || fonts.prose != null || fonts.code != null || fonts.heading != null || !fonts.faces.isNullOrEmpty())) {
+                return false
+            }
+            if (!backgrounds.isNullOrEmpty()) return false
+            if (!tokens.isNullOrEmpty()) {
+                hasAny = true
+                if (tokens.keys.any { !isDesktopToken(it) }) return false
+            }
+            if (window != null || clearWindow) hasAny = true
+            for (variant in listOfNotNull(light, dark)) {
+                if (!variant.colors.isNullOrEmpty()) return false
+                if (variant.code != null || variant.clearCode) return false
+                if (!variant.backgrounds.isNullOrEmpty()) return false
+                if (!variant.tokens.isNullOrEmpty()) {
+                    hasAny = true
+                    if (variant.tokens.keys.any { !isDesktopToken(it) }) return false
+                }
+                if (variant.window != null || variant.clearWindow) hasAny = true
+            }
+            return hasAny
+        }
+}
+
+private object KettuThemeOptionPatchSerializer : KSerializer<KettuThemeOptionPatch> {
+    override val descriptor: SerialDescriptor =
+        PrimitiveSerialDescriptor("KettuThemeOptionPatch", PrimitiveKind.STRING)
+
+    override fun serialize(encoder: Encoder, value: KettuThemeOptionPatch) {
+        val jsonEncoder = encoder as? JsonEncoder
+            ?: throw SerializationException("KettuThemeOptionPatch requires JSON")
+        val json = jsonEncoder.json
+        val obj = buildJsonObject {
+            value.fonts?.let { put("fonts", json.encodeToJsonElement(it)) }
+            value.tokens?.takeIf { it.isNotEmpty() }?.let { map ->
+                put("tokens", buildJsonObject { map.forEach { (k, v) -> put(k, json.encodeToJsonElement(v)) } })
+            }
+            value.backgrounds?.takeIf { it.isNotEmpty() }?.let { map ->
+                put(
+                    "backgrounds",
+                    buildJsonObject {
+                        map.forEach { (k, v) ->
+                            put(k, if (v == null) JsonNull else json.encodeToJsonElement(v))
+                        }
+                    },
+                )
+            }
+            if (value.clearWindow) {
+                put("window", JsonNull)
+            } else {
+                value.window?.let { put("window", json.encodeToJsonElement(it)) }
+            }
+            value.light?.takeIf { !it.isEmpty }?.let { put("light", json.encodeToJsonElement(it)) }
+            value.dark?.takeIf { !it.isEmpty }?.let { put("dark", json.encodeToJsonElement(it)) }
+        }
+        jsonEncoder.encodeJsonElement(obj)
+    }
+
+    override fun deserialize(decoder: Decoder): KettuThemeOptionPatch {
+        val jsonDecoder = decoder as? JsonDecoder
+            ?: throw SerializationException("KettuThemeOptionPatch requires JSON")
+        val json = jsonDecoder.json
+        val obj = jsonDecoder.decodeJsonElement() as? JsonObject
+            ?: throw SerializationException("Expected object for option patch")
+        val fonts = (obj["fonts"] as? JsonObject)?.let {
+            runCatching { json.decodeFromJsonElement<KettuThemeFonts>(it) }.getOrNull()
+        }
+        val tokens = (obj["tokens"] as? JsonObject)?.let { tObj ->
+            val out = LinkedHashMap<String, KettuThemeTokenValue>(tObj.size)
+            tObj.forEach { (k, v) ->
+                if (v !is JsonNull) {
+                    runCatching { json.decodeFromJsonElement<KettuThemeTokenValue>(v) }.getOrNull()?.let { out[k] = it }
+                }
+            }
+            out.takeIf { it.isNotEmpty() }
+        }
+        val backgrounds = (obj["backgrounds"] as? JsonObject)?.let { bObj ->
+            val out = LinkedHashMap<String, KettuThemeOptionBackgroundPatch?>(bObj.size)
+            bObj.forEach { (k, v) ->
+                if (v is JsonNull) {
+                    out[k] = null
+                } else if (v is JsonObject) {
+                    runCatching { json.decodeFromJsonElement<KettuThemeOptionBackgroundPatch>(v) }.getOrNull()
+                        ?.let { out[k] = it }
+                }
+            }
+            out.takeIf { it.isNotEmpty() }
+        }
+        val winEl = obj["window"]
+        val clearWindow = winEl is JsonNull
+        val window = if (winEl is JsonObject) {
+            runCatching { json.decodeFromJsonElement<KettuThemeWindowStyle>(winEl) }.getOrNull()
+        } else {
+            null
+        }
+        val light = (obj["light"] as? JsonObject)?.let {
+            runCatching { json.decodeFromJsonElement<KettuThemeOptionVariantPatch>(it) }.getOrNull()
+        }
+        val dark = (obj["dark"] as? JsonObject)?.let {
+            runCatching { json.decodeFromJsonElement<KettuThemeOptionVariantPatch>(it) }.getOrNull()
+        }
+        return KettuThemeOptionPatch(
+            fonts = fonts,
+            tokens = tokens,
+            backgrounds = backgrounds,
+            window = window,
+            clearWindow = clearWindow,
+            light = light,
+            dark = dark,
+        )
+    }
+}
+
+@Serializable
+data class KettuThemeOptionChoice(
+    val value: String,
+    val label: KettuThemeLocalizedText,
+    val swatch: KettuThemeOptionSwatch? = null,
+    val patch: KettuThemeOptionPatch? = null,
+)
+
+/** Declarative user-configurable option declared in format 2 `theme.json` `options`. */
+@Serializable(with = KettuThemeOptionSerializer::class)
+sealed class KettuThemeOption {
+    abstract val id: String
+    abstract val label: KettuThemeLocalizedText
+    abstract val description: KettuThemeLocalizedText?
+
+    data class Choice(
+        override val id: String,
+        override val label: KettuThemeLocalizedText,
+        override val description: KettuThemeLocalizedText? = null,
+        val default: String,
+        val choices: List<KettuThemeOptionChoice>,
+    ) : KettuThemeOption()
+
+    data class Toggle(
+        override val id: String,
+        override val label: KettuThemeLocalizedText,
+        override val description: KettuThemeLocalizedText? = null,
+        val default: Boolean,
+        val whenTrue: KettuThemeOptionPatch? = null,
+        val whenFalse: KettuThemeOptionPatch? = null,
+    ) : KettuThemeOption()
+
+    data class Range(
+        override val id: String,
+        override val label: KettuThemeLocalizedText,
+        override val description: KettuThemeLocalizedText? = null,
+        val default: Double,
+        val min: Double,
+        val max: Double,
+        val step: Double? = null,
+        val unit: String? = null,
+        val target: String,
+    ) : KettuThemeOption()
+
+    /** True when this option only affects desktop-only surfaces (window translucency or `blur-*`). */
+    val isDesktopOnly: Boolean
+        get() = when (this) {
+            is Range -> target == "window.opacity" || target.startsWith("tokens.blur-")
+            is Toggle -> {
+                val patches = listOfNotNull(whenTrue, whenFalse)
+                patches.isNotEmpty() && patches.all { it.isDesktopOnly }
+            }
+            is Choice -> {
+                val patches = choices.mapNotNull { it.patch }
+                patches.isNotEmpty() && patches.all { it.isDesktopOnly }
+            }
+        }
+}
+
+private object KettuThemeOptionSerializer : KSerializer<KettuThemeOption> {
+    override val descriptor: SerialDescriptor =
+        PrimitiveSerialDescriptor("KettuThemeOption", PrimitiveKind.STRING)
+
+    override fun serialize(encoder: Encoder, value: KettuThemeOption) {
+        val jsonEncoder = encoder as? JsonEncoder
+            ?: throw SerializationException("KettuThemeOption requires JSON")
+        val json = jsonEncoder.json
+        val obj = buildJsonObject {
+            put("id", value.id)
+            put("label", json.encodeToJsonElement(value.label))
+            value.description?.let { put("description", json.encodeToJsonElement(it)) }
+            when (value) {
+                is KettuThemeOption.Choice -> {
+                    put("type", "choice")
+                    put("default", value.default)
+                    put("choices", json.encodeToJsonElement(value.choices))
+                }
+                is KettuThemeOption.Toggle -> {
+                    put("type", "toggle")
+                    put("default", value.default)
+                    value.whenTrue?.let { put("whenTrue", json.encodeToJsonElement(it)) }
+                    value.whenFalse?.let { put("whenFalse", json.encodeToJsonElement(it)) }
+                }
+                is KettuThemeOption.Range -> {
+                    put("type", "range")
+                    put("default", value.default)
+                    put("min", value.min)
+                    put("max", value.max)
+                    value.step?.let { put("step", it) }
+                    value.unit?.let { put("unit", it) }
+                    put("target", value.target)
+                }
+            }
+        }
+        jsonEncoder.encodeJsonElement(obj)
+    }
+
+    override fun deserialize(decoder: Decoder): KettuThemeOption {
+        val jsonDecoder = decoder as? JsonDecoder
+            ?: throw SerializationException("KettuThemeOption requires JSON")
+        val json = jsonDecoder.json
+        val obj = jsonDecoder.decodeJsonElement() as? JsonObject
+            ?: throw SerializationException("Expected object for theme option")
+        val id = (obj["id"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+            ?: throw SerializationException("Missing option.id")
+        val labelEl = obj["label"] ?: throw SerializationException("Missing option.label")
+        val label = json.decodeFromJsonElement<KettuThemeLocalizedText>(labelEl)
+        val description = obj["description"]?.takeIf { it !is JsonNull }?.let {
+            json.decodeFromJsonElement<KettuThemeLocalizedText>(it)
+        }
+        val type = (obj["type"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+            ?: throw SerializationException("Missing option.type")
+        return when (type) {
+            "choice" -> {
+                val default = (obj["default"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                    ?: throw SerializationException("Missing choice default")
+                val rawChoices = obj["choices"] as? JsonArray
+                    ?: throw SerializationException("Missing choice choices")
+                val choices = rawChoices.map { json.decodeFromJsonElement<KettuThemeOptionChoice>(it) }
+                KettuThemeOption.Choice(
+                    id = id,
+                    label = label,
+                    description = description,
+                    default = default,
+                    choices = choices,
+                )
+            }
+            "toggle" -> {
+                val default = (obj["default"] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull
+                    ?: throw SerializationException("Missing toggle default")
+                val whenTrue = (obj["whenTrue"] as? JsonObject)?.let {
+                    json.decodeFromJsonElement<KettuThemeOptionPatch>(it)
+                }
+                val whenFalse = (obj["whenFalse"] as? JsonObject)?.let {
+                    json.decodeFromJsonElement<KettuThemeOptionPatch>(it)
+                }
+                KettuThemeOption.Toggle(
+                    id = id,
+                    label = label,
+                    description = description,
+                    default = default,
+                    whenTrue = whenTrue,
+                    whenFalse = whenFalse,
+                )
+            }
+            "range" -> {
+                val default = (obj["default"] as? JsonPrimitive)?.takeIf { !it.isString }?.doubleOrNull
+                    ?: throw SerializationException("Missing range default")
+                val min = (obj["min"] as? JsonPrimitive)?.takeIf { !it.isString }?.doubleOrNull
+                    ?: throw SerializationException("Missing range min")
+                val max = (obj["max"] as? JsonPrimitive)?.takeIf { !it.isString }?.doubleOrNull
+                    ?: throw SerializationException("Missing range max")
+                val step = (obj["step"] as? JsonPrimitive)?.takeIf { !it.isString }?.doubleOrNull
+                val unit = (obj["unit"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                val target = (obj["target"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                    ?: throw SerializationException("Missing range target")
+                KettuThemeOption.Range(
+                    id = id,
+                    label = label,
+                    description = description,
+                    default = default,
+                    min = min,
+                    max = max,
+                    step = step,
+                    unit = unit,
+                    target = target,
+                )
+            }
+            else -> throw SerializationException("Unknown option type: $type")
+        }
+    }
+}
+
+/** User-chosen value for one declarative theme option (`string | boolean | number`). */
+@Serializable(with = KettuThemeOptionValueSerializer::class)
+sealed class KettuThemeOptionValue {
+    data class Text(val value: String) : KettuThemeOptionValue()
+    data class Bool(val value: Boolean) : KettuThemeOptionValue()
+    data class Num(val value: Double) : KettuThemeOptionValue()
+}
+
+private object KettuThemeOptionValueSerializer : KSerializer<KettuThemeOptionValue> {
+    override val descriptor: SerialDescriptor =
+        PrimitiveSerialDescriptor("KettuThemeOptionValue", PrimitiveKind.STRING)
+
+    override fun serialize(encoder: Encoder, value: KettuThemeOptionValue) {
+        val jsonEncoder = encoder as? JsonEncoder
+            ?: throw SerializationException("KettuThemeOptionValue requires JSON")
+        val prim = when (value) {
+            is KettuThemeOptionValue.Text -> JsonPrimitive(value.value)
+            is KettuThemeOptionValue.Bool -> JsonPrimitive(value.value)
+            is KettuThemeOptionValue.Num -> {
+                val asLong = value.value.toLong()
+                if (asLong.toDouble() == value.value) JsonPrimitive(asLong) else JsonPrimitive(value.value)
+            }
+        }
+        jsonEncoder.encodeJsonElement(prim)
+    }
+
+    override fun deserialize(decoder: Decoder): KettuThemeOptionValue {
+        val jsonDecoder = decoder as? JsonDecoder
+            ?: throw SerializationException("KettuThemeOptionValue requires JSON")
+        val prim = jsonDecoder.decodeJsonElement() as? JsonPrimitive
+            ?: throw SerializationException("Expected primitive option value")
+        if (prim.isString) return KettuThemeOptionValue.Text(prim.content)
+        prim.booleanOrNull?.let { return KettuThemeOptionValue.Bool(it) }
+        val num = prim.doubleOrNull ?: prim.longOrNull?.toDouble()
+            ?: throw SerializationException("Expected string, boolean, or finite number option value")
+        if (!num.isFinite()) throw SerializationException("Option numeric value must be finite")
+        return KettuThemeOptionValue.Num(num)
+    }
+}
+
 @Serializable
 data class KettuThemeVariant(
     val colors: Map<String, String> = emptyMap(),
@@ -440,6 +1100,7 @@ data class KettuThemeDefinition(
     val window: KettuThemeWindowStyle? = null,
     val icons: KettuThemeIcons? = null,
     val sounds: Map<String, String>? = null,
+    val options: List<KettuThemeOption>? = null,
     val light: KettuThemeVariant? = null,
     val dark: KettuThemeVariant? = null,
 ) {
@@ -508,6 +1169,31 @@ data class KettuThemeDefinition(
         collectBackgrounds(backgrounds)
         collectBackgrounds(light?.backgrounds)
         collectBackgrounds(dark?.backgrounds)
+        fun collectOptionPatchBackgrounds(patch: KettuThemeOptionPatch?) {
+            if (patch == null) return
+            fun collectMap(map: Map<String, KettuThemeOptionBackgroundPatch?>?) {
+                map?.values?.forEach { bg ->
+                    val src = bg?.src ?: return@forEach
+                    val normalized = KettuThemePath.normalizeAssetPath(src)
+                    if (normalized != null && KettuThemePath.isSupportedBackgroundImage(normalized)) {
+                        paths.add(normalized)
+                    }
+                }
+            }
+            collectMap(patch.backgrounds)
+            collectMap(patch.light?.backgrounds)
+            collectMap(patch.dark?.backgrounds)
+        }
+        options.orEmpty().forEach { opt ->
+            when (opt) {
+                is KettuThemeOption.Choice -> opt.choices.forEach { collectOptionPatchBackgrounds(it.patch) }
+                is KettuThemeOption.Toggle -> {
+                    collectOptionPatchBackgrounds(opt.whenTrue)
+                    collectOptionPatchBackgrounds(opt.whenFalse)
+                }
+                is KettuThemeOption.Range -> Unit
+            }
+        }
         sounds?.values?.forEach { rawPath ->
             val normalized = KettuThemePath.normalizeAssetPath(rawPath)
             if (normalized != null && KettuThemePath.isPlayableAudioOnAndroid(normalized)) {

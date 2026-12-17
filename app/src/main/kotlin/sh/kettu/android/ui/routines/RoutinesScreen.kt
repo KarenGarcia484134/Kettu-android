@@ -464,7 +464,7 @@ fun RoutinesTabScreen(
     val headerBg = if (onBack != null) colors.app else Color.Transparent
     val headerBlock: @Composable () -> Unit = {
         Column(modifier = Modifier.fillMaxWidth()) {
-            // Top page header row (transparent on tab root so background matches colors.desk seamlessly)
+            // Top page header row (transparent on tab root so background matches colors.app seamlessly)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -586,7 +586,7 @@ fun RoutinesTabScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(colors.desk),
+            .background(colors.app),
     ) {
         if (onBack != null || !showingList) {
             if (onBack == null && topBarOverlayPad > 0.dp && !showingEmpty) {

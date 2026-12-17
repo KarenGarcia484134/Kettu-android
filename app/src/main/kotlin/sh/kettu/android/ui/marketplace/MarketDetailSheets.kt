@@ -57,6 +57,7 @@ import sh.kettu.android.ui.common.KettuSegmentedControl
 import sh.kettu.android.ui.common.KettuSwitch
 import sh.kettu.android.ui.common.KettuTag
 import sh.kettu.android.ui.common.ModalBottomSheet
+import sh.kettu.android.ui.hosts.formatMemoryLayersList
 import sh.kettu.kit.client.addCommunityWorkflow
 import sh.kettu.kit.client.addMcp
 import sh.kettu.kit.client.addSkill
@@ -954,8 +955,48 @@ internal fun PluginInstallPlanSheet(
                 }
                 plan.contents.warnings.forEach { w -> MarketBanner(text = w, tone = "warn") }
 
+                // Memory backend provider summary (when declared by the plugin)
+                plan.contents.memoryBackend?.let { mb ->
+                    KettuCard(modifier = Modifier.fillMaxWidth(), backgroundColor = colors.subtle) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            KettuIconView(icon = KettuIcon.Brain, size = 14.dp, tint = colors.ink2)
+                            Text(
+                                text = KettuStrings.t("Memory provider"),
+                                style = KettuType.tag.copy(fontWeight = FontWeight.SemiBold),
+                                color = colors.ink2,
+                            )
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = mb.shownTitle(locale),
+                            style = KettuType.facts.copy(fontWeight = FontWeight.Medium),
+                            color = colors.ink,
+                        )
+                        if (mb.layers.isNotEmpty()) {
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = KettuStrings.tf("Memory layers: %@", formatMemoryLayersList(mb.layers)),
+                                style = KettuType.tag,
+                                color = colors.ink3,
+                            )
+                        }
+                        mb.shownDescription(locale)?.let { mbDesc ->
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = mbDesc,
+                                style = KettuType.tag,
+                                color = colors.ink3,
+                            )
+                        }
+                    }
+                }
+
                 // 包含内容清单
                 val summaryItems = buildList {
+                    if (plan.contents.memoryBackend != null) add(KettuStrings.t("Memory provider"))
                     if (plan.contents.skills.isNotEmpty()) add(KettuStrings.tf("%lld skills", plan.contents.skills.size))
                     if (plan.contents.servers.isNotEmpty()) add(KettuStrings.tf("%lld MCP servers", plan.contents.servers.size))
                     if (plan.contents.workflows.isNotEmpty()) add(KettuStrings.tf("%lld workflows", plan.contents.workflows.size))

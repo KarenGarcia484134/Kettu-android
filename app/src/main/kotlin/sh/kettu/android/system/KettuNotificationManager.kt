@@ -212,8 +212,8 @@ class KettuNotificationManager(
         val nm = context.getSystemService(NotificationManager::class.java) ?: return defaultChannelId
         val themedChannelId = "${defaultChannelId}_$tag"
         if (nm.getNotificationChannel(themedChannelId) == null) {
-            // Prune outdated themed channels for this base channel so settings stay tidy.
-            val prefix = "${defaultChannelId}_kettu-theme-"
+            // Prune outdated themed channels for this base channel + scenario without disturbing sibling scenarios.
+            val prefix = "${defaultChannelId}_kettu-theme-${scenario.wireValue}-"
             runCatching {
                 nm.notificationChannels
                     .filter { it.id.startsWith(prefix) && it.id != themedChannelId }
@@ -282,6 +282,7 @@ class KettuNotificationManager(
         denyRequestId: String? = allowOnce?.requestId,
         agentName: String? = null,
         questionSpec: QuestionNotificationSpec? = null,
+        soundScenario: KettuNotificationSoundScenario = KettuNotificationSoundScenario.APPROVAL,
     ) {
         val resolvedDenyId = denyRequestId?.takeIf { it.isNotBlank() } ?: allowOnce?.requestId
         if (resolvedDenyId != null) {
@@ -318,7 +319,7 @@ class KettuNotificationManager(
             channelTitle = KettuStrings.t("Needs your answer"),
             channelDescription = KettuStrings.t("Permission approvals, questions, and plan reviews"),
             importance = NotificationManager.IMPORTANCE_HIGH,
-            scenario = KettuNotificationSoundScenario.APPROVAL,
+            scenario = soundScenario,
         )
         val builder = NotificationCompat.Builder(context, attentionChannelId)
             .setSmallIcon(R.drawable.ic_notification_icon)
@@ -511,6 +512,7 @@ class KettuNotificationManager(
         kind: HostAttention.Kind,
         details: Boolean = true,
         agentName: String? = null,
+        soundScenario: KettuNotificationSoundScenario = ThemeSoundManager.scenarioFor(kind),
     ) {
         if (!enabled || !hasPermission()) return
         ensureChannels()
@@ -531,7 +533,7 @@ class KettuNotificationManager(
             channelTitle = KettuStrings.t("Session updates"),
             channelDescription = KettuStrings.t("Finished turns and errors"),
             importance = NotificationManager.IMPORTANCE_DEFAULT,
-            scenario = ThemeSoundManager.scenarioFor(kind),
+            scenario = soundScenario,
         )
         val notif = NotificationCompat.Builder(context, updatesChannelId)
             .setSmallIcon(R.drawable.ic_notification_icon)
@@ -555,7 +557,7 @@ class KettuNotificationManager(
         val notice = shown[key(hostId, summary.id)] ?: return
         val applies = when (notice.kind) {
             HostAttention.Kind.PERMISSION -> summary.permissionCount > 0
-            HostAttention.Kind.TURN_ENDED -> summary.attention == SessionAttention.UNREAD
+            HostAttention.Kind.TURN_ENDED, HostAttention.Kind.ROUTINE_ENDED -> summary.attention == SessionAttention.UNREAD
             HostAttention.Kind.ERROR -> summary.attention == SessionAttention.ERROR
         }
         if (applies) {

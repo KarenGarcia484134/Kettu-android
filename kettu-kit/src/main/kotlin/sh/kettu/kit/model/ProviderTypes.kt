@@ -752,7 +752,10 @@ data class AgentDefaultProviderChoice(
 data class AgentProvidersConfig(
     val bindings: List<AgentProviderBinding> = emptyList(),
     val defaultSelection: AgentDefaultProviderChoice? = null,
-)
+    val officialDisabled: Boolean? = null,
+) {
+    val isOfficialDisabled: Boolean get() = officialDisabled == true
+}
 
 /** Active custom model provider bound to a session (`session.provider` / `summary.provider`). */
 @Serializable

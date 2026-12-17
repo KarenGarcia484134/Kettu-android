@@ -542,6 +542,69 @@ internal fun RemoteDesktopCursorOverlay(
                 drawLine(Color.White, Offset(px, py - arm), Offset(px, py + arm), strokeWidth = 1.4f * densityScale, cap = StrokeCap.Round)
             }
 
+            "pointingHand", "pointer", "hand" -> {
+                val s = densityScale
+                val handPath = Path().apply {
+                    moveTo(px, py)
+                    lineTo(px, py + 11f * s)
+                    lineTo(px - 3.2f * s, py + 9.2f * s)
+                    lineTo(px - 4.4f * s, py + 11.4f * s)
+                    lineTo(px + 1.8f * s, py + 17.5f * s)
+                    lineTo(px + 9.6f * s, py + 17.5f * s)
+                    lineTo(px + 11f * s, py + 10.2f * s)
+                    lineTo(px + 8.5f * s, py + 8.5f * s)
+                    lineTo(px + 6.2f * s, py + 9.5f * s)
+                    lineTo(px + 6.2f * s, py + 7.2f * s)
+                    lineTo(px + 3.4f * s, py + 7.2f * s)
+                    lineTo(px + 3.4f * s, py + 0f)
+                    close()
+                }
+                drawPath(handPath, color = Color.White)
+                drawPath(
+                    path = handPath,
+                    color = Color(0xFF111318),
+                    style = Stroke(width = 1.5f * s, join = StrokeJoin.Round, cap = StrokeCap.Round),
+                )
+            }
+
+            "resizeHorizontal", "ew-resize" -> {
+                val s = densityScale
+                val arm = 9f * s
+                val tip = 3.5f * s
+                val path = Path().apply {
+                    moveTo(px - arm, py)
+                    lineTo(px - arm + tip, py - tip)
+                    moveTo(px - arm, py)
+                    lineTo(px - arm + tip, py + tip)
+                    moveTo(px - arm, py)
+                    lineTo(px + arm, py)
+                    lineTo(px + arm - tip, py - tip)
+                    moveTo(px + arm, py)
+                    lineTo(px + arm - tip, py + tip)
+                }
+                drawPath(path, color = Color.Black.copy(alpha = 0.72f), style = Stroke(width = 3.2f * s, cap = StrokeCap.Round, join = StrokeJoin.Round))
+                drawPath(path, color = Color.White, style = Stroke(width = 1.5f * s, cap = StrokeCap.Round, join = StrokeJoin.Round))
+            }
+
+            "resizeVertical", "ns-resize" -> {
+                val s = densityScale
+                val arm = 9f * s
+                val tip = 3.5f * s
+                val path = Path().apply {
+                    moveTo(px, py - arm)
+                    lineTo(px - tip, py - arm + tip)
+                    moveTo(px, py - arm)
+                    lineTo(px + tip, py - arm + tip)
+                    moveTo(px, py - arm)
+                    lineTo(px, py + arm)
+                    lineTo(px - tip, py + arm - tip)
+                    moveTo(px, py + arm)
+                    lineTo(px + tip, py + arm - tip)
+                }
+                drawPath(path, color = Color.Black.copy(alpha = 0.72f), style = Stroke(width = 3.2f * s, cap = StrokeCap.Round, join = StrokeJoin.Round))
+                drawPath(path, color = Color.White, style = Stroke(width = 1.5f * s, cap = StrokeCap.Round, join = StrokeJoin.Round))
+            }
+
             else -> {
                 // Crisp desktop arrow cursor anchored at tip (px, py).
                 val s = densityScale

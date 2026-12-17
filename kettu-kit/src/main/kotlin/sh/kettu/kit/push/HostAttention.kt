@@ -4,6 +4,7 @@ import kotlinx.serialization.json.JsonElement
 import sh.kettu.kit.core.bool
 import sh.kettu.kit.core.obj
 import sh.kettu.kit.core.str
+import sh.kettu.kit.model.KettuNotificationSoundScenario
 import sh.kettu.kit.model.PermissionRisk
 
 /**
@@ -21,6 +22,8 @@ data class HostAttention(
     val risk: PermissionRisk? = null,
     /** Request id used for Deny actions even when Allow once is withheld (e.g. destructive). */
     val denyRequestId: String? = allowOnce?.requestId,
+    /** Optional notification sound scenario override reported by the host (`approval`, `turnEnded`, `bot`, `subtask`, `error`). */
+    val soundScenario: KettuNotificationSoundScenario? = null,
 ) {
     val isDestructive: Boolean
         get() = risk == PermissionRisk.DESTRUCTIVE
@@ -29,6 +32,7 @@ data class HostAttention(
         PERMISSION("permission"),
         TURN_ENDED("turn-ended"),
         ERROR("error"),
+        ROUTINE_ENDED("routine-ended"),
     }
 
     data class AllowOnce(val requestId: String, val optionId: String)
@@ -64,6 +68,7 @@ data class HostAttention(
             val resolvedDenyId = parsedAllowOnce?.requestId
                 ?: reqObj.str("id")?.takeIf(::isId)
                 ?: attention.str("requestId")?.takeIf(::isId)
+            val parsedSoundScenario = KettuNotificationSoundScenario.fromWire(attention.str("soundScenario"))
             return HostAttention(
                 kind = kind,
                 sessionId = sessionId,
@@ -72,6 +77,7 @@ data class HostAttention(
                 allowOnce = parsedAllowOnce,
                 risk = parsedRisk,
                 denyRequestId = resolvedDenyId,
+                soundScenario = parsedSoundScenario,
             )
         }
 

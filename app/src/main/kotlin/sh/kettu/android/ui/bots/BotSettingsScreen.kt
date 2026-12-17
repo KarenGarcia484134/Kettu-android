@@ -1294,11 +1294,8 @@ private fun BotModelSettingsCard(
     val agentEntry = remember(hostState.agentOptions, bot.agentId) {
         hostState.agentOptions.firstOrNull { it.agentId == bot.agentId }
     }
-    val modelChoices = remember(agentEntry) {
-        agentEntry?.config
-            ?.firstOrNull { it.category == ConfigOption.Category.MODEL && !it.isBoolean }
-            ?.choices
-            .orEmpty()
+    val modelChoices = remember(hostState.agentOptions, hostState.providers, hostState.agentProviders, bot.agentId) {
+        hostState.selectableModelChoices(bot.agentId)
     }
     val effectiveModelId = bot.model?.takeIf { it.isNotBlank() }
         ?: (agentEntry?.config?.firstOrNull { it.category == ConfigOption.Category.MODEL }?.value as? sh.kettu.kit.model.ConfigValue.Text)?.value
@@ -1351,8 +1348,7 @@ private fun BotModelSettingsCard(
 
         // Model
         Box {
-            val modelLabel = modelChoices.firstOrNull { it.value == bot.model }?.name
-                ?: bot.model?.takeIf { it.isNotBlank() }
+            val modelLabel = hostState.formatModelChoiceLabel(bot.agentId, bot.model)
                 ?: KettuStrings.t("Agent default")
             Row(
                 modifier = Modifier

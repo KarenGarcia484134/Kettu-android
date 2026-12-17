@@ -554,6 +554,22 @@ data class SwarmSnapshot(
             if (swarmEl is JsonNull) return null
             return runCatching { ModelJson.decodeFromJsonElement<SwarmSnapshot>(swarmEl) }.getOrNull()
         }
+
+        /**
+         * Returns true when a raw `session.patch`, `session.update`, or `swarm.update` event
+         * explicitly clears the `swarm` field (`"swarm": null`) for [sessionId].
+         */
+        fun isClearedInEvent(eventJson: JsonElement?, sessionId: String): Boolean {
+            val obj = eventJson as? JsonObject ?: return false
+            val type = obj.str("type")
+            if (type != "session.patch" && type != "session.update" && type != "swarm.update") return false
+            val evSessionId = obj.str("sessionId")
+            if (evSessionId != null && evSessionId != sessionId) return false
+            val patch = obj["patch"] as? JsonObject
+            val hasTopNull = obj.containsKey("swarm") && obj["swarm"] is JsonNull
+            val hasPatchNull = patch != null && patch.containsKey("swarm") && patch["swarm"] is JsonNull
+            return hasTopNull || hasPatchNull
+        }
     }
 }
 

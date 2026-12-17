@@ -104,6 +104,21 @@ suspend fun HostClient.setAgentDefaultProvider(
     if (e.isMethodUnavailable) null else throw e
 }
 
+suspend fun HostClient.setAgentOfficialDisabled(
+    agentId: String,
+    disabled: Boolean,
+): AgentProvidersConfig? = try {
+    call(
+        "agentProviders.setOfficialDisabled",
+        buildJsonObject {
+            put("agentId", agentId)
+            put("disabled", disabled)
+        },
+    )
+} catch (e: HostRpcException) {
+    if (e.isMethodUnavailable) null else throw e
+}
+
 suspend fun HostClient.setSessionProvider(
     sessionId: String,
     provider: SessionProviderView?,

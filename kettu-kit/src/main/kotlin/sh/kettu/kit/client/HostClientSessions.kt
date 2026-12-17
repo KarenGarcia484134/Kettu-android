@@ -200,6 +200,17 @@ suspend fun HostClient.cancelContinue(sessionId: String) {
     send("sessions.cancelContinue", buildJsonObject { put("sessionId", sessionId) })
 }
 
+/** Resumes a session interrupted by a host restart, update, or crash (`sessions.resumeInterrupted`). */
+suspend fun HostClient.resumeInterrupted(sessionId: String): Boolean = try {
+    val result = channel.request(
+        "sessions.resumeInterrupted",
+        buildJsonObject { put("sessionId", sessionId) },
+    ) as? JsonObject
+    result?.bool("resumed") ?: true
+} catch (e: HostRpcException) {
+    if (e.isMethodUnavailable) false else throw e
+}
+
 /** Reads `lastTurn.continuesAt` for a rate-limited session directly from `sessions.list` JSON. */
 suspend fun HostClient.sessionContinuesAt(sessionId: String): Double? {
     val raw = channel.request("sessions.list") as? JsonArray ?: return null

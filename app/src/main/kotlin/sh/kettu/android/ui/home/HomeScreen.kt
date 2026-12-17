@@ -107,6 +107,7 @@ import sh.kettu.android.theme.KettuIconView
 import sh.kettu.android.theme.KettuType
 import sh.kettu.android.theme.LocalLanguageVersion
 import sh.kettu.android.theme.Palette
+import sh.kettu.android.theme.ThemeBackgroundLayer
 import sh.kettu.android.theme.tabular
 import sh.kettu.android.ui.bots.BotAvatarView
 import sh.kettu.android.ui.bots.BotPanelSection
@@ -124,6 +125,7 @@ import sh.kettu.android.ui.common.KettuButtonStyle
 import sh.kettu.android.ui.common.KettuCard
 import sh.kettu.android.ui.common.KettuDialogTextField
 import sh.kettu.android.ui.common.KettuRaise
+import sh.kettu.android.ui.common.LazyListKeyUtils
 import sh.kettu.android.ui.common.LocalDustCoordinator
 import sh.kettu.android.ui.common.LocalTopBarOverlayPadding
 import sh.kettu.android.ui.common.LocalTopBarScrollReporter
@@ -140,12 +142,14 @@ import sh.kettu.android.ui.common.rememberLazyListScrolledState
 import sh.kettu.android.ui.hosts.PendingPairingBanner
 import sh.kettu.android.ui.main.ComputerDot
 import sh.kettu.android.ui.main.pickerConnection
-import sh.kettu.android.ui.overview.OverviewBucket
-import sh.kettu.android.ui.overview.classifyOverviewBucket
+import sh.kettu.android.ui.overview.computeOverviewReadyCountForNodes
+import sh.kettu.android.ui.overview.nextOverviewReadyExpiryMs
 import sh.kettu.android.ui.projects.EditProjectSheet
 import sh.kettu.android.ui.projects.ProjectRemovalDialog
 import sh.kettu.android.ui.projects.ProjectRpcActions
 import sh.kettu.android.ui.requests.rememberGlobalNeedItems
+import sh.kettu.android.ui.requests.requestHeadline
+import sh.kettu.android.ui.requests.taskNeedSummaryLine
 import sh.kettu.kit.account.AccountStatus
 import sh.kettu.kit.model.BotStatus
 import sh.kettu.kit.model.HOME_BOTS_FOLD_KEY
@@ -153,6 +157,7 @@ import sh.kettu.kit.model.HomeProjectLayout
 import sh.kettu.kit.model.HomeProjectSort
 import sh.kettu.kit.model.HomeProjectStyle
 import sh.kettu.kit.model.HomeTreeProjectMeta
+import sh.kettu.kit.model.KettuThemeBackgroundRegion
 import sh.kettu.kit.model.LastTurn
 import sh.kettu.kit.model.Project
 import sh.kettu.kit.model.SessionAttention
@@ -261,6 +266,7 @@ fun HomeScreen(
     app: AppModel,
     onNavigate: (AppRoute) -> Unit,
     hideGreeting: Boolean = false,
+    transparentBackground: Boolean = false,
     topHeaderContent: (@Composable () -> Unit)? = null,
 ) {
     @Suppress("UNUSED_VARIABLE")
@@ -272,15 +278,19 @@ fun HomeScreen(
     val appState by app.state.collectSliceAsState { HomeAppSlice.from(it) }
     val regionSnapshot by app.regionSnapshot.collectAsState()
     val requestBarHeightDp by app.requests.state.collectSliceAsState { it.barHeightDp }
-    val routinesByHost by app.requests.state.collectSliceAsState { it.routinesByHost }
+    val requestSnapshot by app.requests.state.collectAsState()
+    val routinesByHost = requestSnapshot.routinesByHost
 
     val allHosts = appState.hosts
     val allHostStates = allHosts.associate { it.id to it.state.collectAsState().value }
+    val answersByHost = allHosts.associate { it.id to it.answers.state.collectAsState().value }
+    val hostsById = remember(allHosts) { allHosts.associateBy { it.id } }
     val filteredHost = appState.hostFilter?.let { id -> allHosts.firstOrNull { it.id == id } }
     val filteredState = filteredHost?.let { allHostStates[it.id] }
     val visibleHosts = remember(allHosts, filteredHost) {
         if (filteredHost != null) listOf(filteredHost) else allHosts
     }
+    val visibleOutputsByHost = visibleHosts.associate { it.id to it.sessionOutputs.collectAsState().value }
     val visiblePairs = visibleHosts.mapNotNull { h -> allHostStates[h.id]?.let { h to it } }
     val several = allHosts.size > 1 && filteredHost == null
     val isGrouped = several && appState.homeProjectLayout == HomeProjectLayout.COMPUTER
@@ -320,6 +330,64 @@ fun HomeScreen(
         )
     }
 
+    // Refresh relative timestamps every 30s while any visible project or Needs you item is active.
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+
+    val homeNeedsYouList = remember(visiblePairs, routinesByHost, requestSnapshot, answersByHost, nowMs) {
+        val hostInputs = visiblePairs.map { (h, st) ->
+            HomeNeedsYouHostData(
+                hostId = h.id,
+                hostName = st.name,
+                sessions = st.sessions,
+                tasks = st.tasks,
+                bots = st.bots,
+                routines = routinesByHost[h.id].orEmpty(),
+                archivedSessionIds = st.archivedSessions.mapTo(HashSet()) { it.id },
+                isOnline = st.effectiveLinkVisual(nowMs) == HostLinkVisual.Online,
+            )
+        }
+        HomeNeedsYouAggregator.aggregate(
+            hosts = hostInputs,
+            summaryResolver = { hostId, sessionId ->
+                val hostState = allHostStates[hostId]
+                val hostName = hostState?.name
+                val suggestion = requestSnapshot.suggestionFor(hostId, sessionId)
+                if (suggestion != null) {
+                    KettuStrings.tf("Suggests a workflow: %@", suggestion.title ?: suggestion.task)
+                } else {
+                    val ans = answersByHost[hostId]?.get(sessionId) ?: sh.kettu.android.app.SessionAnswers()
+                    val liveBotReqs = hostState?.botRequests.orEmpty()
+                    val ask = requestSnapshot.waitingRequestsFor(hostId, sessionId, ans, liveBotReqs).firstOrNull()
+                    if (ask != null && hostName != null) {
+                        requestHeadline(ask, hostName)
+                    } else {
+                        null
+                    }
+                }
+            },
+            askedAtResolver = { hostId, sessionId ->
+                requestSnapshot.askedAtFor(hostId, sessionId)
+            },
+            isAnsweredResolver = { hostId, sessionId ->
+                val ans = answersByHost[hostId]?.get(sessionId)
+                if (ans == null) {
+                    false
+                } else {
+                    val liveBotReqs = allHostStates[hostId]?.botRequests.orEmpty()
+                    requestSnapshot.allAnsweredHere(hostId, sessionId, ans, liveBotReqs)
+                }
+            },
+            taskSummaryResolver = { hostId, task ->
+                val view = requestSnapshot.taskViewFor(hostId, task.id)
+                val need = view?.needs?.lastOrNull {
+                    it !is sh.kettu.kit.model.TaskNeed.Asking && it !is sh.kettu.kit.model.TaskNeed.Unknown
+                }
+                val connected = allHostStates[hostId]?.effectiveLinkVisual(nowMs) == HostLinkVisual.Online
+                taskNeedSummaryLine(need, view, task, connected)
+            },
+        )
+    }
+
     val isEmpty = remember(allHosts, allHostStates) {
         val anyLoaded = allHosts.isEmpty() || allHostStates.values.any { it.loaded }
         val nothingAnywhere = allHosts.all { h ->
@@ -327,6 +395,7 @@ fun HomeScreen(
             buildHostHomeTree(h, st).isEmpty() &&
                 st.bots.isEmpty() &&
                 st.waitingBotWorkSessions.isEmpty() &&
+                st.waitingBotMainSessions.isEmpty() &&
                 st.projects.none { it.archivedAt == null }
         }
         anyLoaded && nothingAnywhere
@@ -352,10 +421,8 @@ fun HomeScreen(
         openedSwipeKey = null
     }
 
-    // Refresh relative timestamps every 30s while any visible project is waiting or running.
-    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    val anyLiveActivity = remember(snapshot.allDisplayedItems) {
-        snapshot.allDisplayedItems.any { p ->
+    val anyLiveActivity = remember(snapshot.allDisplayedItems, homeNeedsYouList) {
+        homeNeedsYouList.isNotEmpty() || snapshot.allDisplayedItems.any { p ->
             val l = p.line
             (l is HomeProject.Line.Waiting || l is HomeProject.Line.Running) &&
                 p.hostState.effectiveLinkVisual() == HostLinkVisual.Online
@@ -470,8 +537,37 @@ fun HomeScreen(
         }
     }
     val runningAgents = remember(runningNodes) { runningNodes.flatMap { it.runningAgents } }
-    val readyCount = remember(visibleNodes) {
-        visibleNodes.count { classifyOverviewBucket(it) == OverviewBucket.Ready }
+    val nextReadyExpiryMs = remember(visibleNodes, visibleOutputsByHost, nowMs) {
+        nextOverviewReadyExpiryMs(visibleNodes, visibleOutputsByHost, nowMs)
+    }
+    LaunchedEffect(visibleNodes) {
+        val current = System.currentTimeMillis()
+        if (abs(current - nowMs) >= 1_000L) {
+            nowMs = current
+        }
+    }
+    LaunchedEffect(nextReadyExpiryMs) {
+        val expiry = nextReadyExpiryMs ?: return@LaunchedEffect
+        while (true) {
+            val remaining = expiry - System.currentTimeMillis()
+            if (remaining <= 0L) {
+                nowMs = System.currentTimeMillis()
+                break
+            }
+            delay(minOf(remaining, 30_000L))
+            val current = System.currentTimeMillis()
+            if (current >= expiry) {
+                nowMs = current
+                break
+            }
+        }
+    }
+    val readyCount = remember(visibleNodes, visibleOutputsByHost, nowMs) {
+        computeOverviewReadyCountForNodes(
+            nodes = visibleNodes,
+            outputsByHost = visibleOutputsByHost,
+            nowMs = nowMs,
+        )
     }
 
     val reachingPairs = remember(visiblePairs) {
@@ -645,14 +741,20 @@ fun HomeScreen(
 
     val allowProjectDrag = appState.homeProjectSort == HomeProjectSort.CUSTOM
 
-    LazyColumn(
-        state = listState,
-        userScrollEnabled = reorderState.draggingItemKey == null,
+    Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(colors.app),
-        contentPadding = PaddingValues(top = topBarOverlayPad + 6.dp, bottom = bottomPad),
+            .then(if (transparentBackground) Modifier else Modifier.background(colors.app)),
     ) {
+        if (!transparentBackground) {
+            ThemeBackgroundLayer(region = KettuThemeBackgroundRegion.WINDOW)
+        }
+        LazyColumn(
+            state = listState,
+            userScrollEnabled = reorderState.draggingItemKey == null,
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(top = topBarOverlayPad + 6.dp, bottom = bottomPad),
+        ) {
         if (topHeaderContent != null) {
             item(key = "home_sidebar_sections", contentType = "home_sidebar_sections") {
                 topHeaderContent()
@@ -700,6 +802,17 @@ fun HomeScreen(
                     )
                 }
             }
+        }
+
+        // 1.5 Aggregated "Needs you" section (regular waiting sessions + waiting Bot main sessions)
+        if (homeNeedsYouList.isNotEmpty()) {
+            homeNeedsYouItems(
+                items = homeNeedsYouList,
+                hostsById = hostsById,
+                several = several,
+                nowMs = nowMs,
+                onOpen = onNavigate,
+            )
         }
 
         // 2. Collapsible cross-computer Bots strip with direct hold-and-drag reorder in place
@@ -1106,6 +1219,7 @@ fun HomeScreen(
                 }
             }
         }
+    }
     }
 
     // Per-host picker when opening "Archived sessions" across multiple computers
@@ -2473,7 +2587,7 @@ private fun LazyListScope.homeDrilldownProjectItems(
     val orderedUnpinned = reorderState.orderedForGroup(unpinnedGroupKey, unpinnedBase) { it.id }
     val pinnedKeys = orderedPinned.map { it.id }
     val unpinnedKeys = orderedUnpinned.map { it.id }
-    val combined = noProjects + orderedPinned + orderedUnpinned
+    val combined = LazyListKeyUtils.deduplicateByKey(noProjects + orderedPinned + orderedUnpinned) { it.id }
 
     items(
         items = combined,

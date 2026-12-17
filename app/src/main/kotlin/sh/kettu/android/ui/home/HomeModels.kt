@@ -19,6 +19,7 @@ import sh.kettu.android.theme.AgentMark
 import sh.kettu.android.theme.Palette
 import sh.kettu.android.ui.common.DashedFolderMark
 import sh.kettu.android.ui.common.KettuRaise
+import sh.kettu.android.ui.common.LazyListKeyUtils
 import sh.kettu.android.ui.common.ProjectIconMark
 import sh.kettu.android.ui.common.SegmentStepState
 import sh.kettu.android.ui.common.kettuRaised
@@ -314,7 +315,9 @@ internal data class HomeProject(
             state: HostUiState,
             tree: List<HomeNode>,
         ): List<HomeProject> {
-            val activeProjects = state.projects.filter { it.archivedAt == null }
+            val activeProjects = LazyListKeyUtils.deduplicateByKey(
+                state.projects.filter { it.archivedAt == null },
+            ) { it.path }
             val activePaths = activeProjects.mapTo(HashSet()) { it.path }
             val folderToOwner = HashMap<String, String>()
             for (project in activeProjects) {

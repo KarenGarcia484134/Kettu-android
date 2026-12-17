@@ -22,6 +22,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonObject
 import sh.kettu.android.ui.common.HostLinkVisual
+import sh.kettu.android.ui.marketplace.MarketplaceStateHolder
 import sh.kettu.kit.account.DaemonDelegationMode
 import sh.kettu.kit.client.BotScreens
 import sh.kettu.kit.client.HostClient
@@ -112,6 +113,7 @@ import sh.kettu.kit.client.readBotAvatar
 import sh.kettu.kit.client.restartToUpdate
 import sh.kettu.kit.client.retryPendingBotRequest
 import sh.kettu.kit.client.sendBotMain
+import sh.kettu.kit.client.sessionOutputs
 import sh.kettu.kit.client.setBotPaused
 import sh.kettu.kit.client.startBotChannelPairing
 import sh.kettu.kit.client.tasks
@@ -129,7 +131,10 @@ import sh.kettu.kit.model.AgentOptions
 import sh.kettu.kit.model.AgentProviderRouting
 import sh.kettu.kit.model.AgentProvidersConfig
 import sh.kettu.kit.model.AgentStatus
+import sh.kettu.kit.model.ConfigOption
 import sh.kettu.kit.model.HostModelProvider
+import sh.kettu.kit.model.ProviderModel
+import sh.kettu.kit.model.ProviderModelSource
 import sh.kettu.kit.model.ProviderProtocol
 import sh.kettu.kit.model.SessionProviderView
 import sh.kettu.kit.model.BotAvatar
@@ -191,6 +196,7 @@ import sh.kettu.kit.model.ProjectIcon
 import sh.kettu.kit.model.QuestionAnswer
 import sh.kettu.kit.model.SessionAttention
 import sh.kettu.kit.model.SessionDraft
+import sh.kettu.kit.model.SessionOutputs
 import sh.kettu.kit.model.SessionSummary
 import sh.kettu.kit.model.TaskSummary
 import sh.kettu.kit.model.ThreadEntry
@@ -216,6 +222,8 @@ import sh.kettu.kit.remote.KnownHost
 import sh.kettu.kit.remote.OwnRelay
 import sh.kettu.kit.remote.OwnRelayEndpoint
 import sh.kettu.kit.remote.Relay
+import sh.kettu.kit.remote.RelayGroup
+import sh.kettu.kit.remote.RelayPolicy
 import sh.kettu.kit.remote.RelayProblem
 import sh.kettu.kit.remote.RelayRegionService
 import sh.kettu.kit.remote.RemoteChannel
@@ -247,12 +255,18 @@ data class HostUiState(
     val ownRelayName: String? = null,
     /** Whether the configured owner-hosted relay endpoint carries a TLS SPKI certificate pin. */
     val ownRelayPinned: Boolean = false,
-    /** Whether this host can also be reached through official Kettu relays. */
+    /** All configured self-hosted relays advertised by this host (0..5). */
+    val ownRelays: List<OwnRelayEndpoint> = emptyList(),
+    /** Cloud relay groups advertised by this host (`official` and/or `community`), or null for legacy hosts. */
+    val relayGroups: List<RelayGroup>? = null,
+    /** Host-advertised relay routing policy (`priority` / `auto` + ordered slots), or null for legacy hosts. */
+    val relayPolicy: RelayPolicy? = null,
+    /** Whether this host can also be reached through Kettu cloud relays. */
     val usesKettuRelay: Boolean = true,
     /** Whether the official relay can currently be used for this host (host supports + account signed in + toggle on). */
     val officialRelayActive: Boolean = usesKettuRelay,
-    /** Per-host relay route preference (auto, own, or official). */
-    val relayRoutePreference: HostRelayPreference = HostRelayPreference.AUTO,
+    /** Per-host relay route override (`follow`, `auto`, `prefer:*`, or legacy `own`/`official`). */
+    val relayRoutePreference: HostRelayPreference = HostRelayPreference.FOLLOW,
     /** Direct LAN/VPN addresses last reported by this host. */
     val directAddresses: List<DirectAddress> = emptyList(),
     /** 最近一次连接失败或离线时的中继归因。 */
@@ -321,9 +335,17 @@ data class HostUiState(
     /** Flattened list of `(plugin, mentionSource)` pairs available for composer `@` search. */
     val pluginMentionSources: List<Pair<PluginRefSource, PluginMentionDecl>>
         get() = pluginRefSources.flatMap { plugin -> plugin.mentions.map { plugin to it } }
-    /** True when both an official Kettu relay and an owner-hosted relay are available for this host. */
+    /** True when both a cloud relay and at least one owner-hosted relay are available for this host. */
     val hasDualRelay: Boolean
-        get() = ownRelay != null && usesKettuRelay
+        get() = (ownRelay != null || ownRelays.isNotEmpty()) && usesKettuRelay
+
+    /** True when this host advertises multi-relay combinations, groups, or routing policy. */
+    val hasMultiRelay: Boolean
+        get() = ownRelays.size >= 2 || relayPolicy != null || relayGroups != null || hostDetails?.multiRelay == true
+
+    /** True when this host offers more than one selectable relay route (multi-relay, dual-relay, or multi-group). */
+    val hasConfigurableRoutes: Boolean
+        get() = hasMultiRelay || hasDualRelay || (relayGroups?.size ?: 0) >= 2
 
     /** Current direct LAN/VPN address if connected directly, or the first saved direct address. */
     val primaryDirectAddress: DirectAddress?
@@ -356,6 +378,124 @@ data class HostUiState(
     /** Looks up a Bot by id. */
     fun bot(botId: String): BotView? = bots.firstOrNull { it.id == botId }
 
+    fun agentProviderConfig(agentId: String): AgentProvidersConfig =
+        agentProviders[agentId] ?: AgentProvidersConfig()
+
+    fun isOfficialDisabled(agentId: String): Boolean =
+        AgentProviderRouting.supportsModelProviders(agentId) &&
+            agentProviderConfig(agentId).isOfficialDisabled
+
+    fun boundProviders(agentId: String): List<HostModel.BoundProvider> {
+        if (!AgentProviderRouting.supportsModelProviders(agentId)) return emptyList()
+        val byId = providers.associateBy { it.id }
+        val config = agentProviderConfig(agentId)
+        val out = mutableListOf<HostModel.BoundProvider>()
+        for (binding in config.bindings) {
+            val provider = byId[binding.providerId] ?: continue
+            val proto = AgentProviderRouting.resolveRoute(agentId, provider, binding).upstreamProtocolOrNull ?: continue
+            out.add(HostModel.BoundProvider(provider = provider, protocol = proto, mainModel = binding.mainModel))
+        }
+        return out
+    }
+
+    fun defaultProviderView(agentId: String): SessionProviderView? {
+        val boundList = boundProviders(agentId)
+        if (boundList.isEmpty()) return null
+
+        fun pickFrom(bound: HostModel.BoundProvider, preferredModel: String?): SessionProviderView? {
+            val model = preferredModel?.takeIf { it.isNotBlank() }
+                ?: bound.mainModel.takeIf { it.isNotBlank() }
+                ?: bound.provider.models.firstOrNull { it.enabled && it.missingUpstream != true }?.id
+                ?: bound.provider.models.firstOrNull { it.enabled }?.id
+                ?: bound.provider.models.firstOrNull()?.id
+                ?: return null
+            return SessionProviderView(
+                providerId = bound.provider.id,
+                model = model,
+                protocol = bound.protocol,
+            )
+        }
+
+        val selection = agentProviderConfig(agentId).defaultSelection
+        if (selection != null && selection.isProvider) {
+            val matched = selection.providerId?.let { id -> boundList.firstOrNull { it.provider.id == id } }
+            if (matched != null) {
+                pickFrom(matched, selection.model)?.let { return it }
+            }
+        }
+
+        if (isOfficialDisabled(agentId)) {
+            for (bound in boundList) {
+                pickFrom(bound, null)?.let { return it }
+            }
+        }
+        return null
+    }
+
+    /**
+     * Builds selectable model choices for config pickers (e.g. Bot settings): bound Model API
+     * models (encoded with `kettu-provider:...`) followed by official models unless `officialDisabled` is set.
+     */
+    fun selectableModelChoices(agentId: String): List<ConfigOption.Choice> = buildList {
+        for (bound in boundProviders(agentId)) {
+            val enabled = bound.provider.models.filter { it.enabled }
+            val candidates = (if (enabled.isNotEmpty()) enabled else bound.provider.models).toMutableList()
+            if (candidates.isEmpty() && bound.mainModel.isNotBlank()) {
+                candidates.add(
+                    ProviderModel(
+                        id = bound.mainModel,
+                        enabled = true,
+                        source = ProviderModelSource.CUSTOM,
+                    ),
+                )
+            }
+            for (entry in candidates) {
+                val encoded = AgentProviderRouting.encodeProviderModelChoice(bound.provider.id, entry.id)
+                val display = AgentProviderRouting.displayModelName(entry.id, entry.name)
+                add(
+                    ConfigOption.Choice(
+                        value = encoded,
+                        name = "$display · ${bound.provider.name}",
+                        description = bound.provider.name,
+                    ),
+                )
+            }
+        }
+        if (!isOfficialDisabled(agentId)) {
+            val official = agentOptions
+                .firstOrNull { it.agentId == agentId }
+                ?.config
+                ?.firstOrNull { it.category == ConfigOption.Category.MODEL && !it.isBoolean }
+                ?.choices
+                .orEmpty()
+            addAll(official)
+        }
+    }
+
+    /** Formats a stored model value (official id or `kettu-provider:...`) for display. */
+    fun formatModelChoiceLabel(agentId: String, rawValue: String?): String? {
+        val trimmed = rawValue?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val decoded = AgentProviderRouting.decodeProviderModelChoice(trimmed)
+        if (decoded != null) {
+            val (providerId, modelId) = decoded
+            val prov = providers.firstOrNull { it.id == providerId }
+            val display = AgentProviderRouting.displayModelName(
+                modelId,
+                prov?.models?.firstOrNull { it.id == modelId }?.name,
+            )
+            val provName = prov?.name?.takeIf { it.isNotBlank() }
+            return if (provName != null) "$display · $provName" else display
+        }
+        return agentOptions
+            .firstOrNull { it.agentId == agentId }
+            ?.config
+            ?.firstOrNull { it.category == ConfigOption.Category.MODEL && !it.isBoolean }
+            ?.choices
+            ?.firstOrNull { it.value == trimmed }
+            ?.name
+            ?: trimmed
+    }
+
     /** True when the host refused this device because its Kettu desktop version must be updated. */
     val needsKettuUpdate: Boolean
         get() = closingReason == ClosingReason.UPDATE_HOST && linkVisual != HostLinkVisual.Online
@@ -364,6 +504,16 @@ data class HostUiState(
     val waitingBotWorkSessions: List<SessionSummary> by lazy(LazyThreadSafetyMode.PUBLICATION) {
         sessions.filter {
             it.isBotWork &&
+                it.prepared == null &&
+                !isSessionArchived(it.id) &&
+                (it.permissionCount > 0 || it.attention == SessionAttention.PERMISSION)
+        }
+    }
+
+    /** Active non-archived Bot main sessions waiting for user approval or input. */
+    val waitingBotMainSessions: List<SessionSummary> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        sessions.filter {
+            it.isBotMain &&
                 it.prepared == null &&
                 !isSessionArchived(it.id) &&
                 (it.permissionCount > 0 || it.attention == SessionAttention.PERMISSION)
@@ -646,6 +796,11 @@ class HostModel(
     /** 按 HostUiState 引用精确命中的单槽首页树与项目派生缓存，供首页、顶栏与弹窗共享复用。 */
     @Volatile
     internal var homeDerivedCache: Any? = null
+    /** Retained per-host Marketplace UI state and fetched list caches across detail navigation. */
+    internal val marketplaceState = MarketplaceStateHolder()
+    /** Shared per-host reactive cache of `sessions.outputs` for Overview, Home, and top-bar badges. */
+    internal val sessionOutputsCache = SessionOutputsCache(nowMs = nowMs)
+    val sessionOutputs: StateFlow<Map<String, SessionOutputs>> get() = sessionOutputsCache.outputs
     val remote: RemoteChannel? = channel as? RemoteChannel
     val client = HostClient(channel)
     val terminals = TerminalClient(channel)
@@ -675,6 +830,7 @@ class HostModel(
     internal var sessionsRevision: Long? = null
         private set
     private var hasLiveLists = false
+    private var hasLiveTasks = false
     private var lastListsSyncAtMs = 0L
     /** 最近一次收到远端全量刷新或列表类实时事件的时间戳（毫秒），独立于前台全量刷新保鲜窗口。 */
     private var lastLiveSignalAtMs = 0L
@@ -725,23 +881,28 @@ class HostModel(
         main: String,
         snapshot: RelayRegionService.Snapshot = currentRegionSnapshot(),
     ): Boolean =
-        relay != null && relay.officialUrls(main) { isOfficialOrigin(it, main, snapshot) }.isNotEmpty()
+        relay != null && relay.hasCloudRelays(main) { isOfficialOrigin(it, main, snapshot) }
 
-    /** Owner-hosted relay endpoint configured on this computer, if any. */
-    val ownRelayEndpoint: OwnRelayEndpoint?
+    /** All owner-hosted relay endpoints configured on this computer (0..5). */
+    val ownRelayEndpoints: List<OwnRelayEndpoint>
         get() {
             val main = currentRelayMain()
-            return currentKnownHost.relay?.ownEndpoint(main) { isOfficialOrigin(it, main) }
+            return currentKnownHost.relay?.ownEndpoints(main) { isOfficialOrigin(it, main) } ?: emptyList()
         }
 
-    /** True when this host uses an owner-hosted relay exclusively (no official relay URLs). */
+    /** Primary owner-hosted relay endpoint configured on this computer, if any. */
+    val ownRelayEndpoint: OwnRelayEndpoint?
+        get() = ownRelayEndpoints.firstOrNull()
+
+    /** True when this host uses owner-hosted relays exclusively (no cloud relay URLs or groups). */
     val isOwnRelay: Boolean
         get() {
             val main = currentRelayMain()
             return currentKnownHost.relay?.isOwn(main) { isOfficialOrigin(it, main) } == true
         }
 
-    private val initialOwnEndpoint: OwnRelayEndpoint? = ownRelayEndpoint
+    private val initialOwnEndpoints: List<OwnRelayEndpoint> = ownRelayEndpoints
+    private val initialOwnEndpoint: OwnRelayEndpoint? = initialOwnEndpoints.firstOrNull()
     private val initialOwnOrigin: String? = initialOwnEndpoint?.url
     private val initialUsesKettu: Boolean = usesOfficialRelay(currentKnownHost.relay, currentRelayMain())
 
@@ -784,6 +945,9 @@ class HostModel(
             ownRelay = initialOwnOrigin,
             ownRelayName = initialOwnOrigin?.let { OwnRelay.name(it) },
             ownRelayPinned = !initialOwnEndpoint?.pin.isNullOrBlank(),
+            ownRelays = initialOwnEndpoints,
+            relayGroups = currentKnownHost.relay?.groups,
+            relayPolicy = currentKnownHost.relay?.policy,
             usesKettuRelay = initialUsesKettu,
             officialRelayActive = computeOfficialRelayActive(initialUsesKettu),
             relayRoutePreference = currentKnownHost.relayRoutePreference,
@@ -804,6 +968,37 @@ class HostModel(
 
     val isOnline: Boolean
         get() = _state.value.linkVisual == HostLinkVisual.Online
+
+    /** Records externally fetched [SessionOutputs] into this host's shared reactive cache. */
+    internal fun recordSessionOutputs(
+        sessionId: String,
+        outputs: SessionOutputs,
+        sessionUpdatedAt: Double = _state.value.session(sessionId)?.updatedAt ?: Double.NaN,
+    ) {
+        sessionOutputsCache.put(sessionId, outputs, sessionUpdatedAt)
+    }
+
+    /**
+     * Ensures [SessionOutputs] for [sessionId] is loaded into [sessionOutputs] when online and stale
+     * (or when [force] is true), coalescing concurrent calls on this host's coroutine scope.
+     */
+    internal suspend fun fetchSessionOutputsIfNeeded(
+        sessionId: String,
+        sessionUpdatedAt: Double,
+        force: Boolean = false,
+        maxAgeMs: Long? = null,
+    ): SessionOutputs? {
+        if (!isOnline) return sessionOutputsCache.outputs.value[sessionId]
+        return sessionOutputsCache.fetchIfNeeded(
+            sessionId = sessionId,
+            sessionUpdatedAt = sessionUpdatedAt,
+            force = force,
+            maxAgeMs = maxAgeMs,
+            scope = scope,
+        ) {
+            client.sessionOutputs(sessionId)
+        }
+    }
 
     /** 本主机是否已完成至少一次远端在线列表同步（用于区分冷启动磁盘离线缓存与实时权威快照）。 */
     val hasLiveListsSnapshot: Boolean
@@ -838,7 +1033,8 @@ class HostModel(
             snapshotFlow.collect { snapshot ->
                 val main = currentRelayMain()
                 val hostRelay = currentKnownHost.relay
-                val ownEndpoint = hostRelay?.ownEndpoint(main) { isOfficialOrigin(it, main, snapshot) }
+                val ownEndpoints = hostRelay?.ownEndpoints(main) { isOfficialOrigin(it, main, snapshot) } ?: emptyList()
+                val ownEndpoint = ownEndpoints.firstOrNull()
                 val ownOrigin = ownEndpoint?.url
                 val usesOfficial = usesOfficialRelay(hostRelay, main, snapshot)
                 _state.update { cur ->
@@ -846,6 +1042,9 @@ class HostModel(
                         ownRelay = ownOrigin,
                         ownRelayName = ownOrigin?.let { OwnRelay.name(it) },
                         ownRelayPinned = !ownEndpoint?.pin.isNullOrBlank(),
+                        ownRelays = ownEndpoints,
+                        relayGroups = hostRelay?.groups,
+                        relayPolicy = hostRelay?.policy,
                         usesKettuRelay = usesOfficial,
                         officialRelayActive = computeOfficialRelayActive(usesOfficial),
                     )
@@ -1008,6 +1207,7 @@ class HostModel(
                     )
                 }
                 lastReportedShownIds = null
+                sessionOutputsCache.invalidateStamps()
                 botScreens.reconnected()
                 deviceListWatcher.reconnected()
                 clearUnreadForVisibleBots()
@@ -1066,7 +1266,8 @@ class HostModel(
             ch.hostState.collect { h ->
                 val main = currentRelayMain()
                 val snapshot = currentRegionSnapshot()
-                val ownEndpoint = h.relay?.ownEndpoint(main) { isOfficialOrigin(it, main, snapshot) }
+                val ownEndpoints = h.relay?.ownEndpoints(main) { isOfficialOrigin(it, main, snapshot) } ?: emptyList()
+                val ownEndpoint = ownEndpoints.firstOrNull()
                 val ownOrigin = ownEndpoint?.url
                 val usesOfficial = usesOfficialRelay(h.relay, main, snapshot)
                 _state.update { cur ->
@@ -1079,6 +1280,9 @@ class HostModel(
                         ownRelay = ownOrigin,
                         ownRelayName = ownOrigin?.let { OwnRelay.name(it) },
                         ownRelayPinned = !ownEndpoint?.pin.isNullOrBlank(),
+                        ownRelays = ownEndpoints,
+                        relayGroups = h.relay?.groups,
+                        relayPolicy = h.relay?.policy,
                         usesKettuRelay = usesOfficial,
                         officialRelayActive = computeOfficialRelayActive(usesOfficial),
                         relayRoutePreference = h.relayRoutePreference,
@@ -1200,12 +1404,14 @@ class HostModel(
                     browserTabsTracker.resetForConnectionChange()
                     sessionsRevision = null
                     hasLiveLists = false
+                    hasLiveTasks = false
                     lastListsSyncAtMs = 0L
                     lastLiveSignalAtMs = 0L
                     stayedOnlineSinceSync = false
                     shownSessionIds.clear()
                     lastReportedShownIds = null
                     sessionModels.clear()
+                    sessionOutputsCache.clear()
                     _state.update {
                         it.copy(
                             browserTabsBySession = emptyMap(),
@@ -1221,6 +1427,7 @@ class HostModel(
             }
             is ChannelMessage.Resync -> {
                 stayedOnlineSinceSync = false
+                sessionOutputsCache.invalidateStamps()
                 scheduleRefresh()
                 sessionModels.values.toList().forEach { model ->
                     runCatching { model.resync() }
@@ -1261,6 +1468,7 @@ class HostModel(
                     is HostEventMessage.MarketConnectionChanged,
                     is HostEventMessage.ProvidersChanged,
                     is HostEventMessage.AgentProvidersChanged,
+                    is HostEventMessage.AgentInboxChanged,
                     is HostEventMessage.Other,
                     -> false
                 }
@@ -1283,6 +1491,18 @@ class HostModel(
                 if (parsed is HostEventMessage.BotTargetsChanged || parsed is HostEventMessage.BotHostOnline) {
                     scope.launch { refreshBotTargets() }
                 }
+                if (parsed is HostEventMessage.MarketConnectionChanged) {
+                    marketplaceState.applyConnectionChange(
+                        serverId = parsed.change.serverId,
+                        connection = parsed.change.connection,
+                    )
+                }
+                if (parsed is HostEventMessage.McpCheckChanged || parsed is HostEventMessage.McpToolsChanged) {
+                    marketplaceState.markInstalledDirty()
+                }
+                if (parsed is HostEventMessage.AgentInboxChanged) {
+                    app?.agentInbox?.receive(id, parsed.payload)
+                }
                 if (affectsLists) {
                     listEventRevision += 1L
                     if (isOnline) {
@@ -1298,9 +1518,21 @@ class HostModel(
                     } else {
                         parsed
                     }
+                    val preparedBefore = hostCache.prepared?.id
                     hostCache.apply(effectiveEvent)
+                    if (preparedBefore != null && hostCache.prepared == null) {
+                        preparedKey = null
+                    }
                     publishCache()
                     persistLists()
+                }
+                if (parsed is HostEventMessage.TaskChanged) {
+                    app?.requests?.onTaskChanged(id, parsed.task)
+                    app?.taskScreenState?.syncTaskSummary(TaskRef(id, parsed.task.id), parsed.task)
+                }
+                if (parsed is HostEventMessage.TaskRemoved) {
+                    app?.requests?.evictTask(id, parsed.taskId)
+                    app?.taskScreenState?.removeTask(TaskRef(id, parsed.taskId))
                 }
                 if (parsed is HostEventMessage.SessionSummaryUpdated) {
                     val eventRev = parsed.rev
@@ -1318,6 +1550,7 @@ class HostModel(
                         sessionsRevision = maxOf(currentRev, eventRev)
                     }
                     sessionModels.remove(parsed.sessionId)
+                    sessionOutputsCache.remove(parsed.sessionId)
                     browserTabsTracker.removeSession(parsed.sessionId)
                     _state.update { cur ->
                         cur.copy(
@@ -1358,6 +1591,7 @@ class HostModel(
                         ?.get("event")
                         ?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content }
                     if (otherEventName == "plugins.changed") {
+                        marketplaceState.markInstalledDirty()
                         scope.launch { refreshPluginRefs() }
                         scope.launch { refreshKettuCommands() }
                     }
@@ -1451,6 +1685,7 @@ class HostModel(
 
         // Replace only sections that succeeded; preserve existing data for any failed RPC.
         val keepPrepared = stayedOnlineSinceSync && isOnline
+        val preparedBefore = hostCache.prepared?.id
         fetched.sessions.onSuccess { result ->
             when (result) {
                 is SessionsFetchResult.Delta -> {
@@ -1463,6 +1698,7 @@ class HostModel(
                     )
                     if (!delta.full && delta.removed.isNotEmpty()) {
                         var shownChanged = false
+                        sessionOutputsCache.removeAll(delta.removed)
                         for (removedId in delta.removed) {
                             sessionModels.remove(removedId)
                             if (shownSessionIds.remove(removedId)) shownChanged = true
@@ -1470,6 +1706,9 @@ class HostModel(
                             app?.notifications?.cancelForSession(id, removedId)
                         }
                         if (shownChanged) syncShownSessions()
+                    }
+                    if (delta.full) {
+                        sessionOutputsCache.retainAll(hostCache.summaries.keys)
                     }
                     // Reset baseline on full=true (handles host restarts with smaller revisions and legacy rev=0).
                     sessionsRevision = if (delta.full) {
@@ -1480,15 +1719,22 @@ class HostModel(
                 }
                 is SessionsFetchResult.Legacy -> {
                     hostCache.loadSessions(result.data.sessions, clearPrepared = !keepPrepared)
+                    sessionOutputsCache.retainAll(hostCache.summaries.keys)
                     sessionsRevision = null
                 }
             }
+        }
+        if (preparedBefore != null && hostCache.prepared == null) {
+            preparedKey = null
         }
         fetched.projects.onSuccess { hostCache.loadProjects(it) }
         fetched.noProject.onSuccess { hostCache.loadNoProject(it) }
         fetched.agents.onSuccess { hostCache.loadAgents(it) }
         fetched.options.onSuccess { hostCache.loadAgentOptions(it) }
-        fetched.tasks.onSuccess { hostCache.loadTasks(it) }
+        fetched.tasks.onSuccess {
+            hasLiveTasks = true
+            hostCache.loadTasks(it)
+        }
         fetched.bots.onSuccess {
             hostCache.loadBots(it)
             if (isOnline) {
@@ -1514,7 +1760,18 @@ class HostModel(
         lastLiveSignalAtMs = maxOf(lastLiveSignalAtMs, syncedAt)
         stayedOnlineSinceSync = isOnline
         publishCache()
+        if (fetched.tasks.isSuccess) {
+            val liveTasks = hostCache.tasks
+            app?.requests?.reconcileHostTasks(id, liveTasks)
+            app?.taskScreenState?.reconcileHostTasks(id, liveTasks)
+        }
+        if (fetched.tasks.isSuccess || fetched.sessions.isSuccess) {
+            sessionModels.values.toList().forEach { model ->
+                runCatching { model.onHostTasksSynced() }
+            }
+        }
         persistLists()
+        app?.agentInbox?.scheduleLoad(this)
         runCatching { app?.syncWidgetsAndLiveNotifications() }
     }
 
@@ -1562,35 +1819,19 @@ class HostModel(
         _state.value.providers.firstOrNull { it.id == providerId }
 
     fun agentProviderConfig(agentId: String): AgentProvidersConfig =
-        _state.value.agentProviders[agentId] ?: AgentProvidersConfig()
+        _state.value.agentProviderConfig(agentId)
 
-    fun boundProviders(agentId: String): List<BoundProvider> {
-        if (!AgentProviderRouting.supportsModelProviders(agentId)) return emptyList()
-        val byId = _state.value.providers.associateBy { it.id }
-        val config = agentProviderConfig(agentId)
-        val out = mutableListOf<BoundProvider>()
-        for (binding in config.bindings) {
-            val provider = byId[binding.providerId] ?: continue
-            val proto = AgentProviderRouting.resolveRoute(agentId, provider, binding).upstreamProtocolOrNull ?: continue
-            out.add(BoundProvider(provider = provider, protocol = proto, mainModel = binding.mainModel))
-        }
-        return out
-    }
+    fun isOfficialDisabled(agentId: String): Boolean =
+        _state.value.isOfficialDisabled(agentId)
 
-    fun defaultProviderView(agentId: String): SessionProviderView? {
-        val selection = agentProviderConfig(agentId).defaultSelection ?: return null
-        if (!selection.isProvider) return null
-        val providerId = selection.providerId ?: return null
-        val bound = boundProviders(agentId).firstOrNull { it.provider.id == providerId } ?: return null
-        val model = selection.model?.takeIf { it.isNotBlank() }
-            ?: bound.mainModel.takeIf { it.isNotBlank() }
-            ?: bound.provider.models.firstOrNull { it.enabled }?.id
-            ?: bound.provider.models.firstOrNull()?.id
-            ?: return null
-        return SessionProviderView(providerId = providerId, model = model, protocol = bound.protocol)
-    }
+    fun boundProviders(agentId: String): List<BoundProvider> =
+        _state.value.boundProviders(agentId)
+
+    fun defaultProviderView(agentId: String): SessionProviderView? =
+        _state.value.defaultProviderView(agentId)
 
     fun rememberAgentModelSelection(agentId: String, choice: AgentDefaultProviderChoice) {
+        if (!choice.isProvider && isOfficialDisabled(agentId)) return
         scope.launch {
             runCatching { client.setAgentDefaultProvider(agentId, choice) }.onSuccess { updated ->
                 if (updated != null) {
@@ -1664,7 +1905,23 @@ class HostModel(
         }
     }
 
+    /** Clears local prepared tracking when the host drops or rejects [sessionId] with `not_found`. */
+    fun invalidatePrepared(sessionId: String) {
+        if (hostCache.prepared?.id == sessionId) {
+            hostCache.clearPrepared()
+            preparedKey = null
+            publishCache()
+        }
+    }
+
     fun sessionSummary(sessionId: String): SessionSummary? = hostCache.summaries[sessionId]
+
+    /** Latest known workflow tasks keyed by task id (from live sync, live events, or offline cache). */
+    internal fun tasksById(): Map<String, TaskSummary> = hostCache.tasks
+
+    /** True once `tasks.list` has succeeded on this connection, making task absence authoritative. */
+    internal val hasAuthoritativeTasks: Boolean
+        get() = hasLiveTasks
 
     /** Whether the session's page is open, which shows it while the app is in front. */
     fun isShowing(sessionId: String): Boolean = sessionModels[sessionId]?.isOnScreen == true
@@ -1928,6 +2185,7 @@ class HostModel(
     fun commitDeleteSession(sessionId: String, token: Double) {
         val removed = hostCache.commitDelete(sessionId, at = token)
         if (removed.isEmpty()) return
+        sessionOutputsCache.removeAll(removed)
         for (sid in removed) {
             sessionModels.remove(sid)
             shownSessionIds.remove(sid)
@@ -1944,6 +2202,7 @@ class HostModel(
     fun deleteSessionNow(sessionId: String): Double {
         val token = System.nanoTime().toDouble()
         val removed = hostCache.deleteNow(sessionId, at = token)
+        sessionOutputsCache.removeAll(removed)
         for (sid in removed) {
             sessionModels.remove(sid)
             shownSessionIds.remove(sid)
@@ -1989,6 +2248,7 @@ class HostModel(
     /** Commits removal of a held workflow task once the dust sweep passes the row. */
     fun commitDeleteTask(taskId: String, token: Double) {
         val steps = hostCache.commitDeleteTask(taskId, at = token)
+        sessionOutputsCache.removeAll(steps)
         for (sid in steps) {
             sessionModels.remove(sid)
             shownSessionIds.remove(sid)
@@ -2004,6 +2264,7 @@ class HostModel(
     fun deleteTaskNow(taskId: String): Double {
         val token = System.nanoTime().toDouble()
         val steps = hostCache.deleteTaskNow(taskId, at = token)
+        sessionOutputsCache.removeAll(steps)
         for (sid in steps) {
             sessionModels.remove(sid)
             shownSessionIds.remove(sid)

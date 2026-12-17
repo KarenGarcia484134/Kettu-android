@@ -232,6 +232,7 @@ internal fun TerminalCanvasView(
     onGridSizeChanged: (cols: Int, rows: Int) -> Unit,
     onCopyVisibleText: (String) -> Unit,
     modifier: Modifier = Modifier,
+    onTap: (() -> Unit)? = null,
     caretBg: Color? = null,
     ansiRemap: Map<Int, Int> = emptyMap(),
     customTypeface: Typeface? = null,
@@ -298,6 +299,7 @@ internal fun TerminalCanvasView(
     val latestOnScrollChange by rememberUpdatedState(onScrollOffsetChange)
     val latestOnGridChanged by rememberUpdatedState(onGridSizeChanged)
     val latestOnCopy by rememberUpdatedState(onCopyVisibleText)
+    val latestOnTap by rememberUpdatedState(onTap)
 
     // 容器宽高或字号变化时重新计算精确 (cols, rows) 并上报
     LaunchedEffect(containerSize, metrics) {
@@ -345,6 +347,7 @@ internal fun TerminalCanvasView(
             }
             .pointerInput(Unit) {
                 detectTapGestures(
+                    onTap = { latestOnTap?.invoke() },
                     onLongPress = {
                         val plain = latestSnapshot.toPlainText()
                         if (plain.isNotBlank()) {

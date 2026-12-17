@@ -1162,17 +1162,24 @@ class ConnectionRelayP0Test {
                 assertNotNull(service.token())
                 service.seedHostRegions(saved.id, listOf(hkOrigin, shOrigin))
 
-                // Per-host OWN returns only own endpoint.
-                val ownOnly = service.rankedEndpoints(saved.id, dualRelay, includeOfficial = true, routePreference = HostRelayPreference.OWN)
-                assertEquals(listOf(RelayEndpoint(own.url, own.pin, sendsToken = false)), ownOnly)
+                // Per-host OWN prioritizes own endpoint at tier 0 while retaining cloud fallback at higher tier.
+                val ownFirst = service.rankedEndpoints(saved.id, dualRelay, includeOfficial = true, routePreference = HostRelayPreference.OWN)
+                assertTrue(ownFirst.isNotEmpty())
+                assertEquals(own.url, ownFirst.first().origin)
+                assertFalse(ownFirst.first().sendsToken)
+                assertEquals(0, ownFirst.first().tier)
+                assertTrue(ownFirst.drop(1).all { it.sendsToken && (it.tier ?: 0) >= 1 })
 
-                // Per-host OFFICIAL returns only official endpoints.
-                val officialOnly = service.rankedEndpoints(saved.id, dualRelay, includeOfficial = true, routePreference = HostRelayPreference.OFFICIAL)
-                assertTrue(officialOnly.isNotEmpty())
-                assertTrue(officialOnly.all { it.sendsToken })
-                assertTrue(officialOnly.none { it.origin == own.url })
+                // Per-host OFFICIAL prioritizes cloud endpoints ahead of own fallback.
+                val officialFirst = service.rankedEndpoints(saved.id, dualRelay, includeOfficial = true, routePreference = HostRelayPreference.OFFICIAL)
+                assertTrue(officialFirst.isNotEmpty())
+                assertTrue(officialFirst.first().sendsToken)
+                val ownFallback = officialFirst.last()
+                assertEquals(own.url, ownFallback.origin)
+                assertFalse(ownFallback.sendsToken)
+                assertTrue((officialFirst.first().tier ?: 0) < (ownFallback.tier ?: 0))
 
-                // Per-host AUTO includes both official and own endpoints.
+                // Per-host AUTO includes both official and own endpoints without tier preference.
                 val autoAll = service.rankedEndpoints(saved.id, dualRelay, includeOfficial = true, routePreference = HostRelayPreference.AUTO)
                 assertTrue(autoAll.any { it.origin == own.url && !it.sendsToken })
                 assertTrue(autoAll.any { it.sendsToken })

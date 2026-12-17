@@ -84,6 +84,7 @@ import sh.kettu.kit.model.FailedThemeEntry
 import sh.kettu.kit.model.InstalledTheme
 import sh.kettu.kit.model.KettuThemeConstants
 import sh.kettu.kit.model.KettuThemeMode
+import sh.kettu.kit.model.KettuThemeOptionValue
 import sh.kettu.kit.model.MarketThemePart
 import sh.kettu.kit.model.MarketThemeSummary
 
@@ -400,13 +401,26 @@ internal fun ThemeDiscoverRow(
                     add(KettuStrings.tf("%@ installs", formatCompactInstalls(n)))
                 }
             }.joinToString(" \u00B7 ")
-            Text(
-                text = meta,
-                style = KettuType.facts.copy(fontSize = 12.5.sp),
-                color = colors.ink3,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            if (entry.isPrivate || meta.isNotEmpty()) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (entry.isPrivate) {
+                        MarketPrivateBadge()
+                    }
+                    if (meta.isNotEmpty()) {
+                        Text(
+                            text = meta,
+                            style = KettuType.facts.copy(fontSize = 12.5.sp),
+                            color = colors.ink3,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                    }
+                }
+            }
 
             if (summary != null) {
                 val visibleParts = summary.knownParts.filter { it != MarketThemePart.CSS }.take(4)
@@ -808,6 +822,7 @@ internal fun LazyListScope.installedThemesSectionItems(
     communityInstalled: CommunityInstalled?,
     compactOverview: Boolean,
     reinstallingBroken: Boolean,
+    onOpenTheme: (InstalledTheme) -> Unit,
     onUseTheme: (String) -> Unit,
     onUpdateTheme: (InstalledTheme, String) -> Unit,
     onRemoveTheme: (InstalledTheme) -> Unit,
@@ -892,10 +907,12 @@ internal fun LazyListScope.installedThemesSectionItems(
                     }
                     InstalledThemeRow(
                         installed = installed,
+                        optionValues = themeState.optionValuesFor(installed.id),
                         isActive = themeState.selectedId == installed.id && themeState.brokenActiveTheme == null,
                         isOnline = isOnline,
                         updateVersion = updateVer,
                         updating = listingId != null && themeState.installingListingId == listingId,
+                        onOpen = { onOpenTheme(installed) },
                         onUse = { onUseTheme(installed.id) },
                         onUpdate = if (listingId != null && updateVer != null) {
                             { onUpdateTheme(installed, listingId) }
@@ -989,10 +1006,12 @@ private fun BuiltInKettuThemeRow(
 @Composable
 private fun InstalledThemeRow(
     installed: InstalledTheme,
+    optionValues: Map<String, KettuThemeOptionValue>,
     isActive: Boolean,
     isOnline: Boolean,
     updateVersion: String?,
     updating: Boolean,
+    onOpen: () -> Unit,
     onUse: () -> Unit,
     onUpdate: (() -> Unit)?,
     onRemove: (() -> Unit)?,
@@ -1000,13 +1019,17 @@ private fun InstalledThemeRow(
 ) {
     val colors = Palette.colors
     val pinned = installed.theme.pinnedMode
-    val lightPreview = remember(installed) { ThemePreviewColors.from(installed, dark = false) }
-    val darkPreview = remember(installed) { ThemePreviewColors.from(installed, dark = true) }
+    val lightPreview = remember(installed, optionValues) {
+        ThemePreviewColors.from(installed, dark = false, optionValues = optionValues)
+    }
+    val darkPreview = remember(installed, optionValues) {
+        ThemePreviewColors.from(installed, dark = true, optionValues = optionValues)
+    }
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(enabled = !isActive, onClick = onUse)
+            .clickable(onClick = onOpen)
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -1411,10 +1434,14 @@ fun StandaloneInstalledThemesScreen(
                     SettingsRowDivider(startIndent = 68.dp)
                     InstalledThemeRow(
                         installed = installed,
+                        optionValues = themeState.optionValuesFor(installed.id),
                         isActive = themeState.selectedId == installed.id && themeState.brokenActiveTheme == null,
                         isOnline = false,
                         updateVersion = null,
                         updating = false,
+                        onOpen = {
+                            onNavigate(AppRoute.InstalledThemeDetail(targetHost?.id, installed.id))
+                        },
                         onUse = { themeStore.select(installed.id) },
                         onUpdate = null,
                         onRemove = null,

@@ -40,10 +40,12 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -207,110 +209,175 @@ fun MarketplaceScreen(
     val scope = rememberCoroutineScope()
     val locale = if (KettuStrings.isChinese()) "zh-CN" else "en"
 
-    var activeHostId by remember(host.id) { mutableStateOf(host.id) }
+    val initialEntryHostId = remember(host.id, initialTab, initialFilter) {
+        val (resolvedHostId, isReturning) = host.marketplaceState.consumeEntryHostId(host.id)
+        val resolvedHost = app.state.value.hosts.firstOrNull { it.id == resolvedHostId } ?: host
+        resolvedHost.marketplaceState.onEnter(
+            initialTab = initialTab,
+            initialFilter = initialFilter,
+            isReturningFromChild = isReturning,
+        )
+        resolvedHostId
+    }
+    var activeHostId by remember(host.id, initialTab, initialFilter) { mutableStateOf(initialEntryHostId) }
     val activeHost = appState.hosts.firstOrNull { it.id == activeHostId } ?: host
     val hostUi by activeHost.state.collectAsState()
     val agentNames = remember(hostUi.agents) { hostUi.agents.associate { it.id to it.name } }
 
-    var selectedTab by remember(initialTab) { mutableStateOf(initialTab) }
-    var searchQuery by remember { mutableStateOf("") }
-    var discoverFilter by remember(initialFilter) {
-        mutableStateOf(
-            when (initialFilter?.lowercase()) {
-                "plugins" -> DiscoverKindFilter.Plugins
-                "skills" -> DiscoverKindFilter.Skills
-                "mcp" -> DiscoverKindFilter.Mcp
-                "workflows" -> DiscoverKindFilter.Workflows
-                "themes", "theme" -> DiscoverKindFilter.Themes
-                else -> DiscoverKindFilter.All
-            },
-        )
-    }
-    var expandedDiscoverSection by remember(activeHost.id) { mutableStateOf<DiscoverSectionId?>(null) }
-    var installedFilter by remember(initialFilter) {
-        mutableStateOf(
-            when (initialFilter?.lowercase()) {
-                "plugins" -> InstalledKindFilter.Plugins
-                "mcp" -> InstalledKindFilter.Mcp
-                "skills" -> InstalledKindFilter.Skills
-                "workflows" -> InstalledKindFilter.Workflows
-                "themes", "theme" -> InstalledKindFilter.Themes
-                else -> InstalledKindFilter.All
-            },
-        )
-    }
+    val marketStore = activeHost.marketplaceState
+    val marketState by marketStore.state.collectAsState()
+
+    val selectedTab = marketState.selectedTab
+    val searchQuery = marketState.searchQuery
+    val discoverFilter = marketState.discoverFilter
+    val expandedDiscoverSection = marketState.expandedDiscoverSection
+    val installedFilter = marketState.installedFilter
+
     val themeStore = app.themeStore
     val themeState by themeStore.state.collectAsState()
 
-    // Core Marketplace datasets
-    var catalog by remember(activeHost.id) { mutableStateOf<MarketCatalog?>(null) }
-    var searchResults by remember(activeHost.id) { mutableStateOf<List<CatalogServer>?>(null) }
-    var skillsCatalog by remember(activeHost.id) { mutableStateOf<MarketSkills?>(null) }
-    var community by remember(activeHost.id) { mutableStateOf<CommunityDirectory?>(null) }
-    var communityItems by remember(activeHost.id) { mutableStateOf<List<CommunityItem>>(emptyList()) }
-    var communityNext by remember(activeHost.id) { mutableStateOf<String?>(null) }
-    var loadingMoreCommunity by remember(activeHost.id) { mutableStateOf(false) }
-    var communityInstalledState by remember(activeHost.id) { mutableStateOf<CommunityInstalled?>(null) }
+    val catalog = marketState.catalog
+    val searchResults = marketState.searchResults
+    val skillsCatalog = marketState.skillsCatalog
+    val community = marketState.community
+    val communityItems = marketState.communityItems
+    val communityYours = marketState.communityYours
+    val communityNext = marketState.communityNext
+    val loadingMoreCommunity = marketState.loadingMoreCommunity
+    val communityInstalledState = marketState.communityInstalledState
 
-    var settings by remember(activeHost.id) { mutableStateOf(MarketSettings()) }
-    var connections by remember(activeHost.id) { mutableStateOf<Map<String, MarketConnection>>(emptyMap()) }
-    var keyNames by remember(activeHost.id) { mutableStateOf<Map<String, List<String>>>(emptyMap()) }
-    var mcpStatus by remember(activeHost.id) { mutableStateOf<McpStatus?>(null) }
-    var mcpChecks by remember(activeHost.id) { mutableStateOf<Map<String, McpCheck>>(emptyMap()) }
-    var mcpInsights by remember(activeHost.id) { mutableStateOf<Map<String, McpServerInsight>>(emptyMap()) }
-    var mcpToolChanges by remember(activeHost.id) { mutableStateOf<Map<String, McpToolChanges>>(emptyMap()) }
-    var mcpDiscovery by remember(activeHost.id) { mutableStateOf<McpDiscovery?>(null) }
-    var mcpTerminalRows by remember(activeHost.id) { mutableStateOf<List<McpTerminalRow>>(emptyList()) }
+    val settings = marketState.settings
+    val connections = marketState.connections
+    val mcpStatus = marketState.mcpStatus
+    val mcpChecks = marketState.mcpChecks
+    val mcpInsights = marketState.mcpInsights
+    val mcpToolChanges = marketState.mcpToolChanges
+    val mcpDiscovery = marketState.mcpDiscovery
+    val mcpTerminalRows = marketState.mcpTerminalRows
 
-    var installedPlugins by remember(activeHost.id) { mutableStateOf<List<InstalledKettuPlugin>>(emptyList()) }
-    var ownPlugins by remember(activeHost.id) { mutableStateOf<AgentOwnPlugins?>(null) }
-    var builtInSkills by remember(activeHost.id) { mutableStateOf<List<BuiltInSkill>>(emptyList()) }
-    var skillUpdates by remember(activeHost.id) { mutableStateOf<List<SkillUpdateInfo>>(emptyList()) }
-    var updatingAll by remember(activeHost.id) { mutableStateOf(false) }
-    var published by remember(activeHost.id) { mutableStateOf<MarketPublished?>(null) }
-    var workflowList by remember(activeHost.id) { mutableStateOf<List<WorkflowEntry>>(emptyList()) }
+    val installedPlugins = marketState.installedPlugins
+    val ownPlugins = marketState.ownPlugins
+    val builtInSkills = marketState.builtInSkills
+    val skillUpdates = marketState.skillUpdates
+    val updatingAll = marketState.updatingAll
+    val published = marketState.published
+    val workflowList = marketState.workflowList
 
-    var loading by remember(activeHost.id) { mutableStateOf(true) }
-    var refreshing by remember(activeHost.id) { mutableStateOf(false) }
-    var error by remember(activeHost.id) { mutableStateOf<String?>(null) }
-    var installingKeys by remember(activeHost.id) { mutableStateOf<Set<String>>(emptySet()) }
+    val loading = marketState.loading
+    val refreshing = marketState.refreshing
+    val error = marketState.error
+    val installingKeys = marketState.installingKeys
 
     // Modal & overlay states (bundled in a single state holder to stay well below DEX register limits)
     val modals = remember { MarketplaceModalState() }
 
-    fun kindQueryParam(filter: DiscoverKindFilter): String? = when (filter) {
-        DiscoverKindFilter.Plugins -> "agent-plugin"
-        DiscoverKindFilter.Skills -> "skill"
-        DiscoverKindFilter.Mcp -> "mcp-server"
-        DiscoverKindFilter.Workflows -> "workflow"
-        DiscoverKindFilter.Themes -> "theme"
-        DiscoverKindFilter.All -> null
+    val initialScroll = remember(activeHost.id) {
+        marketStore.state.value.scrollPositionFor(marketStore.state.value.selectedTab)
+    }
+    val listState = key(activeHost.id) {
+        rememberLazyListState(
+            initialFirstVisibleItemIndex = initialScroll.index,
+            initialFirstVisibleItemScrollOffset = initialScroll.offset,
+        )
+    }
+
+    val navigateFromMarketplace: (AppRoute) -> Unit = { route ->
+        marketStore.saveScrollPosition(
+            tab = marketStore.state.value.selectedTab,
+            index = listState.firstVisibleItemIndex,
+            offset = listState.firstVisibleItemScrollOffset,
+        )
+        host.marketplaceState.markNavigatedToChild(activeHost.id)
+        onNavigate(route)
     }
 
     suspend fun reloadMcpManaged() {
-        mcpStatus = runCatching { activeHost.client.mcpStatus() }.getOrNull()
-        mcpChecks = runCatching { activeHost.client.mcpChecks() }.getOrDefault(mcpChecks)
-        mcpInsights = runCatching { activeHost.client.mcpInsight().associateBy { it.serverId } }.getOrDefault(mcpInsights)
-        mcpToolChanges = runCatching { activeHost.client.mcpToolChanges().associateBy { it.serverId } }.getOrDefault(mcpToolChanges)
-        mcpDiscovery = runCatching { activeHost.client.discoverMcp() }.getOrNull()
-        mcpTerminalRows = runCatching { activeHost.client.mcpTerminal() }.getOrDefault(emptyList())
+        val prev = marketStore.state.value
+        val nextStatus = runCatching { activeHost.client.mcpStatus() }.getOrNull()
+        val nextChecks = runCatching { activeHost.client.mcpChecks() }.getOrDefault(prev.mcpChecks)
+        val nextInsights = runCatching { activeHost.client.mcpInsight().associateBy { it.serverId } }
+            .getOrDefault(prev.mcpInsights)
+        val nextToolChanges = runCatching { activeHost.client.mcpToolChanges().associateBy { it.serverId } }
+            .getOrDefault(prev.mcpToolChanges)
+        val nextDiscovery = runCatching { activeHost.client.discoverMcp() }.getOrNull()
+        val nextTerminalRows = runCatching { activeHost.client.mcpTerminal() }.getOrDefault(emptyList())
+        marketStore.update { cur ->
+            cur.copy(
+                mcpStatus = nextStatus,
+                mcpChecks = nextChecks,
+                mcpInsights = nextInsights,
+                mcpToolChanges = nextToolChanges,
+                mcpDiscovery = nextDiscovery,
+                mcpTerminalRows = nextTerminalRows,
+            )
+        }
+    }
+
+    suspend fun reloadInstalledState() {
+        val prev = marketStore.state.value
+        val nextSettings = runCatching { activeHost.client.marketplace() }.getOrDefault(prev.settings)
+        val nextConnections = runCatching { activeHost.client.marketConnections() }.getOrDefault(prev.connections)
+        val nextKeyNames = runCatching { activeHost.client.marketKeys() }.getOrDefault(prev.keyNames)
+        val nextPlugins = runCatching { activeHost.client.plugins() }.getOrDefault(prev.installedPlugins)
+        val nextOwnPlugins = runCatching { activeHost.client.ownPlugins(refresh = false) }.getOrDefault(prev.ownPlugins)
+        val nextWorkflows = runCatching { activeHost.client.workflows() }.getOrDefault(prev.workflowList)
+        runCatching { themeStore.refresh(activeHost) }
+        reloadMcpManaged()
+        val nextBuiltInSkills = runCatching {
+            activeHost.client.builtinSkills().skills.map { info ->
+                BuiltInSkill(
+                    name = info.name,
+                    description = info.description,
+                    enabled = info.enabled,
+                    group = info.group,
+                    disabledByGroup = info.disabledByGroup,
+                )
+            }
+        }.getOrDefault(prev.builtInSkills)
+        val nextSkillUpdates = runCatching { activeHost.client.checkSkillUpdates().updates.values.toList() }
+            .getOrDefault(prev.skillUpdates)
+        val nextCommunityInstalled = runCatching { activeHost.client.communityInstalled(refresh = false) }
+            .getOrDefault(prev.communityInstalledState)
+        marketStore.update { cur ->
+            cur.copy(
+                settings = nextSettings,
+                connections = nextConnections,
+                keyNames = nextKeyNames,
+                installedPlugins = nextPlugins,
+                ownPlugins = nextOwnPlugins,
+                workflowList = nextWorkflows,
+                builtInSkills = nextBuiltInSkills,
+                skillUpdates = nextSkillUpdates,
+                communityInstalledState = nextCommunityInstalled,
+                installedDirty = false,
+                lastLoadedConnectionEpoch = activeHost.state.value.connectionEpoch,
+            )
+        }
     }
 
     suspend fun reloadCore(refreshRemote: Boolean = false) {
-        if (refreshRemote) refreshing = true else loading = true
-        error = null
+        marketStore.update { cur ->
+            cur.copy(
+                loading = if (refreshRemote) false else !cur.hasLoadedOnce,
+                refreshing = refreshRemote,
+                error = null,
+            )
+        }
+        var loadError: String? = null
+        var succeeded = false
         runCatching {
-            settings = runCatching { activeHost.client.marketplace() }.getOrDefault(settings)
-            connections = runCatching { activeHost.client.marketConnections() }.getOrDefault(connections)
-            keyNames = runCatching { activeHost.client.marketKeys() }.getOrDefault(keyNames)
-            installedPlugins = runCatching { activeHost.client.plugins() }.getOrDefault(emptyList())
-            ownPlugins = runCatching { activeHost.client.ownPlugins(refresh = refreshRemote) }.getOrNull()
-            workflowList = runCatching { activeHost.client.workflows() }.getOrDefault(emptyList())
+            val prev = marketStore.state.value
+            val nextSettings = runCatching { activeHost.client.marketplace() }.getOrDefault(prev.settings)
+            val nextConnections = runCatching { activeHost.client.marketConnections() }.getOrDefault(prev.connections)
+            val nextKeyNames = runCatching { activeHost.client.marketKeys() }.getOrDefault(prev.keyNames)
+            val nextPlugins = runCatching { activeHost.client.plugins() }.getOrDefault(emptyList())
+            val nextOwnPlugins = runCatching { activeHost.client.ownPlugins(refresh = refreshRemote) }.getOrNull()
+            val nextWorkflows = runCatching { activeHost.client.workflows() }.getOrDefault(emptyList())
             runCatching { themeStore.refresh(activeHost) }
             reloadMcpManaged()
-            catalog = runCatching { activeHost.client.marketCatalog(refresh = refreshRemote) }.getOrNull()
-            skillsCatalog = runCatching { activeHost.client.marketSkills(refresh = refreshRemote) }.getOrNull()
-            builtInSkills = runCatching {
+            val nextCatalog = runCatching { activeHost.client.marketCatalog(refresh = refreshRemote) }.getOrNull()
+            val nextSkillsCatalog = runCatching { activeHost.client.marketSkills(refresh = refreshRemote) }.getOrNull()
+            val nextBuiltInSkills = runCatching {
                 activeHost.client.builtinSkills().skills.map { info ->
                     BuiltInSkill(
                         name = info.name,
@@ -320,37 +387,92 @@ fun MarketplaceScreen(
                         disabledByGroup = info.disabledByGroup,
                     )
                 }
-            }.getOrDefault(skillsCatalog?.builtIn.orEmpty())
-            skillUpdates = runCatching { activeHost.client.checkSkillUpdates().updates.values.toList() }
-                .getOrDefault(skillUpdates)
-            communityInstalledState = runCatching { activeHost.client.communityInstalled(refresh = refreshRemote) }.getOrNull()
+            }.getOrDefault(nextSkillsCatalog?.builtIn.orEmpty())
+            val nextSkillUpdates = runCatching { activeHost.client.checkSkillUpdates().updates.values.toList() }
+                .getOrDefault(prev.skillUpdates)
+            val nextCommunityInstalled = runCatching { activeHost.client.communityInstalled(refresh = refreshRemote) }
+                .getOrNull()
+            val currentSnapshot = marketStore.state.value
+            val trimmedQuery = currentSnapshot.searchQuery.trim()
+            val activeDiscoverFilter = currentSnapshot.discoverFilter
+            val desiredQuery = marketStore.desiredCommunityQuery(trimmedQuery, activeDiscoverFilter)
+            val nextSearchResults = if (trimmedQuery.isNotEmpty()) {
+                runCatching { activeHost.client.marketSearch(trimmedQuery).items }.getOrNull()
+            } else {
+                null
+            }
             val comm = runCatching {
                 activeHost.client.marketCommunity(
-                    query = searchQuery.trim().ifBlank { null },
-                    kind = kindQueryParam(discoverFilter),
+                    query = trimmedQuery.ifBlank { null },
+                    kind = desiredQuery.kind,
                     refresh = refreshRemote,
                 )
             }.getOrNull()
-            if (comm != null) {
-                community = comm
-                communityItems = comm.items
-                communityNext = comm.next
-            }
             // Fetch published summary in background so the top-right avatar badge dot stays accurate.
-            published = runCatching { activeHost.client.marketPublished() }.getOrNull()
+            val nextPublished = runCatching { activeHost.client.marketPublished() }.getOrNull()
+            val nextCommunityItems = comm?.items ?: prev.communityItems
+            val nextCommunityYours = comm?.yours ?: prev.communityYours
+            val nextCommunityNext = if (comm != null) comm.next else prev.communityNext
+            marketStore.update { cur ->
+                cur.copy(
+                    settings = nextSettings,
+                    connections = nextConnections,
+                    keyNames = nextKeyNames,
+                    installedPlugins = nextPlugins,
+                    ownPlugins = nextOwnPlugins,
+                    workflowList = nextWorkflows,
+                    catalog = nextCatalog,
+                    searchResults = nextSearchResults,
+                    skillsCatalog = nextSkillsCatalog,
+                    builtInSkills = nextBuiltInSkills,
+                    skillUpdates = nextSkillUpdates,
+                    communityInstalledState = nextCommunityInstalled,
+                    community = comm ?: cur.community,
+                    communityItems = nextCommunityItems,
+                    communityYours = nextCommunityYours,
+                    communityNext = nextCommunityNext,
+                    published = nextPublished,
+                    hasLoadedOnce = true,
+                    loading = false,
+                    refreshing = false,
+                    error = null,
+                    installedDirty = false,
+                    catalogDirty = false,
+                    lastLoadedConnectionEpoch = activeHost.state.value.connectionEpoch,
+                    lastFetchedCommunityQuery = desiredQuery,
+                    lastFetchedSearchQuery = trimmedQuery.ifEmpty { null },
+                )
+            }
             MarketRouteCache.seedFromCatalog(
                 hostId = activeHost.id,
-                catalog = catalog,
-                searchResults = searchResults,
-                skillsCatalog = skillsCatalog,
-                communityList = communityItems,
+                catalog = nextCatalog,
+                searchResults = nextSearchResults,
+                skillsCatalog = nextSkillsCatalog,
+                communityList = nextCommunityItems,
+                communityYours = nextCommunityYours,
             )
-        }.onFailure { error = it.message ?: KettuStrings.t("Could not load Marketplace") }
-        loading = false
-        refreshing = false
+            succeeded = true
+        }.onFailure {
+            loadError = it.message ?: KettuStrings.t("Could not load Marketplace")
+        }
+        if (!succeeded) {
+            marketStore.update { cur ->
+                cur.copy(
+                    loading = false,
+                    refreshing = false,
+                    error = loadError,
+                )
+            }
+        }
     }
 
-    LaunchedEffect(activeHost.id) { reloadCore() }
+    LaunchedEffect(activeHost.id, hostUi.connectionEpoch) {
+        when (marketStore.resolveEntryLoadAction(hostUi.connectionEpoch)) {
+            MarketplaceEntryLoadAction.FULL_LOAD -> reloadCore(refreshRemote = false)
+            MarketplaceEntryLoadAction.REFRESH_INSTALLED_ONLY -> reloadInstalledState()
+            MarketplaceEntryLoadAction.NONE -> Unit
+        }
+    }
 
     LaunchedEffect(modals.snackbarState) {
         if (modals.snackbarState != null) {
@@ -359,31 +481,49 @@ fun MarketplaceScreen(
         }
     }
 
-    // Live search and kind filtering
-    LaunchedEffect(activeHost.id, searchQuery, discoverFilter) {
+    // Live search and kind filtering — skips refetch when returning to already-cached query state.
+    LaunchedEffect(activeHost.id, searchQuery, discoverFilter, marketState.hasLoadedOnce, loading) {
+        if (!marketStore.shouldFetchDiscoverQuery(searchQuery, discoverFilter)) return@LaunchedEffect
         val q = searchQuery.trim()
+        val expectedQuery = marketStore.desiredCommunityQuery(q, discoverFilter)
         delay(220L)
-        searchResults = if (q.isNotEmpty()) {
+        if (!marketStore.shouldFetchDiscoverQuery(searchQuery, discoverFilter)) return@LaunchedEffect
+        val nextSearchResults = if (q.isNotEmpty()) {
             runCatching { activeHost.client.marketSearch(q).items }.getOrNull()
         } else {
             null
+        }
+        marketStore.update { cur ->
+            cur.copy(
+                searchResults = nextSearchResults,
+                lastFetchedSearchQuery = q.ifEmpty { null },
+            )
         }
         runCatching {
             activeHost.client.marketCommunity(
                 query = q.ifBlank { null },
                 // Keep all kinds fetched during search so per-kind chip counts are accurate.
-                kind = if (q.isNotEmpty()) null else kindQueryParam(discoverFilter),
+                kind = expectedQuery.kind,
             )
         }.onSuccess { res ->
-            community = res
-            communityItems = res.items
-            communityNext = res.next
+            marketStore.update { cur ->
+                cur.copy(
+                    community = res,
+                    communityItems = res.items,
+                    communityYours = res.yours,
+                    communityNext = res.next,
+                    lastFetchedCommunityQuery = expectedQuery,
+                    lastFetchedSearchQuery = q.ifEmpty { null },
+                )
+            }
+            val latest = marketStore.state.value
             MarketRouteCache.seedFromCatalog(
                 hostId = activeHost.id,
-                catalog = catalog,
-                searchResults = searchResults,
-                skillsCatalog = skillsCatalog,
+                catalog = latest.catalog,
+                searchResults = nextSearchResults,
+                skillsCatalog = latest.skillsCatalog,
                 communityList = res.items,
+                communityYours = res.yours,
             )
         }
     }
@@ -393,7 +533,7 @@ fun MarketplaceScreen(
         activeHost.channel.events.collect { raw ->
             val obj = raw.payload as? JsonObject ?: return@collect
             MarketConnectionChange.fromEvent(obj)?.let { change ->
-                connections = connections + (change.serverId to change.connection)
+                marketStore.applyConnectionChange(change.serverId, change.connection)
                 val active = modals.deviceAuth
                 if (active != null && active.serverId == change.serverId) {
                     when (val conn = change.connection) {
@@ -402,7 +542,7 @@ fun MarketplaceScreen(
                             app.showToast(KettuStrings.tf("%@ connected", active.title))
                         }
                         is MarketConnection.Error -> {
-                            error = change.error ?: conn.message
+                            marketStore.update { it.copy(error = change.error ?: conn.message) }
                             modals.deviceAuth = null
                         }
                         else -> Unit
@@ -411,20 +551,17 @@ fun MarketplaceScreen(
                 return@collect
             }
             McpCheckChange.fromEvent(obj)?.let { change ->
-                mcpChecks = mcpChecks + (change.serverId to change.check)
+                marketStore.applyMcpCheckChange(change.serverId, change.check)
                 return@collect
             }
             McpToolsChange.fromEvent(obj)?.let { change ->
-                val nextChanges = change.changes
-                mcpToolChanges = if (nextChanges == null) {
-                    mcpToolChanges - change.serverId
-                } else {
-                    mcpToolChanges + (change.serverId to nextChanges)
-                }
+                marketStore.applyMcpToolChanges(change.serverId, change.changes)
                 return@collect
             }
             if (obj.str("type") == "plugins.changed") {
-                installedPlugins = runCatching { activeHost.client.plugins() }.getOrDefault(installedPlugins)
+                val refreshedPlugins = runCatching { activeHost.client.plugins() }
+                    .getOrDefault(marketStore.state.value.installedPlugins)
+                marketStore.update { it.copy(installedPlugins = refreshedPlugins) }
             }
         }
     }
@@ -435,7 +572,7 @@ fun MarketplaceScreen(
         while (isActive) {
             delay(2500L)
             val refreshed = runCatching { activeHost.client.marketConnections() }.getOrNull() ?: continue
-            connections = refreshed
+            marketStore.update { it.copy(connections = refreshed) }
             if (refreshed[active.serverId] is MarketConnection.Connected) {
                 modals.deviceAuth = null
                 app.showToast(KettuStrings.tf("%@ connected", active.title))
@@ -482,12 +619,16 @@ fun MarketplaceScreen(
                             )
                         }
                         is ConnectStart.Open -> {
-                            connections = runCatching { activeHost.client.marketConnections() }.getOrDefault(connections)
+                            val refreshedConnections = runCatching { activeHost.client.marketConnections() }
+                                .getOrDefault(marketStore.state.value.connections)
+                            marketStore.update { it.copy(connections = refreshedConnections) }
                             app.showToast(KettuStrings.tf("%@ connected", title))
                         }
                     }
                 }
-                .onFailure { error = it.message ?: KettuStrings.t("Could not start sign-in") }
+                .onFailure { err ->
+                    marketStore.update { it.copy(error = err.message ?: KettuStrings.t("Could not start sign-in")) }
+                }
         }
     }
 
@@ -497,24 +638,27 @@ fun MarketplaceScreen(
             is DiscoverPayload.CatalogSkillPayload -> MarketRouteCache.putSkill(activeHost.id, payload.skill)
             is DiscoverPayload.Community -> MarketRouteCache.putCommunity(activeHost.id, payload.item)
         }
-        onNavigate(AppRoute.MarketItem(activeHost.id, entry.itemKind, entry.itemId))
+        navigateFromMarketplace(AppRoute.MarketItem(activeHost.id, entry.itemKind, entry.itemId))
     }
 
     fun quickInstallEntry(entry: DiscoverEntry) {
         when (val payload = entry.payload) {
             is DiscoverPayload.CatalogSkillPayload -> {
                 val sk = payload.skill
-                installingKeys = installingKeys + entry.key
-                error = null
+                marketStore.update { it.copy(installingKeys = it.installingKeys + entry.key, error = null) }
                 scope.launch {
                     runCatching {
                         activeHost.client.addSkill(SkillSource.Catalog(sk.id))
-                        settings = runCatching { activeHost.client.marketplace() }.getOrDefault(settings)
+                        val nextSettings = runCatching { activeHost.client.marketplace() }
+                            .getOrDefault(marketStore.state.value.settings)
+                        marketStore.update { it.copy(settings = nextSettings) }
                         modals.snackbarState = KettuStrings.tf("%@ is installed · all your agents can use it", entry.title) to {
                             modals.skillAgentsTargetId = sk.id
                         }
-                    }.onFailure { error = it.message ?: KettuStrings.t("Could not install skill") }
-                    installingKeys = installingKeys - entry.key
+                    }.onFailure { err ->
+                        marketStore.update { it.copy(error = err.message ?: KettuStrings.t("Could not install skill")) }
+                    }
+                    marketStore.update { it.copy(installingKeys = it.installingKeys - entry.key) }
                 }
             }
             is DiscoverPayload.RegistryServer -> {
@@ -532,48 +676,54 @@ fun MarketplaceScreen(
                 val ci = payload.item
                 when (ci.kind) {
                     "skill" -> {
-                        installingKeys = installingKeys + entry.key
-                        error = null
+                        marketStore.update { it.copy(installingKeys = it.installingKeys + entry.key, error = null) }
                         scope.launch {
                             runCatching {
                                 activeHost.client.addSkill(SkillSource.Kettu(ci.id))
-                                settings = runCatching { activeHost.client.marketplace() }.getOrDefault(settings)
+                                val nextSettings = runCatching { activeHost.client.marketplace() }
+                                    .getOrDefault(marketStore.state.value.settings)
+                                marketStore.update { it.copy(settings = nextSettings) }
                                 val keptId = CommunityIds.kept(ci.id)
                                 modals.snackbarState = KettuStrings.tf("%@ is installed · all your agents can use it", entry.title) to {
                                     modals.skillAgentsTargetId = keptId
                                 }
-                            }.onFailure { error = it.message ?: KettuStrings.t("Could not install skill") }
-                            installingKeys = installingKeys - entry.key
+                            }.onFailure { err ->
+                                marketStore.update { it.copy(error = err.message ?: KettuStrings.t("Could not install skill")) }
+                            }
+                            marketStore.update { it.copy(installingKeys = it.installingKeys - entry.key) }
                         }
                     }
                     "workflow" -> {
-                        installingKeys = installingKeys + entry.key
-                        error = null
+                        marketStore.update { it.copy(installingKeys = it.installingKeys + entry.key, error = null) }
                         scope.launch {
                             runCatching {
                                 val addedWf = activeHost.client.addCommunityWorkflow(ci.id, approve = true)
-                                workflowList = runCatching { activeHost.client.workflows() }.getOrDefault(workflowList)
+                                val nextWorkflows = runCatching { activeHost.client.workflows() }
+                                    .getOrDefault(marketStore.state.value.workflowList)
+                                marketStore.update { it.copy(workflowList = nextWorkflows) }
                                 modals.snackbarState = KettuStrings.tf("%@ is installed · all your agents can use it", addedWf.name) to {
-                                    onNavigate(AppRoute.WorkflowDetail(activeHost.id, addedWf.id))
+                                    navigateFromMarketplace(AppRoute.WorkflowDetail(activeHost.id, addedWf.id))
                                 }
-                            }.onFailure { error = it.message ?: KettuStrings.t("Could not install workflow") }
-                            installingKeys = installingKeys - entry.key
+                            }.onFailure { err ->
+                                marketStore.update { it.copy(error = err.message ?: KettuStrings.t("Could not install workflow")) }
+                            }
+                            marketStore.update { it.copy(installingKeys = it.installingKeys - entry.key) }
                         }
                     }
                     "agent-plugin", "plugin" -> {
-                        installingKeys = installingKeys + entry.key
-                        error = null
+                        marketStore.update { it.copy(installingKeys = it.installingKeys + entry.key, error = null) }
                         scope.launch {
                             runCatching {
                                 val plan = activeHost.client.inspectPlugin(PluginSource.Kettu(ci.id))
                                 modals.pluginPlan = plan
-                            }.onFailure { error = it.message ?: KettuStrings.t("Could not prepare plugin") }
-                            installingKeys = installingKeys - entry.key
+                            }.onFailure { err ->
+                                marketStore.update { it.copy(error = err.message ?: KettuStrings.t("Could not prepare plugin")) }
+                            }
+                            marketStore.update { it.copy(installingKeys = it.installingKeys - entry.key) }
                         }
                     }
                     "mcp-server" -> {
-                        installingKeys = installingKeys + entry.key
-                        error = null
+                        marketStore.update { it.copy(installingKeys = it.installingKeys + entry.key, error = null) }
                         scope.launch {
                             runCatching {
                                 val detail = activeHost.client.communityListing(ci.id) as? CommunityListing.Listed
@@ -595,13 +745,14 @@ fun MarketplaceScreen(
                                     }
                                     else -> openDiscoverEntry(entry)
                                 }
-                            }.onFailure { error = it.message ?: KettuStrings.t("Could not prepare server") }
-                            installingKeys = installingKeys - entry.key
+                            }.onFailure { err ->
+                                marketStore.update { it.copy(error = err.message ?: KettuStrings.t("Could not prepare server")) }
+                            }
+                            marketStore.update { it.copy(installingKeys = it.installingKeys - entry.key) }
                         }
                     }
                     "theme" -> {
-                        installingKeys = installingKeys + entry.key
-                        error = null
+                        marketStore.update { it.copy(installingKeys = it.installingKeys + entry.key, error = null) }
                         scope.launch {
                             runCatching {
                                 val res = themeStore.installMarketplace(
@@ -621,11 +772,17 @@ fun MarketplaceScreen(
                                             installedName = res.installedName ?: res.name ?: entry.title,
                                         )
                                     }
-                                    else -> error = res.error?.let { ThemeStore.describeThemeError(it) }
-                                        ?: KettuStrings.t("Couldn't install theme")
+                                    else -> marketStore.update {
+                                        it.copy(
+                                            error = res.error?.let { code -> ThemeStore.describeThemeError(code) }
+                                                ?: KettuStrings.t("Couldn't install theme"),
+                                        )
+                                    }
                                 }
-                            }.onFailure { error = it.message ?: KettuStrings.t("Couldn't install theme") }
-                            installingKeys = installingKeys - entry.key
+                            }.onFailure { err ->
+                                marketStore.update { it.copy(error = err.message ?: KettuStrings.t("Couldn't install theme")) }
+                            }
+                            marketStore.update { it.copy(installingKeys = it.installingKeys - entry.key) }
                         }
                     }
                     else -> openDiscoverEntry(entry)
@@ -706,7 +863,7 @@ fun MarketplaceScreen(
             app.showToast(KettuStrings.tf("Installed \"%@\" and switched to it.", name))
         },
         onConflict = { modals.themeConflict = it },
-        onError = { error = it },
+        onError = { msg -> marketStore.update { it.copy(error = msg) } },
     )
 
     val installedLabel = if (attentionRows.isNotEmpty()) {
@@ -725,9 +882,16 @@ fun MarketplaceScreen(
     val context = LocalContext.current
     val density = LocalDensity.current
     val animationsEnabled = remember(context) { isSystemAnimationEnabled(context) }
-    val listState = rememberLazyListState()
     val spaceReveal = remember { Animatable(1f) }
     var previousSpace by remember(activeHost.id) { mutableStateOf(selectedTab) }
+
+    // Persist scroll offset continuously per host and tab so returning from detail restores position.
+    LaunchedEffect(activeHost.id, selectedTab, listState) {
+        snapshotFlow { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
+            .collect { (idx, off) ->
+                marketStore.saveScrollPosition(selectedTab, idx, off)
+            }
+    }
 
     // 跨空间切换时立即归顶并播放 200ms 微模糊上浮过渡；首次挂载与关闭系统动效时保持静止。
     LaunchedEffect(selectedTab, activeHost.id, animationsEnabled) {
@@ -801,7 +965,7 @@ fun MarketplaceScreen(
                             displayName = avatarDisplayName,
                             avatarUrl = phoneProfile?.avatarUrl,
                             showDot = yourPageAttentionCount > 0,
-                            onClick = { onNavigate(AppRoute.MarketYou(activeHost.id)) },
+                            onClick = { navigateFromMarketplace(AppRoute.MarketYou(activeHost.id)) },
                         )
                     }
                 },
@@ -820,7 +984,14 @@ fun MarketplaceScreen(
                         MarketTabKind.Installed to installedLabel,
                     ),
                     selected = selectedTab,
-                    onSelect = { selectedTab = it },
+                    onSelect = { nextTab ->
+                        marketStore.saveScrollPosition(
+                            tab = selectedTab,
+                            index = listState.firstVisibleItemIndex,
+                            offset = listState.firstVisibleItemScrollOffset,
+                        )
+                        marketStore.setSelectedTab(nextTab)
+                    },
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
@@ -858,11 +1029,11 @@ fun MarketplaceScreen(
                             discoverSectionItems(
                                 locale = locale,
                                 searchQuery = searchQuery,
-                                onSearchQueryChange = { searchQuery = it },
+                                onSearchQueryChange = { marketStore.setSearchQuery(it) },
                                 kindFilter = discoverFilter,
-                                onKindFilterChange = { discoverFilter = it },
+                                onKindFilterChange = { marketStore.setDiscoverFilter(it) },
                                 expandedSection = expandedDiscoverSection,
-                                onExpandSection = { expandedDiscoverSection = it },
+                                onExpandSection = { marketStore.setExpandedDiscoverSection(it) },
                                 installingKeys = installingKeys,
                                 loading = loading,
                                 catalog = catalog,
@@ -870,6 +1041,7 @@ fun MarketplaceScreen(
                                 skillsCatalog = skillsCatalog,
                                 community = community,
                                 communityItems = communityItems,
+                                communityYours = communityYours,
                                 communityNext = communityNext,
                                 loadingMoreCommunity = loadingMoreCommunity,
                                 communityInstalled = communityInstalledState,
@@ -885,8 +1057,7 @@ fun MarketplaceScreen(
                                 },
                                 onInstallOrUpdateTheme = { ci, isUpdate ->
                                     val key = "community:${ci.id}"
-                                    installingKeys = installingKeys + key
-                                    error = null
+                                    marketStore.update { it.copy(installingKeys = it.installingKeys + key, error = null) }
                                     scope.launch {
                                         runCatching {
                                             val res = themeStore.installMarketplace(
@@ -913,30 +1084,48 @@ fun MarketplaceScreen(
                                                         installedName = res.installedName ?: res.name ?: ci.shownName(locale),
                                                     )
                                                 }
-                                                else -> error = res.error?.let { ThemeStore.describeThemeError(it) }
-                                                    ?: KettuStrings.t("Couldn't install theme")
+                                                else -> marketStore.update {
+                                                    it.copy(
+                                                        error = res.error?.let { code -> ThemeStore.describeThemeError(code) }
+                                                            ?: KettuStrings.t("Couldn't install theme"),
+                                                    )
+                                                }
                                             }
-                                        }.onFailure { error = it.message ?: KettuStrings.t("Couldn't install theme") }
-                                        installingKeys = installingKeys - key
+                                        }.onFailure { err ->
+                                            marketStore.update { it.copy(error = err.message ?: KettuStrings.t("Couldn't install theme")) }
+                                        }
+                                        marketStore.update { it.copy(installingKeys = it.installingKeys - key) }
                                     }
                                 },
                                 onAddManually = { modals.addSheetMode = "mcp" },
                                 onLoadMoreCommunity = {
                                     val cursor = communityNext ?: return@discoverSectionItems
-                                    loadingMoreCommunity = true
+                                    marketStore.update { it.copy(loadingMoreCommunity = true) }
                                     scope.launch {
                                         runCatching {
                                             activeHost.client.marketCommunity(
                                                 query = searchQuery.trim().ifBlank { null },
-                                                kind = kindQueryParam(discoverFilter),
+                                                kind = discoverKindQueryParam(discoverFilter),
                                                 cursor = cursor,
                                             )
                                         }.onSuccess { more ->
-                                            communityItems = (communityItems + more.items).distinctBy { it.id }
-                                            communityNext = more.next
+                                            marketStore.update { cur ->
+                                                cur.copy(
+                                                    communityItems = (cur.communityItems + more.items).distinctBy { it.id },
+                                                    communityYours = if (more.yours.isNotEmpty()) {
+                                                        (cur.communityYours + more.yours).distinctBy { it.id }
+                                                    } else {
+                                                        cur.communityYours
+                                                    },
+                                                    communityNext = more.next,
+                                                )
+                                            }
+                                            more.yours.forEach { MarketRouteCache.putCommunity(activeHost.id, it) }
                                             more.items.forEach { MarketRouteCache.putCommunity(activeHost.id, it) }
-                                        }.onFailure { error = it.message }
-                                        loadingMoreCommunity = false
+                                        }.onFailure { err ->
+                                            marketStore.update { it.copy(error = err.message) }
+                                        }
+                                        marketStore.update { it.copy(loadingMoreCommunity = false) }
                                     }
                                 },
                                 onRetryCatalog = { scope.launch { reloadCore(refreshRemote = true) } },
@@ -951,7 +1140,7 @@ fun MarketplaceScreen(
                                 isOnline = activeHost.isOnline,
                                 agentNames = agentNames,
                                 selectedFilter = installedFilter,
-                                onSelectFilter = { installedFilter = it },
+                                onSelectFilter = { marketStore.setInstalledFilter(it) },
                                 attentionRows = attentionRows,
                                 updates = updateCandidates,
                                 updatingAll = updatingAll,
@@ -978,26 +1167,25 @@ fun MarketplaceScreen(
                                             startOAuthConnect(act.server.id, act.server.title.ifBlank { act.server.name })
                                         }
                                         is InstalledAttentionAction.ReviewMcpTools -> {
-                                            onNavigate(AppRoute.McpServerDetail(activeHost.id, act.server.id))
+                                            navigateFromMarketplace(AppRoute.McpServerDetail(activeHost.id, act.server.id))
                                         }
                                         is InstalledAttentionAction.OpenPlugin -> {
-                                            onNavigate(AppRoute.PluginHome(activeHost.id, act.plugin.id))
+                                            navigateFromMarketplace(AppRoute.PluginHome(activeHost.id, act.plugin.id))
                                         }
                                         is InstalledAttentionAction.OpenWorkflow -> {
-                                            onNavigate(AppRoute.WorkflowDetail(activeHost.id, act.workflow.id))
+                                            navigateFromMarketplace(AppRoute.WorkflowDetail(activeHost.id, act.workflow.id))
                                         }
                                         is InstalledAttentionAction.ResolveTerminalDrift -> {
                                             modals.terminalSheetAction = TerminalSheetAction.ResolveDrift(act.row)
                                         }
                                         InstalledAttentionAction.OpenInstalledThemes -> {
-                                            installedFilter = InstalledKindFilter.Themes
+                                            marketStore.setInstalledFilter(InstalledKindFilter.Themes)
                                         }
                                     }
                                 },
                                 onUpdateAll = {
                                     if (updatingAll || updateCandidates.isEmpty()) return@installedSectionItems
-                                    updatingAll = true
-                                    error = null
+                                    marketStore.update { it.copy(updatingAll = true, error = null) }
                                     scope.launch {
                                         var updatedCount = 0
                                         runCatching {
@@ -1037,9 +1225,9 @@ fun MarketplaceScreen(
                                                 }
                                             }
                                         }.onFailure { err ->
-                                            error = err.message ?: KettuStrings.t("Some updates failed")
+                                            marketStore.update { it.copy(error = err.message ?: KettuStrings.t("Some updates failed")) }
                                         }
-                                        updatingAll = false
+                                        marketStore.update { it.copy(updatingAll = false) }
                                         if (updatedCount > 0) {
                                             app.showToast(KettuStrings.tf("Updated %lld items", updatedCount))
                                             reloadCore(refreshRemote = true)
@@ -1047,45 +1235,64 @@ fun MarketplaceScreen(
                                     }
                                 },
                                 onOpenImportAgents = { modals.showImportAgentsSheet = true },
-                                onBrowseDiscover = { selectedTab = MarketTabKind.Discover },
+                                onBrowseDiscover = { marketStore.setSelectedTab(MarketTabKind.Discover) },
                                 onOpenStarterItem = { openDiscoverEntry(it) },
                                 onInstallStarter = { quickInstallEntry(it) },
                                 onTogglePlugin = { plugin, on ->
                                     scope.launch {
                                         runCatching {
                                             val updated = activeHost.client.setPluginEnabled(plugin.id, on)
-                                            installedPlugins = installedPlugins.map { if (it.id == updated.id) updated else it }
-                                        }.onFailure { error = it.message }
+                                            marketStore.update { cur ->
+                                                cur.copy(
+                                                    installedPlugins = cur.installedPlugins.map {
+                                                        if (it.id == updated.id) updated else it
+                                                    },
+                                                )
+                                            }
+                                        }.onFailure { err -> marketStore.update { it.copy(error = err.message) } }
                                     }
                                 },
-                                onOpenPluginHome = { plugin -> onNavigate(AppRoute.PluginHome(activeHost.id, plugin.id)) },
-                                onOpenPluginById = { pluginId -> onNavigate(AppRoute.PluginHome(activeHost.id, pluginId)) },
+                                onOpenPluginHome = { plugin -> navigateFromMarketplace(AppRoute.PluginHome(activeHost.id, plugin.id)) },
+                                onOpenPluginById = { pluginId -> navigateFromMarketplace(AppRoute.PluginHome(activeHost.id, pluginId)) },
                                 onToggleSkill = { sk, on ->
                                     val next = settings.skills.map { if (it.id == sk.id) it.copy(on = on) else it }
                                     scope.launch {
-                                        runCatching { settings = activeHost.client.setMarketSkills(next) }
-                                            .onFailure { error = it.message }
+                                        runCatching {
+                                            val updatedSettings = activeHost.client.setMarketSkills(next)
+                                            marketStore.update { it.copy(settings = updatedSettings) }
+                                        }.onFailure { err -> marketStore.update { it.copy(error = err.message) } }
                                     }
                                 },
-                                onOpenSkillDetail = { sk -> onNavigate(AppRoute.MarketSkillDetail(activeHost.id, sk.id)) },
+                                onOpenSkillDetail = { sk -> navigateFromMarketplace(AppRoute.MarketSkillDetail(activeHost.id, sk.id)) },
                                 onToggleServer = { srv, on ->
                                     val updatedSrv = srv.copy(on = on)
                                     scope.launch {
                                         runCatching {
-                                            settings = activeHost.client.editMarketServers(put = listOf(updatedSrv), kept = settings.mcp)
-                                        }.onFailure { error = it.message }
+                                            val updatedSettings = activeHost.client.editMarketServers(
+                                                put = listOf(updatedSrv),
+                                                kept = settings.mcp,
+                                            )
+                                            marketStore.update { it.copy(settings = updatedSettings) }
+                                        }.onFailure { err -> marketStore.update { it.copy(error = err.message) } }
                                     }
                                 },
-                                onOpenServerDetail = { srv -> onNavigate(AppRoute.McpServerDetail(activeHost.id, srv.id)) },
+                                onOpenServerDetail = { srv -> navigateFromMarketplace(AppRoute.McpServerDetail(activeHost.id, srv.id)) },
                                 onToggleWorkflow = { wf, on ->
                                     scope.launch {
                                         runCatching {
                                             val updated = activeHost.client.setWorkflowEnabled(wf.id, on)
-                                            workflowList = workflowList.map { if (it.id == updated.id) updated else it }
-                                        }.onFailure { error = it.message }
+                                            marketStore.update { cur ->
+                                                cur.copy(
+                                                    workflowList = cur.workflowList.map {
+                                                        if (it.id == updated.id) updated else it
+                                                    },
+                                                )
+                                            }
+                                        }.onFailure { err -> marketStore.update { it.copy(error = err.message) } }
                                     }
                                 },
-                                onOpenWorkflowDetail = { wf -> onNavigate(AppRoute.WorkflowDetail(activeHost.id, wf.id)) },
+                                onOpenWorkflowDetail = { wf -> navigateFromMarketplace(AppRoute.WorkflowDetail(activeHost.id, wf.id)) },
+                                onOpenTheme = { theme -> navigateFromMarketplace(AppRoute.InstalledThemeDetail(activeHost.id, theme.id)) },
                                 onUseTheme = { themeId ->
                                     themeStore.select(themeId, host = activeHost)
                                 },
@@ -1101,10 +1308,14 @@ fun MarketplaceScreen(
                                             if (res.status == "installed") {
                                                 app.showToast(KettuStrings.tf("Updated \"%@\"", theme.theme.name))
                                             } else {
-                                                error = res.error?.let { ThemeStore.describeThemeError(it) }
-                                                    ?: KettuStrings.t("Couldn't update theme")
+                                                marketStore.update {
+                                                    it.copy(
+                                                        error = res.error?.let { code -> ThemeStore.describeThemeError(code) }
+                                                            ?: KettuStrings.t("Couldn't update theme"),
+                                                    )
+                                                }
                                             }
-                                        }.onFailure { error = it.message }
+                                        }.onFailure { err -> marketStore.update { it.copy(error = err.message) } }
                                     }
                                 },
                                 onRemoveTheme = { theme -> modals.removingTheme = theme },
@@ -1121,14 +1332,18 @@ fun MarketplaceScreen(
                                                 use = true,
                                             )
                                             if (res.status != "installed") {
-                                                error = res.error?.let { ThemeStore.describeThemeError(it) }
-                                                    ?: KettuStrings.t("Couldn't reinstall theme")
+                                                marketStore.update {
+                                                    it.copy(
+                                                        error = res.error?.let { code -> ThemeStore.describeThemeError(code) }
+                                                            ?: KettuStrings.t("Couldn't reinstall theme"),
+                                                    )
+                                                }
                                             }
-                                        }.onFailure { error = it.message }
+                                        }.onFailure { err -> marketStore.update { it.copy(error = err.message) } }
                                         modals.reinstallingBrokenTheme = false
                                     }
                                 },
-                                onOpenBuiltin = { onNavigate(AppRoute.MarketBuiltin(activeHost.id)) },
+                                onOpenBuiltin = { navigateFromMarketplace(AppRoute.MarketBuiltin(activeHost.id)) },
                             )
                         }
                     }
@@ -1161,15 +1376,24 @@ fun MarketplaceScreen(
         connections = connections,
         externalCandidates = externalCandidates,
         modals = modals,
-        onSwitchHost = { activeHostId = it.id },
-        onSettingsUpdated = { settings = it },
+        onSwitchHost = { nextHost ->
+            marketStore.saveScrollPosition(
+                tab = selectedTab,
+                index = listState.firstVisibleItemIndex,
+                offset = listState.firstVisibleItemScrollOffset,
+            )
+            activeHostId = nextHost.id
+        },
+        onSettingsUpdated = { nextSettings -> marketStore.update { it.copy(settings = nextSettings) } },
         onPluginInstalled = { installed ->
-            installedPlugins = installedPlugins.filterNot { it.id == installed.id } + installed
+            marketStore.update { cur ->
+                cur.copy(installedPlugins = cur.installedPlugins.filterNot { it.id == installed.id } + installed)
+            }
         },
         onReloadCore = { scope.launch { reloadCore() } },
         onReloadMcp = { scope.launch { reloadMcpManaged() } },
-        onError = { error = it },
-        onNavigate = onNavigate,
+        onError = { msg -> marketStore.update { it.copy(error = msg) } },
+        onNavigate = navigateFromMarketplace,
     )
 }
 

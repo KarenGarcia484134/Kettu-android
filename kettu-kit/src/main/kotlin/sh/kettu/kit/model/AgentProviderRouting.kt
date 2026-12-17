@@ -103,9 +103,10 @@ object AgentProviderRouting {
     private val codexDefaultEffortLevels = listOf("low", "medium", "high", "xhigh")
     private val claudeEffortLevels = listOf("low", "medium", "high", "xhigh", "max")
     private val claudeDefaultEffortLevels = listOf("low", "medium", "high", "max")
-    private val piEffortLevels = listOf("off", "minimal", "low", "medium", "high", "xhigh")
-    private val piDefaultEffortLevels = listOf("off", "low", "medium", "high", "xhigh")
+    private val piEffortLevels = listOf("off", "minimal", "low", "medium", "high", "xhigh", "max")
+    private val piDefaultEffortLevels = listOf("off", "minimal", "low", "medium", "high")
     private val effortOrder = listOf("off", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+    private val nonTunableEffortValues = setOf("", "none", "off", "default")
 
     fun harnessId(agentId: String): String = agentId.substringBefore('~')
 
@@ -306,11 +307,9 @@ object AgentProviderRouting {
             "pi" -> {
                 val raw = model?.reasoningLevels
                 if (!raw.isNullOrEmpty()) {
-                    normalize(raw, piEffortLevels, mapOf("none" to "off", "max" to "xhigh"))
-                } else if (model?.reasoning == true) {
-                    piDefaultEffortLevels
+                    normalize(raw, piEffortLevels, mapOf("none" to "off")).ifEmpty { piDefaultEffortLevels }
                 } else {
-                    emptyList()
+                    piDefaultEffortLevels
                 }
             }
             else -> emptyList()
@@ -344,6 +343,17 @@ object AgentProviderRouting {
         return bestLower ?: bestHigher
     }
 
+    /**
+     * Whether a cached or reported `thought_level` option exposes at least one tunable effort
+     * choice beyond placeholder/disabled values (`""`, `"none"`, `"off"`, `"default"`).
+     */
+    fun hasUsableEffortChoices(option: ConfigOption?): Boolean {
+        if (option == null || !option.isSelect) return false
+        return option.choices.orEmpty().any {
+            it.value.trim().lowercase(Locale.ROOT) !in nonTunableEffortValues
+        }
+    }
+
     fun resolveEffortOption(
         agentId: String,
         providerView: SessionProviderView?,
@@ -356,12 +366,12 @@ object AgentProviderRouting {
         val modelMeta = providerRecord?.models?.firstOrNull { it.id == providerView.model }
         if (modelMeta?.reasoning == false) return null
 
-        val currentVal = pickedValue ?: fallbackOption?.stringValue
+        val fallbackValue = if (hasUsableEffortChoices(fallbackOption)) fallbackOption?.stringValue else null
+        val currentVal = pickedValue ?: fallbackValue
         if (modelMeta?.reasoningLevels.isNullOrEmpty()) {
             val known = knownLevels?.get(providerView.model)
-            val knownChoices = known?.choices
-            if (known != null && !knownChoices.isNullOrEmpty()) {
-                val values = knownChoices.map { it.value }
+            if (known != null && hasUsableEffortChoices(known)) {
+                val values = known.choices.orEmpty().map { it.value }
                 val carried = carriedEffort(values, currentVal) ?: known.stringValue ?: values.first()
                 return known.copy(value = ConfigValue.Text(carried))
             }

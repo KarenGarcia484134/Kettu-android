@@ -712,6 +712,22 @@ private fun RequestSheetPage(
                                 }
                             }
                         }
+                        is NeedItem.Kind.BotMain -> {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.weight(1f, fill = false),
+                            ) {
+                                KettuIconView(icon = KettuIcon.Bot, size = 12.dp, tint = colors.ink3)
+                                Text(
+                                    text = kind.bot.name,
+                                    style = KettuType.facts,
+                                    color = colors.ink3,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
                         is NeedItem.Kind.Task -> {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -1067,6 +1083,7 @@ private fun RequestSheetPage(
             } else {
                 KettuStrings.t("Open session")
             }
+            is NeedItem.Kind.BotMain -> KettuStrings.tf("Open %@", item.kind.bot.name)
             is NeedItem.Kind.Run -> KettuStrings.t("Open run")
             is NeedItem.Kind.Task -> null
         }
@@ -1256,6 +1273,16 @@ internal fun NeedItemMark(
                     }
                 }
             }
+            is NeedItem.Kind.BotMain -> {
+                BotAvatarView(
+                    avatar = kind.bot.avatar,
+                    name = kind.bot.name,
+                    size = size,
+                    host = item.host,
+                    botId = kind.bot.id,
+                    isPrivate = kind.bot.isPrivate,
+                )
+            }
             is NeedItem.Kind.Task -> {
                 WorkflowSegmentedRing(
                     steps = kind.task.steps.map { step ->
@@ -1306,6 +1333,21 @@ internal fun waitingEntryIcon(entry: WaitingRequestEntry, snapshot: RequestStore
 internal fun needItemSummaryLine(item: NeedItem, snapshot: RequestStore.Snapshot): String {
     val connected = item.hostState.linkVisual == HostLinkVisual.Online
     when (val kind = item.kind) {
+        is NeedItem.Kind.BotMain -> {
+            val sid = kind.sessionId
+            if (sid != null) {
+                snapshot.suggestionFor(item.host.id, sid)?.let { s ->
+                    return KettuStrings.tf("Suggests a workflow: %@", s.title ?: s.task)
+                }
+                val ask = snapshot.waitingRequestsFor(item.host.id, sid).firstOrNull()
+                if (ask != null) return requestHeadline(ask, item.hostState.name)
+            }
+            return if (kind.bot.needsYouCount > 1) {
+                KettuStrings.tf("%lld waiting", kind.bot.needsYouCount)
+            } else {
+                KettuStrings.t("Needs your answer")
+            }
+        }
         is NeedItem.Kind.Task -> {
             val view = snapshot.taskViewFor(item.host.id, kind.task.id)
             return taskNeedSummaryLine(item.taskNeed(view), view, kind.task, connected)

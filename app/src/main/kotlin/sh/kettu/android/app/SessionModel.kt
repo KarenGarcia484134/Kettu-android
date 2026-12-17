@@ -81,6 +81,7 @@ import sh.kettu.kit.model.ToolTimes
 import sh.kettu.kit.model.TurnRunState
 import sh.kettu.kit.model.UnsentMessage
 import sh.kettu.kit.model.UserContent
+import sh.kettu.kit.model.WorkflowSessionSync
 import sh.kettu.kit.model.WorkflowSuggestion
 import sh.kettu.kit.model.applyConfigOptionPick
 import sh.kettu.kit.model.formatBotHandoffResources
@@ -363,9 +364,11 @@ data class SessionUiState(
     val waitingRequests: List<ThreadRequest>
         get() {
             val fromEntries = entries.mapNotNull { it.toPendingRequest() }
-            val fromSuggestions = suggestions
-                .filter { it.answer is WorkflowSuggestion.Answer.Waiting }
-                .map { ThreadRequest.WorkflowProposal(it) }
+            val fromSuggestions = WorkflowSessionSync.activeWaitingSuggestions(
+                suggestions = suggestions,
+                entries = entries,
+                hasOlder = hasOlder,
+            ).map { ThreadRequest.WorkflowProposal(it) }
             return fromEntries + fromSuggestions
         }
 
@@ -383,9 +386,11 @@ data class SessionUiState(
         val fromEntries = entries.mapNotNull { entry ->
             entry.toPendingRequest { requestId -> liveById[requestId]?.delivery }
         }
-        val fromSuggestions = suggestions
-            .filter { it.answer is WorkflowSuggestion.Answer.Waiting }
-            .map { ThreadRequest.WorkflowProposal(it) }
+        val fromSuggestions = WorkflowSessionSync.activeWaitingSuggestions(
+            suggestions = suggestions,
+            entries = entries,
+            hasOlder = hasOlder,
+        ).map { ThreadRequest.WorkflowProposal(it) }
         return answers.showing(fromEntries + fromSuggestions)
     }
 
@@ -463,6 +468,16 @@ class SessionModel(
     private var snapshotGeneration = 0L
     private var snapshotJob: Job? = null
     private var cacheJob: Job? = null
+    /** Raw host workflow suggestions before active-state filtering against entries and tasks. */
+    private var rawSuggestions: List<WorkflowSuggestion> = emptyList()
+    /** Monotonic generation discarding superseded `workflows.suggestions` fetches. */
+    private var suggestionsFetchGeneration = 0L
+    private var suggestionsJob: Job? = null
+    /** Monotonic mutation revision so stale in-flight fetches never clobber newer live events. */
+    private var suggestionsMutationRevision = 0L
+    private val mutatedSuggestionRevisionById = HashMap<String, Long>()
+    /** Task IDs explicitly reported removed via `task.removed` while this model lives. */
+    private val removedTaskIds = HashSet<String>()
     /** Live patch batches received while a snapshot is in flight, replayed after the snapshot lands. */
     private val earlyPatches = ArrayList<PatchBatch>()
     private var earlyPatchesOverflowed = false
@@ -499,6 +514,68 @@ class SessionModel(
             cur
         } else {
             cur.copy(activeSuggestion = nextActive, suggestionHoldingSend = holding)
+        }
+    }
+
+    private fun syncWorkflowSuggestions(cur: SessionUiState): SessionUiState {
+        val active = WorkflowSessionSync.activeSessionSuggestions(
+            suggestions = rawSuggestions,
+            entries = cur.entries,
+            hasOlder = cur.hasOlder,
+            tasksById = host.tasksById(),
+            tasksAuthoritative = host.hasAuthoritativeTasks,
+            removedTaskIds = removedTaskIds,
+        )
+        return if (cur.suggestions == active) cur else cur.copy(suggestions = active)
+    }
+
+    private fun applyLiveSuggestion(suggestion: WorkflowSuggestion) {
+        suggestionsMutationRevision += 1L
+        mutatedSuggestionRevisionById[suggestion.id] = suggestionsMutationRevision
+        val startedTaskId = (suggestion.answer as? WorkflowSuggestion.Answer.Started)?.taskId
+        if (!startedTaskId.isNullOrBlank()) {
+            removedTaskIds.remove(startedTaskId)
+        }
+        rawSuggestions = rawSuggestions.filterNot { it.id == suggestion.id } + suggestion
+        _state.update { syncWorkflowSuggestions(it) }
+    }
+
+    private fun mergeFetchedSuggestions(
+        fetched: List<WorkflowSuggestion>,
+        startMutationRevision: Long,
+    ): List<WorkflowSuggestion> {
+        if (suggestionsMutationRevision == startMutationRevision) return fetched
+        val currentById = rawSuggestions.associateBy { it.id }
+        val merged = ArrayList<WorkflowSuggestion>(fetched.size + currentById.size)
+        val seen = HashSet<String>(fetched.size + currentById.size)
+        for (item in fetched) {
+            val mutatedRev = mutatedSuggestionRevisionById[item.id]
+            val chosen = if (mutatedRev != null && mutatedRev > startMutationRevision) {
+                currentById[item.id] ?: item
+            } else {
+                item
+            }
+            if (seen.add(chosen.id)) merged.add(chosen)
+        }
+        for (item in rawSuggestions) {
+            val mutatedRev = mutatedSuggestionRevisionById[item.id]
+            if (mutatedRev != null && mutatedRev > startMutationRevision && seen.add(item.id)) {
+                merged.add(item)
+            }
+        }
+        return merged
+    }
+
+    /** Reconciles session summary and workflow bindings after `HostModel` syncs `tasks.list` or `sessions.list`. */
+    internal fun onHostTasksSynced() {
+        val liveTasks = host.tasksById()
+        if (removedTaskIds.isNotEmpty()) {
+            removedTaskIds.removeAll(liveTasks.keys)
+        }
+        _state.update { cur ->
+            val updatedSummary = host.sessionSummary(ref.sessionId) ?: cur.summary
+            val base = if (updatedSummary == cur.summary) cur else cur.copy(summary = updatedSummary)
+            syncWorkflowSuggestions(base)
         }
     }
 
@@ -540,11 +617,17 @@ class SessionModel(
         snapshotJob = null
         cacheJob?.cancel()
         cacheJob = null
+        suggestionsFetchGeneration += 1L
+        suggestionsJob?.cancel()
+        suggestionsJob = null
+        rawSuggestions = emptyList()
+        mutatedSuggestionRevisionById.clear()
+        removedTaskIds.clear()
         hasLiveThread = false
         threadFromHost = false
         clearEarlyPatches()
         discardPendingPatches()
-        _state.update { it.withThread(null).copy(contextBreakdown = null) }
+        _state.update { it.withThread(null).copy(contextBreakdown = null, suggestions = emptyList()) }
         return true
     }
 
@@ -581,6 +664,9 @@ class SessionModel(
         snapshotJob = null
         cacheJob?.cancel()
         cacheJob = null
+        suggestionsFetchGeneration += 1L
+        suggestionsJob?.cancel()
+        suggestionsJob = null
         clearEarlyPatches()
         host.onSessionHidden(ref.sessionId)
         if (watchSent) {
@@ -614,6 +700,13 @@ class SessionModel(
         if (openOnScreen && (!hasLiveThread || !watching) && (!awaitingSnapshot || snapshotJob?.isActive != true)) {
             open()
         } else {
+            if (openOnScreen) {
+                refreshWorkflowSuggestions()
+                _state.update { cur ->
+                    val updatedSummary = host.sessionSummary(ref.sessionId) ?: cur.summary
+                    syncWorkflowSuggestions(if (updatedSummary == cur.summary) cur else cur.copy(summary = updatedSummary))
+                }
+            }
             flushOfflineOutbox()
         }
     }
@@ -630,6 +723,7 @@ class SessionModel(
             loadCacheIfMissing = false,
             clearError = false,
             runPostOpenTasks = false,
+            refreshSuggestions = openOnScreen,
             invalidateLiveOnFailure = true,
             traceOpen = false,
         )
@@ -662,7 +756,7 @@ class SessionModel(
                     return@runCatching
                 }
                 cur.applyPage(page)
-                _state.update { it.withThread(cur).copy(loadingOlder = false) }
+                _state.update { syncWorkflowSuggestions(it.withThread(cur).copy(loadingOlder = false)) }
                 host.cacheThread(cur)
             }.onFailure { err ->
                 _state.update { it.copy(loadingOlder = false) }
@@ -685,6 +779,22 @@ class SessionModel(
                     enqueuePatchBatch(event.batch)
                 }
             }
+            is HostEventMessage.TaskChanged -> {
+                removedTaskIds.remove(event.task.id)
+                _state.update { cur ->
+                    val updatedSummary = host.sessionSummary(ref.sessionId) ?: cur.summary
+                    val base = if (updatedSummary == cur.summary) cur else cur.copy(summary = updatedSummary)
+                    syncWorkflowSuggestions(base)
+                }
+            }
+            is HostEventMessage.TaskRemoved -> {
+                removedTaskIds.add(event.taskId)
+                _state.update { cur ->
+                    val updatedSummary = host.sessionSummary(ref.sessionId) ?: cur.summary
+                    val base = if (updatedSummary == cur.summary) cur else cur.copy(summary = updatedSummary)
+                    syncWorkflowSuggestions(base)
+                }
+            }
             is HostEventMessage.McpCheckChanged,
             is HostEventMessage.McpToolsChanged,
             is HostEventMessage.MarketConnectionChanged,
@@ -695,10 +805,9 @@ class SessionModel(
                 val suggestion = WorkflowSuggestion.fromEvent(event.json)
                 if (suggestion != null && suggestion.sessionId == ref.sessionId) {
                     flushPendingPatches()
-                    _state.update { cur ->
-                        val nextList = cur.suggestions.filterNot { it.id == suggestion.id } + suggestion
-                        cur.copy(suggestions = nextList)
-                    }
+                    applyLiveSuggestion(suggestion)
+                } else if (event.type == "workflows.changed" && openOnScreen) {
+                    refreshWorkflowSuggestions()
                 }
             }
             else -> Unit
@@ -774,7 +883,7 @@ class SessionModel(
                 cur.apply(batches, partial = cur.older != null)
                 optimistic.onPatchesApplied(cur, batches, host.ownDeviceId)
                 toolTimes.observe(cur, nowMs())
-                _state.update { syncSuggestion(it.withThread(cur)) }
+                _state.update { syncWorkflowSuggestions(syncSuggestion(it.withThread(cur))) }
                 host.cacheThread(cur)
             }.onFailure {
                 // Sequence gap or patch mismatch: invalidate live state and fetch a fresh snapshot.
@@ -806,6 +915,7 @@ class SessionModel(
             loadCacheIfMissing = false,
             clearError = false,
             runPostOpenTasks = false,
+            refreshSuggestions = openOnScreen,
             invalidateLiveOnFailure = invalidateLiveOnFailure,
             traceOpen = false,
             preserveHistory = preserveHistory,
@@ -820,6 +930,7 @@ class SessionModel(
         invalidateLiveOnFailure: Boolean,
         traceOpen: Boolean,
         preserveHistory: Boolean = true,
+        refreshSuggestions: Boolean = runPostOpenTasks,
     ) {
         snapshotGeneration += 1L
         val generation = snapshotGeneration
@@ -838,7 +949,9 @@ class SessionModel(
                 optimistic.onSnapshotLoaded(cachedThread, host.ownDeviceId)
                 toolTimes.observe(cachedThread, nowMs())
                 _state.update {
-                    it.withThread(cachedThread).copy(summary = host.sessionSummary(ref.sessionId) ?: it.summary)
+                    syncWorkflowSuggestions(
+                        it.withThread(cachedThread).copy(summary = host.sessionSummary(ref.sessionId) ?: it.summary),
+                    )
                 }
             }
         }
@@ -862,9 +975,11 @@ class SessionModel(
                         toolTimes.observe(cachedThread, nowMs())
                         _state.update { cur ->
                             if (cur.thread == null && generation == snapshotGeneration && !hasLiveThread) {
-                                cur.withThread(cachedThread).copy(
-                                    summary = host.sessionSummary(ref.sessionId) ?: cur.summary,
-                                    loading = false,
+                                syncWorkflowSuggestions(
+                                    cur.withThread(cachedThread).copy(
+                                        summary = host.sessionSummary(ref.sessionId) ?: cur.summary,
+                                        loading = false,
+                                    ),
                                 )
                             } else {
                                 cur
@@ -921,11 +1036,13 @@ class SessionModel(
                 optimistic.onSnapshotLoaded(thread, host.ownDeviceId)
                 toolTimes.observe(thread, nowMs())
                 _state.update { cur ->
-                    syncSuggestion(
-                        cur.withThread(thread).copy(
-                            summary = host.sessionSummary(ref.sessionId) ?: cur.summary,
-                            loading = false,
-                            error = null,
+                    syncWorkflowSuggestions(
+                        syncSuggestion(
+                            cur.withThread(thread).copy(
+                                summary = host.sessionSummary(ref.sessionId) ?: cur.summary,
+                                loading = false,
+                                error = null,
+                            ),
                         ),
                     )
                 }
@@ -934,6 +1051,8 @@ class SessionModel(
                     refreshExtras()
                     flushOfflineOutbox()
                     checkRestoredAttachments()
+                } else if (refreshSuggestions) {
+                    refreshWorkflowSuggestions()
                 }
                 if (needsResync && (openOnScreen || watching)) {
                     reloadSnapshot(invalidateLiveOnFailure = true)
@@ -960,9 +1079,24 @@ class SessionModel(
                 val ctx = host.client.context(ref.sessionId)
                 _state.update { it.copy(contextBreakdown = ctx) }
             }
+        }
+        refreshWorkflowSuggestions()
+    }
+
+    private fun refreshWorkflowSuggestions() {
+        suggestionsFetchGeneration += 1L
+        val fetchGen = suggestionsFetchGeneration
+        val startMutationRev = suggestionsMutationRevision
+        suggestionsJob?.cancel()
+        suggestionsJob = scope.launch {
             runCatching {
                 val sug = host.client.workflowSuggestions(ref.sessionId)
-                _state.update { it.copy(suggestions = sug) }
+                if (fetchGen != suggestionsFetchGeneration) return@runCatching
+                rawSuggestions = mergeFetchedSuggestions(
+                    fetched = sug,
+                    startMutationRevision = startMutationRev,
+                )
+                _state.update { syncWorkflowSuggestions(it) }
             }
         }
     }
@@ -1873,6 +2007,10 @@ class SessionModel(
     }
 
     fun setConfigOption(optionId: String, value: ConfigValue) {
+        val currentOption = _state.value.configOptions.firstOrNull { it.id == optionId }
+        if (currentOption != null && currentOption.matchesPending(value)) {
+            return
+        }
         val agentId = _state.value.sessionView?.agentId ?: _state.value.summary?.agentId
         val agentEntry = agentId?.let { id ->
             host.state.value.agentOptions.firstOrNull { it.agentId == id }
@@ -1908,7 +2046,9 @@ class SessionModel(
                         curPending.filter { (key, pendingVal) ->
                             if (key == optionId && pendingVal == value) return@filter false
                             val updatedOpt = nextConfig.firstOrNull { it.id == key }
-                            if (updatedOpt != null && updatedOpt.value == pendingVal) return@filter false
+                            if (updatedOpt != null && (updatedOpt.value == pendingVal || updatedOpt.matchesPending(pendingVal))) {
+                                return@filter false
+                            }
                             if (isModelSwitch && updatedOpt == null) return@filter false
                             true
                         }
@@ -1956,6 +2096,7 @@ class SessionModel(
                         }
                     }
                 }.onFailure { err ->
+                    if (err is CancellationException) throw err
                     _state.update { cur ->
                         val nextPending = if (cur.pendingConfigPicks[optionId] == value) {
                             cur.pendingConfigPicks - optionId
@@ -1964,7 +2105,7 @@ class SessionModel(
                         }
                         cur.copy(pendingConfigPicks = nextPending)
                     }
-                    host.reportActionError(err.message)
+                    host.reportActionError(failureWords(err, host.state.value.name))
                 }
             }
         }
@@ -1980,6 +2121,7 @@ class SessionModel(
         }
         val cachedOptions = host.state.value.agentOptions
         val seeded = seedPendingSwitchOptions(cleaned, cachedOptions)
+        val defaultSwitchProvider = host.defaultProviderView(cleaned)?.let { SessionProviderArg.Provider(it) }
         editDraft { cur ->
             if (cur.pendingSwitchAgentId == cleaned) {
                 cur
@@ -1987,6 +2129,8 @@ class SessionModel(
                 cur.copy(
                     pendingSwitchAgentId = cleaned,
                     pendingSwitchOptions = seeded,
+                    pendingSwitchProvider = defaultSwitchProvider,
+                    providerSwitchNotice = null,
                 )
             }
         }
@@ -2060,6 +2204,9 @@ class SessionModel(
         // When staging a switch to another agent, keep provider staged on that switch.
         val stagedAgent = cur.pendingSwitchAgentId
         if (stagedAgent != null && stagedAgent != currentAgentId) {
+            if (nextView == null && host.isOfficialDisabled(stagedAgent)) {
+                return
+            }
             val nextArg = if (nextView != null) SessionProviderArg.Provider(nextView) else SessionProviderArg.Official
             editDraft { state ->
                 val nextOpts = if (nextView == null) {
@@ -2085,6 +2232,10 @@ class SessionModel(
         }
 
         val currentBase = cur.baseProvider
+        val officialDisabled = host.isOfficialDisabled(currentAgentId)
+        if (nextView == null && officialDisabled && !(currentBase == null && cur.hasTurns)) {
+            return
+        }
         val currentBaseRecord = currentBase?.let { host.providerById(it.providerId) }
         val currentTarget: SessionProviderTarget = if (currentBase != null) {
             SessionProviderTarget.Provider(
@@ -2129,7 +2280,7 @@ class SessionModel(
                     AgentDefaultProviderChoice.provider(selection.provider.id, selection.modelId),
                 )
             }
-        } else if (agentCfg.defaultSelection?.isProvider == true || agentCfg.bindings.isNotEmpty()) {
+        } else if (!officialDisabled && (agentCfg.defaultSelection?.isProvider == true || agentCfg.bindings.isNotEmpty())) {
             host.rememberAgentModelSelection(
                 currentAgentId,
                 AgentDefaultProviderChoice.official(selection.modelId),
@@ -2278,6 +2429,9 @@ class SessionModel(
         _state.update { it.copy(providerSwitchNotice = null) }
         val prev = notice.previousProvider
         val providerRecord = prev?.let { host.providerById(it.providerId) }
+        if (prev != null && providerRecord == null) {
+            return
+        }
         val prevModelId = prev?.model ?: notice.previousModelValue
         val prevModelName = if (prev != null) {
             AgentProviderRouting.displayModelName(
@@ -2401,9 +2555,7 @@ class SessionModel(
             onRestrictedFailure = onRestrictedFailure,
         ) { result ->
             if (result is WorkflowSuggestion) {
-                _state.update { cur ->
-                    cur.copy(suggestions = cur.suggestions.filterNot { it.id == result.id } + result)
-                }
+                applyLiveSuggestion(result)
             }
             onAnswered()
         }

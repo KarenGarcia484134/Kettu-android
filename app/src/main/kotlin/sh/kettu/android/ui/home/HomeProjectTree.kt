@@ -68,6 +68,7 @@ import sh.kettu.android.ui.common.DropdownMenu
 import sh.kettu.android.ui.common.DustKey
 import sh.kettu.android.ui.common.DustPart
 import sh.kettu.android.ui.common.HostLinkVisual
+import sh.kettu.android.ui.common.LazyListKeyUtils
 import sh.kettu.android.ui.common.PlanProgressRing
 import sh.kettu.android.ui.common.ProjectIconMark
 import sh.kettu.android.ui.common.SwipeRevealRow
@@ -152,7 +153,7 @@ internal fun LazyListScope.homeTreeProjectItems(
     val orderedUnpinned = reorderState.orderedForGroup(unpinnedGroupKey, unpinnedBase) { "tree_hdr_${it.id}" }
     val pinnedKeys = orderedPinned.map { "tree_hdr_${it.id}" }
     val unpinnedKeys = orderedUnpinned.map { "tree_hdr_${it.id}" }
-    val combined = noProjects + orderedPinned + orderedUnpinned
+    val combined = LazyListKeyUtils.deduplicateByKey(noProjects + orderedPinned + orderedUnpinned) { it.id }
 
     for (item in combined) {
         val projectFoldKey = foldKeyOf(item)
@@ -219,10 +220,10 @@ internal fun LazyListScope.homeTreeProjectItems(
         }
 
         if (isShowingChildren) {
-            val visibleNodes = item.visibleTreeNodes
+            val visibleNodes = LazyListKeyUtils.deduplicateByKey(item.visibleTreeNodes) { it.stableListKey }
             items(
                 items = visibleNodes,
-                key = { node -> "tree_node_${item.id}_${node.id}" },
+                key = { node -> "tree_node_${item.id}_${node.stableListKey}" },
                 contentType = { node -> if (node.isTask) "home_tree_task_row" else "home_tree_session_row" },
             ) { node ->
                 HomeTreeSessionRow(

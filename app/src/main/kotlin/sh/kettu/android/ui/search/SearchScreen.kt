@@ -82,6 +82,7 @@ import sh.kettu.android.ui.common.HostLinkVisual
 import sh.kettu.android.ui.common.KettuCard
 import sh.kettu.android.ui.common.KettuSectionHeader
 import sh.kettu.android.ui.common.KettuTag
+import sh.kettu.android.ui.common.LazyListKeyUtils
 import sh.kettu.android.ui.common.ProjectIconMark
 import sh.kettu.android.ui.common.WorkflowSegmentedRing
 import sh.kettu.android.ui.home.displayTitle
@@ -336,11 +337,13 @@ fun SearchScreen(
 
     // 最近打开会话（空查询时展示）
     val recentSessions = remember(ui.hosts, hostStates) {
-        ui.hosts.flatMap { host ->
-            val st = hostStates[host.id] ?: return@flatMap emptyList()
-            st.visibleSessions
-                .map { ScopedWork.SessionItem(host, st.name, st, it) }
-        }.sortedByDescending { it.updatedAt }.take(6)
+        LazyListKeyUtils.deduplicateByKey(
+            ui.hosts.flatMap { host ->
+                val st = hostStates[host.id] ?: return@flatMap emptyList()
+                st.visibleSessions
+                    .map { ScopedWork.SessionItem(host, st.name, st, it) }
+            }.sortedByDescending { it.updatedAt },
+        ) { it.key }.take(6)
     }
 
     // 关键词匹配（按空格拆词，所有词都命中即匹配）
@@ -703,7 +706,7 @@ fun SearchScreen(
                     item(key = "recent_header") {
                         KettuSectionHeader(title = KettuStrings.t("Recent"))
                     }
-                    items(recentSessions, key = { it.key }) { item ->
+                    items(recentSessions, key = { "recent/${it.key}" }) { item ->
                         SearchWorkRow(
                             item = item,
                             query = "",
@@ -743,7 +746,9 @@ fun SearchScreen(
                 // 1. Sessions & Tasks
                 val showSessions = scopeFilter == SearchScope.All || scopeFilter == SearchScope.Sessions
                 if (showSessions && matchedWork.isNotEmpty()) {
-                    val displayed = if (scopeFilter == SearchScope.All) matchedWork.take(8) else matchedWork
+                    val displayed = LazyListKeyUtils.deduplicateByKey(
+                        if (scopeFilter == SearchScope.All) matchedWork.take(8) else matchedWork,
+                    ) { it.key }
                     item(key = "sec_sessions") {
                         KettuSectionHeader(
                             title = KettuStrings.t("Sessions"),
@@ -762,7 +767,7 @@ fun SearchScreen(
                             },
                         )
                     }
-                    items(displayed, key = { it.key }) { item ->
+                    items(displayed, key = { "match/${it.key}" }) { item ->
                         SearchWorkRow(
                             item = item,
                             query = trimmedQuery,
@@ -782,7 +787,9 @@ fun SearchScreen(
                 // 2. Conversations（远程全文检索结果）
                 val showConvs = scopeFilter == SearchScope.All || scopeFilter == SearchScope.Conversations
                 if (showConvs && remoteHits.isNotEmpty()) {
-                    val displayed = if (scopeFilter == SearchScope.All) remoteHits.take(10) else remoteHits
+                    val displayed = LazyListKeyUtils.deduplicateByKey(
+                        if (scopeFilter == SearchScope.All) remoteHits.take(10) else remoteHits,
+                    ) { "hit/${it.host.id}/${it.hit.sessionId}/${it.hit.entryId}/${it.hit.pos}" }
                     item(key = "sec_conversations") {
                         KettuSectionHeader(
                             title = KettuStrings.t("Conversations"),
@@ -819,7 +826,9 @@ fun SearchScreen(
                 // 3. Artifacts
                 val showArtifacts = scopeFilter == SearchScope.All || scopeFilter == SearchScope.Artifacts
                 if (showArtifacts && matchedArtifacts.isNotEmpty()) {
-                    val displayed = if (scopeFilter == SearchScope.All) matchedArtifacts.take(6) else matchedArtifacts
+                    val displayed = LazyListKeyUtils.deduplicateByKey(
+                        if (scopeFilter == SearchScope.All) matchedArtifacts.take(6) else matchedArtifacts,
+                    ) { "art/${it.host.id}/${it.artifact.id}" }
                     item(key = "sec_artifacts") {
                         KettuSectionHeader(title = KettuStrings.t("Artifacts"), count = matchedArtifacts.size)
                     }
@@ -836,7 +845,9 @@ fun SearchScreen(
                 // 4. Routines
                 val showRoutines = scopeFilter == SearchScope.All || scopeFilter == SearchScope.Routines
                 if (showRoutines && matchedRoutines.isNotEmpty()) {
-                    val displayed = if (scopeFilter == SearchScope.All) matchedRoutines.take(6) else matchedRoutines
+                    val displayed = LazyListKeyUtils.deduplicateByKey(
+                        if (scopeFilter == SearchScope.All) matchedRoutines.take(6) else matchedRoutines,
+                    ) { "rtn/${it.host.id}/${it.routine.id}" }
                     item(key = "sec_routines") {
                         KettuSectionHeader(title = KettuStrings.t("Routines"), count = matchedRoutines.size)
                     }
@@ -853,7 +864,9 @@ fun SearchScreen(
                 // 5. Projects
                 val showProjects = scopeFilter == SearchScope.All || scopeFilter == SearchScope.Projects
                 if (showProjects && matchedProjects.isNotEmpty()) {
-                    val displayed = if (scopeFilter == SearchScope.All) matchedProjects.take(6) else matchedProjects
+                    val displayed = LazyListKeyUtils.deduplicateByKey(
+                        if (scopeFilter == SearchScope.All) matchedProjects.take(6) else matchedProjects,
+                    ) { "prj/${it.host.id}/${it.project.path}" }
                     item(key = "sec_projects") {
                         KettuSectionHeader(title = KettuStrings.t("Projects"), count = matchedProjects.size)
                     }
@@ -870,11 +883,13 @@ fun SearchScreen(
                 // 6. Settings
                 val showSettings = scopeFilter == SearchScope.All || scopeFilter == SearchScope.Settings
                 if (showSettings && matchedSettings.isNotEmpty()) {
-                    val displayed = if (scopeFilter == SearchScope.All) matchedSettings.take(6) else matchedSettings
+                    val displayed = LazyListKeyUtils.deduplicateByKey(
+                        if (scopeFilter == SearchScope.All) matchedSettings.take(6) else matchedSettings,
+                    ) { it.id }
                     item(key = "sec_settings") {
                         KettuSectionHeader(title = KettuStrings.t("Settings"), count = matchedSettings.size)
                     }
-                    items(displayed, key = { it.id }) { entry ->
+                    items(displayed, key = { "set/${it.id}" }) { entry ->
                         SearchSettingRow(
                             entry = entry,
                             query = trimmedQuery,

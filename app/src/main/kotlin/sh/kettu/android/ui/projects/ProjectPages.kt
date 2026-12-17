@@ -101,6 +101,7 @@ import sh.kettu.android.ui.common.KettuDialogTextField
 import sh.kettu.android.ui.common.KettuGlassIconButton
 import sh.kettu.android.ui.common.KettuGlassStyle
 import sh.kettu.android.ui.common.KettuSwitch
+import sh.kettu.android.ui.common.LazyListKeyUtils
 import sh.kettu.android.ui.common.LocalDustCoordinator
 import sh.kettu.android.ui.common.LocalKettuHazeState
 import sh.kettu.android.ui.common.ModalBottomSheet
@@ -531,10 +532,14 @@ fun ProjectPageScreen(
                                     .fillMaxWidth(),
                                 contentPadding = PaddingValues(bottom = 104.dp),
                             ) {
-                                groups.forEach { group ->
-                                    val headerTitle = projectGroupTitle(group.kind, pinnedShown)
+                                val deduplicatedGroups = LazyListKeyUtils.deduplicateAcrossSections(
+                                    sections = groups.map { it.kind to it.items },
+                                    keyOf = { it.stableListKey },
+                                )
+                                deduplicatedGroups.forEachIndexed { groupIdx, (groupKind, groupItems) ->
+                                    val headerTitle = projectGroupTitle(groupKind, pinnedShown)
                                     if (headerTitle != null) {
-                                        item(key = "hdr_${group.kind}", contentType = "project_group_header") {
+                                        item(key = "hdr_${groupIdx}_${groupKind}", contentType = "project_group_header") {
                                             Row(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
@@ -548,7 +553,7 @@ fun ProjectPageScreen(
                                                     color = colors.ink2,
                                                 )
                                                 Text(
-                                                    text = group.items.size.toString(),
+                                                    text = groupItems.size.toString(),
                                                     style = KettuType.facts,
                                                     color = colors.ink3,
                                                 )
@@ -556,8 +561,8 @@ fun ProjectPageScreen(
                                         }
                                     }
                                     items(
-                                        items = group.items,
-                                        key = { it.id },
+                                        items = groupItems,
+                                        key = { "proj_${groupIdx}_${groupKind}_${it.stableListKey}" },
                                         contentType = { node -> if (node.isTask) "project_task_row" else "project_session_row" },
                                     ) { node ->
                                         val isExpanded = remember(node.id, foldedParents, node.defaultOpen) {

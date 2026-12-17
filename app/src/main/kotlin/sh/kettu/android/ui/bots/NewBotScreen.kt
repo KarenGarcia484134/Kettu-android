@@ -159,11 +159,8 @@ fun NewBotScreen(
     val agentEntry = remember(hostState?.agentOptions, agentId) {
         hostState?.agentOptions?.firstOrNull { it.agentId == agentId }
     }
-    val modelChoices = remember(agentEntry) {
-        agentEntry?.config
-            ?.firstOrNull { it.category == ConfigOption.Category.MODEL && !it.isBoolean }
-            ?.choices
-            .orEmpty()
+    val modelChoices = remember(hostState?.agentOptions, hostState?.providers, hostState?.agentProviders, agentId) {
+        hostState?.selectableModelChoices(agentId).orEmpty()
     }
 
     Column(
@@ -404,7 +401,7 @@ fun NewBotScreen(
 
                     // Model row
                     Box {
-                        val modelDisplay = modelChoices.firstOrNull { it.value == model }?.name
+                        val modelDisplay = hostState?.formatModelChoiceLabel(agentId, model)
                             ?: model.takeIf { it.isNotBlank() }
                             ?: KettuStrings.t("Agent default")
                         Row(

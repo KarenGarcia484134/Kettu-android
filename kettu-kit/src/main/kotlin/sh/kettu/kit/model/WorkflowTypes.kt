@@ -814,7 +814,11 @@ data class TaskSummary(
     val updatedAt: Double = 0.0,
     val endedAt: Double? = null,
     val from: TaskFrom? = null,
-)
+) {
+    /** True while this workflow task is actively running and has not been closed or archived. */
+    val isActiveWorkflowTask: Boolean
+        get() = archivedAt == null && status == TaskStatus.RUNNING && end == null
+}
 
 /** 任务完整详情视图（JSON 与 [TaskSummary] 扁平共存，1:1 对照 TaskView.swift）。 */
 @Serializable(with = TaskViewSerializer::class)
@@ -1088,6 +1092,8 @@ data class WorkflowSuggestion(
         data object Declined : Answer()
         data class Saved(val workflowId: String) : Answer()
         data object NotSaved : Answer()
+        data class Superseded(val replacedBy: String, val at: Double = 0.0) : Answer()
+        data class Revoked(val by: String, val reason: String? = null, val at: Double = 0.0) : Answer()
         data object Unknown : Answer()
     }
 
@@ -1208,6 +1214,15 @@ private object SuggestionAnswerSerializer : KSerializer<WorkflowSuggestion.Answe
             "declined" -> WorkflowSuggestion.Answer.Declined
             "saved" -> WorkflowSuggestion.Answer.Saved(obj.str("workflowId") ?: "")
             "not_saved" -> WorkflowSuggestion.Answer.NotSaved
+            "superseded" -> WorkflowSuggestion.Answer.Superseded(
+                replacedBy = obj.str("replacedBy") ?: "",
+                at = obj.double("at") ?: 0.0,
+            )
+            "revoked" -> WorkflowSuggestion.Answer.Revoked(
+                by = obj.str("by") ?: "",
+                reason = obj.str("reason")?.takeIf { it.isNotBlank() },
+                at = obj.double("at") ?: 0.0,
+            )
             else -> WorkflowSuggestion.Answer.Unknown
         }
     }

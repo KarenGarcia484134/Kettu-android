@@ -265,24 +265,11 @@ internal fun BotEditorSheet(
         }
     }
 
-    val currentModelChoices = remember(targetHostState.agentOptions, agentId) {
-        targetHostState.agentOptions
-            .firstOrNull { it.agentId == agentId }
-            ?.config
-            ?.firstOrNull { it.category == ConfigOption.Category.MODEL && !it.isBoolean }
-            ?.choices
-            .orEmpty()
-    }
     val agentDisplayName = remember(targetHostState.agents, agentId) {
         targetHostState.agents.firstOrNull { it.id == agentId }?.name ?: agentId
     }
-    val harnessModelLabel = remember(agentDisplayName, model, currentModelChoices) {
-        val picked = model?.takeIf { it.isNotBlank() }
-        if (picked != null) {
-            currentModelChoices.firstOrNull { it.value == picked }?.name ?: picked
-        } else {
-            agentDisplayName
-        }
+    val harnessModelLabel = remember(agentDisplayName, model, agentId, targetHostState.agentOptions, targetHostState.providers) {
+        targetHostState.formatModelChoiceLabel(agentId, model) ?: agentDisplayName
     }
     val projectsSummary = remember(editingBot, projectsModified, anyProject, targets, langVersion) {
         if (editingBot != null && !projectsModified) {
@@ -954,7 +941,7 @@ internal fun BotEditorSheet(
     if (harnessSheetOpen) {
         BotHarnessModelPickerSheet(
             agents = availableAgents,
-            agentOptions = targetHostState.agentOptions,
+            hostState = targetHostState,
             selectedAgentId = agentId,
             selectedModel = model,
             onSelect = { nextAgentId, nextModel ->
@@ -1130,7 +1117,7 @@ internal fun BotDeleteConfirmDialog(
 @Composable
 private fun BotHarnessModelPickerSheet(
     agents: List<AgentStatus>,
-    agentOptions: List<AgentOptions>,
+    hostState: sh.kettu.android.app.HostUiState,
     selectedAgentId: String,
     selectedModel: String?,
     onSelect: (agentId: String, model: String?) -> Unit,
@@ -1139,13 +1126,9 @@ private fun BotHarnessModelPickerSheet(
     val colors = Palette.colors
     var activeAgentId by remember(selectedAgentId) { mutableStateOf(selectedAgentId) }
 
-    val modelChoices = remember(agentOptions, activeAgentId) {
-        agentOptions
-            .firstOrNull { it.agentId == activeAgentId }
-            ?.config
-            ?.firstOrNull { it.category == ConfigOption.Category.MODEL && !it.isBoolean }
-            ?.choices
-            .orEmpty()
+    val activeOfficialDisabled = hostState.isOfficialDisabled(activeAgentId)
+    val modelChoices = remember(hostState.agentOptions, hostState.providers, hostState.agentProviders, activeAgentId) {
+        hostState.selectableModelChoices(activeAgentId)
     }
 
     ModalBottomSheet(
@@ -1231,12 +1214,8 @@ private fun BotHarnessModelPickerSheet(
                                     )
                                 }
                                 val isChosenAgent = activeAgentId == agent.id
-                                val hasModels = agentOptions
-                                    .firstOrNull { it.agentId == agent.id }
-                                    ?.config
-                                    ?.firstOrNull { it.category == ConfigOption.Category.MODEL && !it.isBoolean }
-                                    ?.choices
-                                    ?.isNotEmpty() == true
+                                val hasModels = hostState.selectableModelChoices(agent.id).isNotEmpty() ||
+                                    hostState.isOfficialDisabled(agent.id)
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -1271,7 +1250,7 @@ private fun BotHarnessModelPickerSheet(
                 }
 
                 // Model selection card for active agent
-                if (modelChoices.isNotEmpty()) {
+                if (modelChoices.isNotEmpty() || activeOfficialDisabled) {
                     item(key = "models-list") {
                         Text(
                             text = KettuStrings.t("Model"),
@@ -1284,25 +1263,47 @@ private fun BotHarnessModelPickerSheet(
                             cornerRadius = 16.dp,
                             padding = PaddingValues(0.dp),
                         ) {
-                            val isDefaultSelected = activeAgentId == selectedAgentId && selectedModel == null
-                            ModelChoiceRow(
-                                label = KettuStrings.t("Default"),
-                                subtitle = KettuStrings.t("Use harness default model"),
-                                selected = isDefaultSelected,
-                                onClick = { onSelect(activeAgentId, null) },
-                            )
-                            modelChoices.forEach { choice ->
-                                HorizontalDivider(
-                                    thickness = 0.5.dp,
-                                    color = colors.lineSubtle,
-                                    modifier = Modifier.padding(start = 14.dp),
-                                )
+                            if (activeOfficialDisabled && modelChoices.isEmpty()) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(14.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Text(
+                                        text = KettuStrings.t("No model sources enabled"),
+                                        style = KettuType.body.copy(fontWeight = FontWeight.Medium),
+                                        color = colors.ink,
+                                    )
+                                    Text(
+                                        text = KettuStrings.t(
+                                            "Official models are turned off and no Model API is enabled. Enable one in Agent Settings on your computer.",
+                                        ),
+                                        style = KettuType.facts,
+                                        color = colors.ink3,
+                                    )
+                                }
+                            } else {
+                                val isDefaultSelected = activeAgentId == selectedAgentId && selectedModel == null
                                 ModelChoiceRow(
-                                    label = choice.name,
-                                    subtitle = choice.description,
-                                    selected = activeAgentId == selectedAgentId && selectedModel == choice.value,
-                                    onClick = { onSelect(activeAgentId, choice.value) },
+                                    label = KettuStrings.t("Default"),
+                                    subtitle = KettuStrings.t("Use harness default model"),
+                                    selected = isDefaultSelected,
+                                    onClick = { onSelect(activeAgentId, null) },
                                 )
+                                modelChoices.forEach { choice ->
+                                    HorizontalDivider(
+                                        thickness = 0.5.dp,
+                                        color = colors.lineSubtle,
+                                        modifier = Modifier.padding(start = 14.dp),
+                                    )
+                                    ModelChoiceRow(
+                                        label = choice.name,
+                                        subtitle = choice.description,
+                                        selected = activeAgentId == selectedAgentId && selectedModel == choice.value,
+                                        onClick = { onSelect(activeAgentId, choice.value) },
+                                    )
+                                }
                             }
                         }
                     }

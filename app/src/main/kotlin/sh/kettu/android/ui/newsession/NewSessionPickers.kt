@@ -633,15 +633,23 @@ internal fun NewSessionAgentSheet(
                     val isOutdated = status in outdatedAgents
                     val isTurnedOff = status in turnedOffAgents
                     val isNotInstalled = status in notInstalledAgents
-                    val needsSignIn = isUsable && status.signIn == "required"
+                    val officialDisabled = hostState.isOfficialDisabled(status.id)
+                    val boundProviderNames = hostState.boundProviders(status.id).map { it.provider.name }
+                    val needsSignIn = isUsable && status.signIn == "required" && boundProviderNames.isEmpty() && !officialDisabled
                     val isSelected = isUsable && !agentNeedsChoice && status.id == selectedAgentId
                     val isBusy = busyAgents[status.id] == true || status.task?.state == "running"
+                    val fallbackHarnessName = hostState.agents.firstOrNull { it.id == status.harnessId }?.name
                     val title = NewSessionAgentFormat.title(
                         status = status,
-                        fallbackHarnessName = hostState.agents.firstOrNull { it.id == status.harnessId }?.name,
+                        fallbackHarnessName = fallbackHarnessName,
                     )
-                    val subtitle = NewSessionAgentFormat.sheetSubtitle(status)
-                    val usageTag = if (isUsable && !needsSignIn) {
+                    val subtitle = NewSessionAgentFormat.sheetSubtitle(
+                        status = status,
+                        officialDisabled = officialDisabled,
+                        boundProviderNames = boundProviderNames,
+                        fallbackHarnessName = fallbackHarnessName,
+                    )
+                    val usageTag = if (isUsable && !needsSignIn && !officialDisabled) {
                         NewSessionAgentFormat.usageWarningTag(status)
                     } else null
 
@@ -671,7 +679,12 @@ internal fun NewSessionAgentSheet(
                         horizontalArrangement = Arrangement.spacedBy(11.dp),
                     ) {
                         Box(modifier = Modifier.width(24.dp), contentAlignment = Alignment.Center) {
-                            AgentMark(agentId = status.id, size = 20.dp)
+                            AgentMark(
+                                agentId = status.id,
+                                size = 20.dp,
+                                color = status.color,
+                                dotRingColor = colors.card,
+                            )
                         }
                         Column(
                             modifier = Modifier.weight(1f),

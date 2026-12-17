@@ -63,6 +63,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -167,7 +168,6 @@ import sh.kettu.kit.client.gitStatus
 import sh.kettu.kit.client.kettuRoles
 import sh.kettu.kit.client.removeAttachment
 import sh.kettu.kit.client.searchMentions
-import sh.kettu.kit.client.setSessionProvider
 import sh.kettu.kit.client.star
 import sh.kettu.kit.client.starOpened
 import sh.kettu.kit.client.starState
@@ -792,6 +792,9 @@ fun NewSessionScreen(
     LaunchedEffect(form.composeKind, selectedHost?.id, effectiveAgentId) {
         form.errorText = null
     }
+    LaunchedEffect(preparedState.error) {
+        preparedState.error?.let { form.errorText = it }
+    }
     LaunchedEffect(form.composeKind) {
         if (form.composeKind == ComposeKind.Workflow && form.activeSheet in setOf(
                 NewSessionSheetKind.Attach,
@@ -1122,7 +1125,10 @@ private fun submitNewSession(
                     uploaded.forEach { add(UserContent.Ref(ContentRef.AttachmentRef(it))) }
                     pluginRefsSnapshot.forEach { add(UserContent.Ref(ContentRef.Plugin(it))) }
                 }
-                val providerArg = form.draftProvider
+                val effectiveDraftProvider = form.draftProvider?.takeUnless {
+                    it is SessionProviderArg.Official && h.isOfficialDisabled(agentId)
+                }
+                val providerArg = effectiveDraftProvider
                     ?: h.defaultProviderView(agentId)?.let { SessionProviderArg.Provider(it) }
                 h.client.createSession(
                     agentId = agentId,
@@ -1666,6 +1672,17 @@ private fun NewSessionComposerBar(
                         )
                     }
 
+                    val agentOfficialDisabled = effectiveAgentId != null &&
+                        selectedHostState?.isOfficialDisabled(effectiveAgentId) == true
+                    val agentBoundProviders = if (effectiveAgentId != null) {
+                        selectedHostState?.boundProviders(effectiveAgentId).orEmpty()
+                    } else {
+                        emptyList()
+                    }
+                    val showModelPill = effectiveAgentId != null && (
+                        pillsState.model != null ||
+                            (form.composeKind == ComposeKind.Session && (agentBoundProviders.isNotEmpty() || agentOfficialDisabled))
+                        )
                     when {
                         form.composeKind == ComposeKind.Session && form.agentNeedsChoice -> {
                             Spacer(Modifier.weight(1f))
@@ -1688,10 +1705,13 @@ private fun NewSessionComposerBar(
                                 modifier = Modifier.padding(horizontal = 8.dp),
                             )
                         }
-                        pillsState.model != null && effectiveAgentId != null -> {
+                        showModelPill -> {
                             val modelPill = pillsState.model
-                            val activeNewProv = form.draftProvider?.viewOrNull
-                                ?: if (form.draftProvider == null) selectedHost?.defaultProviderView(effectiveAgentId) else null
+                            val effectiveDraftProvider = form.draftProvider?.takeUnless {
+                                it is SessionProviderArg.Official && agentOfficialDisabled
+                            }
+                            val activeNewProv = effectiveDraftProvider?.viewOrNull
+                                ?: if (effectiveDraftProvider == null) selectedHostState?.defaultProviderView(effectiveAgentId!!) else null
                             val activeNewProvRecord = activeNewProv?.let { ap ->
                                 selectedHostState?.providers?.firstOrNull { it.id == ap.providerId }
                             }
@@ -1702,7 +1722,16 @@ private fun NewSessionComposerBar(
                                     activeNewProvRecord?.models?.firstOrNull { it.id == ap.model }?.name,
                                 )
                             }
-                            val effectiveNewSpeed = if (activeNewProvName != null) null else modelPill.activeSpeed
+                            val displayModelName = when {
+                                activeNewProvModel != null -> activeNewProvModel
+                                agentOfficialDisabled -> KettuStrings.t("No sources")
+                                else -> modelPill?.modelName
+                                    ?: selectedHostState?.agents?.firstOrNull { it.id == effectiveAgentId }?.name
+                                    ?: effectiveAgentId!!
+                            }
+                            val effectiveNewSpeed = if (activeNewProvName != null || agentOfficialDisabled) null else modelPill?.activeSpeed
+                            val effectiveEffortLabel = if (agentOfficialDisabled && activeNewProv == null) null else modelPill?.effortLabel
+                            val effectiveUltracodeOn = if (agentOfficialDisabled && activeNewProv == null) false else modelPill?.ultracodeOn == true
                             BoxWithConstraints(
                                 modifier = Modifier.weight(1f),
                                 contentAlignment = Alignment.CenterEnd,
@@ -1710,12 +1739,12 @@ private fun NewSessionComposerBar(
                                 val availableWidth = maxWidth
                                 val modelChip: @Composable (Boolean) -> Unit = { compactSpeed ->
                                     ModelComposerPill(
-                                        agentId = effectiveAgentId,
-                                        modelName = activeNewProvModel ?: modelPill.modelName,
+                                        agentId = effectiveAgentId!!,
+                                        modelName = displayModelName,
                                         providerName = activeNewProvName,
                                         activeSpeed = effectiveNewSpeed,
-                                        effortLabel = modelPill.effortLabel,
-                                        ultracodeOn = modelPill.ultracodeOn,
+                                        effortLabel = effectiveEffortLabel,
+                                        ultracodeOn = effectiveUltracodeOn,
                                         compactSpeed = compactSpeed,
                                         online = isOnline,
                                         open = form.activeSheet == NewSessionSheetKind.Model,
@@ -2008,11 +2037,16 @@ private fun NewSessionModalSheets(
         }
         NewSessionSheetKind.Model -> {
             val aid = form.effectiveAgentId
+            val sheetOfficialDisabled = aid != null && selectedHostState?.isOfficialDisabled(aid) == true
+            val sheetHasBoundProviders = aid != null && selectedHostState?.boundProviders(aid).orEmpty().isNotEmpty()
             if (selectedHost != null && aid != null &&
-                (pillsState.modelSheetOptions.isNotEmpty() || selectedHost.boundProviders(aid).isNotEmpty())
+                (pillsState.modelSheetOptions.isNotEmpty() || sheetHasBoundProviders || sheetOfficialDisabled)
             ) {
-                val activeNewProv = form.draftProvider?.viewOrNull
-                    ?: if (form.draftProvider == null) selectedHost.defaultProviderView(aid) else null
+                val effectiveDraftProvider = form.draftProvider?.takeUnless {
+                    it is SessionProviderArg.Official && sheetOfficialDisabled
+                }
+                val activeNewProv = effectiveDraftProvider?.viewOrNull
+                    ?: if (effectiveDraftProvider == null) selectedHostState?.defaultProviderView(aid) else null
                 ModelPickerSheet(
                     agentId = aid,
                     host = selectedHost,
@@ -2024,55 +2058,47 @@ private fun NewSessionModalSheets(
                     baseProvider = activeNewProv,
                     hasTurns = false,
                     onPickProvider = { selection ->
-                        val nextArg = if (selection.provider != null) {
-                            SessionProviderArg.Provider(
-                                SessionProviderView(
-                                    providerId = selection.provider.id,
-                                    model = selection.modelId,
-                                    protocol = selection.protocol,
-                                ),
-                            )
-                        } else {
-                            SessionProviderArg.Official
-                        }
-                        form.draftProvider = nextArg
-                        val agentCfg = selectedHost.agentProviderConfig(aid)
-                        if (selection.provider != null) {
-                            if (agentCfg.bindings.any { it.providerId == selection.provider.id }) {
-                                selectedHost.rememberAgentModelSelection(
-                                    aid,
-                                    AgentDefaultProviderChoice.provider(selection.provider.id, selection.modelId),
+                        val officialDisabled = selectedHost.isOfficialDisabled(aid)
+                        if (selection.provider != null || !officialDisabled) {
+                            val nextArg = if (selection.provider != null) {
+                                SessionProviderArg.Provider(
+                                    SessionProviderView(
+                                        providerId = selection.provider.id,
+                                        model = selection.modelId,
+                                        protocol = selection.protocol,
+                                    ),
                                 )
+                            } else {
+                                SessionProviderArg.Official
                             }
-                        } else {
-                            val modelOpt = pillsState.modelSheetOptions
-                                .firstOrNull { it.category == ConfigOption.Category.MODEL && !it.isBoolean }
-                            if (modelOpt != null) {
-                                preparedController.pickOption(
-                                    selectedHost,
-                                    aid,
-                                    modelOpt.id,
-                                    ConfigValue.Text(selection.modelId),
-                                )
-                            }
-                            if (agentCfg.defaultSelection?.isProvider == true || agentCfg.bindings.isNotEmpty()) {
-                                selectedHost.rememberAgentModelSelection(
-                                    aid,
-                                    AgentDefaultProviderChoice.official(selection.modelId),
-                                )
-                            }
-                        }
-                        val prepId = preparedState.preparedSessionId
-                        if (prepId != null) {
-                            scope.launch {
-                                runCatching {
-                                    selectedHost.client.setSessionProvider(
-                                        sessionId = prepId,
-                                        provider = nextArg.viewOrNull,
-                                        sameProtocol = false,
+                            form.draftProvider = nextArg
+                            val agentCfg = selectedHost.agentProviderConfig(aid)
+                            if (selection.provider != null) {
+                                if (agentCfg.bindings.any { it.providerId == selection.provider.id }) {
+                                    selectedHost.rememberAgentModelSelection(
+                                        aid,
+                                        AgentDefaultProviderChoice.provider(selection.provider.id, selection.modelId),
+                                    )
+                                }
+                            } else {
+                                val modelOpt = pillsState.modelSheetOptions
+                                    .firstOrNull { it.category == ConfigOption.Category.MODEL && !it.isBoolean }
+                                if (modelOpt != null) {
+                                    preparedController.pickOption(
+                                        selectedHost,
+                                        aid,
+                                        modelOpt.id,
+                                        ConfigValue.Text(selection.modelId),
+                                    )
+                                }
+                                if (!officialDisabled && (agentCfg.defaultSelection?.isProvider == true || agentCfg.bindings.isNotEmpty())) {
+                                    selectedHost.rememberAgentModelSelection(
+                                        aid,
+                                        AgentDefaultProviderChoice.official(selection.modelId),
                                     )
                                 }
                             }
+                            preparedController.setProvider(selectedHost, nextArg)
                         }
                     },
                     onSetOption = { optId, value ->
@@ -2402,7 +2428,16 @@ private fun WorkflowTaskConfigSection(
                                                 verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(5.dp),
                                             ) {
-                                                AgentMark(agentId = agent.id, size = 14.dp)
+                                                AgentMark(
+                                                    agentId = agent.id,
+                                                    size = 14.dp,
+                                                    color = agent.color,
+                                                    dotRingColor = if (isChosen) {
+                                                        colors.controlTint.compositeOver(colors.card)
+                                                    } else {
+                                                        colors.subtle
+                                                    },
+                                                )
                                                 Text(
                                                     text = agent.name,
                                                     style = KettuType.pill,

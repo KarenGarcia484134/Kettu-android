@@ -22,6 +22,33 @@ body {
   padding: 4px 2px;
 }
 
+#stage.math-batch {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  align-content: flex-start;
+  column-gap: 14px;
+  row-gap: 14px;
+  padding: 6px;
+  box-sizing: border-box;
+}
+
+#stage.math-batch > .math-batch-item {
+  display: inline-block;
+  flex: 0 0 auto;
+  width: max-content;
+}
+
+#stage.math-batch > .math-batch-item.math {
+  white-space: nowrap;
+  padding: 3px 1px;
+}
+
+#stage.math-batch > .math-batch-item.display {
+  white-space: nowrap;
+  padding: 4px 2px;
+}
+
 /* Sized to the formula, not to the page's width as a block would be. */
 #stage .katex-display,
 #stage .katex-display > .katex {

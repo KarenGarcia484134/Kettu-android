@@ -4,6 +4,8 @@ import androidx.compose.runtime.Immutable
 import sh.kettu.android.app.HostModel
 import sh.kettu.android.app.HostUiState
 import sh.kettu.android.app.KettuStrings
+import sh.kettu.android.ui.common.LazyListKeyUtils
+import sh.kettu.kit.model.BotStatus
 import sh.kettu.kit.model.LastTurn
 import sh.kettu.kit.model.Project
 import sh.kettu.kit.model.ProjectIcon
@@ -98,6 +100,8 @@ internal data class HomeNode(
     val parentId: String get() = session?.id ?: task?.id ?: ""
     val id: String get() = "${host.id}/$parentId"
     val isTask: Boolean get() = task != null
+    /** Collision-free LazyList discriminator separating sessions and workflow tasks with identical raw IDs. */
+    val stableListKey: String get() = "${host.id}/${if (isTask) "task" else "session"}/$parentId"
 
     val title: String
         get() = when {
@@ -292,16 +296,32 @@ internal class HostHomeDerivedCache(
         tree.count { it.needsYou }
     }
 
-    val overviewReadyCount: Int by lazy(LazyThreadSafetyMode.PUBLICATION) {
-        tree.count { sh.kettu.android.ui.overview.classifyOverviewBucket(it) == sh.kettu.android.ui.overview.OverviewBucket.Ready }
-    }
-
     val runningCount: Int by lazy(LazyThreadSafetyMode.PUBLICATION) {
         tree.count { it.running && !it.needsYou }
     }
 
     val needsCount: Int by lazy(LazyThreadSafetyMode.PUBLICATION) {
         var total = state.waitingBotWorkSessions.size
+        val workCountByBot = HashMap<String, Int>()
+        for (ws in state.waitingBotWorkSessions) {
+            ws.bot?.botId?.let { bid -> workCountByBot[bid] = (workCountByBot[bid] ?: 0) + 1 }
+        }
+        val coveredBotMainIds = HashSet<String>()
+        for (ms in state.waitingBotMainSessions) {
+            val matchedBot = ms.bot?.botId?.let { state.bot(it) }
+                ?: state.bots.firstOrNull { b -> b.mainSessionId == ms.id || b.chatForSessionId(ms.id) != null }
+            if (matchedBot?.chatForSessionId(ms.id)?.archived == true) continue
+            total += 1
+            (ms.bot?.botId ?: matchedBot?.id)?.let { coveredBotMainIds.add(it) }
+        }
+        for (bot in state.bots) {
+            if (bot.needsYouCount <= 0 && bot.effectiveStatus != BotStatus.NEEDS_YOU) continue
+            if (bot.id in coveredBotMainIds) continue
+            if (bot.defaultChat?.archived == true) continue
+            val workCovered = workCountByBot[bot.id] ?: 0
+            if (workCovered > 0 && workCovered >= bot.needsYouCount) continue
+            total += 1
+        }
         for (node in tree) {
             total += node.requestsCount
         }
@@ -329,9 +349,11 @@ internal fun buildHostHomeTree(host: HostModel, state: HostUiState): List<HomeNo
     hostHomeDerivedCache(host, state).tree
 
 private fun computeHostHomeTree(host: HostModel, state: HostUiState): List<HomeNode> {
-    val liveSessions = state.sessions.filter {
-        it.prepared == null && !state.isSessionArchived(it.id) && !it.isHiddenFromNormalProjectList
-    }
+    val liveSessions = LazyListKeyUtils.deduplicateByKey(
+        state.sessions.filter {
+            it.prepared == null && !state.isSessionArchived(it.id) && !it.isHiddenFromNormalProjectList
+        },
+    ) { it.id }
     val byId = liveSessions.associateBy { it.id }
 
     val kids = mutableMapOf<String, MutableList<SessionSummary>>()
@@ -385,7 +407,9 @@ private fun computeHostHomeTree(host: HostModel, state: HostUiState): List<HomeN
         return out
     }
 
-    val liveTasks = state.tasks.filter { it.archivedAt == null }
+    val liveTasks = LazyListKeyUtils.deduplicateByKey(
+        state.tasks.filter { it.archivedAt == null },
+    ) { it.id }
     val stepSessionIds = state.tasks.flatMap { it.steps.mapNotNull { st -> st.sessionId } }.toSet()
 
     val startedFrom = mutableMapOf<String, String>()

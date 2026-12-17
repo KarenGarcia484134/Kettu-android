@@ -8,6 +8,8 @@ import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import sh.kettu.android.theme.agentColorValue
+import sh.kettu.kit.model.AgentAccount
 import sh.kettu.kit.model.AgentStatus
 import sh.kettu.kit.model.Project
 import java.util.Calendar
@@ -152,5 +154,107 @@ class NewSessionLogicTest {
             NewSessionGreetingLogic.Moment.LATE,
             NewSessionGreetingLogic.resolveMoment(1, Calendar.SATURDAY, now, (now - 3_600_000L).toDouble()).moment,
         )
+    }
+
+    @Test
+    fun agentFormat_titlePrioritizesCustomAliasWithoutLongHarnessPrefix() {
+        val defaultAntigravity = AgentStatus(
+            id = "antigravity",
+            name = "Google Antigravity",
+            state = "ready",
+            harnessId = "antigravity",
+            harnessName = "Google Antigravity",
+            isDefault = true,
+        )
+        val customAlias = AgentStatus(
+            id = "antigravity~only",
+            name = "only",
+            state = "ready",
+            harnessId = "antigravity",
+            harnessName = "Google Antigravity",
+            isDefault = false,
+            color = "teal",
+        )
+        val customBlankName = AgentStatus(
+            id = "codex~work",
+            name = "   ",
+            state = "ready",
+            harnessId = "codex",
+            harnessName = null,
+            isDefault = false,
+        )
+        val customContainingHarness = AgentStatus(
+            id = "claude-code~pro",
+            name = "Claude Code Pro",
+            state = "ready",
+            harnessId = "claude-code",
+            harnessName = "Claude Code",
+            isDefault = false,
+        )
+
+        assertEquals("Google Antigravity", NewSessionAgentFormat.title(defaultAntigravity))
+        assertEquals("only", NewSessionAgentFormat.title(customAlias, fallbackHarnessName = "Google Antigravity"))
+        assertEquals("Codex", NewSessionAgentFormat.title(customBlankName, fallbackHarnessName = "Codex"))
+        assertEquals("codex~work", NewSessionAgentFormat.title(customBlankName, fallbackHarnessName = null))
+        assertEquals("Claude Code Pro", NewSessionAgentFormat.title(customContainingHarness))
+
+        assertNull(NewSessionAgentFormat.harnessLabel(defaultAntigravity))
+        assertEquals("Google Antigravity", NewSessionAgentFormat.harnessLabel(customAlias))
+        assertNull(NewSessionAgentFormat.harnessLabel(customContainingHarness))
+    }
+
+    @Test
+    fun agentFormat_subtitlesKeepCardConciseAndAddHarnessContextInSheet() {
+        val customWithTier = AgentStatus(
+            id = "antigravity~only",
+            name = "only",
+            state = "ready",
+            harnessId = "antigravity",
+            harnessName = "Google Antigravity",
+            isDefault = false,
+            account = AgentAccount(kind = "oauth", label = "only", tier = "20x", email = "only@example.com"),
+        )
+        val customWithoutAccount = AgentStatus(
+            id = "antigravity~bare",
+            name = "bare",
+            state = "ready",
+            harnessId = "antigravity",
+            harnessName = "Google Antigravity",
+            isDefault = false,
+        )
+        val defaultWithTier = AgentStatus(
+            id = "antigravity",
+            name = "Google Antigravity",
+            state = "ready",
+            harnessId = "antigravity",
+            harnessName = "Google Antigravity",
+            isDefault = true,
+            account = AgentAccount(kind = "oauth", label = "main", tier = "20x", email = "main@example.com"),
+        )
+
+        assertEquals("20x", NewSessionAgentFormat.cardSubtitle(customWithTier).text)
+        assertEquals("Google Antigravity", NewSessionAgentFormat.cardSubtitle(customWithoutAccount).text)
+        assertEquals(
+            "Google Antigravity · 20x · only@example.com",
+            NewSessionAgentFormat.sheetSubtitle(customWithTier).text,
+        )
+        assertEquals(
+            "Google Antigravity",
+            NewSessionAgentFormat.sheetSubtitle(customWithoutAccount).text,
+        )
+        assertEquals(
+            "20x · main@example.com",
+            NewSessionAgentFormat.sheetSubtitle(defaultWithTier).text,
+        )
+    }
+
+    @Test
+    fun agentColorValue_resolvesAllCanonicalPaletteTokensAndRejectsUnknown() {
+        listOf("teal", "violet", "amber", "rose", "green", "slate", " TEAL ", "Violet").forEach { token ->
+            assertNotNull(agentColorValue(token), "Expected valid color for $token")
+        }
+        assertNull(agentColorValue(null))
+        assertNull(agentColorValue(""))
+        assertNull(agentColorValue("unknown"))
     }
 }

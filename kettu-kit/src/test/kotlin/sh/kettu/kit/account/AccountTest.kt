@@ -15,6 +15,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import org.junit.jupiter.api.Assertions.assertArrayEquals
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
@@ -53,6 +54,7 @@ class AccountTest {
         var patchClientErrorStatus: Int? = null
         var patchClientDelayMs: Long = 0L
         var failNextPatchWithNetwork: Boolean = false
+        var relayTokenGroupsJson: String? = null
         val patchRequests = mutableListOf<AccountHttpRequest>()
         val patchPayloads = mutableListOf<Map<String, String>>()
 
@@ -145,7 +147,8 @@ class AccountTest {
                     }
                     path == "/api/v1/relay/token" && req.method == "POST" -> {
                         if (bearer(req) == null) return@synchronized invalidToken
-                        200 to """{"token":"kr1.opaque-relay-token","expiresAt":1763203600000}"""
+                        val groupsField = relayTokenGroupsJson?.let { ""","relayGroups":$it""" } ?: ""
+                        200 to """{"token":"kr1.opaque-relay-token","expiresAt":1763203600000$groupsField}"""
                     }
                     path == "/api/v1/reports" && req.method == "POST" -> {
                         reportTimeouts.add(req.timeoutMs)
@@ -759,5 +762,32 @@ class AccountTest {
         assertNotNull(reading)
         assertEquals(AccountPlan(id = "free", name = "Free", maxDevices = null, storageBytes = 104_857_600L), reading!!.account.plan)
         assertEquals(AccountUsage(devices = 9, storageBytes = 1024L), reading.account.usage)
+    }
+
+    @Test
+    fun `relayToken backfills relayGroups into SignedInAccount when me omits relayGroups`() = runBlocking {
+        val server = FakeAccountServer().apply {
+            relayTokenGroupsJson = """["official","community"]"""
+        }
+        val account = KettuAccount(
+            service = server.service(),
+            store = AccountStore(MemorySecretStore()),
+            client = AccountClientInfo("Pixel", "Android", "arm64", "0.1.0"),
+        )
+        val signedIn = account.signIn { url -> server.approve(url) } as AccountStatus.SignedIn
+        assertNull(signedIn.account.relayGroups)
+        assertFalse(signedIn.account.hasOfficialRelayEntitlement)
+
+        val token = account.relayToken()
+        assertEquals(
+            listOf(sh.kettu.kit.remote.RelayGroup.OFFICIAL, sh.kettu.kit.remote.RelayGroup.COMMUNITY),
+            token.effectiveRelayGroups,
+        )
+        val updated = account.status.value as AccountStatus.SignedIn
+        assertTrue(updated.account.hasOfficialRelayEntitlement)
+        assertEquals(
+            listOf(sh.kettu.kit.remote.RelayGroup.OFFICIAL, sh.kettu.kit.remote.RelayGroup.COMMUNITY),
+            updated.account.relayGroups,
+        )
     }
 }

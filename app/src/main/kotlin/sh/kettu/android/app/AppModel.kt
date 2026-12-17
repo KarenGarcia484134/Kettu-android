@@ -52,8 +52,10 @@ import sh.kettu.android.system.LiveUpdatesController
 import sh.kettu.android.system.NotificationActionReceiver
 import sh.kettu.android.system.NotificationReplySupport
 import sh.kettu.android.system.PendingWidgetApprovalCache
+import sh.kettu.android.system.WebRtcPeerSystem
 import sh.kettu.android.theme.AppearanceMode
 import sh.kettu.android.theme.TextSizeStep
+import sh.kettu.android.theme.ThemeSoundManager
 import sh.kettu.android.theme.ThemeStore
 import sh.kettu.android.ui.common.KettuToast
 import sh.kettu.android.ui.common.SiteIconRegistry
@@ -134,6 +136,7 @@ import sh.kettu.kit.remote.NoiseKeyPair
 import sh.kettu.kit.remote.OkHttpRelaySocket
 import sh.kettu.kit.remote.OwnRelayEndpoint
 import sh.kettu.kit.remote.OwnRelayHosts
+import sh.kettu.kit.remote.P2PPeerSystem
 import sh.kettu.kit.remote.PairingCode
 import sh.kettu.kit.remote.ShortPairingCode
 import sh.kettu.kit.remote.PairingDevice
@@ -193,6 +196,8 @@ data class AppUiState(
     val preferredRelay: RelayPreference = RelayPreference.Automatic,
     /** 本机加密保存的自建中继发现配置非敏感摘要（免登录可用，绝不含完整密钥）。 */
     val ownRelayDiscovery: OwnRelayDiscoverySummary? = null,
+    /** All saved independent self-hosted relay discovery summaries (0..8). */
+    val ownRelayDiscoveries: List<OwnRelayDiscoverySummary> = listOfNotNull(ownRelayDiscovery),
     val appearance: AppearanceMode = AppearanceMode.System,
     val textSizeStep: TextSizeStep? = null,
     val showTabBarLabels: Boolean = false,
@@ -339,6 +344,7 @@ class AppModel(val context: Context) {
     val updater = AppUpdateController(context)
     val fleetUpdates = FleetUpdateController(this)
     val requests = RequestStore(scope)
+    val agentInbox = AgentInboxStore(scope)
     val pairingRequests: PairingRequestsController = PairingRequestsController(
         scope = scope,
         hostsProvider = { hostModels.values.map { HostModelPairingHandle(it) } },
@@ -377,6 +383,9 @@ class AppModel(val context: Context) {
         initialPreference = RelayPreference.fromRawValue(prefs.getString("preferredRelay", null))
             .normalizeOfficialOnly(),
     )
+    private val peerSystem: P2PPeerSystem = WebRtcPeerSystem(context.applicationContext) {
+        regions.stunServers()
+    }
 
     val clientInfo: ClientInfo
         get() = ClientInfo(
@@ -489,6 +498,7 @@ class AppModel(val context: Context) {
             relayEnabled = prefs.getBoolean("relayEnabled", true),
             preferredRelay = loadNormalizedOfficialPreference(),
             ownRelayDiscovery = ownRelayDiscoveryStore.summary(),
+            ownRelayDiscoveries = ownRelayDiscoveryStore.summaries(),
             appearance = AppearanceMode.fromKey(prefs.getString("appearance", "system")),
             textSizeStep = if (prefs.contains("textSizeStep")) TextSizeStep.fromIndex(prefs.getInt("textSizeStep", 3)) else null,
             showTabBarLabels = prefs.getBoolean(KEY_SHOW_TAB_BAR_LABELS, false),
@@ -556,6 +566,7 @@ class AppModel(val context: Context) {
                 HostAttention.Kind.PERMISSION -> choices.permission
                 HostAttention.Kind.TURN_ENDED -> choices.turnEnded
                 HostAttention.Kind.ERROR -> choices.errors
+                HostAttention.Kind.ROUTINE_ENDED -> choices.routines
             }
             if (!wanted || attention.sessionId in choices.muted) return@launch
             val inFront = ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
@@ -568,6 +579,7 @@ class AppModel(val context: Context) {
             }
             val hostName = host.state.value.name
             val agentName = summary?.let { host.state.value.agentName(it.agentId) }
+            val soundScenario = ThemeSoundManager.scenarioFor(attention, summary)
             if (attention.kind == HostAttention.Kind.PERMISSION) {
                 val waitingReqs = requests.state.value
                     .waitingRequestsFor(host.id, attention.sessionId, host.answers.of(attention.sessionId))
@@ -610,6 +622,7 @@ class AppModel(val context: Context) {
                     denyRequestId = denyRequestId,
                     agentName = agentName,
                     questionSpec = questionSpec,
+                    soundScenario = soundScenario,
                 )
             } else {
                 notifications.showSessionNotification(
@@ -621,6 +634,7 @@ class AppModel(val context: Context) {
                     kind = attention.kind,
                     details = choices.details,
                     agentName = agentName,
+                    soundScenario = soundScenario,
                 )
             }
             if (summary != null) notifications.sessionChanged(host.id, summary)
@@ -724,6 +738,7 @@ class AppModel(val context: Context) {
                     relay = buildRelayAccess(),
                     // Use elapsedRealtime() so Doze sleep counts toward host silence detection.
                     nowMonotonicMs = { SystemClock.elapsedRealtime() },
+                    peers = peerSystem,
                 ).apply {
                     setCellularOnly(lastCellularOnly)
                     start()
@@ -1153,9 +1168,9 @@ class AppModel(val context: Context) {
         return normalized
     }
 
-    /** Clears removed hosts and registers active paired host own-relay endpoints with the region service. */
+    /** Clears removed hosts and registers all active paired host own-relay endpoints with the region service. */
     fun syncOwnRelays(removedHostIds: Collection<String> = emptyList()) {
-        val endpoints = hostModels.values.mapNotNull { it.ownRelayEndpoint }
+        val endpoints = hostModels.values.flatMap { it.ownRelayEndpoints }
         val removed = removedHostIds.toList()
         scope.launch {
             for (id in removed) {
@@ -1167,7 +1182,7 @@ class AppModel(val context: Context) {
 
     /** Refreshes latency measurements across all official regions and known own relays. */
     suspend fun refreshRelaySpeeds() {
-        val endpoints = hostModels.values.mapNotNull { it.ownRelayEndpoint }
+        val endpoints = hostModels.values.flatMap { it.ownRelayEndpoints }
         regions.registerOwnRelays(endpoints)
         syncRegionsActive()
         regions.setForeground(true)
@@ -1306,7 +1321,14 @@ class AppModel(val context: Context) {
         val projectStyle = _state.value.homeProjectStyle
         val activeSection = _state.value.section
         val currentTab = activeSection.toExternalTab()
-        val currentStacks = mapOf(currentTab to activeTabStacks[activeSection].orEmpty().map { it.toExternalRoute() })
+        val hostStatesById = hostModels.mapValues { it.value.state.value }
+        val currentStacks = buildMap {
+            for ((sec, list) in activeTabStacks) {
+                if (sec == activeSection) continue
+                put(sec.toExternalTab(), list.map { it.toExternalRoute(hostStatesById) })
+            }
+            put(currentTab, activeTabStacks[activeSection].orEmpty().map { it.toExternalRoute(hostStatesById) })
+        }
         when (
             val action = ExternalNavigationPlanner.planSession(
                 currentTab = currentTab,
@@ -1325,9 +1347,10 @@ class AppModel(val context: Context) {
                 ensureTreeProjectExpandedForExternal(context)
                 pendingBackfillSession = if (action.needsBackfill) hostId to sessionId else null
                 val section = action.tab.toAppSection()
+                val routinesByHost = requests.state.value.routinesByHost
                 val routes = action.stack.map {
                     it.toAppRoute(
-                        hostModels = hostModels,
+                        routinesByHost = routinesByHost,
                         routineNameFallback = routineNameHint,
                     )
                 }
@@ -1353,7 +1376,14 @@ class AppModel(val context: Context) {
         val projectStyle = _state.value.homeProjectStyle
         val activeSection = _state.value.section
         val currentTab = activeSection.toExternalTab()
-        val currentStacks = mapOf(currentTab to activeTabStacks[activeSection].orEmpty().map { it.toExternalRoute() })
+        val hostStatesById = hostModels.mapValues { it.value.state.value }
+        val currentStacks = buildMap {
+            for ((sec, list) in activeTabStacks) {
+                if (sec == activeSection) continue
+                put(sec.toExternalTab(), list.map { it.toExternalRoute(hostStatesById) })
+            }
+            put(currentTab, activeTabStacks[activeSection].orEmpty().map { it.toExternalRoute(hostStatesById) })
+        }
         when (
             val action = ExternalNavigationPlanner.planTask(
                 currentTab = currentTab,
@@ -1375,9 +1405,10 @@ class AppModel(val context: Context) {
                     setHomeFold(homeProjectFoldKey(hostId, projectPath), true)
                 }
                 pendingBackfillSession = null
+                val routinesByHost = requests.state.value.routinesByHost
                 _externalNavQueue.value = ExternalNavCommand(
                     section = action.tab.toAppSection(),
-                    stack = action.stack.map { it.toAppRoute(hostModels = hostModels) },
+                    stack = action.stack.map { it.toAppRoute(routinesByHost = routinesByHost) },
                     needsBackfill = false,
                 )
             }
@@ -1426,17 +1457,19 @@ class AppModel(val context: Context) {
         val projectStyle = _state.value.homeProjectStyle
         ensureTreeProjectExpandedForExternal(context)
         val currentStack = activeTabStacks[section].orEmpty()
+        val hostStatesById = hostModels.mapValues { it.value.state.value }
         val backfilled = ExternalNavigationPlanner.backfillSession(
             tab = section.toExternalTab(),
-            currentStack = currentStack.map { it.toExternalRoute() },
+            currentStack = currentStack.map { it.toExternalRoute(hostStatesById) },
             context = context,
             projectStyle = projectStyle,
         )
         pendingBackfillSession = null
         if (backfilled != null) {
+            val routinesByHost = requests.state.value.routinesByHost
             _externalNavQueue.value = ExternalNavCommand(
                 section = section,
-                stack = backfilled.map { it.toAppRoute(hostModels = hostModels) },
+                stack = backfilled.map { it.toAppRoute(routinesByHost = routinesByHost) },
                 needsBackfill = false,
             )
         }
@@ -1462,48 +1495,14 @@ class AppModel(val context: Context) {
         sessionId: String,
         view: SessionView? = null,
         routineIdHint: String? = null,
-    ): ExternalSessionContext? {
-        val hostState = hostModels[hostId]?.state?.value
-        val summary = hostState?.sessions?.firstOrNull { it.id == sessionId }
-        val routineMatch = requests.state.value.routinesByHost[hostId].orEmpty().firstOrNull { r ->
-            r.activeRun?.sessionId == sessionId || r.lastRun?.sessionId == sessionId
-        }
-        if (summary == null && view == null && routineMatch == null && routineIdHint == null) return null
-
-        val origin = summary?.origin ?: view?.origin ?: if (routineMatch != null || routineIdHint != null) {
-            SessionOrigin.ROUTINE
-        } else {
-            SessionOrigin.USER
-        }
-        val projectPath = summary?.projectPath ?: view?.projectPath ?: routineMatch?.projectPath.orEmpty()
-        val scratch = summary?.scratch ?: (projectPath.isEmpty() && origin != SessionOrigin.ROUTINE && origin != SessionOrigin.BOT_WORK)
-        val parentId = summary?.parentId ?: view?.parentId
-        val taskId = summary?.task?.taskId
-        val botRef = summary?.bot
-        val botHomeId = botRef?.homeHostId ?: hostId
-        val botId = botRef?.botId
-        val botKnown = !botId.isNullOrEmpty() && (
-            hostModels[botHomeId]?.state?.value?.bot(botId) != null ||
-                hostState?.bot(botId) != null
-            )
-        val projectKnown = !scratch && projectPath.isNotEmpty() &&
-            hostState?.projects?.any { it.path == projectPath && it.archivedAt == null } == true
-
-        return ExternalSessionContext(
-            hostId = hostId,
-            sessionId = sessionId,
-            origin = origin,
-            projectPath = projectPath,
-            scratch = scratch,
-            parentId = parentId,
-            taskId = taskId,
-            botId = botId,
-            botHomeHostId = botHomeId,
-            routineId = routineIdHint ?: routineMatch?.id,
-            projectKnown = projectKnown,
-            botKnown = botKnown,
-        )
-    }
+    ): ExternalSessionContext? = resolveExternalSessionContext(
+        hostId = hostId,
+        sessionId = sessionId,
+        hostStatesById = hostModels.mapValues { it.value.state.value },
+        routinesByHost = requests.state.value.routinesByHost,
+        view = view,
+        routineIdHint = routineIdHint,
+    )
 
     /** Total waiting permissions across all paired hosts, minus any [excludedCount] for the current scope. */
     fun waitingPermissionCountElsewhere(excludedCount: Int): Int {
@@ -1923,6 +1922,7 @@ class AppModel(val context: Context) {
             store = knownHostStore,
             relay = buildRelayAccess(),
             nowMonotonicMs = { SystemClock.elapsedRealtime() },
+            peers = peerSystem,
         )
         // 先登记待接管通道，防止 ch.pair() 内部落盘后 hostsFlow 触发 rebuildVisibleHosts 创建第二条重复连接
         pendingAdoptedChannels[expectedHostId] = ch
@@ -2052,27 +2052,46 @@ class AppModel(val context: Context) {
     fun saveOwnRelayDiscovery(rawLink: String): SaveOwnRelayDiscoveryResult {
         val result = ownRelayDiscoveryStore.save(rawLink)
         if (result is SaveOwnRelayDiscoveryResult.Saved) {
-            _state.update { it.copy(ownRelayDiscovery = result.summary) }
+            val all = ownRelayDiscoveryStore.summaries()
+            _state.update { it.copy(ownRelayDiscovery = all.firstOrNull(), ownRelayDiscoveries = all) }
         }
         return result
     }
 
-    /** 清除本机保存的自建中继发现配置。 */
+    /** Adds or updates one independent self-hosted relay discovery link (up to 8 entries). */
+    fun addOwnRelayDiscovery(rawLink: String): SaveOwnRelayDiscoveryResult {
+        val result = ownRelayDiscoveryStore.addOrUpdate(rawLink)
+        if (result is SaveOwnRelayDiscoveryResult.Saved) {
+            val all = ownRelayDiscoveryStore.summaries()
+            _state.update { it.copy(ownRelayDiscovery = all.firstOrNull(), ownRelayDiscoveries = all) }
+        }
+        return result
+    }
+
+    /** Removes a single saved self-hosted relay discovery entry by ID or URL. */
+    fun removeOwnRelayDiscovery(idOrUrl: String) {
+        if (ownRelayDiscoveryStore.remove(idOrUrl)) {
+            val all = ownRelayDiscoveryStore.summaries()
+            _state.update { it.copy(ownRelayDiscovery = all.firstOrNull(), ownRelayDiscoveries = all) }
+        }
+    }
+
+    /** 清除本机保存的全部自建中继发现配置。 */
     fun clearOwnRelayDiscovery() {
         ownRelayDiscoveryStore.clear()
-        _state.update { it.copy(ownRelayDiscovery = null) }
+        _state.update { it.copy(ownRelayDiscovery = null, ownRelayDiscoveries = emptyList()) }
     }
 
     /**
-     * 通过已加密保存的自建中继配置查询在线电脑列表：
-     * - 完全免登录，不受 `localMode` 或 `relayEnabled` 官方中继开关限制；
-     * - 结合 [knownHostStore] 过滤已配对主机；
-     * - 严禁将自建中继发现结果传入 [OfflineRelayAutoHeal]。
+     * Queries all saved self-hosted discovery relays concurrently (each using its own isolated key),
+     * deduplicates discovered computers by `relayId`, filters paired hosts, and NEVER touches
+     * [OfflineRelayAutoHeal].
      */
     suspend fun ownRelayDiscoveryHosts(): OwnRelayHosts? {
-        val link = ownRelayDiscoveryStore.read() ?: return null
+        val links = ownRelayDiscoveryStore.readAll()
+        if (links.isEmpty()) return null
         val pairedPublicKeys = knownHostStore.hosts.mapTo(HashSet()) { HexCodec.encode(it.publicKey) }
-        return Discovery.ownRelayHosts(link = link, pairedPublicKeys = pairedPublicKeys)
+        return Discovery.ownRelayHostsMany(links = links, pairedPublicKeys = pairedPublicKeys)
     }
 
     private fun healOfflineHostsIfNeeded() {
@@ -2092,6 +2111,7 @@ class AppModel(val context: Context) {
     fun removeHost(hostId: String) {
         pairingRequests.onHostDropped(hostId)
         requests.removeHost(hostId)
+        agentInbox.removeHost(hostId)
         clearLiveUpdateStateForHost(hostId)
         hostModels.remove(hostId)?.let {
             it.stopSavingDrafts()
@@ -2572,6 +2592,7 @@ class AppModel(val context: Context) {
                     try {
                         val outputs = runCatching { host.client.sessionOutputs(sessionId) }.getOrNull()
                         if (outputs != null && hostModels[hostId] === host) {
+                            host.recordSessionOutputs(sessionId, outputs)
                             val prev = liveDigestsByKey[leadKey] ?: LiveSessionDigest()
                             liveDigestsByKey[leadKey] = prev.copy(
                                 planItems = outputs.plan.orEmpty(),
@@ -2595,6 +2616,7 @@ class AppModel(val context: Context) {
                     try {
                         val outputs = runCatching { host.client.sessionOutputs(sessionId) }.getOrNull()
                         if (outputs != null && hostModels[hostId] === host) {
+                            host.recordSessionOutputs(sessionId, outputs)
                             val summary = LiveUpdateMarkdown.summarize(outputs.reply, 200).takeIf { it.isNotBlank() }
                             val prev = liveDigestsByKey[leadKey] ?: LiveSessionDigest()
                             liveDigestsByKey[leadKey] = prev.copy(
@@ -2755,20 +2777,124 @@ private fun ExternalNavTab.toAppSection(): AppSection = when (this) {
     ExternalNavTab.USAGE -> AppSection.Usage
 }
 
-private fun AppRoute.toExternalRoute(): ExternalNavRoute = when (this) {
+internal fun resolveExternalSessionContext(
+    hostId: String,
+    sessionId: String,
+    hostStatesById: Map<String, HostUiState>,
+    routinesByHost: Map<String, List<sh.kettu.kit.model.Routine>> = emptyMap(),
+    view: SessionView? = null,
+    routineIdHint: String? = null,
+): ExternalSessionContext? {
+    val hostState = hostStatesById[hostId]
+    val summary = hostState?.sessions?.firstOrNull { it.id == sessionId }
+    val routineMatch = routinesByHost[hostId].orEmpty().firstOrNull { r ->
+        r.activeRun?.sessionId == sessionId || r.lastRun?.sessionId == sessionId
+    }
+    val matchedBotBySession = hostState?.bots?.firstOrNull { bot ->
+        bot.chatForSessionId(sessionId) != null || bot.mainSessionId == sessionId
+    }
+    if (
+        summary == null &&
+        view == null &&
+        routineMatch == null &&
+        routineIdHint == null &&
+        matchedBotBySession == null
+    ) {
+        return null
+    }
+
+    val origin = summary?.origin ?: view?.origin ?: when {
+        routineMatch != null || routineIdHint != null -> SessionOrigin.ROUTINE
+        matchedBotBySession != null -> SessionOrigin.BOT_MAIN
+        else -> SessionOrigin.USER
+    }
+    val projectPath = summary?.projectPath ?: view?.projectPath ?: routineMatch?.projectPath.orEmpty()
+    val scratch = summary?.scratch ?: (
+        projectPath.isEmpty() &&
+            origin != SessionOrigin.ROUTINE &&
+            origin != SessionOrigin.BOT_WORK &&
+            origin != SessionOrigin.BOT_MAIN
+        )
+    val parentId = summary?.parentId ?: view?.parentId
+    val taskId = summary?.task?.taskId
+    val botRef = summary?.bot ?: view?.bot
+    val requestedBotHomeId = botRef?.homeHostId ?: hostId
+    val requestedBotId = botRef?.botId
+    val (resolvedBotHomeId, resolvedBot) = when {
+        !requestedBotId.isNullOrEmpty() -> {
+            val onHome = hostStatesById[requestedBotHomeId]?.bot(requestedBotId)
+            if (onHome != null) {
+                requestedBotHomeId to onHome
+            } else {
+                val onLocal = hostState?.bot(requestedBotId)
+                if (onLocal != null) hostId to onLocal else requestedBotHomeId to null
+            }
+        }
+        origin == SessionOrigin.BOT_MAIN && matchedBotBySession != null -> hostId to matchedBotBySession
+        else -> requestedBotHomeId to null
+    }
+    val botId = requestedBotId ?: resolvedBot?.id
+    val botKnown = resolvedBot != null
+    val botChatId = if (origin == SessionOrigin.BOT_MAIN && resolvedBot != null) {
+        resolvedBot.chatForSessionId(sessionId)?.id
+            ?: if (resolvedBot.mainSessionId == sessionId) {
+                resolvedBot.defaultChat?.id ?: "main"
+            } else {
+                null
+            }
+    } else {
+        null
+    }
+    val projectKnown = !scratch && projectPath.isNotEmpty() &&
+        hostState?.projects?.any { it.path == projectPath && it.archivedAt == null } == true
+
+    return ExternalSessionContext(
+        hostId = hostId,
+        sessionId = sessionId,
+        origin = origin,
+        projectPath = projectPath,
+        scratch = scratch,
+        parentId = parentId,
+        taskId = taskId,
+        botId = botId,
+        botHomeHostId = resolvedBotHomeId,
+        botChatId = botChatId,
+        routineId = routineIdHint ?: routineMatch?.id,
+        projectKnown = projectKnown,
+        botKnown = botKnown,
+    )
+}
+
+internal fun AppRoute.toExternalRoute(
+    hostStatesById: Map<String, HostUiState> = emptyMap(),
+): ExternalNavRoute = when (this) {
     is AppRoute.Project -> ExternalNavRoute.Project(hostId, path)
     is AppRoute.NoProject -> ExternalNavRoute.NoProject(hostId)
     is AppRoute.Session -> ExternalNavRoute.Session(ref.hostId, ref.sessionId)
     is AppRoute.Task -> ExternalNavRoute.Task(ref.hostId, ref.taskId)
     is AppRoute.BotPage -> ExternalNavRoute.Bot(hostId, botId)
-    is AppRoute.BotChat -> ExternalNavRoute.Bot(hostId, botId)
+    is AppRoute.BotChat -> {
+        val bot = hostStatesById[hostId]?.bot(botId)
+        val backingSessionId = bot?.chat(chatId)?.sessionId
+            ?: if (bot != null && (bot.chats.isNullOrEmpty() || bot.isDefaultChat(chatId))) {
+                bot.mainSessionId
+            } else {
+                null
+            }
+        ExternalNavRoute.BotChat(
+            hostId = hostId,
+            botId = botId,
+            chatId = chatId,
+            sessionId = backingSessionId,
+        )
+    }
     is AppRoute.RoutineDetail -> ExternalNavRoute.Routine(hostId, routineId)
     is AppRoute.RoutineRun -> ExternalNavRoute.RoutineRun(runRef.hostId, runRef.sessionId)
     else -> ExternalNavRoute.Other
 }
 
-private fun ExternalNavRoute.toAppRoute(
-    hostModels: Map<String, HostModel>,
+internal fun ExternalNavRoute.toAppRoute(
+    routinesByHost: Map<String, List<sh.kettu.kit.model.Routine>> = emptyMap(),
     routineNameFallback: String? = null,
 ): AppRoute = when (this) {
     is ExternalNavRoute.Project -> AppRoute.Project(hostId, path)
@@ -2776,9 +2902,10 @@ private fun ExternalNavRoute.toAppRoute(
     is ExternalNavRoute.Session -> AppRoute.Session(SessionRef(hostId, sessionId))
     is ExternalNavRoute.Task -> AppRoute.Task(TaskRef(hostId, taskId))
     is ExternalNavRoute.Bot -> AppRoute.BotPage(hostId, botId)
+    is ExternalNavRoute.BotChat -> AppRoute.BotChat(hostId = hostId, botId = botId, chatId = chatId)
     is ExternalNavRoute.Routine -> AppRoute.RoutineDetail(hostId, routineId)
     is ExternalNavRoute.RoutineRun -> {
-        val routines = hostModels[hostId]?.app?.requests?.state?.value?.routinesByHost?.get(hostId).orEmpty()
+        val routines = routinesByHost[hostId].orEmpty()
         val matched = routines.firstOrNull {
             it.activeRun?.sessionId == sessionId || it.lastRun?.sessionId == sessionId
         }

@@ -295,15 +295,30 @@ internal object NewSessionAgentFormat {
 
     enum class InstallKind { PROGRAM, PACKAGE, SETUP }
 
+    /**
+     * Primary display title for agent cards and picker rows.
+     * Because the leading [AgentMark] already identifies the harness, custom instances prioritize
+     * their own alias (`status.name`) instead of prefixing a long harness name that gets truncated.
+     */
     fun title(status: AgentStatus, fallbackHarnessName: String? = null): String {
-        if (status.isDefault == false) {
-            val harness = status.harnessName?.takeIf { it.isNotBlank() }
-                ?: fallbackHarnessName?.takeIf { it.isNotBlank() }
-            if (harness != null && !status.name.contains(harness, ignoreCase = true)) {
-                return "$harness · ${status.name}"
-            }
-        }
-        return status.name
+        val ownName = status.name.trim()
+        if (ownName.isNotEmpty()) return ownName
+        val harness = status.harnessName?.trim()?.takeIf { it.isNotEmpty() }
+            ?: fallbackHarnessName?.trim()?.takeIf { it.isNotEmpty() }
+        return harness ?: status.id
+    }
+
+    /**
+     * Secondary harness label for custom instances whose alias does not already include the
+     * harness name (returns null for default instances or aliases containing the harness name).
+     */
+    fun harnessLabel(status: AgentStatus, fallbackHarnessName: String? = null): String? {
+        if (status.isDefault != false) return null
+        val harness = status.harnessName?.trim()?.takeIf { it.isNotEmpty() }
+            ?: fallbackHarnessName?.trim()?.takeIf { it.isNotEmpty() }
+            ?: return null
+        val shownTitle = title(status, fallbackHarnessName)
+        return if (shownTitle.contains(harness, ignoreCase = true)) null else harness
     }
 
     fun isOutdatedForNewSession(status: AgentStatus): Boolean {
@@ -347,8 +362,26 @@ internal object NewSessionAgentFormat {
         return KettuStrings.t("Update needed")
     }
 
-    fun cardSubtitle(status: AgentStatus): Subtitle {
-        if (status.signIn == "required") return Subtitle(KettuStrings.t("Sign in"), warning = true)
+    fun cardSubtitle(
+        status: AgentStatus,
+        officialDisabled: Boolean = false,
+        boundProviderNames: List<String> = emptyList(),
+        fallbackHarnessName: String? = null,
+    ): Subtitle {
+        if (officialDisabled) {
+            return if (boundProviderNames.isNotEmpty()) {
+                Subtitle(boundProviderNames.joinToString(" · "))
+            } else {
+                Subtitle(KettuStrings.t("No sources"), warning = true)
+            }
+        }
+        if (status.signIn == "required") {
+            return if (boundProviderNames.isNotEmpty()) {
+                Subtitle(boundProviderNames.joinToString(" · "))
+            } else {
+                Subtitle(KettuStrings.t("Sign in"), warning = true)
+            }
+        }
         if (isOutdatedForNewSession(status)) return Subtitle(outdatedReason(status), warning = true)
         status.account?.let { acc ->
             if (acc.kind == "api-key" || acc.kind == "api_key") {
@@ -366,33 +399,60 @@ internal object NewSessionAgentFormat {
         if (status.apiKey?.set == true) return Subtitle(KettuStrings.t("API key"))
         val version = status.version?.trim().orEmpty()
         if (version.isNotEmpty()) return Subtitle(version)
+        val harness = harnessLabel(status, fallbackHarnessName)
+        if (harness != null) return Subtitle(harness)
         return Subtitle("")
     }
 
-    fun sheetSubtitle(status: AgentStatus): Subtitle {
-        if (status.signIn == "required") return Subtitle(KettuStrings.t("Not signed in"))
+    fun sheetSubtitle(
+        status: AgentStatus,
+        officialDisabled: Boolean = false,
+        boundProviderNames: List<String> = emptyList(),
+        fallbackHarnessName: String? = null,
+    ): Subtitle {
         if (isOutdatedForNewSession(status)) return Subtitle(outdatedReason(status), warning = true)
         if (isTurnedOff(status)) return Subtitle(KettuStrings.t("Turned off"))
         if (isNotInstalled(status)) return Subtitle(KettuStrings.t("Not installed"))
+        val harness = harnessLabel(status, fallbackHarnessName)
+        fun withHarness(detail: String): Subtitle = Subtitle(
+            if (harness != null) "$harness · $detail" else detail,
+        )
+        if (officialDisabled) {
+            return if (boundProviderNames.isNotEmpty()) {
+                withHarness(boundProviderNames.joinToString(" · "))
+            } else {
+                Subtitle(KettuStrings.t("No sources"), warning = true)
+            }
+        }
+        if (status.signIn == "required") {
+            return if (boundProviderNames.isNotEmpty()) {
+                withHarness(boundProviderNames.joinToString(" · "))
+            } else {
+                Subtitle(KettuStrings.t("Not signed in"))
+            }
+        }
         status.account?.let { acc ->
             if (acc.kind == "api-key" || acc.kind == "api_key") {
                 val label = acc.label.trim()
-                return Subtitle(
-                    if (label.isEmpty()) KettuStrings.t("API key")
-                    else KettuStrings.tf("%@ · API key", label),
-                )
+                val text = if (label.isEmpty()) {
+                    KettuStrings.t("API key")
+                } else {
+                    KettuStrings.tf("%@ · API key", label)
+                }
+                return withHarness(text)
             }
             val parts = listOfNotNull(
                 acc.tier?.trim()?.takeIf { it.isNotEmpty() },
                 acc.email?.trim()?.takeIf { it.isNotEmpty() },
             )
-            if (parts.isNotEmpty()) return Subtitle(parts.joinToString(" · "))
+            if (parts.isNotEmpty()) return withHarness(parts.joinToString(" · "))
             val label = acc.label.trim()
-            if (label.isNotEmpty()) return Subtitle(label)
+            if (label.isNotEmpty()) return withHarness(label)
         }
-        if (status.apiKey?.set == true) return Subtitle(KettuStrings.t("API key"))
+        if (status.apiKey?.set == true) return withHarness(KettuStrings.t("API key"))
         val version = status.version?.trim().orEmpty()
-        if (version.isNotEmpty()) return Subtitle(version)
+        if (version.isNotEmpty()) return withHarness(version)
+        if (harness != null) return Subtitle(harness)
         return Subtitle("")
     }
 

@@ -98,6 +98,7 @@ import sh.kettu.kit.model.ConfigValue
 import sh.kettu.kit.model.ModelRequest
 import sh.kettu.kit.model.ModelRequestRaw
 import sh.kettu.kit.model.ModelRequestsOverview
+import sh.kettu.kit.model.SessionProviderArg
 import sh.kettu.kit.model.RequestTurn
 import sh.kettu.kit.model.RequestsSystem
 import sh.kettu.kit.model.SessionOrigin
@@ -1006,7 +1007,13 @@ fun NewSubSessionScreen(
                                 AgentMark(agentId = agent.id, size = 20.dp)
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(text = agent.name, style = KettuType.rowTitle, color = colors.ink)
-                                    agent.account?.label?.takeIf { it.isNotBlank() }?.let { lbl ->
+                                    val subLabel = if (hostUi.isOfficialDisabled(agent.id)) {
+                                        val provNames = hostUi.boundProviders(agent.id).map { it.provider.name }
+                                        if (provNames.isNotEmpty()) provNames.joinToString(" · ") else KettuStrings.t("No sources")
+                                    } else {
+                                        agent.account?.label?.takeIf { it.isNotBlank() }
+                                    }
+                                    subLabel?.let { lbl ->
                                         Text(text = lbl, style = KettuType.facts, color = colors.ink3)
                                     }
                                 }
@@ -1196,6 +1203,7 @@ fun NewSubSessionScreen(
                         } else {
                             chosenProjectPath
                         }
+                        val defaultProv = host.defaultProviderView(selectedAgentId)?.let { SessionProviderArg.Provider(it) }
                         runCatching {
                             val created = host.client.createSession(
                                 agentId = selectedAgentId,
@@ -1203,6 +1211,7 @@ fun NewSubSessionScreen(
                                 options = options,
                                 prompt = listOf(UserContent.Text(promptText)),
                                 parentId = parentRef.sessionId,
+                                provider = defaultProv,
                             )
                             host.refreshAll()
                             onNavigate(AppRoute.Session(SessionRef(host.id, created.id)))

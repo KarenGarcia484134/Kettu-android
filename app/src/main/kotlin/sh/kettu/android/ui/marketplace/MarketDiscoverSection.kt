@@ -58,6 +58,7 @@ internal fun LazyListScope.discoverSectionItems(
     skillsCatalog: MarketSkills?,
     community: CommunityDirectory?,
     communityItems: List<CommunityItem>,
+    communityYours: List<CommunityItem>,
     communityNext: String?,
     loadingMoreCommunity: Boolean,
     communityInstalled: CommunityInstalled?,
@@ -83,6 +84,7 @@ internal fun LazyListScope.discoverSectionItems(
             searchResults = searchResults,
             skillsCatalog = skillsCatalog,
             communityItems = communityItems,
+            communityYours = communityYours,
             communityInstalled = communityInstalled,
             settings = settings,
             installedPlugins = installedPlugins,
@@ -218,6 +220,7 @@ internal fun LazyListScope.discoverSectionItems(
             installedPlugins = installedPlugins,
             workflows = workflows,
             installedThemes = themeState.installed,
+            communityYours = communityYours,
         )
         val target = sections.firstOrNull { it.id == expandedSection }
         if (target != null) {
@@ -298,6 +301,7 @@ internal fun LazyListScope.discoverSectionItems(
             installedPlugins = installedPlugins,
             workflows = workflows,
             installedThemes = themeState.installed,
+            communityYours = communityYours,
         )
         if (sections.isEmpty()) {
             item(key = "discover_empty_error") {
@@ -358,11 +362,23 @@ internal fun LazyListScope.discoverSectionItems(
         return
     }
 
-    // 5. Workflows filtered view: intro note + From Kettu + From the community
+    // 5. Workflows filtered view: intro note + From Kettu + From the community + Yours
     if (kindFilter == DiscoverKindFilter.Workflows) {
+        val workflowYours = buildDiscoverKindYoursEntries(
+            locale = locale,
+            kindFilter = DiscoverKindFilter.Workflows,
+            communityYours = communityYours,
+            communityInstalled = communityInstalled,
+            settings = settings,
+            installedPlugins = installedPlugins,
+            workflows = workflows,
+            installedThemes = themeState.installed,
+        )
+        val workflowYoursKeys = workflowYours.mapTo(hashSetOf()) { it.key }
         val workflowEntries = communityItems
             .filter { it.kind == "workflow" }
             .map { it.toDiscoverEntry(locale, settings, installedPlugins, workflows, communityInstalled) }
+            .filterNot { it.key in workflowYoursKeys }
         val fromKettu = workflowEntries.filter { it.verified }
         val fromCommunity = workflowEntries.filterNot { it.verified }
 
@@ -391,7 +407,7 @@ internal fun LazyListScope.discoverSectionItems(
             }
         }
 
-        if (workflowEntries.isEmpty()) {
+        if (workflowEntries.isEmpty() && workflowYours.isEmpty()) {
             item(key = "discover_workflows_empty") {
                 DiscoverCatalogErrorCard(
                     message = community?.error ?: KettuStrings.t("No workflows available yet."),
@@ -447,6 +463,30 @@ internal fun LazyListScope.discoverSectionItems(
             }
         }
 
+        if (workflowYours.isNotEmpty()) {
+            item(key = "discover_workflows_yours") {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    MarketSectionHeader(
+                        title = KettuStrings.t("Yours"),
+                        count = workflowYours.size,
+                        subtitle = KettuStrings.t("Visible only to you"),
+                    )
+                    MarketGroupedCard {
+                        workflowYours.forEachIndexed { idx, entry ->
+                            if (idx > 0) MarketCardDivider(startIndent = 74.dp)
+                            MarketDiscoverRow(
+                                entry = entry,
+                                omitKindInMeta = true,
+                                installing = entry.key in installingKeys,
+                                onOpen = { onOpenEntry(entry) },
+                                onInstallClick = { onQuickInstallEntry(entry) },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         if (!communityNext.isNullOrBlank()) {
             item(key = "discover_workflows_more") {
                 CommunityLoadMoreButton(loadingMore = loadingMoreCommunity, onLoadMore = onLoadMoreCommunity)
@@ -457,13 +497,25 @@ internal fun LazyListScope.discoverSectionItems(
 
     // 6. Themes filtered view: cards rendered directly from MarketThemeSummary
     if (kindFilter == DiscoverKindFilter.Themes) {
+        val themeYours = buildDiscoverKindYoursEntries(
+            locale = locale,
+            kindFilter = DiscoverKindFilter.Themes,
+            communityYours = communityYours,
+            communityInstalled = communityInstalled,
+            settings = settings,
+            installedPlugins = installedPlugins,
+            workflows = workflows,
+            installedThemes = themeState.installed,
+        )
+        val themeYoursKeys = themeYours.mapTo(hashSetOf()) { it.key }
         val themeEntries = communityItems
             .filter { it.kind == "theme" }
             .map { it.toDiscoverEntry(locale, settings, installedPlugins, workflows, communityInstalled, themeState.installed) }
+            .filterNot { it.key in themeYoursKeys }
         val fromKettu = themeEntries.filter { it.verified }
         val fromCommunity = themeEntries.filterNot { it.verified }
 
-        if (themeEntries.isEmpty()) {
+        if (themeEntries.isEmpty() && themeYours.isEmpty()) {
             item(key = "discover_themes_empty") {
                 DiscoverCatalogErrorCard(
                     message = community?.error ?: KettuStrings.t("No themes available yet."),
@@ -527,6 +579,34 @@ internal fun LazyListScope.discoverSectionItems(
             }
         }
 
+        if (themeYours.isNotEmpty()) {
+            item(key = "discover_themes_yours") {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    MarketSectionHeader(
+                        title = KettuStrings.t("Yours"),
+                        count = themeYours.size,
+                        subtitle = KettuStrings.t("Visible only to you"),
+                    )
+                    MarketGroupedCard {
+                        themeYours.forEachIndexed { idx, entry ->
+                            if (idx > 0) MarketCardDivider(startIndent = 78.dp)
+                            val ci = (entry.payload as DiscoverPayload.Community).item
+                            ThemeDiscoverRow(
+                                entry = entry,
+                                item = ci,
+                                themeState = themeState,
+                                omitKindInMeta = true,
+                                installing = entry.key in installingKeys,
+                                onOpen = { onOpenEntry(entry) },
+                                onUse = onUseInstalledTheme,
+                                onInstallOrUpdate = { isUpdate -> onInstallOrUpdateTheme(ci, isUpdate) },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         if (!communityNext.isNullOrBlank()) {
             item(key = "discover_themes_more") {
                 CommunityLoadMoreButton(loadingMore = loadingMoreCommunity, onLoadMore = onLoadMoreCommunity)
@@ -536,6 +616,17 @@ internal fun LazyListScope.discoverSectionItems(
     }
 
     // 7. Single-kind filtered views (Plugins / Skills / MCP servers): kind omitted inside row meta
+    val kindYoursEntries = buildDiscoverKindYoursEntries(
+        locale = locale,
+        kindFilter = kindFilter,
+        communityYours = communityYours,
+        communityInstalled = communityInstalled,
+        settings = settings,
+        installedPlugins = installedPlugins,
+        workflows = workflows,
+        installedThemes = themeState.installed,
+    )
+    val kindYoursKeys = kindYoursEntries.mapTo(hashSetOf()) { it.key }
     val kindEntries = buildList {
         when (kindFilter) {
             DiscoverKindFilter.Plugins -> {
@@ -560,7 +651,7 @@ internal fun LazyListScope.discoverSectionItems(
             }
             else -> Unit
         }
-    }.distinctBy { it.key }
+    }.distinctBy { it.key }.filterNot { it.key in kindYoursKeys }
 
     val kindError = when (kindFilter) {
         DiscoverKindFilter.Plugins -> community?.error
@@ -569,7 +660,7 @@ internal fun LazyListScope.discoverSectionItems(
         else -> null
     }
 
-    if (kindEntries.isEmpty()) {
+    if (kindEntries.isEmpty() && kindYoursEntries.isEmpty()) {
         item(key = "discover_kind_empty_${kindFilter.name}") {
             DiscoverCatalogErrorCard(
                 message = kindError ?: KettuStrings.t("No listings match this filter."),
@@ -577,23 +668,48 @@ internal fun LazyListScope.discoverSectionItems(
             )
         }
     } else {
-        item(key = "discover_kind_list_${kindFilter.name}") {
-            MarketGroupedCard {
-                kindEntries.forEachIndexed { idx, entry ->
-                    if (idx > 0) MarketCardDivider(startIndent = 74.dp)
-                    MarketDiscoverRow(
-                        entry = entry,
-                        omitKindInMeta = true,
-                        installing = entry.key in installingKeys,
-                        onOpen = { onOpenEntry(entry) },
-                        onInstallClick = { onQuickInstallEntry(entry) },
-                    )
+        if (kindEntries.isNotEmpty()) {
+            item(key = "discover_kind_list_${kindFilter.name}") {
+                MarketGroupedCard {
+                    kindEntries.forEachIndexed { idx, entry ->
+                        if (idx > 0) MarketCardDivider(startIndent = 74.dp)
+                        MarketDiscoverRow(
+                            entry = entry,
+                            omitKindInMeta = true,
+                            installing = entry.key in installingKeys,
+                            onOpen = { onOpenEntry(entry) },
+                            onInstallClick = { onQuickInstallEntry(entry) },
+                        )
+                    }
+                }
+            }
+            if (!communityNext.isNullOrBlank()) {
+                item(key = "discover_kind_load_more_${kindFilter.name}") {
+                    CommunityLoadMoreButton(loadingMore = loadingMoreCommunity, onLoadMore = onLoadMoreCommunity)
                 }
             }
         }
-        if (!communityNext.isNullOrBlank()) {
-            item(key = "discover_kind_load_more_${kindFilter.name}") {
-                CommunityLoadMoreButton(loadingMore = loadingMoreCommunity, onLoadMore = onLoadMoreCommunity)
+        if (kindYoursEntries.isNotEmpty()) {
+            item(key = "discover_kind_yours_${kindFilter.name}") {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    MarketSectionHeader(
+                        title = KettuStrings.t("Yours"),
+                        count = kindYoursEntries.size,
+                        subtitle = KettuStrings.t("Visible only to you"),
+                    )
+                    MarketGroupedCard {
+                        kindYoursEntries.forEachIndexed { idx, entry ->
+                            if (idx > 0) MarketCardDivider(startIndent = 74.dp)
+                            MarketDiscoverRow(
+                                entry = entry,
+                                omitKindInMeta = true,
+                                installing = entry.key in installingKeys,
+                                onOpen = { onOpenEntry(entry) },
+                                onInstallClick = { onQuickInstallEntry(entry) },
+                            )
+                        }
+                    }
+                }
             }
         }
     }
@@ -606,6 +722,7 @@ private fun sectionTitle(id: DiscoverSectionId): String = when (id) {
     DiscoverSectionId.DocumentsAndData -> KettuStrings.t("Documents and data")
     DiscoverSectionId.BotsAndAlerts -> KettuStrings.t("Bots and alerts")
     DiscoverSectionId.FromTheCommunity -> KettuStrings.t("From the community")
+    DiscoverSectionId.Yours -> KettuStrings.t("Yours")
 }
 
 private fun sectionSubtitle(id: DiscoverSectionId): String? = when (id) {
@@ -615,6 +732,7 @@ private fun sectionSubtitle(id: DiscoverSectionId): String? = when (id) {
     DiscoverSectionId.DocumentsAndData -> KettuStrings.t("Docs, spreadsheets, databases, and notes")
     DiscoverSectionId.BotsAndAlerts -> KettuStrings.t("Reach your Bots from the chat apps you already use")
     DiscoverSectionId.FromTheCommunity -> KettuStrings.t("Published by people who use Kettu")
+    DiscoverSectionId.Yours -> KettuStrings.t("Visible only to you")
 }
 
 @Composable

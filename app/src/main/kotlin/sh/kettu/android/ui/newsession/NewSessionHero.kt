@@ -46,6 +46,7 @@ import sh.kettu.android.ui.common.DotMatrix
 import sh.kettu.android.ui.common.KettuButton
 import sh.kettu.android.ui.common.KettuButtonStyle
 import sh.kettu.android.ui.common.KettuCard
+import sh.kettu.android.ui.common.LazyListKeyUtils
 import sh.kettu.android.ui.home.displayTitle
 import sh.kettu.android.ui.home.formatShortAgo
 import sh.kettu.android.ui.home.projectDisplayName
@@ -131,14 +132,14 @@ internal fun NewSessionPickUpRow(
 ) {
     val colors = Palette.colors
     val items = remember(hosts, hostStates) {
-        hosts.flatMap { host ->
-            val st = hostStates[host.id] ?: return@flatMap emptyList()
-            st.visibleSessions
-                .filter { it.origin == SessionOrigin.USER && it.parentId == null && !st.isSessionArchived(it.id) }
-                .map { Triple(host, st, it) }
-        }
-            .sortedByDescending { it.third.updatedAt }
-            .take(3)
+        LazyListKeyUtils.deduplicateByKey(
+            hosts.flatMap { host ->
+                val st = hostStates[host.id] ?: return@flatMap emptyList()
+                st.visibleSessions
+                    .filter { it.origin == SessionOrigin.USER && it.parentId == null && !st.isSessionArchived(it.id) }
+                    .map { Triple(host, st, it) }
+            }.sortedByDescending { it.third.updatedAt },
+        ) { "${it.first.id}/${it.third.id}" }.take(3)
     }
     if (items.isEmpty()) return
     val several = hosts.size > 1
@@ -159,7 +160,7 @@ internal fun NewSessionPickUpRow(
             contentPadding = PaddingValues(horizontal = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            items(items, key = { "${it.first.id}/${it.third.id}" }) { (host, st, summary) ->
+            items(items, key = { "pickup/${it.first.id}/${it.third.id}" }) { (host, st, summary) ->
                 PickUpSessionCard(
                     hostState = st,
                     summary = summary,

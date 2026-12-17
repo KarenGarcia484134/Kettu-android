@@ -19,11 +19,14 @@ import sh.kettu.android.ui.composer.compactModeLabel
 import sh.kettu.android.ui.composer.formatModelAccessibilityLabel
 import sh.kettu.android.ui.composer.isFullAccessMode
 import sh.kettu.android.ui.composer.splitModelChoice
+import sh.kettu.kit.client.setSessionProvider
+import sh.kettu.kit.core.HostRpcException
 import sh.kettu.kit.model.ActiveSpeed
 import sh.kettu.kit.model.AgentOptions
 import sh.kettu.kit.model.ConfigOption
 import sh.kettu.kit.model.ConfigValue
 import sh.kettu.kit.model.KettuCommand
+import sh.kettu.kit.model.SessionProviderArg
 import sh.kettu.kit.model.SessionSummary
 import sh.kettu.kit.model.SlashCommand
 import sh.kettu.kit.model.activeSpeed
@@ -261,6 +264,7 @@ internal data class NewSessionPreparedState(
     val preparing: Boolean = false,
     val refreshingModelOptions: Boolean = false,
     val optionPicks: Map<String, ConfigValue> = emptyMap(),
+    val error: String? = null,
 ) {
     /** True while opening the prepared session or awaiting host options after a model switch. */
     val isRefreshingOptions: Boolean
@@ -278,12 +282,28 @@ internal data class NewSessionPreparedState(
  */
 internal class NewSessionPreparedSessionController(
     private val scope: CoroutineScope,
+    private val maxReprepareAttempts: Int = DEFAULT_MAX_REPREPARE_ATTEMPTS,
 ) {
+    companion object {
+        internal const val DEFAULT_MAX_REPREPARE_ATTEMPTS: Int = 2
+
+        private fun Throwable.isPreparedSessionNotFound(): Boolean {
+            val rpc = this as? HostRpcException ?: return false
+            return rpc.code == "not_found"
+        }
+
+        private fun Throwable.isPrepareMethodUnsupported(): Boolean {
+            val rpc = this as? HostRpcException ?: return false
+            return rpc.code == "unknown_method" || rpc.code == "method_not_found"
+        }
+    }
+
     private val _state = MutableStateFlow(NewSessionPreparedState())
     val state: StateFlow<NewSessionPreparedState> = _state.asStateFlow()
 
     private val optionQueueMutex = Mutex()
     private val inFlightOptionJobs = LinkedHashSet<Job>()
+    private val desiredPicks = LinkedHashMap<String, ConfigValue>()
 
     private var currentHost: HostModel? = null
     private var currentAgentId: String? = null
@@ -294,6 +314,11 @@ internal class NewSessionPreparedSessionController(
     private var claimed: Boolean = false
     private var targetGen: Long = 0L
     private var pendingModelSwitchCount: Int = 0
+    private var reprepareAttempts: Int = 0
+    private var prepareUnsupported: Boolean = false
+    private var selectedProvider: SessionProviderArg? = null
+    private var hostObserverJob: Job? = null
+    private var prepareJob: Job? = null
     private var disposed: Boolean = false
 
     /** Synchronizes the prepared session whenever the host, agent, project, or connection changes. */
@@ -315,11 +340,26 @@ internal class NewSessionPreparedSessionController(
             return
         }
 
-        val scopeChanged = currentHost?.id != host?.id || currentAgentId != agentId
-        releaseCurrentClaim()
+        val prevHost = currentHost
+        val prevKey = currentKey
+        val wasClaimed = claimed
+        val scopeChanged = prevHost?.id != host?.id || currentAgentId != agentId
+        val connectionChanged = prevHost !== host || currentConnectionEpoch != connectionEpoch
 
         targetGen += 1L
         pendingModelSwitchCount = 0
+        reprepareAttempts = 0
+        if (connectionChanged) {
+            prepareUnsupported = false
+        }
+        if (scopeChanged) {
+            desiredPicks.clear()
+            selectedProvider = null
+        }
+        prepareJob?.cancel()
+        prepareJob = null
+        claimed = false
+
         currentHost = host
         currentAgentId = agentId
         currentProjectPath = projectPath
@@ -327,7 +367,14 @@ internal class NewSessionPreparedSessionController(
         currentOnline = isOnline
         currentConnectionEpoch = connectionEpoch
 
-        val shouldPrepare = host != null && !agentId.isNullOrBlank() && isOnline && nextKey != null
+        val shouldPrepare = host != null &&
+            !agentId.isNullOrBlank() &&
+            isOnline &&
+            nextKey != null &&
+            !prepareUnsupported
+
+        // Clear local prepared references before releasing the previous claim so the host state
+        // observer never treats our own target switch as an unexpected host eviction.
         _state.update { cur ->
             cur.copy(
                 targetKey = nextKey,
@@ -336,7 +383,17 @@ internal class NewSessionPreparedSessionController(
                 preparing = shouldPrepare,
                 refreshingModelOptions = false,
                 optionPicks = if (scopeChanged) emptyMap() else cur.optionPicks,
+                error = null,
             )
+        }
+
+        if (wasClaimed && prevHost != null && prevKey != null) {
+            prevHost.releasePrepared(prevKey)
+        }
+
+        if (prevHost !== host || (host != null && hostObserverJob == null)) {
+            hostObserverJob?.cancel()
+            hostObserverJob = host?.let { observeHostPrepared(it) }
         }
 
         if (shouldPrepare) {
@@ -351,6 +408,7 @@ internal class NewSessionPreparedSessionController(
                 projectPath = projectPath,
                 key = activeKey,
                 gen = targetGen,
+                isRecovery = false,
             )
         }
     }
@@ -388,10 +446,18 @@ internal class NewSessionPreparedSessionController(
         val isModelPick = activeOptions.firstOrNull { it.id == optionId }
             ?.let { it.category == ConfigOption.Category.MODEL && !it.isBoolean } == true
 
-        _state.update { it.copy(optionPicks = nextPicks) }
+        for (removedKey in before.keys) {
+            if (removedKey !in nextPicks) {
+                desiredPicks.remove(removedKey)
+            }
+        }
+        desiredPicks.putAll(nextPicks)
+
+        _state.update { it.copy(optionPicks = nextPicks, error = null) }
 
         val sessionId = _state.value.matchedPreparedId(expectedKey)
         if (host != null && host === currentHost && sessionId != null) {
+            reprepareAttempts = 0
             val gen = targetGen
             enqueueSetOption(
                 host = host,
@@ -418,10 +484,35 @@ internal class NewSessionPreparedSessionController(
                     }
                 }
             }
+        } else if (host != null && host === currentHost && sessionId == null) {
+            maybeStartRecoveryPrepareForUserAction(host)
         }
     }
 
-    /** Waits until all queued `sessions.setConfigOption` calls on the prepared session settle. */
+    /** Updates the draft provider on the prepared session, recovering cleanly if it was dropped. */
+    fun setProvider(
+        host: HostModel?,
+        provider: SessionProviderArg,
+    ) {
+        if (disposed) return
+        selectedProvider = provider
+        _state.update { it.copy(error = null) }
+        if (host == null || host !== currentHost) return
+        val sessionId = _state.value.matchedPreparedId(currentKey)
+        if (sessionId != null) {
+            reprepareAttempts = 0
+            enqueueSetProvider(
+                host = host,
+                sessionId = sessionId,
+                gen = targetGen,
+                provider = provider,
+            )
+        } else {
+            maybeStartRecoveryPrepareForUserAction(host)
+        }
+    }
+
+    /** Waits until all queued `sessions.setConfigOption` and recovery calls settle. */
     suspend fun awaitSettled() {
         while (true) {
             val snapshot = synchronized(inFlightOptionJobs) { inFlightOptionJobs.toList() }
@@ -432,7 +523,6 @@ internal class NewSessionPreparedSessionController(
 
     /** Marks the prepared session as adopted by `sessions.create` so disposal does not discard it. */
     fun markAdopted(host: HostModel, sessionId: String) {
-        host.adoptPrepared(sessionId)
         _state.update { cur ->
             if (cur.preparedSessionId == sessionId) {
                 cur.copy(preparedForKey = null, preparedSessionId = null)
@@ -440,6 +530,7 @@ internal class NewSessionPreparedSessionController(
                 cur
             }
         }
+        host.adoptPrepared(sessionId)
     }
 
     /** Releases the current prepared-session claim when New Session leaves the screen. */
@@ -447,7 +538,10 @@ internal class NewSessionPreparedSessionController(
         if (disposed) return
         disposed = true
         targetGen += 1L
-        releaseCurrentClaim()
+        hostObserverJob?.cancel()
+        hostObserverJob = null
+        prepareJob?.cancel()
+        prepareJob = null
         _state.update {
             it.copy(
                 preparedForKey = null,
@@ -456,6 +550,7 @@ internal class NewSessionPreparedSessionController(
                 refreshingModelOptions = false,
             )
         }
+        releaseCurrentClaim()
     }
 
     private fun releaseCurrentClaim() {
@@ -468,28 +563,141 @@ internal class NewSessionPreparedSessionController(
         }
     }
 
+    private fun canAttemptPrepare(host: HostModel): Boolean =
+        !disposed &&
+            !prepareUnsupported &&
+            currentOnline &&
+            (host.remote == null || host.isOnline) &&
+            currentKey != null &&
+            !currentAgentId.isNullOrBlank()
+
+    private fun maybeStartRecoveryPrepareForUserAction(host: HostModel) {
+        if (_state.value.preparing || !canAttemptPrepare(host)) return
+        val key = currentKey ?: return
+        val agentId = currentAgentId ?: return
+        reprepareAttempts = 0
+        if (!claimed) {
+            host.claimPrepared(key)
+            claimed = true
+        }
+        _state.update { it.copy(preparing = true, error = null) }
+        openPrepared(
+            host = host,
+            agentId = agentId,
+            projectPath = currentProjectPath,
+            key = key,
+            gen = targetGen,
+            isRecovery = true,
+        )
+    }
+
+    private fun observeHostPrepared(host: HostModel): Job = scope.launch {
+        host.state.collect { hostState ->
+            if (disposed || currentHost !== host) return@collect
+            val cur = _state.value
+            val activeId = cur.preparedSessionId ?: return@collect
+            val activeKey = cur.preparedForKey ?: return@collect
+            if (activeKey != currentKey) return@collect
+            if (hostState.prepared?.id != activeId) {
+                handleDroppedPrepared(
+                    host = host,
+                    droppedSessionId = activeId,
+                    gen = targetGen,
+                    cause = null,
+                )
+            }
+        }
+    }
+
+    private fun handleDroppedPrepared(
+        host: HostModel,
+        droppedSessionId: String,
+        gen: Long,
+        cause: Throwable?,
+    ) {
+        if (disposed || gen != targetGen || currentHost !== host) return
+        if (_state.value.preparedSessionId != droppedSessionId) return
+
+        val restoredPicks = LinkedHashMap<String, ConfigValue>(desiredPicks).apply {
+            putAll(_state.value.optionPicks)
+        }
+        val canRetry = canAttemptPrepare(host) && reprepareAttempts < maxReprepareAttempts
+        val surfacedError = if (!canRetry && !prepareUnsupported && currentOnline && (host.remote == null || host.isOnline)) {
+            cause?.message?.takeIf { it.isNotBlank() }
+                ?: KettuStrings.t("Could not prepare session")
+        } else {
+            null
+        }
+
+        _state.update { cur ->
+            if (cur.preparedSessionId != droppedSessionId) return@update cur
+            cur.copy(
+                preparedForKey = null,
+                preparedSessionId = null,
+                preparing = canRetry,
+                optionPicks = restoredPicks,
+                error = surfacedError,
+            )
+        }
+        host.invalidatePrepared(droppedSessionId)
+
+        if (canRetry) {
+            reprepareAttempts += 1
+            val key = currentKey ?: return
+            val agentId = currentAgentId ?: return
+            if (!claimed) {
+                host.claimPrepared(key)
+                claimed = true
+            }
+            openPrepared(
+                host = host,
+                agentId = agentId,
+                projectPath = currentProjectPath,
+                key = key,
+                gen = gen,
+                isRecovery = true,
+            )
+        }
+    }
+
     private fun openPrepared(
         host: HostModel,
         agentId: String,
         projectPath: String?,
         key: String,
         gen: Long,
+        isRecovery: Boolean,
     ) {
         val sent = LinkedHashMap(_state.value.optionPicks)
-        scope.launch {
+        val sentProvider = selectedProvider
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            val effectiveProvider = sentProvider
+                ?: host.defaultProviderView(agentId)?.let { SessionProviderArg.Provider(it) }
             // Run non-cancellably so a session opened while the user switches away is always discarded.
-            val summary = withContext(NonCancellable) {
+            val prepareResult = withContext(NonCancellable) {
                 runCatching {
                     host.client.prepareSession(
                         agentId = agentId,
                         projectPath = projectPath,
                         options = sent,
+                        provider = effectiveProvider,
                     )
-                }.getOrNull()
+                }
             }
+            val summary = prepareResult.getOrNull()
             if (summary == null) {
+                val err = prepareResult.exceptionOrNull()
+                if (err?.isPrepareMethodUnsupported() == true) {
+                    prepareUnsupported = true
+                }
                 if (!disposed && gen == targetGen && currentKey == key) {
-                    _state.update { it.copy(preparing = false) }
+                    val surfacedError = if (isRecovery && err?.isPrepareMethodUnsupported() != true) {
+                        err?.message?.takeIf { it.isNotBlank() }
+                            ?: KettuStrings.t("Could not prepare session")
+                    } else {
+                        null
+                    }
+                    _state.update { it.copy(preparing = false, error = surfacedError) }
                 }
                 return@launch
             }
@@ -509,12 +717,19 @@ internal class NewSessionPreparedSessionController(
                 val remaining = LinkedHashMap<String, ConfigValue>()
                 for ((optId, pickedVal) in cur.optionPicks) {
                     val sentVal = sent[optId]
-                    if (sentVal == pickedVal && liveConfig.isNotEmpty()) {
-                        // Already included in `sessions.prepare` and reflected by the prepared session.
-                        continue
+                    val liveOpt = liveConfig.firstOrNull { it.id == optId }
+                    if (liveConfig.isNotEmpty()) {
+                        if (liveOpt != null && liveOpt.value == pickedVal) {
+                            // Already included in `sessions.prepare` and reflected by the prepared session.
+                            continue
+                        }
+                        if (liveOpt == null && sentVal == pickedVal) {
+                            // Not exposed by this prepared session after sending it in `sessions.prepare`.
+                            continue
+                        }
                     }
                     remaining[optId] = pickedVal
-                    if (sentVal != pickedVal) {
+                    if (sentVal != pickedVal || (liveOpt != null && liveOpt.value != pickedVal)) {
                         pendingToFlush[optId] = pickedVal
                     }
                 }
@@ -523,6 +738,28 @@ internal class NewSessionPreparedSessionController(
                     preparedSessionId = summary.id,
                     preparing = false,
                     optionPicks = remaining,
+                    error = null,
+                )
+            }
+
+            // Catch any concurrent removal that landed while publishing the prepared summary.
+            if (host.state.value.prepared?.id != summary.id) {
+                handleDroppedPrepared(
+                    host = host,
+                    droppedSessionId = summary.id,
+                    gen = gen,
+                    cause = null,
+                )
+                return@launch
+            }
+
+            val latestProvider = selectedProvider
+            if (latestProvider != null && latestProvider != sentProvider) {
+                enqueueSetProvider(
+                    host = host,
+                    sessionId = summary.id,
+                    gen = gen,
+                    provider = latestProvider,
                 )
             }
 
@@ -543,6 +780,14 @@ internal class NewSessionPreparedSessionController(
                 }
             }
         }
+        prepareJob = job
+        if (isRecovery) {
+            synchronized(inFlightOptionJobs) { inFlightOptionJobs.add(job) }
+            job.invokeOnCompletion {
+                synchronized(inFlightOptionJobs) { inFlightOptionJobs.remove(job) }
+            }
+        }
+        job.start()
     }
 
     private fun enqueueSetOption(
@@ -570,6 +815,7 @@ internal class NewSessionPreparedSessionController(
                         return@withLock
                     }
                     if (result.isSuccess) {
+                        reprepareAttempts = 0
                         val liveConfig = host.state.value.prepared
                             ?.takeIf { it.id == sessionId }
                             ?.prepared
@@ -595,16 +841,31 @@ internal class NewSessionPreparedSessionController(
                                     }
                                     true
                                 }
-                                cur.copy(optionPicks = nextPicks)
+                                cur.copy(optionPicks = nextPicks, error = null)
                             }
+                        } else {
+                            _state.update { it.copy(error = null) }
                         }
                     } else {
-                        // Roll back the optimistic pick if the host refused it.
-                        _state.update { cur ->
-                            if (cur.optionPicks[optionId] == value) {
-                                cur.copy(optionPicks = cur.optionPicks - optionId)
-                            } else {
-                                cur
+                        val err = result.exceptionOrNull()
+                        if (err?.isPreparedSessionNotFound() == true) {
+                            handleDroppedPrepared(
+                                host = host,
+                                droppedSessionId = sessionId,
+                                gen = gen,
+                                cause = err,
+                            )
+                        } else {
+                            // Roll back the optimistic pick if the host refused it on a live session.
+                            if (desiredPicks[optionId] == value) {
+                                desiredPicks.remove(optionId)
+                            }
+                            _state.update { cur ->
+                                if (cur.optionPicks[optionId] == value) {
+                                    cur.copy(optionPicks = cur.optionPicks - optionId)
+                                } else {
+                                    cur
+                                }
                             }
                         }
                     }
@@ -614,6 +875,50 @@ internal class NewSessionPreparedSessionController(
                     pendingModelSwitchCount = (pendingModelSwitchCount - 1).coerceAtLeast(0)
                     if (!disposed && pendingModelSwitchCount == 0) {
                         _state.update { it.copy(refreshingModelOptions = false) }
+                    }
+                }
+            }
+        }
+        synchronized(inFlightOptionJobs) { inFlightOptionJobs.add(job) }
+        job.invokeOnCompletion {
+            synchronized(inFlightOptionJobs) { inFlightOptionJobs.remove(job) }
+        }
+        job.start()
+    }
+
+    private fun enqueueSetProvider(
+        host: HostModel,
+        sessionId: String,
+        gen: Long,
+        provider: SessionProviderArg,
+    ) {
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            optionQueueMutex.withLock {
+                if (disposed || gen != targetGen || _state.value.preparedSessionId != sessionId) {
+                    return@withLock
+                }
+                val result = runCatching {
+                    host.client.setSessionProvider(
+                        sessionId = sessionId,
+                        provider = provider.viewOrNull,
+                        sameProtocol = false,
+                    )
+                }
+                if (disposed || gen != targetGen || _state.value.preparedSessionId != sessionId) {
+                    return@withLock
+                }
+                if (result.isSuccess) {
+                    reprepareAttempts = 0
+                    _state.update { it.copy(error = null) }
+                } else {
+                    val err = result.exceptionOrNull()
+                    if (err?.isPreparedSessionNotFound() == true) {
+                        handleDroppedPrepared(
+                            host = host,
+                            droppedSessionId = sessionId,
+                            gen = gen,
+                            cause = err,
+                        )
                     }
                 }
             }

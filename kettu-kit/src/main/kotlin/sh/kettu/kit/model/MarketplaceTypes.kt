@@ -6,6 +6,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.descriptors.PrimitiveKind
 import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
+import kotlinx.serialization.descriptors.SerialDescriptor
 import kotlinx.serialization.descriptors.buildClassSerialDescriptor
 import kotlinx.serialization.encoding.Decoder
 import kotlinx.serialization.encoding.Encoder
@@ -16,6 +17,7 @@ import kotlinx.serialization.json.JsonEncoder
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.encodeToJsonElement
@@ -1686,7 +1688,7 @@ sealed class PluginSettingValue {
 }
 
 /** Single configuration setting declared by a plugin manifest. */
-@Serializable
+@Serializable(with = PluginSettingSerializer::class)
 data class PluginSetting(
     val key: String,
     /** `boolean`、`string`、`select`、`secret` 或 `url`。 */
@@ -1699,7 +1701,7 @@ data class PluginSetting(
     val options: List<Option>? = null,
     val required: Boolean? = null,
 ) {
-    @Serializable
+    @Serializable(with = PluginSettingOptionSerializer::class)
     data class Option(
         val value: String,
         val title: String,
@@ -1722,6 +1724,123 @@ data class PluginSetting(
             ?.let { PluginText.pick(it, fallback, locale) }
             ?: fallback
         return picked.takeIf { it.isNotEmpty() }
+    }
+}
+
+private fun decodeLocalizedTextPair(
+    rawField: JsonElement?,
+    rawMapField: JsonElement?,
+    fallback: String,
+): Pair<String, Map<String, String>?> {
+    val mergedMap = LinkedHashMap<String, String>()
+    var plain: String? = null
+    when (rawField) {
+        is JsonPrimitive -> if (rawField.isString) plain = rawField.content
+        is JsonObject -> {
+            for ((k, v) in rawField) {
+                (v as? JsonPrimitive)?.takeIf { it.isString }?.content?.let { mergedMap[k] = it }
+            }
+        }
+        else -> Unit
+    }
+    if (rawMapField is JsonObject) {
+        for ((k, v) in rawMapField) {
+            (v as? JsonPrimitive)?.takeIf { it.isString }?.content?.let { mergedMap.putIfAbsent(k, it) }
+        }
+    }
+    val mapOut = mergedMap.takeIf { it.isNotEmpty() }
+    val resolvedPlain = plain
+        ?: mapOut?.let { PluginText.pick(it, fallback, "en") }
+        ?: fallback
+    return resolvedPlain to mapOut
+}
+
+private object PluginSettingOptionSerializer : KSerializer<PluginSetting.Option> {
+    override val descriptor: SerialDescriptor = buildClassSerialDescriptor("PluginSetting.Option")
+
+    override fun serialize(encoder: Encoder, value: PluginSetting.Option) {
+        val jsonEncoder = encoder as? JsonEncoder
+            ?: throw SerializationException("PluginSetting.Option requires JSON")
+        jsonEncoder.encodeJsonElement(
+            buildJsonObject {
+                put("value", value.value)
+                put("title", value.title)
+                value.titles?.takeIf { it.isNotEmpty() }?.let { map ->
+                    put("titles", buildJsonObject { map.forEach { (k, v) -> put(k, v) } })
+                }
+            },
+        )
+    }
+
+    override fun deserialize(decoder: Decoder): PluginSetting.Option {
+        val jsonDecoder = decoder as? JsonDecoder
+            ?: throw SerializationException("PluginSetting.Option requires JSON")
+        val obj = jsonDecoder.decodeJsonElement() as? JsonObject
+            ?: throw SerializationException("Expected object for PluginSetting.Option")
+        val value = (obj["value"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+            ?: throw SerializationException("Missing option value")
+        val (title, titles) = decodeLocalizedTextPair(obj["title"], obj["titles"], fallback = value)
+        return PluginSetting.Option(value = value, title = title, titles = titles)
+    }
+}
+
+private object PluginSettingSerializer : KSerializer<PluginSetting> {
+    override val descriptor: SerialDescriptor = buildClassSerialDescriptor("PluginSetting")
+
+    override fun serialize(encoder: Encoder, value: PluginSetting) {
+        val jsonEncoder = encoder as? JsonEncoder
+            ?: throw SerializationException("PluginSetting requires JSON")
+        val json = jsonEncoder.json
+        jsonEncoder.encodeJsonElement(
+            buildJsonObject {
+                put("key", value.key)
+                put("type", value.type)
+                put("title", value.title)
+                value.titles?.takeIf { it.isNotEmpty() }?.let { map ->
+                    put("titles", buildJsonObject { map.forEach { (k, v) -> put(k, v) } })
+                }
+                value.description?.let { put("description", it) }
+                value.descriptions?.takeIf { it.isNotEmpty() }?.let { map ->
+                    put("descriptions", buildJsonObject { map.forEach { (k, v) -> put(k, v) } })
+                }
+                value.default?.let { put("default", it) }
+                value.options?.let { opts ->
+                    put("options", JsonArray(opts.map { json.encodeToJsonElement(PluginSettingOptionSerializer, it) }))
+                }
+                value.required?.let { put("required", it) }
+            },
+        )
+    }
+
+    override fun deserialize(decoder: Decoder): PluginSetting {
+        val jsonDecoder = decoder as? JsonDecoder
+            ?: throw SerializationException("PluginSetting requires JSON")
+        val json = jsonDecoder.json
+        val obj = jsonDecoder.decodeJsonElement() as? JsonObject
+            ?: throw SerializationException("Expected object for PluginSetting")
+        val key = (obj["key"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+            ?: throw SerializationException("Missing setting key")
+        val type = (obj["type"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+            ?: throw SerializationException("Missing setting type")
+        val (title, titles) = decodeLocalizedTextPair(obj["title"], obj["titles"], fallback = key)
+        val (rawDesc, descriptions) = decodeLocalizedTextPair(obj["description"], obj["descriptions"], fallback = "")
+        val description = rawDesc.takeIf { it.isNotEmpty() }
+        val default = obj["default"]?.takeIf { it !is JsonNull }
+        val options = (obj["options"] as? JsonArray)?.map {
+            json.decodeFromJsonElement(PluginSettingOptionSerializer, it)
+        }
+        val required = (obj["required"] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull
+        return PluginSetting(
+            key = key,
+            type = type,
+            title = title,
+            titles = titles,
+            description = description,
+            descriptions = descriptions,
+            default = default,
+            options = options,
+            required = required,
+        )
     }
 }
 
@@ -1838,10 +1957,20 @@ object PluginText {
         if (texts.isEmpty()) return own
         val normalized = locale.replace('_', '-')
         val short = normalized.substringBefore('-')
-        return texts[normalized]
-            ?: texts[short]
-            ?: (if (short.equals("zh", ignoreCase = true)) texts["zh-CN"] ?: texts["zh-Hans"] else null)
-            ?: texts["en"]
+        val prefix = "${short.lowercase(Locale.ROOT)}-"
+        return texts[normalized]?.takeIf { it.isNotEmpty() }
+            ?: texts[short]?.takeIf { it.isNotEmpty() }
+            ?: (if (short.equals("zh", ignoreCase = true)) {
+                texts["zh-CN"]?.takeIf { it.isNotEmpty() } ?: texts["zh-Hans"]?.takeIf { it.isNotEmpty() }
+            } else {
+                null
+            })
+            ?: texts.entries.firstOrNull { (k, v) ->
+                k.replace('_', '-').lowercase(Locale.ROOT).startsWith(prefix) && v.isNotEmpty()
+            }?.value
+            ?: texts["en"]?.takeIf { it.isNotEmpty() }
+            ?: own.takeIf { it.isNotEmpty() }
+            ?: texts.values.firstOrNull { it.isNotEmpty() }
             ?: own
     }
 }
@@ -1925,6 +2054,7 @@ data class PluginContents(
     val links: List<PluginLinkDecl> = emptyList(),
     val channels: List<PluginChannelDecl> = emptyList(),
     val botChannels: List<PluginBotChannelDecl> = emptyList(),
+    val memoryBackend: PluginMemoryBackendDecl? = null,
     val category: String? = null,
     @SerialName("tags")
     val keywordTags: List<String>? = null,
@@ -2009,6 +2139,7 @@ data class InstalledKettuPlugin(
     @Serializable(with = FlexibleRuntimeTierSerializer::class)
     val runtimeTier: String? = null,
     val botChannels: List<PluginBotChannelDecl>? = null,
+    val activeMemoryLayers: List<String>? = null,
 ) {
     /** 由 Kettu 规范判定的运行状态，与桌面端及 iOS `InstalledKettuPlugin.State` 完全一致。 */
     enum class State { READY, NEEDS_SETUP, OFF, ERROR }

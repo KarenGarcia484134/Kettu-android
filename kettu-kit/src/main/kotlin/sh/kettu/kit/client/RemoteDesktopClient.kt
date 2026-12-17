@@ -44,6 +44,7 @@ class RemoteDesktopClient(
         codec: RemoteDesktopCodec = RemoteDesktopCodec.H264,
         displayIndex: Int? = null,
         mapPrimaryModifier: Boolean = true,
+        localCursor: Boolean? = null,
     ): RemoteDesktopOpenResult {
         val params = buildJsonObject {
             put("mode", mode.rawValue)
@@ -52,6 +53,7 @@ class RemoteDesktopClient(
             put("codec", codec.rawValue)
             if (displayIndex != null) put("displayIndex", displayIndex)
             put("mapPrimaryModifier", mapPrimaryModifier)
+            if (localCursor != null) put("localCursor", localCursor)
         }
         val raw = channel.request("remoteDesktop.open", params) as? JsonObject
             ?: throw HostRpcException("internal", "Host returned an empty remoteDesktop.open response")
@@ -135,11 +137,23 @@ class RemoteDesktopClient(
         )
     }
 
-    /** Acknowledges frame [seq] with optional decode latency in milliseconds for flow control. */
-    suspend fun ack(viewerId: String, seq: Int, decodeMs: Double? = null) {
+    /** Acknowledges frame [seq] with optional monotonic receive timestamp, wire byte count, and decode latency. */
+    suspend fun ack(
+        viewerId: String,
+        seq: Int,
+        decodeMs: Double? = null,
+        recvAtUs: Long? = null,
+        bytes: Int? = null,
+    ) {
         val params = buildJsonObject {
             put("viewerId", viewerId)
             put("seq", seq)
+            if (recvAtUs != null && recvAtUs >= 0L) {
+                put("recvAtUs", recvAtUs)
+            }
+            if (bytes != null && bytes > 0) {
+                put("bytes", bytes)
+            }
             if (decodeMs != null && decodeMs.isFinite() && decodeMs >= 0.0) {
                 put("decodeMs", decodeMs)
             }

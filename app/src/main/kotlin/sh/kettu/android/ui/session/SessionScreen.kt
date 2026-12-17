@@ -416,7 +416,8 @@ fun SessionScreen(
     }
 
     val parentId = summary?.parentId ?: view?.parentId
-    val isSubagent = summary?.origin == SessionOrigin.SUBAGENT || view?.origin == SessionOrigin.SUBAGENT || view?.subagent != null
+    // Older hosts can retain subagent metadata on a user session after a child reports back.
+    val isSubagent = summary?.origin == SessionOrigin.SUBAGENT || view?.origin == SessionOrigin.SUBAGENT
     val parentTitle = remember(parentId, hostState.sessions) {
         parentId?.let { pid -> hostState.session(pid)?.title }
     }

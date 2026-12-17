@@ -9,6 +9,8 @@ import androidx.core.content.FileProvider
 import sh.kettu.kit.model.KettuNotificationSoundScenario
 import sh.kettu.kit.model.KettuThemeConstants
 import sh.kettu.kit.model.KettuThemePath
+import sh.kettu.kit.model.SessionOrigin
+import sh.kettu.kit.model.SessionSummary
 import sh.kettu.kit.push.HostAttention
 import java.io.File
 import java.security.MessageDigest
@@ -186,10 +188,49 @@ class ThemeSoundManager(
         private const val MAX_DURATION_MS = 30_000
         private const val STAGED_SUBDIR = "theme_sounds"
 
-        fun scenarioFor(kind: HostAttention.Kind): KettuNotificationSoundScenario = when (kind) {
-            HostAttention.Kind.PERMISSION -> KettuNotificationSoundScenario.APPROVAL
-            HostAttention.Kind.TURN_ENDED -> KettuNotificationSoundScenario.TURN_ENDED
-            HostAttention.Kind.ERROR -> KettuNotificationSoundScenario.ERROR
+        /**
+         * Resolves the notification sound scenario across all 5 theme scenarios (`approval`,
+         * `turnEnded`, `bot`, `subtask`, `error`), honoring explicit host `soundScenario`
+         * overrides first and falling back to attention kind plus session context.
+         */
+        fun scenarioFor(
+            kind: HostAttention.Kind,
+            soundScenario: KettuNotificationSoundScenario? = null,
+            isBot: Boolean = false,
+            isSubtask: Boolean = false,
+        ): KettuNotificationSoundScenario {
+            if (soundScenario != null) return soundScenario
+            return when (kind) {
+                HostAttention.Kind.PERMISSION -> KettuNotificationSoundScenario.APPROVAL
+                HostAttention.Kind.ERROR -> KettuNotificationSoundScenario.ERROR
+                HostAttention.Kind.ROUTINE_ENDED -> KettuNotificationSoundScenario.SUBTASK
+                HostAttention.Kind.TURN_ENDED -> when {
+                    isSubtask -> KettuNotificationSoundScenario.SUBTASK
+                    isBot -> KettuNotificationSoundScenario.BOT
+                    else -> KettuNotificationSoundScenario.TURN_ENDED
+                }
+            }
+        }
+
+        /** Resolves the notification sound scenario for [attention] using optional [summary] context. */
+        fun scenarioFor(
+            attention: HostAttention,
+            summary: SessionSummary? = null,
+        ): KettuNotificationSoundScenario {
+            val origin = summary?.origin
+            val isSubtask = origin == SessionOrigin.BOT_WORK ||
+                origin == SessionOrigin.SUBAGENT ||
+                origin == SessionOrigin.ROUTINE ||
+                origin == SessionOrigin.TASK ||
+                summary?.isBotWork == true ||
+                summary?.parentId != null
+            val isBot = !isSubtask && (origin == SessionOrigin.BOT_MAIN || summary?.isBotMain == true)
+            return scenarioFor(
+                kind = attention.kind,
+                soundScenario = attention.soundScenario,
+                isBot = isBot,
+                isSubtask = isSubtask,
+            )
         }
     }
 }

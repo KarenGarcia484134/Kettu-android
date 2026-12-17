@@ -23,10 +23,20 @@
 -keep class sh.kettu.kit.account.AccountPlan { *; }
 -keep class sh.kettu.kit.account.AccountUsage { *; }
 -keep class sh.kettu.kit.remote.HostRelay { *; }
+-keep class sh.kettu.kit.remote.OwnRelayEndpoint { *; }
+-keep class sh.kettu.kit.remote.RelayPolicy { *; }
+-keep class sh.kettu.kit.remote.RelayGroup { *; }
+-keep class sh.kettu.kit.remote.RelayRoutingMode { *; }
+-keep class sh.kettu.kit.remote.HostRelayPreference { *; }
+-keep class sh.kettu.kit.remote.HostRelayPreference$** { *; }
+-keep class sh.kettu.kit.remote.HostRelayPreferenceSerializer { *; }
 -keep class sh.kettu.kit.remote.KnownHost { *; }
+-keep class sh.kettu.kit.model.HostDetails { *; }
 -keep class sh.kettu.kit.model.HostSettings$Remote { *; }
 -keep class sh.kettu.kit.model.HostSettings$RelayChoice { *; }
 -keep class sh.kettu.kit.model.HostSettings$OwnRelaySettings { *; }
+-keep class sh.kettu.kit.model.HostSettings$OwnRelayConfig { *; }
+-keep class sh.kettu.android.app.OwnRelayDiscoveryStore$** { *; }
 -keepclassmembers enum sh.kettu.kit.** {
     public static **[] values();
     public static ** valueOf(java.lang.String);
@@ -35,7 +45,11 @@
 # BouncyCastle 仅在 Noise.kt 中直接静态引用 Ed25519/X25519 轻量原语，交由 R8 按可达性自动裁剪其余未使用包（约省 4+ MB）
 -dontwarn org.bouncycastle.**
 
-# 保留 WebView JavascriptInterface（含匿名桥接类）
+# Keep WebRTC JNI classes and callbacks used for P2P DataChannel NAT traversal
+-keep class org.webrtc.** { *; }
+-dontwarn org.webrtc.**
+
+# Keep WebView JavascriptInterface (including anonymous bridge classes)
 -keepattributes JavascriptInterface
 -keepclassmembers class * {
     @android.webkit.JavascriptInterface <methods>;

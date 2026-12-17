@@ -88,6 +88,10 @@ object SwarmUiCoordinator {
     fun putSnapshot(hostId: String, coordinatorSessionId: String, snapshot: SwarmSnapshot) {
         snapshotCache[cacheKey(hostId, coordinatorSessionId)] = snapshot
     }
+
+    fun removeSnapshot(hostId: String, coordinatorSessionId: String) {
+        snapshotCache.remove(cacheKey(hostId, coordinatorSessionId))
+    }
 }
 
 /** Resolved live Swarm state, pending approvals, and activity counts for a session. */
@@ -291,12 +295,18 @@ fun rememberSwarmContext(
         loading = true
         runCatching { host.client.sessionSwarmState(sessionId) }
             .onSuccess { state ->
+                val previousCoord = fetchedCoordinatorId ?: coordinatorSessionId
                 fetchedSnapshot = state.swarm
                 fetchedCoordinatorId = state.resolvedCoordinatorSessionId
                 val snap = state.swarm
                 val coord = state.resolvedCoordinatorSessionId ?: snap?.coordinatorSessionId ?: sessionId
                 if (snap != null) {
                     SwarmUiCoordinator.putSnapshot(host.id, coord, snap)
+                } else {
+                    SwarmUiCoordinator.removeSnapshot(host.id, sessionId)
+                    if (previousCoord != null && previousCoord != sessionId) {
+                        SwarmUiCoordinator.removeSnapshot(host.id, previousCoord)
+                    }
                 }
             }
         loading = false
@@ -305,6 +315,17 @@ fun rememberSwarmContext(
     LaunchedEffect(host.id, sessionId, coordinatorSessionId) {
         val watchId = coordinatorSessionId ?: sessionId
         host.channel.events.collect { raw ->
+            if (SwarmSnapshot.isClearedInEvent(raw.payload, watchId) ||
+                (watchId != sessionId && SwarmSnapshot.isClearedInEvent(raw.payload, sessionId))
+            ) {
+                fetchedSnapshot = null
+                fetchedCoordinatorId = null
+                SwarmUiCoordinator.removeSnapshot(host.id, watchId)
+                if (watchId != sessionId) {
+                    SwarmUiCoordinator.removeSnapshot(host.id, sessionId)
+                }
+                return@collect
+            }
             val patched = SwarmSnapshot.fromEvent(raw.payload, watchId)
                 ?: if (watchId != sessionId) SwarmSnapshot.fromEvent(raw.payload, sessionId) else null
             if (patched != null) {

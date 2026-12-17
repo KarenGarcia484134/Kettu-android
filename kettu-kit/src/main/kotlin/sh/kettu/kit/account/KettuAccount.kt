@@ -17,6 +17,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import sh.kettu.kit.core.KettuJson
+import sh.kettu.kit.remote.Relay
 import sh.kettu.kit.remote.SecretStore
 import java.net.URI
 import java.net.URLDecoder
@@ -602,9 +603,38 @@ class KettuAccount(
         service.signOutClient(id, token)
     }
 
-    /** 获取短期中继令牌。 */
-    suspend fun relayToken(): RelayToken = authorized { token ->
-        service.relayToken(token)
+    /** 获取短期中继令牌；当 `/api/v1/me` 未返回 `relayGroups` 时将令牌中的分组权限同步回已登录账号。 */
+    suspend fun relayToken(): RelayToken {
+        val startGen = mutex.withLock { generation }
+        val result = authorized { token ->
+            service.relayToken(token)
+        }
+        val tokenGroups = result.relayGroups?.takeIf { it.isNotEmpty() }
+            ?: Relay.relayTokenGroups(result.token)?.takeIf { it.isNotEmpty() }
+        if (tokenGroups != null) {
+            val toPersist = mutex.withLock {
+                val kept = stored
+                if (startGen != generation || kept == null) return@withLock null
+                if (kept.account.relayGroups == null) {
+                    val updatedAccount = kept.account.copy(relayGroups = tokenGroups)
+                    val updated = kept.copy(account = updatedAccount)
+                    stored = updated
+                    setStatusLocked(AccountStatus.SignedIn(updatedAccount))
+                    updated
+                } else {
+                    null
+                }
+            }
+            if (toPersist != null) {
+                val written = writeStoredWithRetry(toPersist)
+                mutex.withLock {
+                    if (startGen == generation && stored == toPersist) {
+                        dirtyStored = !written
+                    }
+                }
+            }
+        }
+        return result
     }
 
     /** 以当前登录账号的身份为一台未登录的 daemon 代签发独立凭证。 */

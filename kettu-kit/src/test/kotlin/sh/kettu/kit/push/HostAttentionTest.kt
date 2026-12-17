@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Test
 import sh.kettu.kit.core.KettuJson
+import sh.kettu.kit.model.KettuNotificationSoundScenario
 
 class HostAttentionTest {
 
@@ -68,5 +69,20 @@ class HostAttentionTest {
         assertEquals("a".repeat(118) + "…", attention.title)
         assertEquals(HostAttention.MAX_BODY, attention.body.length)
         assertEquals("b".repeat(HostAttention.MAX_BODY - 1) + "…", attention.body)
+    }
+
+    @Test
+    fun `parses soundScenario override and routine-ended attention events`() {
+        val botNotice = parse(
+            """{"type":"attention","attention":{"kind":"turn-ended","sessionId":"s-bot","title":"Bot","body":"Done","soundScenario":"bot"}}""",
+        )
+        assertEquals(HostAttention.Kind.TURN_ENDED, botNotice?.kind)
+        assertEquals(KettuNotificationSoundScenario.BOT, botNotice?.soundScenario)
+
+        val routineNotice = parse(
+            """{"type":"attention","attention":{"kind":"routine-ended","sessionId":"s-rt","title":"Nightly","body":"Finished","soundScenario":"subtask"}}""",
+        )
+        assertEquals(HostAttention.Kind.ROUTINE_ENDED, routineNotice?.kind)
+        assertEquals(KettuNotificationSoundScenario.SUBTASK, routineNotice?.soundScenario)
     }
 }

@@ -1182,6 +1182,28 @@ internal fun kindFallbackIcon(kind: DiscoverKindFilter): KettuIcon = when (kind)
     DiscoverKindFilter.All -> KettuIcon.Marketplace
 }
 
+/** Compact lock + "Private" pill identifying `ListingVisibility.ONLY_ME` entries in Discover & search. */
+@Composable
+internal fun MarketPrivateBadge() {
+    val colors = Palette.colors
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(5.dp))
+            .background(colors.subtle)
+            .padding(horizontal = 5.dp, vertical = 1.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        KettuIconView(icon = KettuIcon.Lock, size = 10.dp, tint = colors.ink2)
+        Text(
+            text = KettuStrings.t("Private"),
+            style = KettuType.tag.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
+            color = colors.ink2,
+            maxLines = 1,
+        )
+    }
+}
+
 /**
  * Unified Discover row (D2 & D3):
  * 44dp tile, name + optional verified badge, 2-line description, publisher · kind (+ installs for
@@ -1253,15 +1275,26 @@ internal fun MarketDiscoverRow(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            if (metaParts.isNotEmpty()) {
-                Text(
-                    text = metaParts,
-                    style = KettuType.facts.copy(fontSize = 12.5.sp),
-                    color = colors.faint,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+            if (entry.isPrivate || metaParts.isNotEmpty()) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier.padding(top = 2.dp),
-                )
+                ) {
+                    if (entry.isPrivate) {
+                        MarketPrivateBadge()
+                    }
+                    if (metaParts.isNotEmpty()) {
+                        Text(
+                            text = metaParts,
+                            style = KettuType.facts.copy(fontSize = 12.5.sp),
+                            color = colors.faint,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                    }
+                }
             }
         }
         if (entry.isInstalled) {

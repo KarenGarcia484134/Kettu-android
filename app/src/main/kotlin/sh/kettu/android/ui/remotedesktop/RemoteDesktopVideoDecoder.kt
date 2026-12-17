@@ -17,6 +17,7 @@ import java.nio.ByteBuffer
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Low-latency hardware `MediaCodec` H.264 decoder with software JPEG fallback for Remote Desktop.
@@ -35,7 +36,13 @@ internal class RemoteDesktopVideoDecoder(
     private val handler = Handler(thread.looper)
 
     private val released = AtomicBoolean(false)
+    private val pendingFrames = AtomicInteger(0)
+    private val latestJpegSeq = AtomicInteger(Int.MIN_VALUE)
     private val frameGate = RemoteDesktopFrameGate()
+
+    /** Number of video frames currently queued or decoding on the decoder thread. */
+    val pendingDecodeCount: Int
+        get() = pendingFrames.get().coerceAtLeast(0)
 
     private var surface: Surface? = null
     private var avccConfig: AvccConfig? = null
@@ -114,64 +121,85 @@ internal class RemoteDesktopVideoDecoder(
             return
         }
         val payloadCopy = frame.data.copyOf()
-        handler.post {
-            if (released.get()) {
-                onProcessed(frame.seq, null, false)
-                return@post
+        if (frame.kind == RemoteDesktopFrameKind.JPEG) {
+            while (true) {
+                val cur = latestJpegSeq.get()
+                if (frame.seq <= cur || latestJpegSeq.compareAndSet(cur, frame.seq)) break
             }
-            when (frame.kind) {
-                RemoteDesktopFrameKind.CONFIG -> {
-                    val startNs = System.nanoTime()
-                    configureLocked(payloadCopy, frame.width, frame.height)
-                    val elapsedMs = (System.nanoTime() - startNs) / 1_000_000.0
-                    onProcessed(frame.seq, elapsedMs, false)
+        }
+        pendingFrames.incrementAndGet()
+        val posted = handler.post {
+            try {
+                if (released.get()) {
+                    onProcessed(frame.seq, null, false)
+                    return@post
                 }
-
-                RemoteDesktopFrameKind.JPEG -> {
-                    val startNs = System.nanoTime()
-                    val bitmap = runCatching {
-                        BitmapFactory.decodeByteArray(payloadCopy, 0, payloadCopy.size)
-                    }.getOrNull()
-                    val elapsedMs = (System.nanoTime() - startNs) / 1_000_000.0
-                    if (bitmap != null) {
-                        val w = if (frame.width > 0) frame.width else bitmap.width
-                        val h = if (frame.height > 0) frame.height else bitmap.height
-                        if (w != outputWidth || h != outputHeight) {
-                            outputWidth = w
-                            outputHeight = h
-                            onVideoSizeChanged(w, h)
-                        }
-                        onJpegFrameDecoded(bitmap, w, h)
-                        onProcessed(frame.seq, elapsedMs, true)
-                    } else {
+                when (frame.kind) {
+                    RemoteDesktopFrameKind.CONFIG -> {
+                        val startNs = System.nanoTime()
+                        configureLocked(payloadCopy, frame.width, frame.height)
+                        val elapsedMs = (System.nanoTime() - startNs) / 1_000_000.0
                         onProcessed(frame.seq, elapsedMs, false)
                     }
-                }
 
-                RemoteDesktopFrameKind.KEY, RemoteDesktopFrameKind.DELTA -> {
-                    if (!frameGate.shouldDecode(frame.kind)) {
-                        onProcessed(frame.seq, null, false)
-                        onKeyframeNeeded()
-                        return@post
+                    RemoteDesktopFrameKind.JPEG -> {
+                        // Drop stale queued JPEG frames immediately so only the newest frame decodes.
+                        if (frame.seq < latestJpegSeq.get()) {
+                            onProcessed(frame.seq, null, false)
+                            return@post
+                        }
+                        val startNs = System.nanoTime()
+                        val bitmap = runCatching {
+                            BitmapFactory.decodeByteArray(payloadCopy, 0, payloadCopy.size)
+                        }.getOrNull()
+                        val elapsedMs = (System.nanoTime() - startNs) / 1_000_000.0
+                        if (bitmap != null) {
+                            val w = if (frame.width > 0) frame.width else bitmap.width
+                            val h = if (frame.height > 0) frame.height else bitmap.height
+                            if (w != outputWidth || h != outputHeight) {
+                                outputWidth = w
+                                outputHeight = h
+                                onVideoSizeChanged(w, h)
+                            }
+                            onJpegFrameDecoded(bitmap, w, h)
+                            onProcessed(frame.seq, elapsedMs, true)
+                        } else {
+                            onProcessed(frame.seq, elapsedMs, false)
+                        }
                     }
-                    val startNs = System.nanoTime()
-                    val rendered = decodeAvccLocked(
-                        accessUnit = payloadCopy,
-                        isKeyFrame = frame.kind == RemoteDesktopFrameKind.KEY,
-                        timestampUs = frame.timestampUs,
-                        frameWidth = frame.width,
-                        frameHeight = frame.height,
-                    )
-                    val elapsedMs = (System.nanoTime() - startNs) / 1_000_000.0
-                    onProcessed(frame.seq, elapsedMs, rendered)
+
+                    RemoteDesktopFrameKind.KEY, RemoteDesktopFrameKind.DELTA -> {
+                        if (!frameGate.shouldDecode(frame.kind)) {
+                            onProcessed(frame.seq, null, false)
+                            onKeyframeNeeded()
+                            return@post
+                        }
+                        val startNs = System.nanoTime()
+                        val rendered = decodeAvccLocked(
+                            accessUnit = payloadCopy,
+                            isKeyFrame = frame.kind == RemoteDesktopFrameKind.KEY,
+                            timestampUs = frame.timestampUs,
+                            frameWidth = frame.width,
+                            frameHeight = frame.height,
+                        )
+                        val elapsedMs = (System.nanoTime() - startNs) / 1_000_000.0
+                        onProcessed(frame.seq, elapsedMs, rendered)
+                    }
                 }
+            } finally {
+                pendingFrames.decrementAndGet()
             }
+        }
+        if (!posted) {
+            pendingFrames.decrementAndGet()
+            onProcessed(frame.seq, null, false)
         }
     }
 
     /** Clears decoder state across display switches or pause/resume transitions. */
     fun reset() {
         if (released.get()) return
+        latestJpegSeq.set(Int.MIN_VALUE)
         handler.post {
             stopCodecLocked()
             avccConfig = null
@@ -184,6 +212,7 @@ internal class RemoteDesktopVideoDecoder(
     /** Permanently releases the `MediaCodec` instance and stops the background decoder thread. */
     fun release() {
         if (!released.compareAndSet(false, true)) return
+        latestJpegSeq.set(Int.MIN_VALUE)
         handler.post {
             stopCodecLocked()
             avccConfig = null
@@ -301,7 +330,8 @@ internal class RemoteDesktopVideoDecoder(
                 instance.queueInputBuffer(inputIndex, 0, annexB.size, pts, flags)
             }
 
-            var renderedAny = false
+            // Drain all ready output buffers and render ONLY the newest frame when queued.
+            val readyIndices = ArrayList<Int>(4)
             val info = MediaCodec.BufferInfo()
             var drainTries = 0
             while (drainTries < 8) {
@@ -310,11 +340,10 @@ internal class RemoteDesktopVideoDecoder(
                 val outIndex = instance.dequeueOutputBuffer(info, timeoutUs)
                 when {
                     outIndex >= 0 -> {
-                        val render = info.size > 0
-                        instance.releaseOutputBuffer(outIndex, render)
-                        if (render) {
-                            renderedAny = true
-                            onHardwareFrameRendered()
+                        if (info.size > 0) {
+                            readyIndices.add(outIndex)
+                        } else {
+                            instance.releaseOutputBuffer(outIndex, false)
                         }
                     }
 
@@ -325,7 +354,17 @@ internal class RemoteDesktopVideoDecoder(
                     else -> break
                 }
             }
-            renderedAny
+            if (readyIndices.isEmpty()) {
+                false
+            } else {
+                val lastIdx = readyIndices.lastIndex
+                for (i in 0 until lastIdx) {
+                    instance.releaseOutputBuffer(readyIndices[i], false)
+                }
+                instance.releaseOutputBuffer(readyIndices[lastIdx], true)
+                onHardwareFrameRendered()
+                true
+            }
         }.getOrElse {
             stopCodecLocked()
             frameGate.onSurfaceOrCodecReset(preserveConfig = true)

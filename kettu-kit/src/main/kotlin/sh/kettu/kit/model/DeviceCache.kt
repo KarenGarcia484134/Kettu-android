@@ -435,6 +435,7 @@ class HostCache {
             is HostEventMessage.MarketConnectionChanged,
             is HostEventMessage.ProvidersChanged,
             is HostEventMessage.AgentProvidersChanged,
+            is HostEventMessage.AgentInboxChanged,
             is HostEventMessage.Other,
             -> Unit
         }

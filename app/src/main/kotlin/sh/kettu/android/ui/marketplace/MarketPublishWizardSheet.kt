@@ -532,6 +532,7 @@ internal fun MarketPublishWizardSheet(
                                             handle = handleToUse,
                                         )
                                         result = publishedRes
+                                        host.marketplaceState.markCatalogDirty()
                                         step = PublishStep.Done
                                         onPublished(publishedRes)
                                     }.onFailure { err ->
