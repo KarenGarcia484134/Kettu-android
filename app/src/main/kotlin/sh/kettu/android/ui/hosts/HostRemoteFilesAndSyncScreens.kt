@@ -56,6 +56,7 @@ import kotlinx.serialization.json.JsonObject
 import sh.kettu.android.app.AppModel
 import sh.kettu.android.app.HostModel
 import sh.kettu.android.app.KettuStrings
+import sh.kettu.android.system.ApkInstaller
 import sh.kettu.android.theme.KettuIcon
 import sh.kettu.android.theme.KettuIconView
 import sh.kettu.android.theme.KettuType
@@ -341,7 +342,15 @@ internal fun HostFileBrowserScreen(
                                                                 expectedSize = entry.size,
                                                                 expectedMtimeMs = entry.mtimeMs,
                                                             )
-                                                            shareOrOpenExportedFile(context, file, mime, preferOpen = true)
+                                                            if (ApkInstaller.isApkFile(file.name, mime)) {
+                                                                app.apkInstaller.presentDownloadedApk(
+                                                                    file = file,
+                                                                    displayName = entry.name,
+                                                                    mimeType = mime,
+                                                                )
+                                                            } else {
+                                                                shareOrOpenExportedFile(context, file, mime, preferOpen = true)
+                                                            }
                                                         }
                                                     }
                                                 }.onFailure { error = it.message }
@@ -353,7 +362,11 @@ internal fun HostFileBrowserScreen(
                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
                                 KettuIconView(
-                                    icon = if (entry.isDirectory) KettuIcon.Folder else KettuIcon.File,
+                                    icon = when {
+                                        entry.isDirectory -> KettuIcon.Folder
+                                        ApkInstaller.isApkFile(entry.name) -> KettuIcon.Package
+                                        else -> KettuIcon.File
+                                    },
                                     size = 18.dp,
                                     tint = if (entry.isDirectory) colors.primaryInk else colors.ink3,
                                 )
@@ -396,7 +409,15 @@ internal fun HostFileBrowserScreen(
                                                             expectedSize = entry.size,
                                                             expectedMtimeMs = entry.mtimeMs,
                                                         )
-                                                        shareOrOpenExportedFile(context, file, mime, preferOpen = false)
+                                                        if (ApkInstaller.isApkFile(file.name, mime)) {
+                                                            app.apkInstaller.presentDownloadedApk(
+                                                                file = file,
+                                                                displayName = entry.name,
+                                                                mimeType = mime,
+                                                            )
+                                                        } else {
+                                                            shareOrOpenExportedFile(context, file, mime, preferOpen = false)
+                                                        }
                                                     }
                                                 }.onFailure { error = it.message }
                                                 busy = false

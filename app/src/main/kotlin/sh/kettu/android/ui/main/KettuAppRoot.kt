@@ -129,6 +129,7 @@ import sh.kettu.android.ui.bots.BotPanelScreen
 import sh.kettu.android.ui.changes.ChangesPanelScreen
 import sh.kettu.android.ui.common.AccountAvatar
 import sh.kettu.android.ui.common.AlertDialog
+import sh.kettu.android.ui.common.ApkInstallDialogHost
 import sh.kettu.android.ui.common.AppUpdateDialogHost
 import sh.kettu.android.ui.common.KettuButton
 import sh.kettu.android.ui.common.KettuCard
@@ -521,6 +522,9 @@ fun KettuAppRoot(
 
         // 全局应用内在线更新对话框（支持下载进度、SHA-256 校验与系统安装权限引导）
         AppUpdateDialogHost(updater = app.updater)
+
+        // Global downloaded APK install action / permission guidance / error dialog host.
+        ApkInstallDialogHost(apkInstaller = app.apkInstaller)
 
         // Global same-account discovery pairing approval sheet above all tabs and overlays.
         PairingRequestSheetHost(app = app, activity = activity)

@@ -100,11 +100,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.fragment.app.FragmentActivity
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import sh.kettu.android.app.AppModel
@@ -132,6 +135,7 @@ import sh.kettu.android.ui.terminal.TerminalCanvasView
 import sh.kettu.android.ui.terminal.TerminalGridSize
 import sh.kettu.android.ui.terminal.applyStickyModifiers
 import sh.kettu.kit.client.revokeTerminalAccess
+import sh.kettu.kit.core.HostRpcException
 import sh.kettu.kit.core.str
 import sh.kettu.kit.model.MobileDevice
 import sh.kettu.kit.model.MobileDeviceAcks
@@ -148,9 +152,9 @@ import sh.kettu.kit.model.MobileDeviceStreamState
 import sh.kettu.kit.model.SurfaceControl
 import sh.kettu.kit.model.TerminalEvent
 import sh.kettu.kit.model.TerminalInfo
-import sh.kettu.kit.model.TerminalTabs
 import sh.kettu.kit.terminal.TerminalEmulator
 import sh.kettu.kit.terminal.TerminalStreamCoordinator
+import sh.kettu.kit.terminal.TerminalSurfaceTracker
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -229,11 +233,12 @@ fun SurfacesPanelScreen(
 
     // ---- Terminal state ----
     var terminalLocked by remember { mutableStateOf(app.lock.isTerminalLocked()) }
-    val termTabsState = remember(host.id, projectPath) { TerminalTabs() }
+    val terminalSurface = remember(host.id, projectPath) { TerminalSurfaceTracker() }
+    val termTabsState = terminalSurface.tabs
     var terminals by remember(host.id, projectPath) { mutableStateOf<List<TerminalInfo>>(emptyList()) }
     var staleTerminalIds by remember(host.id, projectPath) { mutableStateOf<Set<String>>(emptySet()) }
-    val coordinators = remember(host.id) { HashMap<String, TerminalStreamCoordinator>() }
-    val flushJobs = remember(host.id) { HashMap<String, Job>() }
+    val flushJobs = remember(host.id, projectPath) { HashMap<String, Job>() }
+    val terminalReopenMutex = remember(host.id, projectPath) { Mutex() }
     val screenRevisions = remember(host.id) { mutableStateMapOf<String, Int>() }
     val scrollOffsets = remember(host.id) { mutableStateMapOf<String, Int>() }
     var viewportGridSize by remember(host.id) { mutableStateOf<TerminalGridSize?>(null) }
@@ -290,14 +295,26 @@ fun SurfacesPanelScreen(
         }
     }
 
-    fun coordinatorOf(id: String): TerminalStreamCoordinator =
-        coordinators.getOrPut(id) {
-            val g = viewportGridSize
-            TerminalStreamCoordinator(
-                initialCols = g?.cols ?: TerminalEmulator.DEFAULT_COLS,
-                initialRows = g?.rows ?: TerminalEmulator.DEFAULT_ROWS,
-            )
+    fun coordinatorOf(id: String): TerminalStreamCoordinator {
+        val g = viewportGridSize
+        return terminalSurface.coordinatorOf(
+            id = id,
+            initialCols = g?.cols ?: TerminalEmulator.DEFAULT_COLS,
+            initialRows = g?.rows ?: TerminalEmulator.DEFAULT_ROWS,
+        )
+    }
+
+    fun cancelAllTerminalFlushes() {
+        flushJobs.values.forEach { it.cancel() }
+        flushJobs.clear()
+    }
+
+    fun handleTerminalRpcFailure(err: Throwable) {
+        if ((err as? HostRpcException)?.code == "host_restarted") {
+            cancelAllTerminalFlushes()
+            terminalSurface.onPortEnded()
         }
+    }
 
     fun bumpRevision(id: String) {
         screenRevisions[id] = (screenRevisions[id] ?: 0) + 1
@@ -311,6 +328,7 @@ fun SurfacesPanelScreen(
             if (res.publishFrame) bumpRevision(id)
             if (res.ackChars > 0) {
                 runCatching { host.terminals.ack(id, res.ackChars) }
+                    .onFailure { handleTerminalRpcFailure(it) }
             }
             if (res.syncFallbackDelayMs > 0L) {
                 delay(res.syncFallbackDelayMs)
@@ -318,6 +336,7 @@ fun SurfacesPanelScreen(
                 if (fallback.publishFrame) bumpRevision(id)
                 if (fallback.ackChars > 0) {
                     runCatching { host.terminals.ack(id, fallback.ackChars) }
+                        .onFailure { handleTerminalRpcFailure(it) }
                 }
             }
         }
@@ -328,26 +347,77 @@ fun SurfacesPanelScreen(
         staleTerminalIds = termTabsState.stale
     }
 
+    suspend fun reopenTerminalsIfNeeded() {
+        if (!terminalSurface.portEnded) return
+        terminalReopenMutex.withLock {
+            if (!terminalSurface.portEnded) return
+            terminalSurface.beginPortReopen()
+            try {
+                val listedTerms = host.terminals.list(projectPath.takeIf { it.isNotEmpty() })
+                termTabsState.listed(listedTerms)
+                publishTerminals()
+            } catch (err: CancellationException) {
+                terminalSurface.onPortEnded()
+                throw err
+            } catch (_: Throwable) {
+                terminalSurface.onPortEnded()
+            }
+        }
+    }
+
     suspend fun attachTerminal(id: String, forceReattach: Boolean = false) {
         val coord = coordinatorOf(id)
         val gen = if (forceReattach) coord.beginReattach() else coord.tryBeginAttach() ?: return
-        runCatching {
+        try {
             val replay = host.terminals.attach(id)
             val res = coord.completeAttach(gen, replay)
             if (res.publishFrame) bumpRevision(id)
             if (res.ackChars > 0) {
                 runCatching { host.terminals.ack(id, res.ackChars) }
+                    .onFailure { handleTerminalRpcFailure(it) }
             }
             viewportGridSize?.let { g ->
                 coord.resizeLocal(g.cols, g.rows)
                 if (coord.needsRemoteResize(g.cols, g.rows)) {
                     coord.markRemoteResizeSent(g.cols, g.rows)
                     runCatching { host.terminals.resize(id, g.cols, g.rows) }
-                        .onFailure { coord.invalidateRemoteResize(g.cols, g.rows) }
+                        .onFailure { err ->
+                            coord.invalidateRemoteResize(g.cols, g.rows)
+                            handleTerminalRpcFailure(err)
+                        }
                 }
             }
-        }.onFailure {
-            coord.failAttach(gen)
+        } catch (err: CancellationException) {
+            coord.failAttach(gen, retryable = true)
+            throw err
+        } catch (err: Throwable) {
+            if ((err as? HostRpcException)?.code == "host_restarted") {
+                coord.failAttach(gen, retryable = true)
+                handleTerminalRpcFailure(err)
+            } else {
+                coord.failAttach(gen)
+                termTabsState.markStale(id)
+                publishTerminals()
+            }
+        }
+    }
+
+    fun closeTerminal(term: TerminalInfo, selectFallback: Boolean) {
+        scope.launch {
+            if (term.id !in termTabsState.stale) {
+                reopenTerminalsIfNeeded()
+                runCatching { host.terminals.kill(term.id) }
+                    .onFailure { handleTerminalRpcFailure(it) }
+            }
+            flushJobs.remove(term.id)?.cancel()
+            terminalSurface.remove(term.id)
+            screenRevisions.remove(term.id)
+            scrollOffsets.remove(term.id)
+            publishTerminals()
+            if (selectFallback) {
+                activeTab = terminals.firstOrNull()?.let { ActiveSurfaceTab.Terminal(it.id) }
+                    ?: sessionDevices.firstOrNull()?.let { ActiveSurfaceTab.Device(it.id) }
+            }
         }
     }
 
@@ -357,7 +427,7 @@ fun SurfacesPanelScreen(
             val listedTerms = host.terminals.list(projectPath.takeIf { it.isNotEmpty() })
             termTabsState.listed(listedTerms)
             publishTerminals()
-        }
+        }.onFailure { handleTerminalRpcFailure(it) }
         runCatching {
             allDevices = host.devices.list()
         }
@@ -392,11 +462,27 @@ fun SurfacesPanelScreen(
     }
 
     LaunchedEffect(host.id, sessionRef.sessionId, projectPath, hostUi.connectionEpoch) {
+        cancelAllTerminalFlushes()
+        terminalSurface.onReconnected()
         refreshAll()
+        val activeId = (activeTab as? ActiveSurfaceTab.Terminal)?.id
+        if (activeId != null && activeId !in termTabsState.stale) {
+            attachTerminal(activeId)
+        }
+    }
+
+    // Consume host `terminals.restarted` notices so affected terminals end at once and coordinators
+    // reset `replayed` to re-attach on next use.
+    LaunchedEffect(host.id, projectPath) {
+        host.terminalsRestarted.collect { ids ->
+            cancelAllTerminalFlushes()
+            terminalSurface.onTerminalsRestarted(ids)
+            publishTerminals()
+        }
     }
 
     // Listen to live terminal & device events from host channel
-    LaunchedEffect(host.id, sessionRef.sessionId) {
+    LaunchedEffect(host.id, sessionRef.sessionId, projectPath) {
         host.channel.events.collect { raw ->
             val obj = raw.payload as? JsonObject ?: return@collect
             val type = obj.str("type") ?: raw.name
@@ -486,9 +572,13 @@ fun SurfacesPanelScreen(
     val activeTerminal = remember(terminals, activeTerminalId) {
         terminals.firstOrNull { it.id == activeTerminalId }
     }
-    LaunchedEffect(activeTerminalId) {
-        if (activeTerminalId != null) {
-            attachTerminal(activeTerminalId)
+    val activeTerminalStale = activeTerminalId != null && activeTerminalId in staleTerminalIds
+    LaunchedEffect(activeTerminalId, activeTerminalStale) {
+        if (activeTerminalId != null && !activeTerminalStale) {
+            reopenTerminalsIfNeeded()
+            if (activeTerminalId !in termTabsState.stale) {
+                attachTerminal(activeTerminalId)
+            }
         }
     }
 
@@ -572,7 +662,14 @@ fun SurfacesPanelScreen(
         shiftSticky = false
         altSticky = false
         scope.launch {
+            if (terminalSurface.portEnded) {
+                reopenTerminalsIfNeeded()
+                if (term.id in termTabsState.stale) return@launch
+                attachTerminal(term.id)
+                if (term.id in termTabsState.stale) return@launch
+            }
             runCatching { host.terminals.input(term.id, transformed) }
+                .onFailure { handleTerminalRpcFailure(it) }
         }
     }
 
@@ -582,7 +679,14 @@ fun SurfacesPanelScreen(
         shiftSticky = false
         altSticky = false
         scope.launch {
+            if (terminalSurface.portEnded) {
+                reopenTerminalsIfNeeded()
+                if (term.id in termTabsState.stale) return@launch
+                attachTerminal(term.id)
+                if (term.id in termTabsState.stale) return@launch
+            }
             runCatching { host.terminals.input(term.id, raw) }
+                .onFailure { handleTerminalRpcFailure(it) }
         }
     }
 
@@ -651,6 +755,7 @@ fun SurfacesPanelScreen(
                                         addMenuOpen = false
                                         scope.launch {
                                             runCatching {
+                                                reopenTerminalsIfNeeded()
                                                 val g = viewportGridSize
                                                 val created = host.terminals.create(
                                                     projectPath = projectPath,
@@ -662,6 +767,7 @@ fun SurfacesPanelScreen(
                                                 publishTerminals()
                                                 activeTab = ActiveSurfaceTab.Terminal(created.id)
                                             }.onFailure { err ->
+                                                handleTerminalRpcFailure(err)
                                                 app.showToast(err.message ?: KettuStrings.t("Couldn't open terminal"))
                                             }
                                         }
@@ -765,13 +871,7 @@ fun SurfacesPanelScreen(
                                             leadingIcon = { KettuIconView(icon = KettuIcon.Close, size = 16.dp, tint = colors.dangerStrong) },
                                             onClick = {
                                                 moreMenuOpen = false
-                                                scope.launch {
-                                                    runCatching { host.terminals.kill(term.id) }
-                                                    termTabsState.remove(term.id)
-                                                    publishTerminals()
-                                                    activeTab = terminals.firstOrNull()?.let { ActiveSurfaceTab.Terminal(it.id) }
-                                                        ?: sessionDevices.firstOrNull()?.let { ActiveSurfaceTab.Device(it.id) }
-                                                }
+                                                closeTerminal(term, selectFallback = true)
                                             },
                                         )
                                     } else if (activeDevice != null) {
@@ -896,15 +996,7 @@ fun SurfacesPanelScreen(
                         kindIcon = KettuIcon.Terminal,
                         onClick = { activeTab = ActiveSurfaceTab.Terminal(term.id) },
                         onClose = {
-                            scope.launch {
-                                runCatching { host.terminals.kill(term.id) }
-                                termTabsState.remove(term.id)
-                                publishTerminals()
-                                if (selected) {
-                                    activeTab = terminals.firstOrNull()?.let { ActiveSurfaceTab.Terminal(it.id) }
-                                        ?: sessionDevices.firstOrNull()?.let { ActiveSurfaceTab.Device(it.id) }
-                                }
-                            }
+                            closeTerminal(term, selectFallback = selected)
                         },
                     )
                 }
@@ -1046,10 +1138,13 @@ fun SurfacesPanelScreen(
                                 resizeJob?.cancel()
                                 resizeJob = scope.launch {
                                     delay(TerminalStreamCoordinator.RESIZE_DEBOUNCE_MS)
-                                    if (coord.needsRemoteResize(cols, rows)) {
+                                    if (term.id !in termTabsState.stale && !terminalSurface.portEnded && coord.needsRemoteResize(cols, rows)) {
                                         coord.markRemoteResizeSent(cols, rows)
                                         runCatching { host.terminals.resize(term.id, cols, rows) }
-                                            .onFailure { coord.invalidateRemoteResize(cols, rows) }
+                                            .onFailure { err ->
+                                                coord.invalidateRemoteResize(cols, rows)
+                                                handleTerminalRpcFailure(err)
+                                            }
                                     }
                                 }
                             }
@@ -1133,11 +1228,30 @@ fun SurfacesPanelScreen(
                                 onClick = {
                                     scope.launch {
                                         runCatching {
-                                            val restarted = host.terminals.restart(term.id)
-                                            termTabsState.upsert(restarted)
-                                            publishTerminals()
-                                            attachTerminal(restarted.id, forceReattach = true)
+                                            reopenTerminalsIfNeeded()
+                                            if (term.id in termTabsState.stale) {
+                                                val g = viewportGridSize
+                                                val created = host.terminals.create(
+                                                    projectPath = term.projectPath.ifEmpty { projectPath },
+                                                    cols = g?.cols ?: TerminalEmulator.DEFAULT_COLS,
+                                                    rows = g?.rows ?: TerminalEmulator.DEFAULT_ROWS,
+                                                    sessionId = term.sessionId ?: sessionRef.sessionId,
+                                                )
+                                                flushJobs.remove(term.id)?.cancel()
+                                                terminalSurface.remove(term.id)
+                                                screenRevisions.remove(term.id)
+                                                scrollOffsets.remove(term.id)
+                                                termTabsState.upsert(created)
+                                                publishTerminals()
+                                                activeTab = ActiveSurfaceTab.Terminal(created.id)
+                                            } else {
+                                                val restarted = host.terminals.restart(term.id)
+                                                termTabsState.upsert(restarted)
+                                                publishTerminals()
+                                                attachTerminal(restarted.id, forceReattach = true)
+                                            }
                                         }.onFailure { err ->
+                                            handleTerminalRpcFailure(err)
                                             app.showToast(err.message ?: KettuStrings.t("Restart failed"))
                                         }
                                     }
@@ -1637,6 +1751,7 @@ fun SurfacesPanelScreen(
                                 onClick = {
                                     scope.launch {
                                         runCatching {
+                                            reopenTerminalsIfNeeded()
                                             val created = host.terminals.create(
                                                 projectPath = projectPath,
                                                 cols = TerminalEmulator.DEFAULT_COLS,
@@ -1647,6 +1762,7 @@ fun SurfacesPanelScreen(
                                             publishTerminals()
                                             activeTab = ActiveSurfaceTab.Terminal(created.id)
                                         }.onFailure { err ->
+                                            handleTerminalRpcFailure(err)
                                             app.showToast(err.message ?: KettuStrings.t("Couldn't open terminal"))
                                         }
                                     }

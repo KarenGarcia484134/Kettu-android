@@ -180,6 +180,7 @@ import sh.kettu.android.ui.composer.SessionInfoSheet
 import sh.kettu.android.ui.composer.resolveComposerTightestLimitWindow
 import sh.kettu.android.ui.genui.GenUiTimelineCard
 import sh.kettu.android.ui.hosts.shareOrOpenExportedFile
+import sh.kettu.android.system.ApkInstaller
 import sh.kettu.android.ui.main.LocalTabletWorkbenchState
 import sh.kettu.android.ui.requests.DecisionCompareSheet
 import sh.kettu.android.ui.requests.DecisionThreadCard
@@ -902,6 +903,8 @@ fun SessionScreen(
                         }
                         if (decision.kind == MediaKind.VIDEO || decision.kind == MediaKind.AUDIO) {
                             playingMediaFile = Triple(file, decision.kind, decision.title to mime)
+                        } else if (ApkInstaller.isApkFile(file.name, mime)) {
+                            app.apkInstaller.presentDownloadedApk(file, displayName = decision.title, mimeType = mime)
                         } else {
                             shareOrOpenExportedFile(context, file, mime, preferOpen = true)
                         }

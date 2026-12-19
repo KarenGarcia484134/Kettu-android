@@ -33,6 +33,7 @@ import androidx.fragment.app.FragmentActivity
 import sh.kettu.android.BuildConfig
 import sh.kettu.android.system.AppLockController
 import sh.kettu.android.system.AppShortcutsController
+import sh.kettu.android.system.AppUpdateDownloadService
 import sh.kettu.android.system.KettuLockCoverScreen
 import sh.kettu.android.system.KettuNotificationManager
 import sh.kettu.android.system.LiveUpdatesController
@@ -259,6 +260,11 @@ class MainActivity : AppCompatActivity() {
         }
         if (intent.getBooleanExtra(LiveUpdatesController.EXTRA_OPEN_OVERVIEW, false)) {
             appModel.navigateTo(AppRoute.Overview)
+            return
+        }
+        if (intent.getBooleanExtra(AppUpdateDownloadService.EXTRA_OPEN_APP_UPDATE, false)) {
+            val autoInstall = intent.getBooleanExtra(AppUpdateDownloadService.EXTRA_AUTO_INSTALL_UPDATE, false)
+            appModel.openAppUpdateFromNotification(autoLaunchInstaller = autoInstall)
             return
         }
         if (intent.getBooleanExtra(EXTRA_OPEN_NEW_SESSION, false)) {

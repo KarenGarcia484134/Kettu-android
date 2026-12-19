@@ -1507,6 +1507,7 @@ fun KettuToastBar(
 ) {
     val colors = Palette.colors
     var upwardDrag by remember(toast.id) { mutableFloatStateOf(0f) }
+    var actionTriggered by remember(toast.id) { mutableStateOf(false) }
     val shape = RoundedCornerShape(16.dp)
     Surface(
         modifier = modifier
@@ -1559,8 +1560,11 @@ fun KettuToastBar(
                     modifier = Modifier
                         .clip(RoundedCornerShape(6.dp))
                         .clickable {
-                            toast.onAction.invoke()
-                            onDismiss()
+                            if (!actionTriggered) {
+                                actionTriggered = true
+                                onDismiss()
+                                toast.onAction.invoke()
+                            }
                         }
                         .padding(horizontal = 6.dp, vertical = 2.dp),
                 )

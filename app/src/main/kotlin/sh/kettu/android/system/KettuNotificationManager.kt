@@ -194,6 +194,7 @@ class KettuNotificationManager(
             LiveUpdatesController.ensureChannel(context)
         }
         KettuKeepAliveService.ensureChannel(context)
+        AppUpdateDownloadService.ensureChannel(context)
     }
 
     /**
@@ -856,16 +857,35 @@ class NotificationActionReceiver : BroadcastReceiver() {
     companion object {
         @Volatile
         var onQuickAnswer: (
-            (hostId: String, sessionId: String, requestId: String, optionId: String?, allow: Boolean) -> Unit
+            (
+                hostId: String,
+                sessionId: String,
+                requestId: String,
+                optionId: String?,
+                allow: Boolean,
+                onAccepted: () -> Unit,
+            ) -> Unit
         )? = null
 
         @Volatile
         var onQuestionAnswer: (
-            (hostId: String, sessionId: String, requestId: String, answer: QuestionAnswer) -> Unit
+            (
+                hostId: String,
+                sessionId: String,
+                requestId: String,
+                answer: QuestionAnswer,
+                onAccepted: () -> Unit,
+            ) -> Unit
         )? = null
 
         @Volatile
         var onLiveUpdateDismissed: ((key: String?) -> Unit)? = null
+
+        @Volatile
+        var onCancelUpdateDownload: (() -> Unit)? = null
+
+        @Volatile
+        var onRetryUpdateDownload: (() -> Unit)? = null
     }
 
     override fun onReceive(context: Context, intent: Intent) {
@@ -883,25 +903,52 @@ class NotificationActionReceiver : BroadcastReceiver() {
             runCatching { NotificationManagerCompat.from(context).cancel(KettuKeepAliveService.NOTIFICATION_ID) }
             return
         }
+        if (intent.action == AppUpdateDownloadService.ACTION_CANCEL_BROADCAST) {
+            val hook = onCancelUpdateDownload
+            if (hook != null) {
+                hook.invoke()
+            } else {
+                val app = (context.applicationContext as? KettuApplication)?.appModel
+                if (app != null) {
+                    app.updater.cancelDownload()
+                } else {
+                    AppUpdateDownloadService.stopDownload(context)
+                    AppUpdateDownloadService.cancelResultNotification(context)
+                }
+            }
+            return
+        }
+        if (intent.action == AppUpdateDownloadService.ACTION_RETRY_BROADCAST) {
+            AppUpdateDownloadService.cancelResultNotification(context)
+            val hook = onRetryUpdateDownload
+            if (hook != null) {
+                hook.invoke()
+            } else {
+                val app = (context.applicationContext as? KettuApplication)?.appModel
+                app?.updater?.retryDownloadFromNotification()
+            }
+            return
+        }
         val hostId = intent.getStringExtra(KettuNotificationManager.EXTRA_HOST_ID) ?: return
         val sessionId = intent.getStringExtra(KettuNotificationManager.EXTRA_SESSION_ID) ?: return
         val requestId = intent.getStringExtra(KettuNotificationManager.EXTRA_REQUEST_ID) ?: return
         val notifId = intent.getIntExtra(KettuNotificationManager.EXTRA_NOTIFICATION_ID, 0)
+
+        val appContext = context.applicationContext
+        val dismiss = { dismissNotificationAfterAction(appContext, hostId, sessionId, notifId) }
 
         when (intent.action) {
             KettuNotificationManager.ACTION_QUESTION_REPLY -> {
                 val results = RemoteInput.getResultsFromIntent(intent)
                 val rawText = results?.getCharSequence(KettuNotificationManager.KEY_QUESTION_REPLY_TEXT)
                 val answer = NotificationReplySupport.parseQuestionTextReply(rawText) ?: return
-                dismissNotificationAfterAction(context, hostId, sessionId, notifId)
-                dispatchQuestionAnswer(context, hostId, sessionId, requestId, answer)
+                dispatchQuestionAnswer(appContext, hostId, sessionId, requestId, answer, onAccepted = dismiss)
                 return
             }
             KettuNotificationManager.ACTION_QUESTION_CHOICE -> {
                 val choiceIndex = intent.getIntExtra(KettuNotificationManager.EXTRA_CHOICE_INDEX, -1)
                 val answer = NotificationReplySupport.parseQuestionChoiceReply(choiceIndex) ?: return
-                dismissNotificationAfterAction(context, hostId, sessionId, notifId)
-                dispatchQuestionAnswer(context, hostId, sessionId, requestId, answer)
+                dispatchQuestionAnswer(appContext, hostId, sessionId, requestId, answer, onAccepted = dismiss)
                 return
             }
         }
@@ -916,7 +963,6 @@ class NotificationActionReceiver : BroadcastReceiver() {
             )
             return
         }
-        dismissNotificationAfterAction(context, hostId, sessionId, notifId)
         val callback = onQuickAnswer
         if (callback != null) {
             callback.invoke(
@@ -925,14 +971,16 @@ class NotificationActionReceiver : BroadcastReceiver() {
                 requestId,
                 intent.getStringExtra(KettuNotificationManager.EXTRA_OPTION_ID),
                 allow,
+                dismiss,
             )
         } else {
-            val app = (context.applicationContext as? KettuApplication)?.appModel
+            val app = (appContext as? KettuApplication)?.appModel
             app?.hostById(hostId)?.answerFromNotification(
                 sessionId = sessionId,
                 requestId = requestId,
                 allowOptionId = intent.getStringExtra(KettuNotificationManager.EXTRA_OPTION_ID),
                 allow = allow,
+                onAccepted = dismiss,
             )
         }
     }
@@ -960,27 +1008,20 @@ class NotificationActionReceiver : BroadcastReceiver() {
         sessionId: String,
         requestId: String,
         answer: QuestionAnswer,
+        onAccepted: () -> Unit,
     ) {
         val hook = onQuestionAnswer
         if (hook != null) {
-            hook.invoke(hostId, sessionId, requestId, answer)
+            hook.invoke(hostId, sessionId, requestId, answer, onAccepted)
             return
         }
         val app = (context.applicationContext as? KettuApplication)?.appModel ?: return
         val host = app.hostById(hostId) ?: return
-        val computerName = host.state.value.name
-        host.answers.send(
+        host.answerQuestionFromNotification(
             sessionId = sessionId,
             requestId = requestId,
-            allows = false,
-            call = { it.respondToQuestions(sessionId, requestId, listOf(answer)) },
-            onFailed = {
-                app.notifications.showAnswerNotSent(
-                    hostId = hostId,
-                    sessionId = sessionId,
-                    text = KettuStrings.tf("%@ didn't get your answer. Open the request to answer it.", computerName),
-                )
-            },
+            answer = answer,
+            onAccepted = onAccepted,
         )
     }
 }

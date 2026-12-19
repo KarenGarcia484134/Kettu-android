@@ -300,7 +300,7 @@ private fun SshAccessPendingTimelineCard(
                     SshBannerNotice(
                         icon = KettuIcon.Shield,
                         text = KettuStrings.t(
-                            "Includes production servers. Every production command will still ask for approval, even in Full Access mode.",
+                            "Includes production servers. Production commands require approval outside Full access mode.",
                         ),
                         fg = colors.dangerStrong,
                         bg = colors.dangerTint,
@@ -398,7 +398,7 @@ internal fun SshAccessDockBody(
             SshBannerNotice(
                 icon = KettuIcon.Shield,
                 text = KettuStrings.t(
-                    "Includes production servers. Every production command will still ask for approval, even in Full Access mode.",
+                    "Includes production servers. Production commands require approval outside Full access mode.",
                 ),
                 fg = colors.dangerStrong,
                 bg = colors.dangerTint,

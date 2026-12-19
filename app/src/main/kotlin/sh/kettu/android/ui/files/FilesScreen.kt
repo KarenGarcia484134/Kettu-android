@@ -41,6 +41,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -83,6 +84,9 @@ import sh.kettu.android.app.AppRoute
 import sh.kettu.android.app.HostModel
 import sh.kettu.android.app.KettuStrings
 import sh.kettu.android.app.SessionRef
+import sh.kettu.android.system.ApkInstallFailureReason
+import sh.kettu.android.system.ApkInstaller
+import sh.kettu.android.system.ApkValidationResult
 import sh.kettu.android.theme.KettuColors
 import sh.kettu.android.theme.KettuIcon
 import sh.kettu.android.theme.KettuIconView
@@ -104,6 +108,7 @@ import sh.kettu.android.ui.common.LinkTapDecision
 import sh.kettu.android.ui.common.ModalBottomSheet
 import sh.kettu.android.ui.common.ViewerImage
 import sh.kettu.android.ui.common.createRemoteMediaViewerImage
+import sh.kettu.android.ui.common.formatApkSize
 import sh.kettu.android.ui.common.kettuGlass
 import sh.kettu.android.ui.common.routeLinkTap
 import sh.kettu.android.ui.common.shareImage
@@ -247,10 +252,12 @@ fun FilesPanelScreen(
             filePath = openNewFile,
             initialText = "",
             initialVersion = null,
-            onSaved = { _, _ ->
-                editingNewFile = null
+            onSaved = { _, _, closeEditor ->
                 scope.launch { loadFiles() }
-                onNavigate(AppRoute.FileViewer(host.id, projectPath, openNewFile, null))
+                if (closeEditor) {
+                    editingNewFile = null
+                    onNavigate(AppRoute.FileViewer(host.id, projectPath, openNewFile, null))
+                }
             },
             onDismiss = {
                 editingNewFile = null
@@ -348,6 +355,25 @@ fun FilesPanelScreen(
                     )
                     shareOrOpenExportedFile(context, file, mime, preferOpen = false)
                 }
+            }.onFailure { err ->
+                app.showToast(err.message ?: KettuStrings.t("Download failed"))
+            }
+            archivingZip = false
+        }
+    }
+
+    fun installApkItem(target: PendingFileTarget) {
+        if (target.isFolder || archivingZip) return
+        scope.launch {
+            archivingZip = true
+            runCatching {
+                val (file, name, mime) = host.client.downloadFileToDir(
+                    cacheRoot = context.cacheDir,
+                    path = target.path,
+                    projectPath = projectPath,
+                    hostId = host.id,
+                )
+                app.apkInstaller.requestInstall(file = file, displayName = name, mimeType = mime)
             }.onFailure { err ->
                 app.showToast(err.message ?: KettuStrings.t("Download failed"))
             }
@@ -775,6 +801,11 @@ fun FilesPanelScreen(
                                     app.showToast(KettuStrings.t("Path copied"))
                                 },
                                 onMention = { mentionInConversation(relPath) },
+                                onInstallApk = if (ApkInstaller.isApkFile(target.path)) {
+                                    { installApkItem(target) }
+                                } else {
+                                    null
+                                },
                                 onShare = { shareItem(target) },
                                 onRename = {
                                     renameTarget = target
@@ -847,6 +878,11 @@ fun FilesPanelScreen(
                                     app.showToast(KettuStrings.t("Path copied"))
                                 },
                                 onMention = { mentionInConversation(row.path) },
+                                onInstallApk = if (!row.isFolder && ApkInstaller.isApkFile(target.path)) {
+                                    { installApkItem(target) }
+                                } else {
+                                    null
+                                },
                                 onShare = { shareItem(target) },
                                 onRename = {
                                     renameTarget = target
@@ -1159,6 +1195,7 @@ private fun FileContextDropdown(
     onCopyPath: () -> Unit,
     onCopyRelative: () -> Unit,
     onMention: () -> Unit,
+    onInstallApk: (() -> Unit)? = null,
     onShare: () -> Unit,
     onRename: () -> Unit,
     onDelete: () -> Unit,
@@ -1199,6 +1236,13 @@ private fun FileContextDropdown(
             leadingIcon = { KettuIconView(icon = KettuIcon.Link, size = 16.dp, tint = colors.iconInk) },
             onClick = { onDismiss(); onCopyRelative() },
         )
+        if (!target.isFolder && onInstallApk != null) {
+            DropdownMenuItem(
+                text = { Text(KettuStrings.t("Install app"), style = KettuType.body, color = colors.ink) },
+                leadingIcon = { KettuIconView(icon = KettuIcon.Package, size = 16.dp, tint = colors.control) },
+                onClick = { onDismiss(); onInstallApk() },
+            )
+        }
         DropdownMenuItem(
             text = {
                 Text(
@@ -1379,11 +1423,23 @@ fun FileViewerScreen(
     var hasGitDiff by remember(host.id, projectPath, filePath) { mutableStateOf(false) }
     var loading by remember(host.id, projectPath, filePath) { mutableStateOf(true) }
     var downloadingFile by remember(host.id, projectPath, filePath) { mutableStateOf(false) }
+    var downloadedApk by remember(host.id, projectPath, filePath) { mutableStateOf<DownloadedApkRecord?>(null) }
+    var apkDownloadProgress by remember(host.id, projectPath, filePath) { mutableStateOf<Pair<Long, Long>?>(null) }
+    var apkError by remember(host.id, projectPath, filePath) { mutableStateOf<String?>(null) }
     var errorText by remember(host.id, projectPath, filePath) { mutableStateOf<String?>(null) }
     var editing by remember(host.id, projectPath, filePath) { mutableStateOf(startInEditMode) }
 
-    fun downloadAndShareFile(preferOpen: Boolean) {
+    fun shareExistingOrDownloadFile(preferOpen: Boolean) {
         if (downloadingFile) return
+        val existingApk = downloadedApk
+        if (!preferOpen && existingApk != null && existingApk.file.isFile) {
+            runCatching {
+                shareOrOpenExportedFile(context, existingApk.file, existingApk.mimeType, preferOpen = false)
+            }.onFailure { err ->
+                app.showToast(err.message ?: KettuStrings.t("Unable to share file"))
+            }
+            return
+        }
         scope.launch {
             downloadingFile = true
             runCatching {
@@ -1399,6 +1455,75 @@ fun FileViewerScreen(
             }
             downloadingFile = false
         }
+    }
+
+    fun downloadAndShareFile(preferOpen: Boolean) = shareExistingOrDownloadFile(preferOpen)
+
+    fun downloadApkForInstallOrShare() {
+        if (downloadingFile) return
+        scope.launch {
+            downloadingFile = true
+            apkError = null
+            apkDownloadProgress = null
+            runCatching {
+                val (file, name, mime) = host.client.downloadFileToDir(
+                    cacheRoot = context.cacheDir,
+                    path = filePath,
+                    projectPath = projectPath,
+                    hostId = host.id,
+                    onProgress = { received, total ->
+                        scope.launch { apkDownloadProgress = received to total }
+                    },
+                )
+                val resolvedMime = mime.takeIf { ApkInstaller.isApkMimeType(it) } ?: ApkInstaller.APK_MIME_TYPE
+                val validation = withContext(Dispatchers.IO) {
+                    ApkInstaller.validateApkFile(
+                        file = file,
+                        allowedRoots = listOf(context.cacheDir),
+                        mimeType = resolvedMime,
+                        requireApkArchive = true,
+                    )
+                }
+                when (validation) {
+                    is ApkValidationResult.Valid -> {
+                        downloadedApk = DownloadedApkRecord(
+                            file = validation.canonicalFile,
+                            displayName = name,
+                            mimeType = resolvedMime,
+                            sizeBytes = validation.sizeBytes,
+                        )
+                    }
+                    is ApkValidationResult.Invalid -> {
+                        downloadedApk = null
+                        apkError = validation.message
+                        app.showToast(validation.message)
+                    }
+                }
+            }.onFailure { err ->
+                val message = err.message ?: KettuStrings.t("Download failed")
+                apkError = message
+                app.showToast(message)
+            }
+            apkDownloadProgress = null
+            downloadingFile = false
+        }
+    }
+
+    fun installDownloadedApk() {
+        val apk = downloadedApk
+        if (apk == null || !apk.file.isFile) {
+            downloadedApk = null
+            val message = ApkInstaller.failureMessage(ApkInstallFailureReason.FILE_MISSING)
+            apkError = message
+            app.showToast(message)
+            return
+        }
+        apkError = null
+        app.apkInstaller.requestInstall(
+            file = apk.file,
+            displayName = apk.displayName,
+            mimeType = apk.mimeType,
+        )
     }
 
     val previewKind = remember(filePath) { filePreviewKind(filePath) }
@@ -1456,9 +1581,16 @@ fun FileViewerScreen(
             previewFailureReason = null
             svgMediaText = null
             localMediaFile = null
+            downloadedApk = null
+            apkDownloadProgress = null
+            apkError = null
         }
         runCatching {
             val loaded = host.client.readFile(projectPath, filePath)
+            if (silent && loaded != content) {
+                downloadedApk = null
+                apkError = null
+            }
             content = loaded
             if (loaded is FileContent.Media) {
                 when (loaded.media.kind) {
@@ -1528,6 +1660,7 @@ fun FileViewerScreen(
         }
     }
 
+    var savedWhileEditing by remember(host.id, projectPath, filePath, editing) { mutableStateOf(false) }
     val textContent = content as? FileContent.Text
     if (editing && textContent != null) {
         FileEditorScreen(
@@ -1538,16 +1671,27 @@ fun FileViewerScreen(
             initialText = textContent.text,
             initialVersion = textContent.version,
             codeChanges = codeChanges,
-            onSaved = { updatedText, newVersion ->
-                content = textContent.copy(
+            onSaved = { updatedText, newVersion, closeEditor ->
+                val currentText = content as? FileContent.Text ?: textContent
+                content = currentText.copy(
                     text = updatedText,
                     version = newVersion,
                     size = updatedText.toByteArray(Charsets.UTF_8).size,
                 )
-                editing = false
-                scope.launch { loadFile(silent = true) }
+                if (closeEditor) {
+                    editing = false
+                    scope.launch { loadFile(silent = true) }
+                } else {
+                    savedWhileEditing = true
+                }
             },
-            onDismiss = { editing = false },
+            onDismiss = {
+                val needsRefresh = savedWhileEditing
+                editing = false
+                if (needsRefresh) {
+                    scope.launch { loadFile(silent = true) }
+                }
+            },
         )
         return
     }
@@ -1555,6 +1699,9 @@ fun FileViewerScreen(
     val fileName = remember(filePath) { FilePath.name(filePath) }
     val folderSubtitle = remember(filePath) { FilePath.folder(filePath).ifEmpty { projectPath.substringAfterLast('/') } }
     val mediaContent = content as? FileContent.Media
+    val isApkFile = remember(filePath, mediaContent) {
+        ApkInstaller.isApkFile(filePath, mediaContent?.media?.mimeType)
+    }
     val effectiveSourceText = textContent?.text ?: svgMediaText
     val effectiveSizeBytes = textContent?.size ?: mediaContent?.media?.size
     val maxPreviewBytes = previewKind?.let(FilePreviewLimits::maxBytesFor)
@@ -1816,21 +1963,35 @@ fun FileViewerScreen(
                                 )
                             }
                             else -> {
-                                KettuCard(modifier = Modifier.fillMaxWidth()) {
-                                    Text(text = media.name, style = KettuType.rowTitle, color = colors.ink)
-                                    Spacer(Modifier.height(4.dp))
-                                    Text(
-                                        text = "${media.mimeType} · ${formatByteSize(media.size)}",
-                                        style = KettuType.facts,
-                                        color = colors.ink3,
+                                if (isApkFile) {
+                                    ApkFileActionPane(
+                                        fileName = media.name,
+                                        remoteSizeBytes = media.size.toLong(),
+                                        downloading = downloadingFile,
+                                        downloadProgress = apkDownloadProgress,
+                                        downloadedApk = downloadedApk,
+                                        errorMessage = apkError,
+                                        onDownload = { downloadApkForInstallOrShare() },
+                                        onInstall = { installDownloadedApk() },
+                                        onShare = { shareExistingOrDownloadFile(preferOpen = false) },
                                     )
-                                    Spacer(Modifier.height(10.dp))
-                                    KettuButton(
-                                        text = if (downloadingFile) KettuStrings.t("Downloading…") else KettuStrings.t("Download / Open"),
-                                        compact = true,
-                                        enabled = !downloadingFile,
-                                        onClick = { downloadAndShareFile(preferOpen = true) },
-                                    )
+                                } else {
+                                    KettuCard(modifier = Modifier.fillMaxWidth()) {
+                                        Text(text = media.name, style = KettuType.rowTitle, color = colors.ink)
+                                        Spacer(Modifier.height(4.dp))
+                                        Text(
+                                            text = "${media.mimeType} · ${formatByteSize(media.size)}",
+                                            style = KettuType.facts,
+                                            color = colors.ink3,
+                                        )
+                                        Spacer(Modifier.height(10.dp))
+                                        KettuButton(
+                                            text = if (downloadingFile) KettuStrings.t("Downloading…") else KettuStrings.t("Download / Open"),
+                                            compact = true,
+                                            enabled = !downloadingFile,
+                                            onClick = { downloadAndShareFile(preferOpen = true) },
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1839,43 +2000,71 @@ fun FileViewerScreen(
                 content is FileContent.Binary -> {
                     val bin = content as FileContent.Binary
                     Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            KettuIconView(icon = KettuIcon.File, size = 32.dp, tint = colors.faint)
-                            Text(text = KettuStrings.t("Binary file"), style = KettuType.navTitle, color = colors.ink)
-                            Text(text = formatByteSize(bin.size), style = KettuType.facts, color = colors.ink3)
-                            KettuButton(
-                                text = if (downloadingFile) KettuStrings.t("Downloading…") else KettuStrings.t("Download / Open"),
-                                compact = true,
-                                enabled = !downloadingFile,
-                                onClick = { downloadAndShareFile(preferOpen = true) },
+                        if (isApkFile) {
+                            ApkFileActionPane(
+                                fileName = fileName,
+                                remoteSizeBytes = bin.size.toLong(),
+                                downloading = downloadingFile,
+                                downloadProgress = apkDownloadProgress,
+                                downloadedApk = downloadedApk,
+                                errorMessage = apkError,
+                                onDownload = { downloadApkForInstallOrShare() },
+                                onInstall = { installDownloadedApk() },
+                                onShare = { shareExistingOrDownloadFile(preferOpen = false) },
                             )
+                        } else {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                KettuIconView(icon = KettuIcon.File, size = 32.dp, tint = colors.faint)
+                                Text(text = KettuStrings.t("Binary file"), style = KettuType.navTitle, color = colors.ink)
+                                Text(text = formatByteSize(bin.size), style = KettuType.facts, color = colors.ink3)
+                                KettuButton(
+                                    text = if (downloadingFile) KettuStrings.t("Downloading…") else KettuStrings.t("Download / Open"),
+                                    compact = true,
+                                    enabled = !downloadingFile,
+                                    onClick = { downloadAndShareFile(preferOpen = true) },
+                                )
+                            }
                         }
                     }
                 }
                 content is FileContent.TooLarge -> {
                     val large = content as FileContent.TooLarge
                     Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            KettuIconView(icon = KettuIcon.AlertCircle, size = 32.dp, tint = colors.warning)
-                            SelectionContainer {
-                                Column(
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    Text(text = KettuStrings.t("File is too large to preview"), style = KettuType.navTitle, color = colors.ink)
-                                    Text(
-                                        text = KettuStrings.tf("%@ (limit %@)", formatByteSize(large.size), formatByteSize(large.limit)),
-                                        style = KettuType.facts,
-                                        color = colors.ink3,
-                                    )
-                                }
-                            }
-                            KettuButton(
-                                text = if (downloadingFile) KettuStrings.t("Downloading…") else KettuStrings.t("Download file"),
-                                compact = true,
-                                enabled = !downloadingFile,
-                                onClick = { downloadAndShareFile(preferOpen = false) },
+                        if (isApkFile) {
+                            ApkFileActionPane(
+                                fileName = fileName,
+                                remoteSizeBytes = large.size.toLong(),
+                                downloading = downloadingFile,
+                                downloadProgress = apkDownloadProgress,
+                                downloadedApk = downloadedApk,
+                                errorMessage = apkError,
+                                onDownload = { downloadApkForInstallOrShare() },
+                                onInstall = { installDownloadedApk() },
+                                onShare = { shareExistingOrDownloadFile(preferOpen = false) },
                             )
+                        } else {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                KettuIconView(icon = KettuIcon.AlertCircle, size = 32.dp, tint = colors.warning)
+                                SelectionContainer {
+                                    Column(
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Text(text = KettuStrings.t("File is too large to preview"), style = KettuType.navTitle, color = colors.ink)
+                                        Text(
+                                            text = KettuStrings.tf("%@ (limit %@)", formatByteSize(large.size), formatByteSize(large.limit)),
+                                            style = KettuType.facts,
+                                            color = colors.ink3,
+                                        )
+                                    }
+                                }
+                                KettuButton(
+                                    text = if (downloadingFile) KettuStrings.t("Downloading…") else KettuStrings.t("Download file"),
+                                    compact = true,
+                                    enabled = !downloadingFile,
+                                    onClick = { downloadAndShareFile(preferOpen = false) },
+                                )
+                            }
                         }
                     }
                 }
@@ -2339,11 +2528,177 @@ internal fun gitStatusColor(status: ChangeStatus, colors: KettuColors): Color = 
     ChangeStatus.OTHER -> colors.ink3
 }
 
+private data class DownloadedApkRecord(
+    val file: File,
+    val displayName: String,
+    val mimeType: String,
+    val sizeBytes: Long,
+)
+
+@Composable
+private fun ApkFileActionPane(
+    fileName: String,
+    remoteSizeBytes: Long,
+    downloading: Boolean,
+    downloadProgress: Pair<Long, Long>?,
+    downloadedApk: DownloadedApkRecord?,
+    errorMessage: String?,
+    onDownload: () -> Unit,
+    onInstall: () -> Unit,
+    onShare: () -> Unit,
+) {
+    val colors = Palette.colors
+    val readyApk = downloadedApk?.takeIf { it.file.isFile }
+    val sizeLabel = formatApkSize(readyApk?.sizeBytes ?: remoteSizeBytes)
+
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(56.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .background(colors.primaryBg),
+            contentAlignment = Alignment.Center,
+        ) {
+            KettuIconView(icon = KettuIcon.Package, size = 28.dp, tint = colors.primaryInk)
+        }
+
+        SelectionContainer {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    text = fileName,
+                    style = KettuType.navTitle,
+                    color = colors.ink,
+                    textAlign = TextAlign.Center,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = when {
+                        readyApk != null && sizeLabel.isNotBlank() ->
+                            KettuStrings.tf("Downloaded · %@", sizeLabel)
+                        readyApk != null ->
+                            KettuStrings.t("Downloaded")
+                        sizeLabel.isNotBlank() ->
+                            "${KettuStrings.t("Android package (APK)")} · $sizeLabel"
+                        else ->
+                            KettuStrings.t("Android package (APK)")
+                    },
+                    style = KettuType.facts,
+                    color = colors.ink3,
+                    textAlign = TextAlign.Center,
+                )
+            }
+        }
+
+        if (downloading && downloadProgress != null) {
+            val (received, total) = downloadProgress
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 24.dp),
+            ) {
+                if (total > 0L) {
+                    val fraction = (received.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+                    LinearProgressIndicator(
+                        progress = { fraction },
+                        color = colors.control,
+                        trackColor = colors.subtle,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(5.dp)
+                            .clip(RoundedCornerShape(999.dp)),
+                    )
+                    Text(
+                        text = "${formatApkSize(received)} / ${formatApkSize(total)}",
+                        style = KettuType.tag,
+                        color = colors.ink3,
+                    )
+                } else if (received > 0L) {
+                    Text(
+                        text = formatApkSize(received),
+                        style = KettuType.tag,
+                        color = colors.ink3,
+                    )
+                }
+            }
+        }
+
+        if (!errorMessage.isNullOrBlank()) {
+            Row(
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(colors.dangerTint)
+                    .border(0.5.dp, colors.dangerBorder, RoundedCornerShape(12.dp))
+                    .padding(12.dp),
+            ) {
+                KettuIconView(icon = KettuIcon.AlertCircle, size = 16.dp, tint = colors.dangerStrong)
+                SelectionContainer(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = errorMessage,
+                        style = KettuType.facts,
+                        color = colors.dangerStrong,
+                    )
+                }
+            }
+        }
+
+        if (readyApk != null) {
+            Text(
+                text = KettuStrings.t("Ready to install or share"),
+                style = KettuType.tag,
+                color = colors.ink3,
+                textAlign = TextAlign.Center,
+            )
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                KettuButton(
+                    text = KettuStrings.t("Install app"),
+                    icon = KettuIcon.Package,
+                    compact = true,
+                    enabled = !downloading,
+                    onClick = onInstall,
+                )
+                KettuButton(
+                    text = KettuStrings.t("Share"),
+                    icon = KettuIcon.Share,
+                    style = KettuButtonStyle.Subtle,
+                    compact = true,
+                    enabled = !downloading,
+                    onClick = onShare,
+                )
+            }
+        } else {
+            KettuButton(
+                text = if (downloading) KettuStrings.t("Downloading…") else KettuStrings.t("Download file"),
+                icon = KettuIcon.Download,
+                compact = true,
+                enabled = !downloading,
+                onClick = onDownload,
+            )
+        }
+    }
+}
+
 private fun fileIconForPath(path: String): KettuIcon {
     val lower = path.lowercase(Locale.ROOT)
     return when {
         FilePath.isImage(path) -> KettuIcon.Image
         FilePath.isPlayable(path) -> KettuIcon.Video
+        lower.endsWith(".apk") -> KettuIcon.Package
         lower.endsWith(".md") || lower.endsWith(".txt") -> KettuIcon.Doc
         lower.endsWith(".pdf") -> KettuIcon.Pdf
         lower.endsWith(".ts") || lower.endsWith(".tsx") -> KettuIcon.Typescript

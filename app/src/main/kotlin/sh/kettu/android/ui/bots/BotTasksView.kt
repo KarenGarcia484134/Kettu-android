@@ -169,11 +169,16 @@ fun BotTasksView(
                     } else {
                         KettuStrings.tf("Dismissed %lld tasks", ids.size.toLong())
                     }
-                    app.showToast(
+                    app.showAsyncToast(
                         message = msg,
                         actionLabel = KettuStrings.t("Undo"),
                         onAction = {
-                            scope.launch { host.unarchiveBotRequests(ids) }
+                            host.unarchiveBotRequests(ids)
+                                .onFailure { err ->
+                                    app.showToast(
+                                        err.message?.takeIf { it.isNotBlank() } ?: KettuStrings.t("Undo failed"),
+                                    )
+                                }
                         },
                     )
                 }

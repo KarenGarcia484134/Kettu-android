@@ -107,6 +107,9 @@ class RequestAnswerer(
     /** Answers on their way, a verification included, so a second tap sends nothing. */
     private val sending = mutableSetOf<Pair<String, String>>()
 
+    /** Returns true while an answer for [requestId] in [sessionId] is already in flight. */
+    fun isSending(sessionId: String, requestId: String): Boolean = (sessionId to requestId) in sending
+
     fun of(sessionId: String): SessionAnswers = _state.value[sessionId] ?: SessionAnswers()
 
     /**
@@ -122,6 +125,7 @@ class RequestAnswerer(
         skipVerification: Boolean = false,
         fallbackOnRestricted: (suspend () -> Any?)? = null,
         onRestrictedFailure: (() -> Unit)? = null,
+        onAccepted: () -> Unit = {},
         onFailed: (String) -> Unit = {},
         onSettled: () -> Unit = {},
         onAnswered: (Any?) -> Unit = {},
@@ -135,6 +139,7 @@ class RequestAnswerer(
             skipVerification = skipVerification,
             fallbackOnRestricted = fallbackOnRestricted,
             onRestrictedFailure = onRestrictedFailure,
+            onAccepted = onAccepted,
             onFailed = onFailed,
             onSettled = onSettled,
             onAnswered = onAnswered,
@@ -158,6 +163,7 @@ class RequestAnswerer(
         fallbackSessionId: String? = null,
         skipVerification: Boolean = false,
         onRestrictedFailure: (() -> Unit)? = null,
+        onAccepted: () -> Unit = {},
         onFailed: (String) -> Unit = {},
         onSettled: () -> Unit = {},
         onAnswered: (Any?) -> Unit = {},
@@ -178,6 +184,7 @@ class RequestAnswerer(
             skipVerification = skipVerification,
             fallbackOnRestricted = fallbackCall,
             onRestrictedFailure = onRestrictedFailure,
+            onAccepted = onAccepted,
             onFailed = onFailed,
             onSettled = onSettled,
             onAnswered = onAnswered,
@@ -193,12 +200,14 @@ class RequestAnswerer(
         skipVerification: Boolean = false,
         fallbackOnRestricted: (suspend () -> Any?)? = null,
         onRestrictedFailure: (() -> Unit)? = null,
+        onAccepted: () -> Unit = {},
         onFailed: (String) -> Unit = {},
         onSettled: () -> Unit = {},
         onAnswered: (Any?) -> Unit = {},
     ): Boolean {
         val key = sessionId to requestId
         if (!sending.add(key)) return false
+        onAccepted()
         scope.launch {
             try {
                 if (allows && !skipVerification && !mayAllow()) return@launch

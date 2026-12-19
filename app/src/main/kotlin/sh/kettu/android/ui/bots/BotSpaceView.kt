@@ -56,6 +56,7 @@ import kotlinx.coroutines.withContext
 import sh.kettu.android.app.AppModel
 import sh.kettu.android.app.HostModel
 import sh.kettu.android.app.KettuStrings
+import sh.kettu.android.system.ApkInstaller
 import sh.kettu.android.theme.KettuIcon
 import sh.kettu.android.theme.KettuIconView
 import sh.kettu.android.theme.KettuMonoFont
@@ -385,6 +386,7 @@ fun BotSpaceView(
 
     previewEntry?.let { entry ->
         BotSpaceFilePreviewSheet(
+            app = app,
             host = host,
             botId = bot.id,
             entry = entry,
@@ -457,6 +459,7 @@ private fun BotSpacePartitionCard(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun BotSpaceFilePreviewSheet(
+    app: AppModel,
     host: HostModel,
     botId: String,
     entry: BotWorkspaceEntry,
@@ -549,7 +552,7 @@ private fun BotSpaceFilePreviewSheet(
         loading = false
     }
 
-    fun downloadAndOpenBinary(preferOpen: Boolean) {
+    fun downloadAndOpenBinary(preferOpen: Boolean, installApk: Boolean = false) {
         if (downloading) return
         val wsRoot = workspaceRoot
         if (wsRoot == null) {
@@ -570,9 +573,14 @@ private fun BotSpaceFilePreviewSheet(
                         projectPath = wsRoot,
                         hostId = host.id,
                     )
+                    localMediaFile = downloaded
                     downloaded to (serverMime.ifBlank { resolvedMime })
                 }
-                shareOrOpenExportedFile(context, file, mime, preferOpen = preferOpen)
+                if (installApk) {
+                    app.apkInstaller.requestInstall(file = file, displayName = entry.name, mimeType = mime)
+                } else {
+                    shareOrOpenExportedFile(context, file, mime, preferOpen = preferOpen)
+                }
             }.onFailure { err ->
                 actionError = err.message ?: KettuStrings.t("Download failed")
             }
@@ -732,6 +740,7 @@ private fun BotSpaceFilePreviewSheet(
                         else -> {
                             val isPdf = entry.name.endsWith(".pdf", ignoreCase = true) ||
                                 resolvedMime.equals("application/pdf", ignoreCase = true)
+                            val isApk = ApkInstaller.isApkFile(entry.name, resolvedMime)
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -742,9 +751,13 @@ private fun BotSpaceFilePreviewSheet(
                                 verticalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
                                 KettuIconView(
-                                    icon = if (isPdf) KettuIcon.Pdf else KettuIcon.File,
+                                    icon = when {
+                                        isApk -> KettuIcon.Package
+                                        isPdf -> KettuIcon.Pdf
+                                        else -> KettuIcon.File
+                                    },
                                     size = 30.dp,
-                                    tint = colors.ink2,
+                                    tint = if (isApk) colors.primaryInk else colors.ink2,
                                 )
                                 Text(
                                     text = entry.name,
@@ -766,12 +779,16 @@ private fun BotSpaceFilePreviewSheet(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
                                     KettuButton(
-                                        text = if (downloading) KettuStrings.t("Downloading…") else KettuStrings.t("Open"),
-                                        icon = KettuIcon.External,
+                                        text = when {
+                                            downloading -> KettuStrings.t("Downloading…")
+                                            isApk -> KettuStrings.t("Install app")
+                                            else -> KettuStrings.t("Open")
+                                        },
+                                        icon = if (isApk) KettuIcon.Package else KettuIcon.External,
                                         style = KettuButtonStyle.Primary,
                                         compact = true,
                                         enabled = !downloading && workspaceRoot != null,
-                                        onClick = { downloadAndOpenBinary(preferOpen = true) },
+                                        onClick = { downloadAndOpenBinary(preferOpen = true, installApk = isApk) },
                                         modifier = Modifier.weight(1f),
                                     )
                                     KettuButton(
@@ -854,6 +871,7 @@ private fun inferBotWorkspaceMime(path: String): String = when (path.substringAf
     "m4a", "aac" -> "audio/mp4"
     "ogg" -> "audio/ogg"
     "zip" -> "application/zip"
+    "apk" -> ApkInstaller.APK_MIME_TYPE
     "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
     "xlsx" -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     "pptx" -> "application/vnd.openxmlformats-officedocument.presentationml.presentation"

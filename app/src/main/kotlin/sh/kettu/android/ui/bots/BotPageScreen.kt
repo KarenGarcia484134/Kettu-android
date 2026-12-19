@@ -309,11 +309,16 @@ fun BotPageScreen(
                     } else {
                         KettuStrings.t("Chat archived")
                     }
-                    app.showToast(
+                    app.showAsyncToast(
                         message = label,
                         actionLabel = KettuStrings.t("Undo"),
                         onAction = {
-                            scope.launch { host.restoreBotChat(bot.id, chat.id) }
+                            host.restoreBotChat(bot.id, chat.id)
+                                .onFailure { err ->
+                                    app.showToast(
+                                        err.message?.takeIf { it.isNotBlank() } ?: KettuStrings.t("Undo failed"),
+                                    )
+                                }
                         },
                     )
                 }

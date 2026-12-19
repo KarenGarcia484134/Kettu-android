@@ -211,6 +211,7 @@ import sh.kettu.android.ui.composer.readUriAttachment
 import sh.kettu.android.ui.composer.rememberMultiAttachmentPickers
 import sh.kettu.android.ui.genui.GenUiTimelineCard
 import sh.kettu.android.ui.hosts.HostBanner
+import sh.kettu.android.system.ApkInstaller
 import sh.kettu.android.ui.hosts.shareOrOpenExportedFile
 import sh.kettu.android.ui.requests.DecisionCompareSheet
 import sh.kettu.android.ui.requests.DecisionThreadCard
@@ -600,6 +601,8 @@ fun BotChatScreen(
                         }
                         if (decision.kind == MediaKind.VIDEO || decision.kind == MediaKind.AUDIO) {
                             playingMediaFile = Triple(file, decision.kind, decision.title to mime)
+                        } else if (ApkInstaller.isApkFile(file.name, mime)) {
+                            app.apkInstaller.presentDownloadedApk(file, displayName = decision.title, mimeType = mime)
                         } else {
                             shareOrOpenExportedFile(context, file, mime, preferOpen = true)
                         }
@@ -636,11 +639,33 @@ fun BotChatScreen(
         }
     }
 
+    // Migrate any pre-session draft, attachments, or failed unsent items once a backing session
+    // appears (e.g. if a host update arrives before the first-message RPC settles or another
+    // device starts the chat).
+    LaunchedEffect(
+        sessionModel,
+        preSessionState.draft,
+        preSessionState.attachments,
+        preSessionState.uploading,
+        preSessionState.unsent,
+    ) {
+        val model = sessionModel ?: return@LaunchedEffect
+        if (
+            preSessionState.draft.isNotEmpty() ||
+            preSessionState.attachments.isNotEmpty() ||
+            preSessionState.uploading > 0 ||
+            preSessionState.unsent.isNotEmpty()
+        ) {
+            botComposer.migrateDraftTo(model, armUploadHandoff = true)
+        }
+    }
+
     val hasMainSession = sessionModel != null && sessionState != null
     val activeDraft = if (hasMainSession) sessionState!!.draft else preSessionState.draft
     val activeAttachments = if (hasMainSession) sessionState!!.attachments else preSessionState.attachments
-    val activeUploading = if (hasMainSession) sessionState!!.uploading else preSessionState.uploading
+    val activeUploading = if (hasMainSession) sessionState!!.uploading + preSessionState.uploading else preSessionState.uploading
     val activeAttachmentErrors = if (hasMainSession) sessionState!!.attachmentErrors else preSessionState.attachmentErrors
+    val activeUnsent = if (hasMainSession) sessionState!!.unsent else preSessionState.unsent
     val hasDraftPayload = if (hasMainSession) sessionState!!.hasDraftPayload else preSessionState.hasPayload
 
     // Session's current agent (for timeline cards, cache, steering) vs composer's effective agent
@@ -2311,11 +2336,52 @@ fun BotChatScreen(
                         isOnline = host.isOnline,
                         replyInsteadBanner = sessionState?.replyInsteadMode == true && mainPendingRequests.isNotEmpty(),
                         onBackToRequestCard = { sessionModel?.setReplyInstead(false) },
-                        unsentMessages = sessionState?.unsent.orEmpty(),
-                        onSendUnsentNow = { sessionModel?.flushOfflineOutbox() },
-                        onRetryUnsent = { sessionModel?.retryUnsent(it) },
-                        onEditUnsent = { sessionModel?.editUnsent(it) },
-                        onRemoveUnsent = { sessionModel?.removeUnsent(it) },
+                        unsentMessages = activeUnsent,
+                        onSendUnsentNow = {
+                            if (sessionModel != null) {
+                                sessionModel.flushOfflineOutbox()
+                            } else {
+                                botComposer.retryNextUnsent(
+                                    bot = bot,
+                                    agentOptions = hostState.agentOptions,
+                                    onSuccess = { haptics.confirm() },
+                                    onFailure = { msg ->
+                                        haptics.reject()
+                                        app.showToast(msg)
+                                    },
+                                )
+                            }
+                        },
+                        onRetryUnsent = { unsentId ->
+                            if (sessionModel != null) {
+                                sessionModel.retryUnsent(unsentId)
+                            } else {
+                                botComposer.retryUnsent(
+                                    id = unsentId,
+                                    bot = bot,
+                                    agentOptions = hostState.agentOptions,
+                                    onSuccess = { haptics.confirm() },
+                                    onFailure = { msg ->
+                                        haptics.reject()
+                                        app.showToast(msg)
+                                    },
+                                )
+                            }
+                        },
+                        onEditUnsent = { unsentId ->
+                            if (sessionModel != null) {
+                                sessionModel.editUnsent(unsentId)
+                            } else {
+                                botComposer.editUnsent(unsentId)
+                            }
+                        },
+                        onRemoveUnsent = { unsentId ->
+                            if (sessionModel != null) {
+                                sessionModel.removeUnsent(unsentId)
+                            } else {
+                                botComposer.removeUnsent(unsentId)
+                            }
+                        },
                         queuedPrompts = sessionState?.queuedPrompts.orEmpty(),
                         queuePaused = sessionState?.sessionView?.queuePaused == true,
                         queueExpanded = queuePresentation.expanded,
@@ -2662,14 +2728,21 @@ fun BotChatScreen(
                 scope.launch {
                     host.archiveBotChat(bot.id, cid)
                         .onSuccess {
-                            app.showToast(
+                            app.showAsyncToast(
                                 message = if (currentChat.kind == BotChatKind.CHANNEL) {
                                     KettuStrings.t("Chat closed")
                                 } else {
                                     KettuStrings.t("Chat archived")
                                 },
                                 actionLabel = KettuStrings.t("Undo"),
-                                onAction = { scope.launch { host.restoreBotChat(bot.id, cid) } },
+                                onAction = {
+                                    host.restoreBotChat(bot.id, cid)
+                                        .onFailure { err ->
+                                            app.showToast(
+                                                err.message?.takeIf { it.isNotBlank() } ?: KettuStrings.t("Undo failed"),
+                                            )
+                                        }
+                                },
                             )
                             onBack()
                         }
@@ -3465,7 +3538,7 @@ private fun BotComposerBar(
             }
         }
 
-        // 2. Offline unsent outbox strip (when backing main session exists)
+        // 2. Offline and failed-send unsent outbox strip
         AnimatedVisibility(
             visible = unsentMessages.isNotEmpty(),
             enter = expandVertically() + fadeIn(),

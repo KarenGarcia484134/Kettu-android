@@ -33,6 +33,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import sh.kettu.android.BuildConfig
 import sh.kettu.android.system.AndroidSecureStore
+import sh.kettu.android.system.ApkInstallController
 import sh.kettu.android.system.AppIconSwitcher
 import sh.kettu.android.system.AppLockController
 import sh.kettu.android.system.AppShortcutsController
@@ -341,7 +342,17 @@ class AppModel(val context: Context) {
         onActiveHeartbeatCheck = { refreshActiveHostsForLiveUpdates() },
     )
     val crashReports = CrashReports(context)
-    val updater = AppUpdateController(context)
+    private val foregroundState = AppForegroundState(
+        processLifecycleInForeground = ::isProcessLifecycleForeground,
+    )
+    val updater = AppUpdateController(
+        context = context,
+        isAppInForeground = { foregroundState.isInForeground() },
+    )
+    val apkInstaller = ApkInstallController(
+        context = context,
+        scope = scope,
+    )
     val fleetUpdates = FleetUpdateController(this)
     val requests = RequestStore(scope)
     val agentInbox = AgentInboxStore(scope)
@@ -350,8 +361,7 @@ class AppModel(val context: Context) {
         hostsProvider = { hostModels.values.map { HostModelPairingHandle(it) } },
         onToast = { message -> showToast(message) },
         onNotifyDiscovery = { host, requestId, deviceName ->
-            val inFront = ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
-            if (!inFront || inBackground) {
+            if (!foregroundState.isInForeground()) {
                 notifications.showDiscoveryRequestNotification(
                     hostId = host.id,
                     hostName = host.displayName,
@@ -424,8 +434,6 @@ class AppModel(val context: Context) {
     private val pendingAdoptedChannels = java.util.concurrent.ConcurrentHashMap<String, RemoteChannel>()
     private val demoHostIds = LinkedHashSet<String>()
     private var demoChannel: FixtureChannel? = null
-    /** 应用当前是否处于后台，用于控制按需后台长连接保活服务启停。 */
-    private var inBackground: Boolean = false
     private val liveUpdateReducer = LiveUpdateReducer()
     private val liveDigestsByKey = LinkedHashMap<String, LiveSessionDigest>()
     private val liveOutlineFetchedTurnByKey = LinkedHashMap<String, String>()
@@ -518,11 +526,22 @@ class AppModel(val context: Context) {
     }
 
     private fun wireNotificationQuickAnswer() {
-        NotificationActionReceiver.onQuickAnswer = { hostId, sessionId, requestId, optionId, allow ->
-            hostModels[hostId]?.answerFromNotification(sessionId, requestId, optionId, allow)
+        NotificationActionReceiver.onQuickAnswer = { hostId, sessionId, requestId, optionId, allow, onAccepted ->
+            hostModels[hostId]?.answerFromNotification(
+                sessionId = sessionId,
+                requestId = requestId,
+                allowOptionId = optionId,
+                allow = allow,
+                onAccepted = onAccepted,
+            )
         }
-        NotificationActionReceiver.onQuestionAnswer = { hostId, sessionId, requestId, answer ->
-            hostModels[hostId]?.answerQuestionFromNotification(sessionId, requestId, answer)
+        NotificationActionReceiver.onQuestionAnswer = { hostId, sessionId, requestId, answer, onAccepted ->
+            hostModels[hostId]?.answerQuestionFromNotification(
+                sessionId = sessionId,
+                requestId = requestId,
+                answer = answer,
+                onAccepted = onAccepted,
+            )
         }
     }
 
@@ -569,8 +588,7 @@ class AppModel(val context: Context) {
                 HostAttention.Kind.ROUTINE_ENDED -> choices.routines
             }
             if (!wanted || attention.sessionId in choices.muted) return@launch
-            val inFront = ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
-            if (inFront && host.isShowing(attention.sessionId)) return@launch
+            if (foregroundState.isInForeground() && host.isShowing(attention.sessionId)) return@launch
             val summary = host.sessionSummary(attention.sessionId)
             if (attention.kind == HostAttention.Kind.TURN_ENDED &&
                 summary != null && summary.attention != SessionAttention.UNREAD
@@ -651,6 +669,7 @@ class AppModel(val context: Context) {
     }
 
     private fun observeAccountAndHosts() {
+        val initialRegionsReady = CompletableDeferred<Unit>()
         scope.launch {
             var lastAccountId: String? = (account.status.value as? AccountStatus.SignedIn)?.account?.profile?.id
             account.status.collect { status ->
@@ -667,6 +686,7 @@ class AppModel(val context: Context) {
                 // Wait for regions.setActive before rebuilding host channels so initial relay
                 // dials never observe active == false on cold start or sign-in.
                 applyRegionsActive()
+                initialRegionsReady.complete(Unit)
                 rebuildVisibleHosts()
                 // Disconnect remaining channels from official Kettu relays on sign-out while
                 // leaving direct LAN and owner-hosted relay sessions intact.
@@ -684,6 +704,7 @@ class AppModel(val context: Context) {
             }
         }
         scope.launch {
+            initialRegionsReady.await()
             knownHostStore.hostsFlow.collect {
                 rebuildVisibleHosts()
             }
@@ -773,7 +794,6 @@ class AppModel(val context: Context) {
         isSignedIn = { account.status.value is AccountStatus.SignedIn },
     )
 
-    private var lastNetworkNotifyMs: Long = 0L
     @Volatile
     private var lastCellularOnly: Boolean = false
 
@@ -792,53 +812,101 @@ class AppModel(val context: Context) {
         return isCellularOnlyCapabilities(cm.getNetworkCapabilities(active))
     }
 
-    private fun handleNetworkTransition(cellularOnly: Boolean? = null) {
+    private fun linkPropertiesFingerprint(lp: LinkProperties): String {
+        val iface = lp.interfaceName.orEmpty()
+        val addrs = lp.linkAddresses.map { it.toString() }.sorted().joinToString(",")
+        val dns = lp.dnsServers.mapNotNull { it.hostAddress }.sorted().joinToString(",")
+        return "$iface|$addrs|$dns"
+    }
+
+    private fun handleNetworkTransition(decision: NetworkTransitionFilter.Decision) {
+        if (decision.transition == NetworkTransitionFilter.Transition.NONE) return
+        lastCellularOnly = decision.cellularOnly
+        val recoveredOrChanged = decision.transition == NetworkTransitionFilter.Transition.RECOVERED ||
+            decision.transition == NetworkTransitionFilter.Transition.CHANGED
         // ConnectivityManager 回调运行在 binder 线程，需切回主线程读取 hostModels，并在 IO 线程清理旧连接池
         scope.launch(Dispatchers.IO) {
             runCatching { OkHttpRelaySocket.evictConnections() }
             runCatching { AccountService.evictConnections() }
             runCatching { RelayRegionService.evictConnections() }
             runCatching { Discovery.evictConnections() }
+            if (recoveredOrChanged) {
+                runCatching { regions.onNetworkRecovered() }
+            }
         }
         scope.launch {
-            hostModels.values.toList().forEach { it.remote?.networkChanged(cellularOnly = cellularOnly) }
+            hostModels.values.toList().forEach { it.remote?.networkChanged(cellularOnly = decision.cellularOnly) }
+            if (recoveredOrChanged) {
+                lastAutoHealAtMs = 0L
+                lastAutoHealCooldownMs = OFFLINE_AUTO_HEAL_COOLDOWN_MS
+                healOfflineHostsIfNeeded()
+            }
         }
     }
 
     private fun observeNetworkChanges() {
         val cm = context.getSystemService(ConnectivityManager::class.java) ?: return
-        lastCellularOnly = runCatching { isCellularOnlyNetwork(cm) }.getOrDefault(false)
+        val initialNetwork = runCatching { cm.activeNetwork }.getOrNull()
+        val initialCellular = runCatching {
+            initialNetwork?.let { isCellularOnlyCapabilities(cm.getNetworkCapabilities(it)) } ?: false
+        }.getOrDefault(false)
+        lastCellularOnly = initialCellular
+        val filter = NetworkTransitionFilter(
+            initialNetworkHandle = initialNetwork?.networkHandle,
+            initialCellularOnly = initialCellular,
+        )
         runCatching {
             cm.registerDefaultNetworkCallback(
                 object : ConnectivityManager.NetworkCallback() {
                     override fun onAvailable(network: Network) {
-                        val cellular = runCatching { isCellularOnlyNetwork(cm) }.getOrDefault(false)
-                        lastCellularOnly = cellular
-                        handleNetworkTransition(cellularOnly = cellular)
+                        val cellular = runCatching {
+                            isCellularOnlyCapabilities(cm.getNetworkCapabilities(network))
+                        }.getOrDefault(runCatching { isCellularOnlyNetwork(cm) }.getOrDefault(false))
+                        val decision = filter.onAvailable(
+                            networkHandle = network.networkHandle,
+                            cellularOnly = cellular,
+                            nowMs = SystemClock.elapsedRealtime(),
+                        )
+                        lastCellularOnly = decision.cellularOnly
+                        handleNetworkTransition(decision)
                     }
 
                     override fun onLost(network: Network) {
                         val cellular = runCatching { isCellularOnlyNetwork(cm) }.getOrDefault(false)
-                        lastCellularOnly = cellular
-                        handleNetworkTransition(cellularOnly = cellular)
+                        val decision = filter.onLost(
+                            networkHandle = network.networkHandle,
+                            cellularOnly = cellular,
+                            nowMs = SystemClock.elapsedRealtime(),
+                        )
+                        lastCellularOnly = decision.cellularOnly
+                        handleNetworkTransition(decision)
                     }
 
                     override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
                         // 仅当「是否仅蜂窝」状态发生翻转时触发切网通知，避免信号强弱波动引起无意义重探
                         val cellular = isCellularOnlyCapabilities(networkCapabilities)
-                        if (cellular != lastCellularOnly) {
-                            lastCellularOnly = cellular
-                            handleNetworkTransition(cellularOnly = cellular)
-                        }
+                        val decision = filter.onCapabilitiesChanged(
+                            networkHandle = network.networkHandle,
+                            cellularOnly = cellular,
+                            nowMs = SystemClock.elapsedRealtime(),
+                        )
+                        lastCellularOnly = decision.cellularOnly
+                        handleNetworkTransition(decision)
                     }
 
                     override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-                        val now = SystemClock.elapsedRealtime()
-                        if (now - lastNetworkNotifyMs < 1_000L) return
-                        lastNetworkNotifyMs = now
-                        val cellular = runCatching { isCellularOnlyNetwork(cm) }.getOrDefault(false)
-                        lastCellularOnly = cellular
-                        handleNetworkTransition(cellularOnly = cellular)
+                        val cellular = runCatching {
+                            isCellularOnlyCapabilities(cm.getNetworkCapabilities(network))
+                        }.getOrDefault(runCatching { isCellularOnlyNetwork(cm) }.getOrDefault(false))
+                        val fingerprint = runCatching { linkPropertiesFingerprint(linkProperties) }.getOrNull()
+                        val decision = filter.onLinkPropertiesChanged(
+                            networkHandle = network.networkHandle,
+                            linkFingerprint = fingerprint,
+                            cellularOnly = cellular,
+                            nowMs = SystemClock.elapsedRealtime(),
+                        )
+                        lastCellularOnly = decision.cellularOnly
+                        handleNetworkTransition(decision)
                     }
                 },
             )
@@ -1280,6 +1348,24 @@ class AppModel(val context: Context) {
 
     fun showToast(message: String, actionLabel: String? = null, onAction: (() -> Unit)? = null) {
         _state.update { it.copy(toast = KettuToast(message = message, actionLabel = actionLabel, onAction = onAction)) }
+    }
+
+    /**
+     * Shows a global toast whose action runs on [AppModel]'s long-lived scope so Undo and similar
+     * actions still execute after the originating screen or dialog leaves composition.
+     */
+    fun showAsyncToast(
+        message: String,
+        actionLabel: String,
+        onAction: suspend () -> Unit,
+    ) {
+        showToast(
+            message = message,
+            actionLabel = actionLabel,
+            onAction = {
+                scope.launch { onAction() }
+            },
+        )
     }
 
     fun dismissToast() {
@@ -1770,17 +1856,18 @@ class AppModel(val context: Context) {
 
     /** Activity 回到可见态时调用：立即退出后台态并停止按需保活服务。 */
     fun onActivityStarted() {
-        inBackground = false
+        foregroundState.onActivityStarted()
         KettuKeepAliveService.stop(context)
         syncWidgetsAndLiveNotifications()
     }
 
     /** Activity 回到前台时调用：确保保活已停、自动续装已获权的更新包，并复位手动关闭授权浏览器后挂起的登录态。 */
     fun onActivityResumed() {
-        inBackground = false
+        foregroundState.onActivityResumed()
         KettuKeepAliveService.stop(context)
         syncWidgetsAndLiveNotifications()
         updater.onActivityResumed()
+        apkInstaller.onActivityResumed()
         val pending = pendingOAuthCallback ?: return
         oauthResumeCancelJob?.cancel()
         oauthResumeCancelJob = scope.launch {
@@ -1791,12 +1878,18 @@ class AppModel(val context: Context) {
         }
     }
 
+    /** Handles taps on in-app update progress or completion notifications. */
+    fun openAppUpdateFromNotification(autoLaunchInstaller: Boolean = false) {
+        foregroundState.onOpeningFromNotification()
+        updater.onNotificationOpened(autoLaunchInstaller = autoLaunchInstaller)
+    }
+
     /**
      * Activity 即将离开前台时调用（`onUserLeaveHint` / 非配置变更的 `onStop`）：
      * 趁进程仍处于前台退出窗口内评估并按需启动保活服务，避免等到 `ProcessLifecycleOwner.onStop`（约 700ms 后）进入深后台。
      */
     fun onActivityLeavingForeground() {
-        inBackground = true
+        foregroundState.onActivityLeavingForeground()
         syncWidgetsAndLiveNotifications(allowKeepAliveStart = true)
     }
 
@@ -2012,6 +2105,8 @@ class AppModel(val context: Context) {
     }
 
     private var lastAutoHealAtMs: Long = 0L
+    private var lastAutoHealCooldownMs: Long = OFFLINE_AUTO_HEAL_COOLDOWN_MS
+    private var offlineAutoHealJob: Job? = null
 
     /** The account's computers the relay lists, the ones this device has among them. */
     private suspend fun accountHosts(): AccountHosts {
@@ -2094,16 +2189,34 @@ class AppModel(val context: Context) {
         return Discovery.ownRelayHostsMany(links = links, pairedPublicKeys = pairedPublicKeys)
     }
 
+    /** Triggers offline relay auto-heal when a host enters Offline or a recoverable Failed state. */
+    internal fun onHostNeedsOfflineAutoHeal(host: HostModel) {
+        if (!host.needsOfflineAutoHeal()) return
+        healOfflineHostsIfNeeded()
+    }
+
     private fun healOfflineHostsIfNeeded() {
         if (account.status.value !is AccountStatus.SignedIn) return
         if (_state.value.localMode || !_state.value.relayEnabled) return
-        val hasOfflineKnown = hostModels.values.any { !it.isOnline && !it.currentKnownHost.wasRemoved }
+        if (offlineAutoHealJob?.isActive == true) return
+        val hasOfflineKnown = hostModels.values.any { it.needsOfflineAutoHeal() }
         if (!hasOfflineKnown) return
         val now = SystemClock.elapsedRealtime()
-        if (lastAutoHealAtMs != 0L && (now - lastAutoHealAtMs) < OFFLINE_AUTO_HEAL_COOLDOWN_MS) return
-        lastAutoHealAtMs = now
-        scope.launch {
-            runCatching { accountHosts() }
+        if (lastAutoHealAtMs != 0L && (now - lastAutoHealAtMs) < lastAutoHealCooldownMs) return
+        offlineAutoHealJob = scope.launch {
+            val outcome = runCatching { accountHosts() }.getOrNull()
+            val finishedAt = SystemClock.elapsedRealtime()
+            when (outcome) {
+                is AccountHosts.Listed -> {
+                    lastAutoHealAtMs = finishedAt
+                    lastAutoHealCooldownMs = OFFLINE_AUTO_HEAL_COOLDOWN_MS
+                }
+                AccountHosts.Unavailable, null -> {
+                    lastAutoHealAtMs = finishedAt
+                    lastAutoHealCooldownMs = OFFLINE_AUTO_HEAL_RETRY_COOLDOWN_MS
+                }
+                AccountHosts.SignedOut -> Unit
+            }
         }
     }
 
@@ -2151,12 +2264,12 @@ class AppModel(val context: Context) {
     }
 
     fun onEnterForeground() {
-        inBackground = false
+        foregroundState.onEnterForeground()
         KettuKeepAliveService.stop(context)
         lock.onEnterForeground()
         pairingRequests.expire()
         syncOwnRelays()
-        scope.launch { regions.setForeground(true) }
+        val regionsForegroundJob = scope.launch { regions.setForeground(true) }
         // 若当前挂有活跃流体云卡片或跟踪中的运行会话，回到前台强制拉取增量列表以立即核销已结束任务
         val shouldReconcileLive = liveUpdates.hasActiveNotification() ||
             liveUpdateReducer.hasActiveTracking ||
@@ -2167,12 +2280,15 @@ class AppModel(val context: Context) {
         syncWidgetsAndLiveNotifications()
         if (account.status.value is AccountStatus.SignedIn) {
             scope.launch { account.check() }
-            healOfflineHostsIfNeeded()
+            scope.launch {
+                regionsForegroundJob.join()
+                healOfflineHostsIfNeeded()
+            }
         }
     }
 
     fun onEnterBackground() {
-        inBackground = true
+        foregroundState.onEnterBackground()
         lock.onEnterBackground()
         scope.launch { regions.setForeground(false) }
         hostModels.values.forEach { it.onEnterBackground() }
@@ -2187,7 +2303,7 @@ class AppModel(val context: Context) {
     fun syncWidgetsAndLiveNotifications(allowKeepAliveStart: Boolean = false) {
         val nowMs = System.currentTimeMillis()
         val allHosts = hostModels.values.toList()
-        val appInForeground = !inBackground
+        val appInForeground = foregroundState.isInForeground()
 
         val waitingSessions = allHosts.flatMap { h ->
             val hostState = h.state.value
@@ -2356,7 +2472,7 @@ class AppModel(val context: Context) {
             notificationsEnabled = notifications.enabled,
             featureEnabled = notifications.keepAliveInBackgroundEnabled,
             hasNotificationPermission = notifications.hasPermission(),
-            inBackground = inBackground,
+            inBackground = !appInForeground,
             allowStart = allowKeepAliveStart,
             runningSessions = liveEligibleRunningSessions.size,
             waitingRequests = liveEligibleTotalWaiting,
@@ -2757,6 +2873,7 @@ class AppModel(val context: Context) {
         private const val KEY_TASK_DEFAULT_VIEW_MODE = "taskDefaultViewMode"
         private const val KEY_TASK_VIEW_MODES = "taskViewModes"
         private const val OFFLINE_AUTO_HEAL_COOLDOWN_MS = 60_000L
+        private const val OFFLINE_AUTO_HEAL_RETRY_COOLDOWN_MS = 15_000L
         private const val COLD_START_LINK_WAIT_MS = 2_500L
         private val PAIRING_HOSTS = setOf("kettu.sh", "app.kettu.sh")
     }
@@ -3003,4 +3120,66 @@ internal fun buildAccountDiscoveryEndpoints(
         }
     }
     return endpointsByOrigin.values.toList()
+}
+
+private fun isProcessLifecycleForeground(): Boolean =
+    runCatching {
+        ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+    }.getOrDefault(false)
+
+/**
+ * Tracks whether the app currently has a visible foreground Activity.
+ *
+ * Defaults to background for headless cold starts (notification-action broadcasts, push delivery,
+ * or widget refreshes) where no Activity is started, while still recognizing early Activity launch
+ * callbacks (`MainActivity.onCreate()` notification opens and `MainActivity.onStart()` before
+ * `ProcessLifecycleOwner` catches up) and immediate foreground-exit hints (`onUserLeaveHint` /
+ * `onStop`) ahead of `ProcessLifecycleOwner.onStop()`'s ~700ms debounce.
+ */
+internal class AppForegroundState(
+    private val processLifecycleInForeground: () -> Boolean,
+) {
+    @Volatile
+    private var hasForegroundActivity: Boolean = false
+
+    @Volatile
+    private var leavingForeground: Boolean = false
+
+    fun isInForeground(): Boolean {
+        if (leavingForeground) return false
+        return hasForegroundActivity || processLifecycleInForeground()
+    }
+
+    val isInBackground: Boolean
+        get() = !isInForeground()
+
+    fun onOpeningFromNotification() {
+        leavingForeground = false
+        hasForegroundActivity = true
+    }
+
+    fun onActivityStarted() {
+        leavingForeground = false
+        hasForegroundActivity = true
+    }
+
+    fun onActivityResumed() {
+        leavingForeground = false
+        hasForegroundActivity = true
+    }
+
+    fun onEnterForeground() {
+        leavingForeground = false
+        hasForegroundActivity = true
+    }
+
+    fun onActivityLeavingForeground() {
+        leavingForeground = true
+        hasForegroundActivity = false
+    }
+
+    fun onEnterBackground() {
+        leavingForeground = true
+        hasForegroundActivity = false
+    }
 }

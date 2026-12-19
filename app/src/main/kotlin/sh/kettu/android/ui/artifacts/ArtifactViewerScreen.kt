@@ -714,13 +714,17 @@ fun ArtifactViewerScreen(
                 scope.launch {
                     runCatching { host.client.deleteArtifact(artifactId, permanently = false) }
                         .onSuccess {
-                            app.showToast(
+                            app.showAsyncToast(
                                 message = KettuStrings.tf("Moved “%@” to Recently deleted", titleText),
                                 actionLabel = KettuStrings.t("Undo"),
                                 onAction = {
-                                    scope.launch {
-                                        runCatching { host.client.undeleteArtifact(artifactId) }
-                                    }
+                                    runCatching { host.client.undeleteArtifact(artifactId) }
+                                        .onFailure { err ->
+                                            if (err is kotlinx.coroutines.CancellationException) throw err
+                                            app.showToast(
+                                                err.message?.takeIf { it.isNotBlank() } ?: KettuStrings.t("Undo failed"),
+                                            )
+                                        }
                                 },
                             )
                             onBack()
