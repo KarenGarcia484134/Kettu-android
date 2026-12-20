@@ -118,6 +118,10 @@ class KettuNotificationManager(
     @Volatile
     var onCancelLiveUpdates: (() -> Unit)? = null
 
+    /** Optional hook invoked when background keep-alive preference changes. */
+    @Volatile
+    var onKeepAlivePreferenceChanged: (() -> Unit)? = null
+
     /** Settings > Allow notifications, which every notification of Kettu's follows. */
     var enabled: Boolean
         get() = prefs.getBoolean("notificationsEnabled", true)
@@ -153,6 +157,7 @@ class KettuNotificationManager(
             if (!value) {
                 KettuKeepAliveService.stop(context)
             }
+            onKeepAlivePreferenceChanged?.invoke()
         }
 
     /** Registers notification channels, isolating the API 36+ promoted channel from the legacy channel. */
@@ -886,6 +891,9 @@ class NotificationActionReceiver : BroadcastReceiver() {
 
         @Volatile
         var onRetryUpdateDownload: (() -> Unit)? = null
+
+        @Volatile
+        var onKeepAliveStoppedByUser: (() -> Unit)? = null
     }
 
     override fun onReceive(context: Context, intent: Intent) {
@@ -901,6 +909,12 @@ class NotificationActionReceiver : BroadcastReceiver() {
         if (intent.action == KettuKeepAliveService.ACTION_STOP_BROADCAST) {
             KettuKeepAliveService.stop(context)
             runCatching { NotificationManagerCompat.from(context).cancel(KettuKeepAliveService.NOTIFICATION_ID) }
+            val hook = onKeepAliveStoppedByUser
+            if (hook != null) {
+                hook.invoke()
+            } else {
+                (context.applicationContext as? KettuApplication)?.appModel?.onKeepAliveStoppedByUser()
+            }
             return
         }
         if (intent.action == AppUpdateDownloadService.ACTION_CANCEL_BROADCAST) {

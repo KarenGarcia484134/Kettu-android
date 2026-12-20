@@ -31,7 +31,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -39,6 +38,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -78,7 +78,6 @@ import sh.kettu.kit.client.addCommunityWorkflow
 import sh.kettu.kit.client.addSkill
 import sh.kettu.kit.client.bundleCancel
 import sh.kettu.kit.client.bundlePrepare
-import sh.kettu.kit.client.cancelConnect
 import sh.kettu.kit.client.communityListing
 import sh.kettu.kit.client.communityWorkflow
 import sh.kettu.kit.client.discardPlugin
@@ -2049,11 +2048,9 @@ internal fun MarketMcpInstallFlowSheet(
         is McpInstallFlowStage.WaitingDevice -> stage.title
         else -> null
     }
-    val waitingLoginId = when (stage) {
-        is McpInstallFlowStage.WaitingBrowser -> stage.loginId
-        is McpInstallFlowStage.WaitingDevice -> stage.device.loginId
-        else -> null
-    }
+    val waitingLoginId = waitingLoginIdFor(stage)
+    val pendingLogin = rememberPendingMcpLoginHandle(host = activeHost, loginId = waitingLoginId)
+    val latestPendingLogin by rememberUpdatedState(pendingLogin)
     val waitingAgentSummary = when (stage) {
         is McpInstallFlowStage.WaitingBrowser -> stage.agentSummary
         else -> agentListSummary
@@ -2067,6 +2064,7 @@ internal fun MarketMcpInstallFlowSheet(
             MarketConnectionChange.fromEvent(obj)?.takeIf { it.serverId == srvId }?.let { change ->
                 when (val conn = change.connection) {
                     is MarketConnection.Connected -> {
+                        latestPendingLogin?.markCompleted()
                         onStageChange(
                             McpInstallFlowStage.Ready(
                                 serverId = srvId,
@@ -2095,6 +2093,7 @@ internal fun MarketMcpInstallFlowSheet(
             val conns = runCatching { activeHost.client.marketConnections() }.getOrNull() ?: continue
             val conn = conns[srvId]
             if (conn is MarketConnection.Connected) {
+                latestPendingLogin?.markCompleted()
                 onStageChange(
                     McpInstallFlowStage.Ready(
                         serverId = srvId,
@@ -2109,24 +2108,13 @@ internal fun MarketMcpInstallFlowSheet(
         }
     }
 
-    DisposableEffect(waitingLoginId) {
-        onDispose {
-            // Only cancel in-flight OAuth when the sheet itself leaves the wait stage without finishing.
-        }
-    }
-
     fun cancelWaitingAndClose() {
-        val login = waitingLoginId
-        if (login != null) {
-            scope.launch { runCatching { activeHost.client.cancelConnect(login) } }
-        }
+        pendingLogin?.cancelIfPending()
         onDismiss()
     }
 
     ModalBottomSheet(
-        onDismissRequest = {
-            if (waitingLoginId != null) cancelWaitingAndClose() else onDismiss()
-        },
+        onDismissRequest = ::cancelWaitingAndClose,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         containerColor = colors.desk,
     ) {
@@ -2691,6 +2679,7 @@ internal fun MarketMcpInstallFlowSheet(
                                                     activeHost.client.marketConnections()[stage.serverId]
                                                 }.getOrNull()
                                                 if (conn is MarketConnection.Connected) {
+                                                    latestPendingLogin?.markCompleted()
                                                     onStageChange(
                                                         McpInstallFlowStage.Ready(
                                                             serverId = stage.serverId,

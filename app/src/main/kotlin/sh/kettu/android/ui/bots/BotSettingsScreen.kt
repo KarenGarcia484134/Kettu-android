@@ -78,6 +78,8 @@ import sh.kettu.android.ui.common.AlertDialog
 import sh.kettu.android.ui.common.DotMatrix
 import sh.kettu.android.ui.common.DropdownMenu
 import sh.kettu.android.ui.common.HostLinkVisual
+import sh.kettu.android.ui.common.collectKeyedHostStates
+import sh.kettu.android.ui.common.filterEffectiveOnlineHosts
 import sh.kettu.android.ui.common.KettuButton
 import sh.kettu.android.ui.common.KettuButtonStyle
 import sh.kettu.android.ui.common.KettuSegmentedControl
@@ -218,8 +220,13 @@ fun BotSettingsScreen(
         }
     }
 
-    val otherOnlineHosts = appState.hosts.filter {
-        it.id != host.id && it.state.collectAsState().value.effectiveLinkVisual() == HostLinkVisual.Online
+    val allHostPairs = collectKeyedHostStates(appState.hosts)
+    val otherOnlineHosts = remember(allHostPairs, host.id) {
+        filterEffectiveOnlineHosts(
+            hostStates = allHostPairs,
+            hostIdOf = HostModel::id,
+            excludeHostId = host.id,
+        )
     }
 
     Column(
@@ -548,9 +555,9 @@ fun BotSettingsScreen(
                                 onDismissRequest = { moveMenuOpen = false },
                                 containerColor = colors.raised,
                             ) {
-                                otherOnlineHosts.forEach { target ->
+                                otherOnlineHosts.forEach { (target, targetState) ->
                                     DropdownMenuItem(
-                                        text = { Text(target.state.value.name, style = KettuType.facts, color = colors.ink) },
+                                        text = { Text(targetState.name, style = KettuType.facts, color = colors.ink) },
                                         onClick = {
                                             moveMenuOpen = false
                                             confirmMoveHost = target

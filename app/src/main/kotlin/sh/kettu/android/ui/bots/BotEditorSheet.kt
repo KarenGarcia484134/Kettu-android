@@ -85,6 +85,7 @@ import sh.kettu.android.ui.common.KettuCard
 import sh.kettu.android.ui.common.KettuSegmentedControl
 import sh.kettu.android.ui.common.KettuSwitch
 import sh.kettu.android.ui.common.ModalBottomSheet
+import sh.kettu.android.ui.common.collectKeyedHostStates
 import sh.kettu.kit.model.AgentOptions
 import sh.kettu.kit.model.AgentStatus
 import sh.kettu.kit.model.BotAvatar
@@ -123,7 +124,7 @@ internal fun BotEditorSheet(
     val isEditing = editingBot != null
 
     val appState by app.state.collectAsState()
-    val allHostPairs = appState.hosts.map { it to it.state.collectAsState().value }
+    val allHostPairs = collectKeyedHostStates(appState.hosts)
     val availableHosts = remember(allHostPairs) {
         val online = allHostPairs.filter { it.second.linkVisual == HostLinkVisual.Online }
         if (online.isNotEmpty()) online else allHostPairs

@@ -78,6 +78,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.MeasurePolicy
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
@@ -119,6 +120,8 @@ import sh.kettu.android.ui.common.KettuSegmentedControl
 import sh.kettu.android.ui.common.KettuSwitch
 import sh.kettu.android.ui.common.LocalAppLocked
 import sh.kettu.android.ui.common.ModalBottomSheet
+import sh.kettu.android.ui.common.SessionIdCopyActions
+import sh.kettu.android.ui.common.copySessionIdToClipboard
 import sh.kettu.android.ui.common.kettuShadow
 import sh.kettu.android.ui.common.rememberKettuHaptics
 import sh.kettu.android.ui.newsession.shouldShowCodexSpeedUnavailableNotice
@@ -2562,6 +2565,7 @@ fun SessionInfoSheet(
     onDismiss: () -> Unit,
 ) {
     val colors = Palette.colors
+    val context = LocalContext.current
     val sessionState by sessionModel.state.collectAsState()
     val hostState by host.state.collectAsState()
     val planDisplayMode = host.app?.state?.collectAsState()?.value?.planLimitDisplayMode ?: PlanLimitDisplayMode.USED
@@ -2962,45 +2966,71 @@ fun SessionInfoSheet(
                     }
                 }
 
-                // 4. This session 会话 Token 汇总与元信息
-                if (usage?.tokens != null) {
-                    val t = usage.tokens!!
-                    val totalIn = t.input + (t.cacheRead ?: 0L) + (t.cacheWrite ?: 0L)
-                    val cacheRead = t.cacheRead
-                    val costLabel = when {
-                        usage.cost != null && agent?.account?.planTier == null ->
-                            String.format(Locale.US, "$%.3f", usage.cost!!.amount)
-                        overview?.costUsd != null ->
-                            String.format(Locale.US, "$%.3f", overview!!.costUsd!!)
-                        else -> ""
+                // 4. This session: token summary and session metadata
+                val kettuSessionId = SessionIdCopyActions.sessionIdToCopy(
+                    sessionId = sessionModel.ref.sessionId,
+                    view = view,
+                    summary = summary,
+                )
+                val projectPath = formatSessionInfoProjectPath(
+                    view?.projectPath?.takeIf { it.isNotBlank() }
+                        ?: summary?.projectPath
+                        ?: "",
+                )
+                val tokens = usage?.tokens
+                if (tokens != null || kettuSessionId != null || projectPath.isNotEmpty()) {
+                    val costLabel = if (tokens != null) {
+                        when {
+                            usage.cost != null && agent?.account?.planTier == null ->
+                                String.format(Locale.US, "$%.3f", usage.cost!!.amount)
+                            overview?.costUsd != null ->
+                                String.format(Locale.US, "$%.3f", overview!!.costUsd!!)
+                            else -> ""
+                        }
+                    } else {
+                        ""
                     }
                     InfoSectionBlock(
                         title = KettuStrings.t("This session"),
                         detail = costLabel,
                         leading = { KettuIconView(icon = KettuIcon.Info, size = 15.dp, tint = colors.ink2) },
                     ) {
-                        val parts = buildList {
-                            add(KettuStrings.tf("%@ in", formatCompactTokenCount(totalIn)))
-                            if (cacheRead != null && cacheRead > 0L) {
-                                add(KettuStrings.tf("%@ cached", formatCompactTokenCount(cacheRead)))
+                        if (tokens != null) {
+                            val totalIn = tokens.input + (tokens.cacheRead ?: 0L) + (tokens.cacheWrite ?: 0L)
+                            val cacheRead = tokens.cacheRead
+                            val parts = buildList {
+                                add(KettuStrings.tf("%@ in", formatCompactTokenCount(totalIn)))
+                                if (cacheRead != null && cacheRead > 0L) {
+                                    add(KettuStrings.tf("%@ cached", formatCompactTokenCount(cacheRead)))
+                                }
+                                add(KettuStrings.tf("%@ out", formatCompactTokenCount(tokens.output)))
+                                if (cacheRead != null && totalIn > 0L) {
+                                    val hitPct = ((cacheRead.toDouble() * 100.0) / totalIn.toDouble()).roundToInt().coerceIn(0, 100)
+                                    add(if (KettuStrings.isChinese()) "缓存率 $hitPct%" else "Cache hit $hitPct%")
+                                }
                             }
-                            add(KettuStrings.tf("%@ out", formatCompactTokenCount(t.output)))
-                            if (cacheRead != null && totalIn > 0L) {
-                                val hitPct = ((cacheRead.toDouble() * 100.0) / totalIn.toDouble()).roundToInt().coerceIn(0, 100)
-                                add(if (KettuStrings.isChinese()) "缓存率 $hitPct%" else "Cache hit $hitPct%")
-                            }
+                            Text(parts.joinToString(" · "), style = KettuType.facts, color = colors.ink2)
                         }
-                        Text(parts.joinToString(" · "), style = KettuType.facts, color = colors.ink2)
-                        if (view != null) {
-                            InfoKeyValRow(KettuStrings.t("Session ID"), view.id.take(12))
-                            val projectPath = formatSessionInfoProjectPath(view.projectPath)
-                            if (projectPath.isNotEmpty()) {
-                                InfoKeyValRow(
-                                    label = KettuStrings.t("Project"),
-                                    value = projectPath,
-                                    stacked = true,
-                                )
-                            }
+                        if (kettuSessionId != null) {
+                            InfoKeyValRow(
+                                label = KettuStrings.t("Session ID"),
+                                value = kettuSessionId,
+                                onCopy = {
+                                    copySessionIdToClipboard(
+                                        context = context,
+                                        app = host.app,
+                                        sessionId = kettuSessionId,
+                                    )
+                                },
+                                copyActionLabel = KettuStrings.t("Copy session ID"),
+                            )
+                        }
+                        if (projectPath.isNotEmpty()) {
+                            InfoKeyValRow(
+                                label = KettuStrings.t("Project"),
+                                value = projectPath,
+                                stacked = true,
+                            )
                         }
                     }
                 }
@@ -3510,24 +3540,66 @@ private fun InfoKeyValRow(
     label: String,
     value: String,
     stacked: Boolean = false,
+    onCopy: (() -> Unit)? = null,
+    copyActionLabel: String? = null,
 ) {
     val colors = Palette.colors
     val displayValue = remember(value) { formatWrappablePathForDisplay(value) }
     val measurePolicy = remember(stacked) { infoKeyValMeasurePolicy(forceStacked = stacked) }
+    var copied by remember(value) { mutableStateOf(false) }
+
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1_500L)
+            copied = false
+        }
+    }
+
+    val rowModifier = if (onCopy != null) {
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(onClickLabel = copyActionLabel) {
+                onCopy()
+                copied = true
+            }
+            .padding(vertical = 2.dp)
+    } else {
+        Modifier.fillMaxWidth()
+    }
 
     Layout(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = rowModifier,
         content = {
             Text(
                 text = label,
                 style = KettuType.facts,
                 color = colors.ink3,
             )
-            Text(
-                text = displayValue,
-                style = KettuType.code.copy(fontSize = 12.5.sp, lineHeight = 18.sp),
-                color = colors.ink,
-            )
+            if (onCopy != null) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = displayValue,
+                        style = KettuType.code.copy(fontSize = 12.5.sp, lineHeight = 18.sp),
+                        color = colors.ink,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    KettuIconView(
+                        icon = if (copied) KettuIcon.Check else KettuIcon.Copy,
+                        size = 14.dp,
+                        tint = if (copied) colors.control else colors.ink3,
+                    )
+                }
+            } else {
+                Text(
+                    text = displayValue,
+                    style = KettuType.code.copy(fontSize = 12.5.sp, lineHeight = 18.sp),
+                    color = colors.ink,
+                )
+            }
         },
         measurePolicy = measurePolicy,
     )

@@ -19,7 +19,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -68,6 +68,7 @@ import sh.kettu.android.ui.common.KettuButton
 import sh.kettu.android.ui.common.KettuButtonStyle
 import sh.kettu.android.ui.common.KettuCard
 import sh.kettu.android.ui.common.KettuGlassStyle
+import sh.kettu.android.ui.common.LazyListKeyUtils
 import sh.kettu.android.ui.common.KettuMarkdown
 import sh.kettu.android.ui.common.KettuSwitch
 import sh.kettu.android.ui.common.KettuTag
@@ -430,6 +431,10 @@ private fun PluginListViewBody(
         }
     }
 
+    val filteredRowKeys = remember(filteredRows) {
+        LazyListKeyUtils.uniqueScopedKeys("row", filteredRows) { it.id }
+    }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
@@ -520,7 +525,7 @@ private fun PluginListViewBody(
                 }
             }
         } else {
-            items(filteredRows, key = { it.id }) { row ->
+            itemsIndexed(filteredRows, key = { idx, _ -> filteredRowKeys[idx] }) { _, row ->
                 PluginListRowCard(
                     row = row,
                     runningActionId = runningActionId,

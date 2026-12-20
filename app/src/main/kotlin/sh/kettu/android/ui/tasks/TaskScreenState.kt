@@ -1,12 +1,14 @@
 package sh.kettu.android.ui.tasks
 
 import sh.kettu.android.app.TaskRef
+import sh.kettu.android.ui.common.LazyListKeyUtils
 import sh.kettu.kit.model.RoundState
 import sh.kettu.kit.model.SessionSummary
 import sh.kettu.kit.model.StepState
 import sh.kettu.kit.model.TaskStatus
 import sh.kettu.kit.model.TaskSummary
 import sh.kettu.kit.model.TaskView
+import sh.kettu.kit.model.WorkflowStep
 
 /** View mode tabs on [TaskScreen]. */
 enum class TaskViewMode(val rawValue: String) {
@@ -295,6 +297,45 @@ class TaskScreenStateStore(
         const val DEFAULT_MAX_PERSISTED_VIEW_MODES = 64
         const val DEFAULT_MAX_IN_MEMORY_STATES = 64
         const val DEFAULT_MAX_CACHED_SNAPSHOTS = 16
+    }
+}
+
+/**
+ * Disjoint Compose `LazyColumn` key namespaces for `TaskTimelineContent`.
+ *
+ * Static sections live under `section:`, workflow steps under `step:`, and notes under `note:`
+ * so dynamic workflow step IDs (such as `"brief"`, `"deliverables"`, `"steps_head"`,
+ * `"notes_head"`, or duplicate step IDs) can never collide with sibling timeline items.
+ */
+internal object TaskTimelineKeys {
+    const val BRIEF = "section:brief"
+    const val DELIVERABLES = "section:deliverables"
+    const val STEPS_HEAD = "section:steps_head"
+    const val NOTES_HEAD = "section:notes_head"
+    const val BOTTOM_SPACER = "section:bottom_spacer"
+
+    fun stepKeys(steps: List<WorkflowStep>): List<String> =
+        LazyListKeyUtils.uniqueScopedKeys("step", steps) { it.id }
+
+    fun noteKey(index: Int): String = "note:$index"
+
+    /**
+     * Returns the exact ordered `LazyColumn` keys registered by `TaskTimelineContent` for [view].
+     */
+    fun allKeysFor(view: TaskView): List<String> = buildList {
+        add(BRIEF)
+        if (view.deliverables.orEmpty().isNotEmpty()) {
+            add(DELIVERABLES)
+        }
+        add(STEPS_HEAD)
+        addAll(stepKeys(view.workflow.steps))
+        if (view.notes.isNotEmpty()) {
+            add(NOTES_HEAD)
+            for (idx in view.notes.indices) {
+                add(noteKey(idx))
+            }
+        }
+        add(BOTTOM_SPACER)
     }
 }
 

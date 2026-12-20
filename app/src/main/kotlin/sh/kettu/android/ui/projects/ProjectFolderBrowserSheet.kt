@@ -70,6 +70,7 @@ import sh.kettu.android.ui.common.DotMatrix
 import sh.kettu.android.ui.common.KettuButton
 import sh.kettu.android.ui.common.KettuButtonStyle
 import sh.kettu.android.ui.common.KettuDialogTextField
+import sh.kettu.android.ui.common.LazyListKeyUtils
 import sh.kettu.android.ui.common.ModalBottomSheet
 import sh.kettu.android.ui.common.blockBottomSheetDrag
 import sh.kettu.android.ui.common.isFolderBrowserUnreadable
@@ -668,8 +669,8 @@ private fun ProjectFolderBrowserContent(
                             .alpha(if (loading) 0.55f else 1f),
                     ) {
                         items(
-                            items = listedDrives.orEmpty(),
-                            key = { it },
+                            items = LazyListKeyUtils.deduplicateByKey(listedDrives.orEmpty()) { it },
+                            key = { "drive:$it" },
                             contentType = { "drive" },
                         ) { drive ->
                             Row(
@@ -775,8 +776,8 @@ private fun ProjectFolderBrowserContent(
                             }
                         } else {
                             items(
-                                items = folderItems,
-                                key = { it.path },
+                                items = LazyListKeyUtils.deduplicateByKey(folderItems) { it.path },
+                                key = { "entry:${it.path}" },
                                 contentType = { "folder" },
                             ) { item ->
                                 ProjectFolderRow(

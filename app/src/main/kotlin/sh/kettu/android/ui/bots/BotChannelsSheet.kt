@@ -67,6 +67,7 @@ import sh.kettu.android.ui.common.DotMatrix
 import sh.kettu.android.ui.common.KettuButtonStyle
 import sh.kettu.android.ui.common.KettuCard
 import sh.kettu.android.ui.common.KettuSwitch
+import sh.kettu.android.ui.common.LazyListKeyUtils
 import sh.kettu.android.ui.common.ModalBottomSheet
 import sh.kettu.kit.model.BotChannelBinding
 import sh.kettu.kit.model.BotChannelConnectionState
@@ -185,7 +186,7 @@ fun BotChannelsSheet(
                     contentPadding = PaddingValues(bottom = 24.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    items(channels, key = { it.channelKey }) { channel ->
+                    items(LazyListKeyUtils.deduplicateByKey(channels) { it.channelKey }, key = { "channel:${it.channelKey}" }) { channel ->
                         val binding = liveBot.channels?.get(channel.channelKey) ?: BotChannelBinding()
                         val defaultBotName = channel.config.defaultBotId?.let { defId ->
                             hostState.bots.firstOrNull { it.id == defId }?.name

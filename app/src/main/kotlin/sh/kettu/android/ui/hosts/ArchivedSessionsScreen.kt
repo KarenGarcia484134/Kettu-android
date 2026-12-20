@@ -81,8 +81,10 @@ import sh.kettu.android.ui.common.LazyListKeyUtils
 import sh.kettu.android.ui.common.LocalDustCoordinator
 import sh.kettu.android.ui.common.DashedFolderMark
 import sh.kettu.android.ui.common.ProjectIconMark
+import sh.kettu.android.ui.common.SessionIdCopyActions
 import sh.kettu.android.ui.common.SwipeRevealRow
 import sh.kettu.android.ui.common.SwipeRowAction
+import sh.kettu.android.ui.common.copySessionIdToClipboard
 import sh.kettu.android.ui.common.dustAnchor
 import sh.kettu.android.ui.home.SessionAgentBubble
 import sh.kettu.android.ui.home.displayTitle
@@ -659,6 +661,9 @@ fun ArchivedSessionsRedesignScreen(
                                 },
                                 onRestore = { restoreSessions(listOf(summary.id)) },
                                 onDelete = { deletingOne = summary },
+                                onCopySessionId = SessionIdCopyActions.sessionIdToCopy(summary)?.let { sid ->
+                                    { copySessionIdToClipboard(context = context, app = app, sessionId = sid) }
+                                },
                                 onStartSelect = {
                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                     selecting = true
@@ -863,6 +868,7 @@ private fun ArchivedSessionRowItem(
     onTap: () -> Unit,
     onRestore: () -> Unit,
     onDelete: () -> Unit,
+    onCopySessionId: (() -> Unit)?,
     onStartSelect: () -> Unit,
 ) {
     val colors = Palette.colors
@@ -1054,6 +1060,16 @@ private fun ArchivedSessionRowItem(
                             onStartSelect()
                         },
                     )
+                    if (onCopySessionId != null) {
+                        DropdownMenuItem(
+                            text = { Text(KettuStrings.t("Copy session ID"), style = KettuType.rowTitle.copy(fontSize = 14.5.sp), color = colors.ink) },
+                            leadingIcon = { KettuIconView(icon = KettuIcon.Copy, size = 16.dp, tint = colors.ink) },
+                            onClick = {
+                                menuOpen = false
+                                onCopySessionId()
+                            },
+                        )
+                    }
                     HorizontalDivider(thickness = 0.5.dp, color = colors.line)
                     DropdownMenuItem(
                         text = { Text(KettuStrings.t("Delete…"), style = KettuType.rowTitle.copy(fontSize = 14.5.sp), color = colors.danger) },

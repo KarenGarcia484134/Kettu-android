@@ -27,6 +27,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -53,10 +54,11 @@ import sh.kettu.android.theme.KettuType
 import sh.kettu.android.theme.LocalLanguageVersion
 import sh.kettu.android.theme.Palette
 import sh.kettu.android.ui.common.DropdownMenu
-import sh.kettu.android.ui.common.HostLinkVisual
 import sh.kettu.android.ui.common.KettuButton
 import sh.kettu.android.ui.common.KettuButtonStyle
 import sh.kettu.android.ui.common.bottomSafeInsetPadding
+import sh.kettu.android.ui.common.collectKeyedHostStates
+import sh.kettu.android.ui.common.filterEffectiveOnlineHosts
 import sh.kettu.android.ui.session.SessionBackButton
 import sh.kettu.kit.client.answerBotChange
 import sh.kettu.kit.model.BotAvatar
@@ -90,7 +92,14 @@ fun NewBotScreen(
     val scope = rememberCoroutineScope()
     val appState by app.state.collectAsState()
 
-    val onlineHosts = appState.hosts.filter { it.state.collectAsState().value.effectiveLinkVisual() == HostLinkVisual.Online }
+    val allHostPairs = collectKeyedHostStates(appState.hosts)
+    val onlineHostPairs = remember(allHostPairs) {
+        filterEffectiveOnlineHosts(
+            hostStates = allHostPairs,
+            hostIdOf = HostModel::id,
+        )
+    }
+    val onlineHosts = remember(onlineHostPairs) { onlineHostPairs.map { it.first } }
     var selectedHostId by remember(initialHostId, onlineHosts.size) {
         mutableStateOf(
             initialHostId?.takeIf { id -> onlineHosts.any { it.id == id } }
@@ -99,10 +108,13 @@ fun NewBotScreen(
                 ?: appState.hosts.firstOrNull()?.id,
         )
     }
-    val host: HostModel? = remember(appState.hosts, selectedHostId) {
+    val host: HostModel? = remember(appState.hosts, onlineHosts, selectedHostId) {
         selectedHostId?.let { app.hostById(it) } ?: onlineHosts.firstOrNull()
     }
-    val hostState = host?.state?.collectAsState()?.value
+    val hostState = host?.let { target ->
+        allHostPairs.firstOrNull { it.first.id == target.id }?.second
+            ?: key(target.id, target.state) { target.state.collectAsState().value }
+    }
 
     LaunchedEffect(host?.id) {
         if (host != null && host.isOnline) {
@@ -337,8 +349,7 @@ fun NewBotScreen(
                                 onDismissRequest = { hostMenuOpen = false },
                                 containerColor = colors.raised,
                             ) {
-                                onlineHosts.forEach { candidate ->
-                                    val st = candidate.state.value
+                                onlineHostPairs.forEach { (candidate, st) ->
                                     DropdownMenuItem(
                                         text = { Text(st.name, style = KettuType.facts, color = colors.ink) },
                                         trailingIcon = if (candidate.id == host.id) {

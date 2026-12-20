@@ -338,10 +338,11 @@ class KettuAccount(
             val toPersist = mutex.withLock {
                 val kept = stored
                 if (checkingGen != generation || kept == null) return@withLock null
-                if (kept.account != reading.account) {
-                    val updated = kept.copy(account = reading.account)
+                val mergedAccount = mergeCheckedAccount(kept.account, reading)
+                if (kept.account != mergedAccount) {
+                    val updated = kept.copy(account = mergedAccount)
                     stored = updated
-                    setStatusLocked(AccountStatus.SignedIn(reading.account))
+                    setStatusLocked(AccountStatus.SignedIn(mergedAccount))
                     updated
                 } else if (dirtyStored) {
                     kept
@@ -769,6 +770,16 @@ class KettuAccount(
             }
             false
         }
+
+    private fun mergeCheckedAccount(previous: SignedInAccount, reading: AccountReading): SignedInAccount {
+        val incoming = reading.account
+        if (previous.profile.id != incoming.profile.id) return incoming
+        val mergedProfile = incoming.profile.copy(
+            name = if (reading.nameAuthoritative) incoming.profile.name else previous.profile.name,
+            avatarUrl = if (reading.avatarUrlAuthoritative) incoming.profile.avatarUrl else previous.profile.avatarUrl,
+        )
+        return if (mergedProfile == incoming.profile) incoming else incoming.copy(profile = mergedProfile)
+    }
 
     private fun keepLocked(tokens: TokenSet, account: SignedInAccount) {
         val kept = AccountStore.Stored(refreshToken = tokens.refreshToken, account = account)

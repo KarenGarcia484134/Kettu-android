@@ -1,8 +1,5 @@
 package sh.kettu.android.ui.home
 
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
 import android.net.Uri
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.foundation.BorderStroke
@@ -70,6 +67,9 @@ import sh.kettu.android.ui.common.KettuButton
 import sh.kettu.android.ui.common.KettuButtonStyle
 import sh.kettu.android.ui.common.KettuCard
 import sh.kettu.android.ui.common.ModalBottomSheet
+import sh.kettu.android.ui.common.SessionIdCopyActions
+import sh.kettu.android.ui.common.copyResumeCommandToClipboard
+import sh.kettu.android.ui.common.copySessionIdToClipboard
 import sh.kettu.android.ui.projects.ProjectRpcActions
 import sh.kettu.kit.client.runningWork
 import sh.kettu.kit.model.BotRequestStatus
@@ -119,10 +119,10 @@ internal fun archiveSessionWithUndo(
 }
 
 /**
- * Full iOS-parity session long-press menu (`HomeSessionMenu.swift`):
+ * Full session long-press menu:
  * Stop (while running), Pin/Unpin (top-level), Mark as read/unread, Rename…, Mute/Unmute
- * notifications, Fork, New sub-session, Pull request #N, Copy resume command, Archive
- * (or Archive all + Archive only this session), and Delete….
+ * notifications, Fork, New sub-session, Pull request #N, Copy resume command, Copy session ID,
+ * Archive (or Archive all + Archive only this session), and Delete….
  */
 @Composable
 internal fun ColumnScope.HomeSessionContextMenuItems(
@@ -146,8 +146,7 @@ internal fun ColumnScope.HomeSessionContextMenuItems(
     val isMuted = remember(host.cachedNotificationChoices.muted, session.id) {
         session.id in host.cachedNotificationChoices.muted
     }
-    val resumeCmd = remember(session) { ProjectRpcActions.resumeCommandOf(session) }
-    val pr = session.pr
+    val copyActions = remember(session) { SessionIdCopyActions.contextActionsFor(session) }
 
     if (session.isWorking) {
         DropdownMenuItem(
@@ -280,13 +279,15 @@ internal fun ColumnScope.HomeSessionContextMenuItems(
         },
     )
 
-    if (pr != null || resumeCmd != null) {
+    if (copyActions.hasAnyAction) {
         HorizontalDivider(thickness = 0.5.dp, color = colors.line)
-        if (pr != null) {
+        if (copyActions.hasPullRequest) {
+            val prUrl = copyActions.pullRequestUrl!!
+            val prNumber = copyActions.pullRequestNumber!!
             DropdownMenuItem(
                 text = {
                     Text(
-                        text = KettuStrings.tf("Pull request #%@", pr.number.toString()),
+                        text = KettuStrings.tf("Pull request #%@", prNumber.toString()),
                         style = KettuType.rowTitle.copy(fontSize = 14.5.sp),
                         color = colors.ink,
                     )
@@ -295,20 +296,30 @@ internal fun ColumnScope.HomeSessionContextMenuItems(
                 onClick = {
                     onDismiss()
                     runCatching {
-                        CustomTabsIntent.Builder().build().launchUrl(context, Uri.parse(pr.url))
+                        CustomTabsIntent.Builder().build().launchUrl(context, Uri.parse(prUrl))
                     }
                 },
             )
         }
-        if (resumeCmd != null) {
+        if (copyActions.hasCopyResumeCommand) {
+            val resumeCmd = copyActions.resumeCommand!!
             DropdownMenuItem(
                 text = { Text(KettuStrings.t("Copy resume command"), style = KettuType.rowTitle.copy(fontSize = 14.5.sp), color = colors.ink) },
                 leadingIcon = { KettuIconView(icon = KettuIcon.Terminal, size = 16.dp, tint = colors.ink) },
                 onClick = {
                     onDismiss()
-                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                    cm?.setPrimaryClip(ClipData.newPlainText("resume command", resumeCmd))
-                    app.showToast(KettuStrings.t("Copied"))
+                    copyResumeCommandToClipboard(context = context, app = app, resumeCommand = resumeCmd)
+                },
+            )
+        }
+        if (copyActions.hasCopySessionId) {
+            val copySessionId = copyActions.sessionId!!
+            DropdownMenuItem(
+                text = { Text(KettuStrings.t("Copy session ID"), style = KettuType.rowTitle.copy(fontSize = 14.5.sp), color = colors.ink) },
+                leadingIcon = { KettuIconView(icon = KettuIcon.Copy, size = 16.dp, tint = colors.ink) },
+                onClick = {
+                    onDismiss()
+                    copySessionIdToClipboard(context = context, app = app, sessionId = copySessionId)
                 },
             )
         }

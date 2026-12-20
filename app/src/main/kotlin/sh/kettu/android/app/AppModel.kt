@@ -27,7 +27,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -36,10 +39,10 @@ import sh.kettu.android.system.AndroidSecureStore
 import sh.kettu.android.system.ApkInstallController
 import sh.kettu.android.system.AppIconSwitcher
 import sh.kettu.android.system.AppLockController
-import sh.kettu.android.system.AppShortcutsController
 import sh.kettu.android.system.AppUpdateController
 import sh.kettu.android.system.CachedPendingApproval
 import sh.kettu.android.system.CrashReports
+import sh.kettu.android.system.KeepAlivePolicy
 import sh.kettu.android.system.KettuAppIcon
 import sh.kettu.android.system.KettuKeepAliveService
 import sh.kettu.android.system.KettuNotificationManager
@@ -58,19 +61,22 @@ import sh.kettu.android.theme.AppearanceMode
 import sh.kettu.android.theme.TextSizeStep
 import sh.kettu.android.theme.ThemeSoundManager
 import sh.kettu.android.theme.ThemeStore
+import sh.kettu.android.ui.common.AccountAvatarRegistry
 import sh.kettu.android.ui.common.KettuToast
 import sh.kettu.android.ui.common.SiteIconRegistry
+import sh.kettu.android.ui.common.isDecodableAvatarImage
 import sh.kettu.android.ui.files.FilePreviewKind
 import sh.kettu.android.ui.files.FilePreviewPreferencesBackend
 import sh.kettu.android.ui.files.FilePreviewPreferencesStore
 import sh.kettu.android.ui.requests.requestHeadline
 import sh.kettu.android.ui.tasks.TaskScreenStateBackend
 import sh.kettu.android.ui.tasks.TaskScreenStateStore
-import sh.kettu.android.widget.WidgetPlanAccount
-import sh.kettu.android.widget.WidgetPlanSnapshot
+import sh.kettu.android.widget.WidgetPlanHostInput
 import sh.kettu.android.widget.WidgetSessionItem
 import sh.kettu.android.widget.WidgetSessionsSnapshot
 import sh.kettu.android.widget.WidgetSnapshotStore
+import sh.kettu.android.widget.buildWidgetPlanHostInput
+import sh.kettu.kit.account.AccountAvatarStore
 import sh.kettu.kit.account.AccountClientInfo
 import sh.kettu.kit.account.AccountService
 import sh.kettu.kit.account.AccountServiceException
@@ -110,7 +116,6 @@ import sh.kettu.kit.model.KettuLink
 import sh.kettu.kit.model.ProviderImportLink
 import sh.kettu.kit.model.PermissionKind
 import sh.kettu.kit.model.PermissionRisk
-import sh.kettu.kit.model.PlanLimit
 import sh.kettu.kit.model.PlanLimitDisplayMode
 import sh.kettu.kit.model.RunningSendMode
 import sh.kettu.kit.model.SessionAttention
@@ -332,6 +337,17 @@ class AppModel(val context: Context) {
             fetch = SiteIconStore.okHttpFetcher(client = httpClient, validate = validator),
         )
     }
+    val accountAvatars: AccountAvatarStore = run {
+        val validator: (ByteArray) -> Boolean = ::isDecodableAvatarImage
+        // Stored under filesDir rather than cacheDir so OS cache cleaners or expired third-party
+        // HTTP Cache-Control headers never drop a signed-in user's avatar.
+        AccountAvatarStore(
+            folder = File(context.filesDir, "account_avatars"),
+            validate = validator,
+            scope = scope,
+            fetch = AccountAvatarStore.okHttpFetcher(validate = validator),
+        )
+    }
     val lock = AppLockController(context)
     val themeStore = ThemeStore.getInstance(context)
     val notifications = KettuNotificationManager(context, soundManager = themeStore.soundManager)
@@ -442,10 +458,28 @@ class AppModel(val context: Context) {
     private val liveDigestInFlightKeys = LinkedHashSet<String>()
     /** 记录各会话最新待审批请求的快捷操作载荷与可读摘要，供流体云展开卡片挂载快捷审批按钮。 */
     private val livePendingApprovalsByKey = java.util.concurrent.ConcurrentHashMap<String, LivePendingApproval>()
+    @Volatile
+    private var keepAliveManuallyStoppedInBackground: Boolean = false
+    private var keepAliveGraceTimerJob: Job? = null
+    /** True once visible host models have been populated from [knownHostStore] or demo fixtures. */
+    @Volatile
+    private var visibleHostsInitialized: Boolean = false
+
+    private data class PendingWidgetSync(
+        val sessionsSnapshot: WidgetSessionsSnapshot,
+        val visibleHostsInitialized: Boolean,
+        val planHosts: List<WidgetPlanHostInput>,
+        val planDisplayMode: String,
+    )
+
+    private val widgetSyncLock = Any()
+    private var pendingWidgetSync: PendingWidgetSync? = null
+    private var widgetSyncJob: Job? = null
 
     init {
         KettuStrings.currentLocale = _state.value.language
         SiteIconRegistry.attach(siteIcons)
+        AccountAvatarRegistry.attach(accountAvatars)
         // 启动阶段异步预热会话草稿到内存，避免点击会话转场首帧在主线程同步读盘
         drafts.warmUpAsync()
         crashReports.install()
@@ -555,6 +589,12 @@ class AppModel(val context: Context) {
             clearAllLiveDigests()
             liveUpdates.cancel()
         }
+        notifications.onKeepAlivePreferenceChanged = {
+            if (notifications.keepAliveInBackgroundEnabled) {
+                keepAliveManuallyStoppedInBackground = false
+            }
+            syncWidgetsAndLiveNotifications()
+        }
         KettuKeepAliveService.liveUpdateProvider = {
             liveUpdates.currentActiveNotification()
         }
@@ -562,6 +602,11 @@ class AppModel(val context: Context) {
             scope.launch {
                 liveUpdateReducer.dismissTransient(dismissedKey)
                 syncWidgetsAndLiveNotifications()
+            }
+        }
+        NotificationActionReceiver.onKeepAliveStoppedByUser = {
+            scope.launch {
+                onKeepAliveStoppedByUser()
             }
         }
         // 当用户切换「允许前需生物识别验证」开关时，立即同步刷新流体云展开卡上的「允许一次」按钮可见性
@@ -704,6 +749,14 @@ class AppModel(val context: Context) {
             }
         }
         scope.launch {
+            account.status
+                .map { (it as? AccountStatus.SignedIn)?.account?.profile?.avatarUrl }
+                .distinctUntilChanged()
+                .collectLatest { avatarUrl ->
+                    AccountAvatarRegistry.syncForUrl(avatarUrl)
+                }
+        }
+        scope.launch {
             initialRegionsReady.await()
             knownHostStore.hostsFlow.collect {
                 rebuildVisibleHosts()
@@ -780,6 +833,7 @@ class AppModel(val context: Context) {
                 otherAccountHostCount = otherCount,
             )
         }
+        visibleHostsInitialized = true
         syncOwnRelays((toRemove + removedHostIds).distinct())
         syncWidgetsAndLiveNotifications()
     }
@@ -828,10 +882,12 @@ class AppModel(val context: Context) {
         scope.launch(Dispatchers.IO) {
             runCatching { OkHttpRelaySocket.evictConnections() }
             runCatching { AccountService.evictConnections() }
+            runCatching { AccountAvatarStore.evictConnections() }
             runCatching { RelayRegionService.evictConnections() }
             runCatching { Discovery.evictConnections() }
             if (recoveredOrChanged) {
                 runCatching { regions.onNetworkRecovered() }
+                runCatching { refreshAccountAvatar(force = false, resetRetry = true, cancelInFlight = true) }
             }
         }
         scope.launch {
@@ -950,6 +1006,7 @@ class AppModel(val context: Context) {
             hostModels[linuxModel.id] = linuxModel
         }
 
+        visibleHostsInitialized = true
         _state.update {
             it.copy(
                 phase = AppPhase.Main,
@@ -1351,6 +1408,13 @@ class AppModel(val context: Context) {
     }
 
     /**
+     * Runs a user-triggered action (such as Undo or an optimistic inbox decision) on [AppModel]'s
+     * long-lived [SupervisorJob] scope so closing a detail sheet or leaving a screen cannot cancel
+     * the in-flight RPC.
+     */
+    internal fun launchPersistentAction(block: suspend () -> Unit): Job = scope.launch { block() }
+
+    /**
      * Shows a global toast whose action runs on [AppModel]'s long-lived scope so Undo and similar
      * actions still execute after the originating screen or dialog leaves composition.
      */
@@ -1363,7 +1427,7 @@ class AppModel(val context: Context) {
             message = message,
             actionLabel = actionLabel,
             onAction = {
-                scope.launch { onAction() }
+                launchPersistentAction(onAction)
             },
         )
     }
@@ -1856,6 +1920,9 @@ class AppModel(val context: Context) {
 
     /** Activity 回到可见态时调用：立即退出后台态并停止按需保活服务。 */
     fun onActivityStarted() {
+        keepAliveManuallyStoppedInBackground = false
+        keepAliveGraceTimerJob?.cancel()
+        keepAliveGraceTimerJob = null
         foregroundState.onActivityStarted()
         KettuKeepAliveService.stop(context)
         syncWidgetsAndLiveNotifications()
@@ -1863,6 +1930,9 @@ class AppModel(val context: Context) {
 
     /** Activity 回到前台时调用：确保保活已停、自动续装已获权的更新包，并复位手动关闭授权浏览器后挂起的登录态。 */
     fun onActivityResumed() {
+        keepAliveManuallyStoppedInBackground = false
+        keepAliveGraceTimerJob?.cancel()
+        keepAliveGraceTimerJob = null
         foregroundState.onActivityResumed()
         KettuKeepAliveService.stop(context)
         syncWidgetsAndLiveNotifications()
@@ -2264,6 +2334,9 @@ class AppModel(val context: Context) {
     }
 
     fun onEnterForeground() {
+        keepAliveManuallyStoppedInBackground = false
+        keepAliveGraceTimerJob?.cancel()
+        keepAliveGraceTimerJob = null
         foregroundState.onEnterForeground()
         KettuKeepAliveService.stop(context)
         lock.onEnterForeground()
@@ -2279,12 +2352,34 @@ class AppModel(val context: Context) {
         hostModels.values.forEach { it.onEnterForeground(forceRefresh = shouldReconcileLive) }
         syncWidgetsAndLiveNotifications()
         if (account.status.value is AccountStatus.SignedIn) {
-            scope.launch { account.check() }
+            scope.launch {
+                account.check()
+                refreshAccountAvatar(force = false, resetRetry = true)
+            }
             scope.launch {
                 regionsForegroundJob.join()
                 healOfflineHostsIfNeeded()
             }
         }
+    }
+
+    /**
+     * Retries or force-revalidates the signed-in account's avatar without discarding any valid
+     * durable cached image when the remote host is unreachable or rate-limited.
+     */
+    suspend fun refreshAccountAvatar(
+        force: Boolean = false,
+        resetRetry: Boolean = false,
+        cancelInFlight: Boolean = false,
+    ) {
+        val avatarUrl = (account.status.value as? AccountStatus.SignedIn)?.account?.profile?.avatarUrl
+        if (avatarUrl.isNullOrBlank()) return
+        AccountAvatarRegistry.refresh(
+            rawUrl = avatarUrl,
+            force = force,
+            resetRetry = resetRetry,
+            cancelInFlight = cancelInFlight,
+        )
     }
 
     fun onEnterBackground() {
@@ -2299,11 +2394,22 @@ class AppModel(val context: Context) {
         syncWidgetsAndLiveNotifications(allowKeepAliveStart = false)
     }
 
+    /** Invoked when the user taps Stop on the background keep-alive notification. */
+    internal fun onKeepAliveStoppedByUser() {
+        keepAliveManuallyStoppedInBackground = true
+        keepAliveGraceTimerJob?.cancel()
+        keepAliveGraceTimerJob = null
+        KettuKeepAliveService.stop(context)
+        syncWidgetsAndLiveNotifications(allowKeepAliveStart = false)
+    }
+
     /** Synchronizes Android Live Updates, on-demand keep-alive service, and Glance widgets. */
     fun syncWidgetsAndLiveNotifications(allowKeepAliveStart: Boolean = false) {
         val nowMs = System.currentTimeMillis()
         val allHosts = hostModels.values.toList()
         val appInForeground = foregroundState.isInForeground()
+        val keepAliveEnabled = notifications.keepAliveInBackgroundEnabled
+        val manuallyStopped = keepAliveManuallyStoppedInBackground
 
         val waitingSessions = allHosts.flatMap { h ->
             val hostState = h.state.value
@@ -2329,19 +2435,70 @@ class AppModel(val context: Context) {
                 }
                 .map { h to it }
         }
+        val keepAliveRunningSessions = allHosts.flatMap { h ->
+            val hostState = h.state.value
+            val archivedTaskIds = hostState.tasks.filter { it.archivedAt != null }.mapTo(HashSet()) { it.id }
+            hostState.sessions
+                .filter {
+                    (it.status.isRunning || it.status == SessionStatus.STARTING) &&
+                        it.prepared == null &&
+                        !hostState.isSessionArchived(it.id) &&
+                        it.task?.taskId !in archivedTaskIds
+                }
+                .map { h to it }
+        }
         val totalWaiting = waitingSessions.sumOf { it.second.permissionCount }
 
         // 仅允许已完成在线实时同步且未超断线宽限期的主机驱动后台保活与旧版等待横幅，防止冷启动离线缓存复活僵尸通知
-        fun isHostEligibleForLiveBackground(h: HostModel): Boolean {
-            if (!h.hasLiveListsSnapshot) return false
-            if (h.isOnline) return true
-            val disconnectedAt = h.state.value.disconnectedAtMs ?: return false
-            return nowMs - disconnectedAt < LiveUpdateReducer.OFFLINE_GRACE_MS
-        }
+        fun isHostEligibleForLiveBackground(h: HostModel): Boolean =
+            KeepAlivePolicy.isHostEligibleForBackgroundKeepAlive(
+                hasLiveListsSnapshot = h.hasLiveListsSnapshot,
+                isOnline = h.isOnline,
+                disconnectedAtMs = h.state.value.disconnectedAtMs,
+                nowMs = nowMs,
+            )
 
         val liveEligibleWaitingSessions = waitingSessions.filter { (h, _) -> isHostEligibleForLiveBackground(h) }
-        val liveEligibleRunningSessions = runningSessions.filter { (h, _) -> isHostEligibleForLiveBackground(h) }
+        val liveEligibleKeepAliveRunningSessions = keepAliveRunningSessions.filter { (h, _) -> isHostEligibleForLiveBackground(h) }
         val liveEligibleTotalWaiting = liveEligibleWaitingSessions.sumOf { it.second.permissionCount }
+
+        val keepAliveRunningCountByHost = liveEligibleKeepAliveRunningSessions.groupingBy { it.first.id }.eachCount()
+        val keepAliveWaitingCountByHost = HashMap<String, Int>()
+        for ((h, s) in liveEligibleWaitingSessions) {
+            keepAliveWaitingCountByHost[h.id] = (keepAliveWaitingCountByHost[h.id] ?: 0) + s.permissionCount
+        }
+        val offlineGraceTimestamps = ArrayList<Long>()
+        for (h in allHosts) {
+            val hostEligible = isHostEligibleForLiveBackground(h)
+            val hostKeepAlive = KeepAlivePolicy.shouldKeepHostConnectedInBackground(
+                featureEnabled = keepAliveEnabled,
+                hostRunningSessions = keepAliveRunningCountByHost[h.id] ?: 0,
+                hostWaitingRequests = keepAliveWaitingCountByHost[h.id] ?: 0,
+                hostEligible = hostEligible,
+                manuallyStopped = manuallyStopped,
+            )
+            h.setBackgroundKeepAlive(hostKeepAlive)
+            if (hostKeepAlive && !h.isOnline) {
+                h.state.value.disconnectedAtMs?.let { offlineGraceTimestamps.add(it) }
+            }
+        }
+        val nextGraceDelayMs = KeepAlivePolicy.nextOfflineGraceExpiryDelayMs(
+            featureEnabled = keepAliveEnabled,
+            manuallyStopped = manuallyStopped,
+            inBackground = !appInForeground,
+            offlineDisconnectedAtMs = offlineGraceTimestamps,
+            nowMs = nowMs,
+        )
+        keepAliveGraceTimerJob?.cancel()
+        keepAliveGraceTimerJob = if (nextGraceDelayMs != null) {
+            scope.launch {
+                delay(nextGraceDelayMs)
+                keepAliveGraceTimerJob = null
+                syncWidgetsAndLiveNotifications(allowKeepAliveStart = false)
+            }
+        } else {
+            null
+        }
 
         val snapshots = ArrayList<LiveSessionSnapshot>()
         val presentKeys = LinkedHashSet<String>()
@@ -2470,12 +2627,13 @@ class AppModel(val context: Context) {
         KettuKeepAliveService.sync(
             context = context,
             notificationsEnabled = notifications.enabled,
-            featureEnabled = notifications.keepAliveInBackgroundEnabled,
+            featureEnabled = keepAliveEnabled,
             hasNotificationPermission = notifications.hasPermission(),
             inBackground = !appInForeground,
             allowStart = allowKeepAliveStart,
-            runningSessions = liveEligibleRunningSessions.size,
+            runningSessions = liveEligibleKeepAliveRunningSessions.size,
             waitingRequests = liveEligibleTotalWaiting,
+            manuallyStopped = manuallyStopped,
         )
 
         val waitingTasks = allHosts.flatMap { h ->
@@ -2582,37 +2740,15 @@ class AppModel(val context: Context) {
                 taskWidgetItems.filterNot { it.waiting }
             ).take(3)
 
-        val planAccounts = allHosts
-            .flatMap { h -> h.state.value.agents.map { h to it } }
-            .filter { (_, agent) -> agent.limits.isNotEmpty() }
-            .take(4)
-            .map { (h, agent) ->
-                val resolved = sh.kettu.kit.model.WidgetWindowResolver.resolve(
-                    limits = agent.limits,
-                    selection = null,
-                    now = nowMs.toDouble(),
-                )
-                val primary = resolved.primaryWindow
-                val tightest = primary?.limit ?: agent.limits.maxByOrNull {
-                    if (it.state == PlanLimit.State.REACHED) 100.0 else (it.usedPercent ?: 0.0)
-                }
-                val usedPct = when {
-                    primary != null -> if (primary.reached) 100 else primary.percent.coerceIn(0, 100)
-                    tightest == null -> 0
-                    tightest.state == PlanLimit.State.REACHED -> 100
-                    else -> (tightest.usedPercent ?: 0.0).toInt().coerceIn(0, 100)
-                }
-                WidgetPlanAccount(
-                    name = agent.name,
-                    plan = agent.account?.tier ?: agent.account?.label.orEmpty(),
-                    windowLabel = tightest?.label ?: "Weekly",
-                    percent = usedPct,
-                    resetText = tightest?.resetsAt?.let { formatResetCountdown(it) }.orEmpty(),
-                    hostId = h.id,
-                    agentId = agent.id,
-                    limits = agent.limits,
-                )
-            }
+        val planHostInputs = allHosts.map { h ->
+            buildWidgetPlanHostInput(
+                hostId = h.id,
+                agents = h.state.value.agents,
+                authoritative = h.hasAuthoritativeAgents || h.isDeviceForgotten,
+                nowMs = nowMs,
+                formatResetCountdown = ::formatResetCountdown,
+            )
+        }
         val planDisplayMode = _state.value.planLimitDisplayMode.rawValue
         val hasPairedHosts = allHosts.isNotEmpty()
         val startOfTodayMs = java.util.Calendar.getInstance().apply {
@@ -2632,30 +2768,53 @@ class AppModel(val context: Context) {
             }
         }
         val combinedWaitingCount = totalWaiting + waitingTasks.size
-        scope.launch(Dispatchers.IO) {
-            AppShortcutsController.sync(
-                context = context,
-                waitingCount = combinedWaitingCount,
-                hasPairedHosts = hasPairedHosts,
-            )
-            WidgetSnapshotStore.saveSessions(
-                context,
-                WidgetSessionsSnapshot(
+        enqueueWidgetSync(
+            PendingWidgetSync(
+                sessionsSnapshot = WidgetSessionsSnapshot(
                     waitingCount = combinedWaitingCount,
                     runningCount = runningSessions.size + runningTasks.size,
                     topSessions = topItems,
                     hasPairedHosts = hasPairedHosts,
                     finishedToday = finishedToday,
                 ),
-            )
-            if (planAccounts.isNotEmpty()) {
-                WidgetSnapshotStore.savePlan(
-                    context,
-                    WidgetPlanSnapshot(
-                        accounts = planAccounts,
-                        displayMode = planDisplayMode,
-                    ),
-                )
+                visibleHostsInitialized = visibleHostsInitialized,
+                planHosts = planHostInputs,
+                planDisplayMode = planDisplayMode,
+            ),
+        )
+    }
+
+    /** Serializes widget snapshot writes on IO with latest-wins conflation so rapid syncs cannot reorder. */
+    private fun enqueueWidgetSync(pending: PendingWidgetSync) {
+        synchronized(widgetSyncLock) {
+            pendingWidgetSync = pending
+            if (widgetSyncJob?.isActive == true) return
+            widgetSyncJob = scope.launch(Dispatchers.IO) {
+                try {
+                    while (true) {
+                        val next = synchronized(widgetSyncLock) {
+                            val current = pendingWidgetSync
+                            pendingWidgetSync = null
+                            if (current == null) {
+                                widgetSyncJob = null
+                            }
+                            current
+                        } ?: break
+                        WidgetSnapshotStore.syncSnapshots(
+                            context = context,
+                            sessions = next.sessionsSnapshot,
+                            visibleHostsInitialized = next.visibleHostsInitialized,
+                            planHosts = next.planHosts,
+                            planDisplayMode = next.planDisplayMode,
+                        )
+                    }
+                } finally {
+                    synchronized(widgetSyncLock) {
+                        if (widgetSyncJob === coroutineContext[Job]) {
+                            widgetSyncJob = null
+                        }
+                    }
+                }
             }
         }
     }

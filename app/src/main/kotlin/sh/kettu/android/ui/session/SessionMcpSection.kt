@@ -35,13 +35,13 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -80,8 +80,9 @@ import sh.kettu.android.ui.hosts.HostBanner
 import sh.kettu.android.ui.marketplace.ReopenBrowserOutcome
 import sh.kettu.android.ui.marketplace.executeMarketOpenConnect
 import sh.kettu.android.ui.marketplace.extractOAuthDisplayDomain
+import sh.kettu.android.ui.marketplace.pendingLoginIdFor
+import sh.kettu.android.ui.marketplace.rememberPendingMcpLoginHandle
 import sh.kettu.kit.client.acceptSessionMcpTools
-import sh.kettu.kit.client.cancelConnect
 import sh.kettu.kit.client.marketConnect
 import sh.kettu.kit.client.marketConnections
 import sh.kettu.kit.client.marketplace
@@ -1904,6 +1905,17 @@ private fun SessionMcpSignInSheet(
     var hostOpenDegraded by remember(server.id) { mutableStateOf(false) }
     var error by remember(server.id) { mutableStateOf<String?>(null) }
 
+    val pendingLogin = rememberPendingMcpLoginHandle(
+        host = host,
+        loginId = pendingLoginIdFor(connectStart),
+    )
+    val latestPendingLogin by rememberUpdatedState(pendingLogin)
+
+    fun cancelAndDismiss() {
+        pendingLogin?.cancelIfPending()
+        onDismiss()
+    }
+
     fun beginConnect() {
         scope.launch {
             starting = true
@@ -1940,6 +1952,7 @@ private fun SessionMcpSignInSheet(
             if (change.serverId != server.id) return@collect
             when (val conn = change.connection) {
                 is MarketConnection.Connected -> {
+                    latestPendingLogin?.markCompleted()
                     onConnected()
                     onDismiss()
                 }
@@ -1951,19 +1964,8 @@ private fun SessionMcpSignInSheet(
         }
     }
 
-    DisposableEffect(connectStart) {
-        onDispose {
-            val activeLoginId = connectStart?.loginId
-            if (activeLoginId != null) {
-                scope.launch {
-                    runCatching { host.client.cancelConnect(activeLoginId) }
-                }
-            }
-        }
-    }
-
     ModalBottomSheet(
-        onDismissRequest = onDismiss,
+        onDismissRequest = ::cancelAndDismiss,
         sheetState = sheetState,
         containerColor = colors.card,
         shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp),
@@ -2004,7 +2006,7 @@ private fun SessionMcpSignInSheet(
                         KettuButton(
                             text = KettuStrings.t("Cancel"),
                             style = KettuButtonStyle.Subtle,
-                            onClick = onDismiss,
+                            onClick = ::cancelAndDismiss,
                         )
                         KettuButton(
                             text = if (isBrowserFlow) {
@@ -2036,7 +2038,7 @@ private fun SessionMcpSignInSheet(
                         KettuButton(
                             text = KettuStrings.t("Cancel"),
                             style = KettuButtonStyle.Subtle,
-                            onClick = onDismiss,
+                            onClick = ::cancelAndDismiss,
                         )
                         KettuButton(
                             text = KettuStrings.tf("Continue on %@", hostState.name),
@@ -2163,6 +2165,7 @@ private fun SessionMcpSignInSheet(
                                         ReopenBrowserOutcome.LoginNotFound -> {
                                             val conn = runCatching { host.client.marketConnections()[server.id] }.getOrNull()
                                             if (conn is MarketConnection.Connected) {
+                                                latestPendingLogin?.markCompleted()
                                                 onConnected()
                                                 onDismiss()
                                             } else {
@@ -2184,7 +2187,7 @@ private fun SessionMcpSignInSheet(
                             KettuButton(
                                 text = KettuStrings.t("Cancel"),
                                 style = KettuButtonStyle.Ghost,
-                                onClick = onDismiss,
+                                onClick = ::cancelAndDismiss,
                             )
                             KettuButton(
                                 text = KettuStrings.t("Copy sign-in link"),
@@ -2201,7 +2204,7 @@ private fun SessionMcpSignInSheet(
                             KettuButton(
                                 text = KettuStrings.t("Cancel"),
                                 style = KettuButtonStyle.Ghost,
-                                onClick = onDismiss,
+                                onClick = ::cancelAndDismiss,
                             )
                             KettuButton(
                                 text = KettuStrings.t("Copy sign-in link"),

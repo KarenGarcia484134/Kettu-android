@@ -858,6 +858,7 @@ internal fun HomeTreeSessionRow(
                     }
                 }
 
+                val showUnread = node.showsUnreadIndicator(expanded = false)
                 Column(
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(1.dp),
@@ -871,7 +872,7 @@ internal fun HomeTreeSessionRow(
                             text = node.title,
                             style = KettuType.rowTitle.copy(
                                 fontSize = 15.sp,
-                                fontWeight = if (node.isUnread) FontWeight.SemiBold else FontWeight.Normal,
+                                fontWeight = if (showUnread) FontWeight.SemiBold else FontWeight.Normal,
                             ),
                             color = colors.ink,
                             maxLines = 1,
@@ -1122,7 +1123,7 @@ private fun HomeTreeSessionTrailingStatus(
             }
         }
 
-        node.isUnread -> {
+        node.showsUnreadIndicator(expanded = false) -> {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),

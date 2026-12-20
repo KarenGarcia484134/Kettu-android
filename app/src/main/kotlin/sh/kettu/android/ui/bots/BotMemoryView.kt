@@ -66,6 +66,7 @@ import sh.kettu.android.ui.common.DropdownMenu
 import sh.kettu.android.ui.common.HostLinkVisual
 import sh.kettu.android.ui.common.KettuButton
 import sh.kettu.android.ui.common.KettuButtonStyle
+import sh.kettu.android.ui.common.LazyListKeyUtils
 import sh.kettu.android.ui.common.KettuTag
 import sh.kettu.android.ui.common.SwipeRevealRow
 import sh.kettu.android.ui.common.SwipeRowAction
@@ -327,7 +328,7 @@ fun BotMemoryView(
                     modifier = Modifier.padding(horizontal = 4.dp),
                 )
             }
-            items(proposals, key = { "prop_${it.id}" }) { prop ->
+            items(LazyListKeyUtils.deduplicateByKey(proposals) { it.id }, key = { "prop_${it.id}" }) { prop ->
                 BotMemoryProposalCard(
                     proposal = prop,
                     busy = answeringProposalId == prop.id,
@@ -499,7 +500,7 @@ fun BotMemoryView(
                         modifier = Modifier.padding(horizontal = 4.dp),
                     )
                 }
-                items(filteredEntries, key = { "mem_${it.id}" }) { entry ->
+                items(LazyListKeyUtils.deduplicateByKey(filteredEntries) { it.id }, key = { "mem_${it.id}" }) { entry ->
                     var menuOpen by remember(entry.id) { mutableStateOf(false) }
                     val cardShape = RoundedCornerShape(14.dp)
                     val entryCanEdit = isOnline && botStatus.canUpdate && !entry.isReadOnly

@@ -28,6 +28,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -97,13 +98,13 @@ import sh.kettu.kit.model.TaskNeed
 import sh.kettu.kit.model.TaskView
 import sh.kettu.kit.model.ThreadRequest
 import sh.kettu.kit.model.ToolContent
-import sh.kettu.kit.model.UserContent
 import sh.kettu.kit.model.agentInboxViewModeOf
 import sh.kettu.kit.model.isSafeAgentInboxUrl
 import sh.kettu.kit.model.resolveAgentInboxPrimary
 import sh.kettu.kit.model.resolveAgentInboxSentFeedback
 import sh.kettu.kit.model.resolvePermissionRisk
 import java.net.URI
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Single-layer Decision Desk detail stage covering all review item types:
@@ -130,12 +131,17 @@ internal fun OverviewDecisionStage(
     onBack: () -> Unit,
     onStep: (delta: Int) -> Unit,
     onNavigate: (AppRoute) -> Unit,
-    onShowToast: (message: String, undoLabel: String?, onUndo: (() -> Unit)?) -> Unit,
+    onShowToast: (message: String, undoLabel: String?, onUndo: (suspend () -> Unit)?) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colors = Palette.colors
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    val itemActive = remember(item.key) { AtomicBoolean(true) }
+    DisposableEffect(item.key) {
+        itemActive.set(true)
+        onDispose { itemActive.set(false) }
+    }
 
     if (!embeddedInSplit) {
         BackHandler(onBack = onBack)
@@ -295,23 +301,6 @@ internal fun OverviewDecisionStage(
         }
     }
 
-    fun sendUndoHoldOff(host: sh.kettu.android.app.HostModel, sid: String) {
-        scope.launch {
-            runCatching {
-                host.client.prompt(
-                    sessionId = sid,
-                    content = listOf(
-                        UserContent.Text(
-                            KettuStrings.t("Hold on — I undid my last approval. Pause before proceeding with that action and wait for my next instruction."),
-                        ),
-                    ),
-                )
-            }.onSuccess {
-                onShowToast(KettuStrings.t("Undone — asked the agent to hold off"), null, null)
-            }
-        }
-    }
-
     fun recordBlockingResolved(
         title: String,
         answerLabel: String,
@@ -398,12 +387,24 @@ internal fun OverviewDecisionStage(
                     onOpenSource = openSourceLabelAndAction.second,
                     onNavigate = onNavigate,
                     onResolved = { label, declined, undoSid ->
+                        val targetHost = item.host
+                        val targetActive = itemActive
+                        val shouldAutoBack = !embeddedInSplit && totalCount <= 1
                         recordBlockingResolved(row.title, label, declined)
-                        if (!embeddedInSplit && totalCount <= 1) onBack()
+                        if (shouldAutoBack && targetActive.get()) onBack()
+                        val onUndo: (suspend () -> Unit)? = undoSid?.let { sid ->
+                            {
+                                sendOverviewUndoHoldOff(
+                                    host = targetHost,
+                                    sessionId = sid,
+                                    onShowFeedback = { msg -> onShowToast(msg, null, null) },
+                                )
+                            }
+                        }
                         onShowToast(
                             label,
-                            if (undoSid != null) KettuStrings.t("Undo") else null,
-                            undoSid?.let { sid -> { sendUndoHoldOff(item.host, sid) } },
+                            if (onUndo != null) KettuStrings.t("Undo") else null,
+                            onUndo,
                         )
                     },
                 )
@@ -461,26 +462,44 @@ internal fun OverviewDecisionStage(
                         },
                         onAnswerPermission = { decision, payload, answerLabel, declined ->
                             val sid = item.entry.sessionId ?: return@PermissionStickyDock
-                            val fullPayload = if (draftNote.isNotBlank()) {
-                                payload + ("note" to draftNote.trim())
+                            val targetHost = item.host
+                            val targetTitle = row.title
+                            val targetActive = itemActive
+                            val noteSnapshot = draftNote
+                            val shouldAutoBack = !embeddedInSplit && totalCount <= 1
+                            val fullPayload = if (noteSnapshot.isNotBlank()) {
+                                payload + ("note" to noteSnapshot.trim())
                             } else {
                                 payload
                             }
-                            item.host.answers.answer(
+                            targetHost.answers.answer(
                                 sessionId = sid,
                                 request = req,
                                 decision = decision,
                                 payload = fullPayload,
                                 onAnswered = {
-                                    app.requests.invalidateSession(item.host.id, sid)
-                                    item.host.scheduleRefresh()
-                                    recordBlockingResolved(row.title, answerLabel, declined, draftNote)
-                                    draftNote = ""
-                                    if (!embeddedInSplit && totalCount <= 1) onBack()
+                                    app.requests.invalidateSession(targetHost.id, sid)
+                                    targetHost.scheduleRefresh()
+                                    recordBlockingResolved(targetTitle, answerLabel, declined, noteSnapshot)
+                                    if (targetActive.get()) {
+                                        draftNote = ""
+                                        if (shouldAutoBack) onBack()
+                                    }
+                                    val onUndo: (suspend () -> Unit)? = if (!declined) {
+                                        {
+                                            sendOverviewUndoHoldOff(
+                                                host = targetHost,
+                                                sessionId = sid,
+                                                onShowFeedback = { msg -> onShowToast(msg, null, null) },
+                                            )
+                                        }
+                                    } else {
+                                        null
+                                    }
                                     onShowToast(
                                         answerLabel,
-                                        if (!declined) KettuStrings.t("Undo") else null,
-                                        if (!declined) ({ sendUndoHoldOff(item.host, sid) }) else null,
+                                        if (onUndo != null) KettuStrings.t("Undo") else null,
+                                        onUndo,
                                     )
                                 },
                             )
@@ -498,40 +517,58 @@ internal fun OverviewDecisionStage(
                         },
                         onApprove = {
                             val sid = item.entry.sessionId ?: return@PlanApprovalStickyDock
+                            val targetHost = item.host
+                            val targetTitle = row.title
+                            val targetActive = itemActive
+                            val shouldAutoBack = !embeddedInSplit && totalCount <= 1
                             val noteText = draftNote.trim().takeIf { it.isNotEmpty() }
                             val payload = if (noteText != null) mapOf<String, Any?>("note" to noteText) else emptyMap()
-                            item.host.answers.answer(
+                            targetHost.answers.answer(
                                 sessionId = sid,
                                 request = req,
                                 decision = "approve",
                                 payload = payload,
                                 onAnswered = {
-                                    app.requests.invalidateSession(item.host.id, sid)
-                                    item.host.scheduleRefresh()
+                                    app.requests.invalidateSession(targetHost.id, sid)
+                                    targetHost.scheduleRefresh()
                                     val label = KettuStrings.t("Approve plan")
-                                    recordBlockingResolved(row.title, label, declined = false, note = noteText)
-                                    draftNote = ""
-                                    if (!embeddedInSplit && totalCount <= 1) onBack()
-                                    onShowToast(label, KettuStrings.t("Undo")) { sendUndoHoldOff(item.host, sid) }
+                                    recordBlockingResolved(targetTitle, label, declined = false, note = noteText)
+                                    if (targetActive.get()) {
+                                        draftNote = ""
+                                        if (shouldAutoBack) onBack()
+                                    }
+                                    onShowToast(label, KettuStrings.t("Undo")) {
+                                        sendOverviewUndoHoldOff(
+                                            host = targetHost,
+                                            sessionId = sid,
+                                            onShowFeedback = { msg -> onShowToast(msg, null, null) },
+                                        )
+                                    }
                                 },
                             )
                         },
                         onRequestChanges = {
                             val sid = item.entry.sessionId ?: return@PlanApprovalStickyDock
+                            val targetHost = item.host
+                            val targetTitle = row.title
+                            val targetActive = itemActive
+                            val shouldAutoBack = !embeddedInSplit && totalCount <= 1
                             val noteText = draftNote.trim().takeIf { it.isNotEmpty() }
                             val payload = if (noteText != null) mapOf<String, Any?>("note" to noteText) else emptyMap()
-                            item.host.answers.answer(
+                            targetHost.answers.answer(
                                 sessionId = sid,
                                 request = req,
                                 decision = "revise",
                                 payload = payload,
                                 onAnswered = {
-                                    app.requests.invalidateSession(item.host.id, sid)
-                                    item.host.scheduleRefresh()
+                                    app.requests.invalidateSession(targetHost.id, sid)
+                                    targetHost.scheduleRefresh()
                                     val label = KettuStrings.t("Request changes")
-                                    recordBlockingResolved(row.title, label, declined = true, note = noteText)
-                                    draftNote = ""
-                                    if (!embeddedInSplit && totalCount <= 1) onBack()
+                                    recordBlockingResolved(targetTitle, label, declined = true, note = noteText)
+                                    if (targetActive.get()) {
+                                        draftNote = ""
+                                        if (shouldAutoBack) onBack()
+                                    }
                                     onShowToast(label, null, null)
                                 },
                             )
@@ -628,35 +665,41 @@ internal fun OverviewDecisionStage(
                     if (busy || !connected) return@AgentInboxStickyDock
                     busy = true
                     inlineError = null
-                    scope.launch {
-                        val res = app.agentInbox.archive(item.host, item.item.id)
-                        busy = false
-                        res.onSuccess {
-                            if (!embeddedInSplit && totalCount <= 1) onBack()
-                            onShowToast(KettuStrings.t("Archived"), KettuStrings.t("Undo")) {
-                                scope.launch { app.agentInbox.reopen(item.host, item.item.id) }
-                            }
-                        }.onFailure { err ->
-                            inlineError = err.message
-                        }
-                    }
+                    val targetHost = item.host
+                    val targetItemId = item.item.id
+                    val targetActive = itemActive
+                    launchOverviewInboxDecision(
+                        launchAction = app::launchPersistentAction,
+                        perform = { app.agentInbox.archive(targetHost, targetItemId) },
+                        reopen = { app.agentInbox.reopen(targetHost, targetItemId) },
+                        successMessage = KettuStrings.t("Archived"),
+                        shouldAutoBack = !embeddedInSplit && totalCount <= 1,
+                        isStageStillActive = { targetActive.get() },
+                        onSettled = { busy = false },
+                        onAutoBack = onBack,
+                        onInlineError = { inlineError = it },
+                        onShowToast = onShowToast,
+                    )
                 },
                 onDecline = {
                     if (busy || !connected) return@AgentInboxStickyDock
                     busy = true
                     inlineError = null
-                    scope.launch {
-                        val res = app.agentInbox.answer(item.host, item.item.id, AgentInboxAnswer.Decline)
-                        busy = false
-                        res.onSuccess {
-                            if (!embeddedInSplit && totalCount <= 1) onBack()
-                            onShowToast(KettuStrings.t("Declined"), KettuStrings.t("Undo")) {
-                                scope.launch { app.agentInbox.reopen(item.host, item.item.id) }
-                            }
-                        }.onFailure { err ->
-                            inlineError = err.message
-                        }
-                    }
+                    val targetHost = item.host
+                    val targetItemId = item.item.id
+                    val targetActive = itemActive
+                    launchOverviewInboxDecision(
+                        launchAction = app::launchPersistentAction,
+                        perform = { app.agentInbox.answer(targetHost, targetItemId, AgentInboxAnswer.Decline) },
+                        reopen = { app.agentInbox.reopen(targetHost, targetItemId) },
+                        successMessage = KettuStrings.t("Declined"),
+                        shouldAutoBack = !embeddedInSplit && totalCount <= 1,
+                        isStageStillActive = { targetActive.get() },
+                        onSettled = { busy = false },
+                        onAutoBack = onBack,
+                        onInlineError = { inlineError = it },
+                        onShowToast = onShowToast,
+                    )
                 },
                 onPrimary = {
                     val resolution = resolveAgentInboxPrimary(item.item, selectedOptionId, draftNote)
@@ -672,30 +715,35 @@ internal fun OverviewDecisionStage(
                     if (busy || !connected) return@AgentInboxStickyDock
                     busy = true
                     inlineError = null
-                    scope.launch {
-                        val res = if (answer is AgentInboxAnswer.Archive) {
-                            app.agentInbox.archive(item.host, item.item.id)
-                        } else {
-                            app.agentInbox.answer(item.host, item.item.id, answer)
-                        }
-                        busy = false
-                        res.onSuccess {
-                            val feedback = resolveAgentInboxSentFeedback(item.item, answer)
-                            val toastText = when (feedback) {
-                                AgentInboxSentFeedback.SENT -> KettuStrings.t("Sent — it'll take it from here")
-                                AgentInboxSentFeedback.ARCHIVED -> KettuStrings.t("Archived")
-                                AgentInboxSentFeedback.KEPT_DEFAULT -> KettuStrings.t("Kept the default")
-                                AgentInboxSentFeedback.DECLINED -> KettuStrings.t("Declined")
-                            }
-                            draftNote = ""
-                            if (!embeddedInSplit && totalCount <= 1) onBack()
-                            onShowToast(toastText, KettuStrings.t("Undo")) {
-                                scope.launch { app.agentInbox.reopen(item.host, item.item.id) }
-                            }
-                        }.onFailure { err ->
-                            inlineError = err.message
-                        }
+                    val targetHost = item.host
+                    val targetItem = item.item
+                    val targetActive = itemActive
+                    val feedback = resolveAgentInboxSentFeedback(targetItem, answer)
+                    val toastText = when (feedback) {
+                        AgentInboxSentFeedback.SENT -> KettuStrings.t("Sent — it'll take it from here")
+                        AgentInboxSentFeedback.ARCHIVED -> KettuStrings.t("Archived")
+                        AgentInboxSentFeedback.KEPT_DEFAULT -> KettuStrings.t("Kept the default")
+                        AgentInboxSentFeedback.DECLINED -> KettuStrings.t("Declined")
                     }
+                    launchOverviewInboxDecision(
+                        launchAction = app::launchPersistentAction,
+                        perform = {
+                            if (answer is AgentInboxAnswer.Archive) {
+                                app.agentInbox.archive(targetHost, targetItem.id)
+                            } else {
+                                app.agentInbox.answer(targetHost, targetItem.id, answer)
+                            }
+                        },
+                        reopen = { app.agentInbox.reopen(targetHost, targetItem.id) },
+                        successMessage = toastText,
+                        shouldAutoBack = !embeddedInSplit && totalCount <= 1,
+                        isStageStillActive = { targetActive.get() },
+                        onSettled = { busy = false },
+                        onSuccessLocalCleanup = { draftNote = "" },
+                        onAutoBack = onBack,
+                        onInlineError = { inlineError = it },
+                        onShowToast = onShowToast,
+                    )
                 },
             )
         }

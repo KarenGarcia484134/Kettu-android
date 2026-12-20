@@ -76,6 +76,7 @@ import sh.kettu.android.theme.Palette
 import sh.kettu.android.ui.common.HostLinkVisual
 import sh.kettu.android.ui.common.KettuCard
 import sh.kettu.android.ui.common.KettuSwitch
+import sh.kettu.android.ui.common.collectKeyedHostStates
 import sh.kettu.android.ui.home.formatShortAgo
 import sh.kettu.android.ui.settings.SettingsTopBar
 import sh.kettu.kit.model.BotAvatar
@@ -152,7 +153,7 @@ fun BotsListScreen(
     val colors = Palette.colors
     val haptic = LocalHapticFeedback.current
 
-    val allHostPairs = appState.hosts.map { it to it.state.collectAsState().value }
+    val allHostPairs = collectKeyedHostStates(appState.hosts)
     val scopedHostPairs = remember(allHostPairs, appState.hostFilter, isTabRoot) {
         val filterId = if (isTabRoot) appState.hostFilter else null
         if (filterId == null) allHostPairs else allHostPairs.filter { it.first.id == filterId }

@@ -27,6 +27,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -35,18 +36,26 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -67,6 +76,7 @@ import sh.kettu.android.theme.KettuType
 import sh.kettu.android.theme.Palette
 import sh.kettu.android.theme.tabular
 import sh.kettu.android.ui.bots.BotAvatarView
+import sh.kettu.android.ui.common.AlertDialog
 import sh.kettu.android.ui.common.HostLinkVisual
 import sh.kettu.android.ui.common.KettuButton
 import sh.kettu.android.ui.common.KettuButtonStyle
@@ -119,9 +129,49 @@ internal fun OverviewPanoramaView(
 
     var jobFilter by remember { mutableStateOf<OverviewLiveJobKind?>(null) }
     var busyJobId by remember { mutableStateOf<String?>(null) }
+    var workflowCancelState by remember { mutableStateOf(PanoramaWorkflowCancelState()) }
     var runningRoutineId by remember { mutableStateOf<String?>(null) }
     var pendingPrUrl by remember { mutableStateOf<String?>(null) }
     var recentArtifacts by remember { mutableStateOf<List<Pair<String, ArtifactSummary>>>(emptyList()) }
+
+    val latestLiveJobs by rememberUpdatedState(liveJobs)
+    val latestScopedHosts by rememberUpdatedState(scopedHosts)
+    val latestOnShowToast by rememberUpdatedState(onShowToast)
+    val latestBusyJobId by rememberUpdatedState(busyJobId)
+    val liveJobCancelCandidates = remember(liveJobs) {
+        liveJobs.map { it.toWorkflowCancelCandidate() }
+    }
+    val latestCancelCandidates by rememberUpdatedState(liveJobCancelCandidates)
+
+    val workflowCancelCoordinator = remember {
+        PanoramaWorkflowCancelCoordinator(
+            cancelTask = { hostId, taskId ->
+                val host = latestLiveJobs.firstOrNull {
+                    it.kind == OverviewLiveJobKind.Workflow &&
+                        it.host.id == hostId &&
+                        (it.taskId ?: it.targetId) == taskId
+                }?.host ?: latestScopedHosts.firstOrNull { it.first.id == hostId }?.first
+                    ?: throw IllegalStateException(KettuStrings.t("Failed to cancel"))
+                host.client.cancelTask(taskId)
+                host.scheduleRefresh()
+            },
+            onCancelled = { target ->
+                val label = target.title.ifBlank { KettuStrings.t("Workflow") }
+                latestOnShowToast(KettuStrings.tf("Cancelled \"%@\"", label))
+            },
+            onError = { err ->
+                latestOnShowToast(err.message?.takeIf { it.isNotBlank() } ?: KettuStrings.t("Failed to cancel"))
+            },
+            isBusyExternally = { latestBusyJobId != null },
+            onStateChanged = { next -> workflowCancelState = next },
+        )
+    }
+
+    LaunchedEffect(liveJobCancelCandidates) {
+        workflowCancelCoordinator.reconcile(liveJobCancelCandidates)
+    }
+
+    val activeBusyJobId = busyJobId ?: workflowCancelState.inFlightJobId
 
     // Tick every second only when there are actively running/waiting jobs.
     var tickNowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
@@ -317,7 +367,7 @@ internal fun OverviewPanoramaView(
                     allJobs = liveJobs,
                     filteredJobs = filteredLiveJobs,
                     selectedFilter = jobFilter,
-                    busyJobId = busyJobId,
+                    busyJobId = activeBusyJobId,
                     tickNowMs = tickNowMs,
                     showHost = scopedHosts.size > 1 && effectiveHostFilter == null,
                     onSelectFilter = { jobFilter = it },
@@ -344,35 +394,55 @@ internal fun OverviewPanoramaView(
                             }
                         }
                     },
+                    onCancelWorkflow = { job ->
+                        workflowCancelCoordinator.requestCancel(job.toWorkflowCancelCandidate())
+                    },
                     onStopJob = { job ->
-                        if (busyJobId != null) return@PanoramaLiveWorkSection
+                        if (job.kind == OverviewLiveJobKind.Workflow) {
+                            workflowCancelCoordinator.requestCancel(job.toWorkflowCancelCandidate())
+                            return@PanoramaLiveWorkSection
+                        }
+                        if (activeBusyJobId != null) return@PanoramaLiveWorkSection
                         busyJobId = job.id
                         scope.launch {
-                            runCatching {
+                            try {
                                 when (job.kind) {
-                                    OverviewLiveJobKind.Workflow -> job.host.client.cancelTask(job.targetId)
-                                    OverviewLiveJobKind.Routine -> job.runId?.let { job.host.client.cancelRun(it) }
-                                    OverviewLiveJobKind.Bot, OverviewLiveJobKind.Session ->
-                                        job.sessionId?.let { job.host.client.cancel(it) }
+                                    OverviewLiveJobKind.Workflow -> return@launch
+                                    OverviewLiveJobKind.Routine -> {
+                                        val runId = job.runId ?: return@launch
+                                        job.host.client.cancelRun(runId)
+                                    }
+                                    OverviewLiveJobKind.Bot, OverviewLiveJobKind.Session -> {
+                                        val sid = job.sessionId ?: return@launch
+                                        job.host.client.cancel(sid)
+                                    }
                                 }
-                            }.onSuccess {
                                 job.host.scheduleRefresh()
                                 onShowToast(KettuStrings.tf("Stopped \"%@\"", job.title))
-                            }.onFailure { err ->
-                                err.message?.let(onShowToast)
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (err: Throwable) {
+                                onShowToast(err.message?.takeIf { it.isNotBlank() } ?: KettuStrings.t("Failed to cancel"))
+                            } finally {
+                                busyJobId = null
                             }
-                            busyJobId = null
                         }
                     },
                     onResumeJob = { job ->
                         val sid = job.sessionId ?: return@PanoramaLiveWorkSection
-                        if (busyJobId != null) return@PanoramaLiveWorkSection
+                        if (activeBusyJobId != null) return@PanoramaLiveWorkSection
                         busyJobId = job.id
                         scope.launch {
-                            runCatching { job.host.client.resumeInterrupted(sid) }
-                                .onSuccess { job.host.scheduleRefresh() }
-                                .onFailure { err -> err.message?.let(onShowToast) }
-                            busyJobId = null
+                            try {
+                                job.host.client.resumeInterrupted(sid)
+                                job.host.scheduleRefresh()
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (err: Throwable) {
+                                err.message?.takeIf { it.isNotBlank() }?.let(onShowToast)
+                            } finally {
+                                busyJobId = null
+                            }
                         }
                     },
                 )
@@ -474,6 +544,18 @@ internal fun OverviewPanoramaView(
         }
     }
 
+    workflowCancelState.pending?.let { pending ->
+        PanoramaCancelWorkflowDialog(
+            pending = pending,
+            onDismiss = { workflowCancelCoordinator.dismiss() },
+            onConfirm = {
+                scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                    workflowCancelCoordinator.confirm(latestCancelCandidates)
+                }
+            },
+        )
+    }
+
     pendingPrUrl?.let { url ->
         LinkConfirmationDialog(
             url = url,
@@ -486,6 +568,70 @@ internal fun OverviewPanoramaView(
             onDismiss = { pendingPrUrl = null },
         )
     }
+}
+
+@Composable
+private fun PanoramaCancelWorkflowDialog(
+    pending: PendingWorkflowCancel,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    val colors = Palette.colors
+    val keepRunningFocusRequester = remember { FocusRequester() }
+    val displayTitle = pending.title.ifBlank { KettuStrings.t("Workflow") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = colors.card,
+        title = {
+            Text(
+                text = KettuStrings.tf("Cancel “%@”?", displayTitle),
+                style = KettuType.navTitle,
+                color = colors.ink,
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = KettuStrings.t("Cancelling permanently ends this workflow task and can't be resumed."),
+                    style = KettuType.body,
+                    color = colors.ink2,
+                )
+                Text(
+                    text = if (pending.hasBranch) {
+                        KettuStrings.t("The steps at work stop. Their sessions, the task's worktree and its branch stay.")
+                    } else {
+                        KettuStrings.t("The steps at work stop. Their sessions stay, so you can read what was done.")
+                    },
+                    style = KettuType.body,
+                    color = colors.ink3,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onConfirm) {
+                Text(
+                    text = KettuStrings.t("Cancel task"),
+                    color = colors.dangerStrong,
+                )
+            }
+        },
+        dismissButton = {
+            LaunchedEffect(pending.jobId) {
+                withFrameNanos { }
+                runCatching { keepRunningFocusRequester.requestFocus() }
+            }
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.focusRequester(keepRunningFocusRequester),
+            ) {
+                Text(
+                    text = KettuStrings.t("Keep running"),
+                    color = colors.ink,
+                )
+            }
+        },
+    )
 }
 
 // ============================================================================
@@ -875,6 +1021,7 @@ private fun PanoramaLiveWorkSection(
     onSelectFilter: (OverviewLiveJobKind?) -> Unit,
     onNewSession: () -> Unit,
     onOpenJob: (OverviewLiveJob) -> Unit,
+    onCancelWorkflow: (OverviewLiveJob) -> Unit,
     onStopJob: (OverviewLiveJob) -> Unit,
     onResumeJob: (OverviewLiveJob) -> Unit,
 ) {
@@ -1000,9 +1147,11 @@ private fun PanoramaLiveWorkSection(
                     PanoramaLiveJobRow(
                         job = job,
                         busy = busyJobId == job.id,
+                        anyBusy = busyJobId != null,
                         tickNowMs = tickNowMs,
                         showHost = showHost,
                         onOpen = { onOpenJob(job) },
+                        onCancelWorkflow = { onCancelWorkflow(job) },
                         onStop = { onStopJob(job) },
                         onResume = { onResumeJob(job) },
                     )
@@ -1016,9 +1165,11 @@ private fun PanoramaLiveWorkSection(
 private fun PanoramaLiveJobRow(
     job: OverviewLiveJob,
     busy: Boolean,
+    anyBusy: Boolean,
     tickNowMs: Long,
     showHost: Boolean,
     onOpen: () -> Unit,
+    onCancelWorkflow: () -> Unit,
     onStop: () -> Unit,
     onResume: () -> Unit,
 ) {
@@ -1108,22 +1259,42 @@ private fun PanoramaLiveJobRow(
             }
         }
 
-        if (job.canResume) {
-            KettuButton(
-                text = KettuStrings.t("Resume"),
-                style = KettuButtonStyle.Subtle,
-                compact = true,
-                enabled = !busy,
-                onClick = onResume,
-            )
-        } else if (job.canStop) {
-            KettuButton(
-                text = KettuStrings.t("Stop"),
-                style = KettuButtonStyle.Subtle,
-                compact = true,
-                enabled = !busy,
-                onClick = onStop,
-            )
+        when (resolvePanoramaLiveJobRowAction(job)) {
+            PanoramaLiveJobRowAction.Resume -> {
+                KettuButton(
+                    text = KettuStrings.t("Resume"),
+                    style = KettuButtonStyle.Subtle,
+                    compact = true,
+                    enabled = !anyBusy || busy,
+                    loading = busy,
+                    onClick = onResume,
+                )
+            }
+            PanoramaLiveJobRowAction.CancelWorkflow -> {
+                val label = job.title.ifBlank { KettuStrings.t("Workflow") }
+                KettuButton(
+                    text = KettuStrings.t("Cancel"),
+                    style = KettuButtonStyle.Danger,
+                    compact = true,
+                    enabled = !anyBusy || busy,
+                    loading = busy,
+                    onClick = onCancelWorkflow,
+                    modifier = Modifier.semantics {
+                        contentDescription = KettuStrings.tf("Cancel %@", label)
+                    },
+                )
+            }
+            PanoramaLiveJobRowAction.Stop -> {
+                KettuButton(
+                    text = KettuStrings.t("Stop"),
+                    style = KettuButtonStyle.Subtle,
+                    compact = true,
+                    enabled = !anyBusy || busy,
+                    loading = busy,
+                    onClick = onStop,
+                )
+            }
+            PanoramaLiveJobRowAction.None -> Unit
         }
     }
 }

@@ -136,6 +136,7 @@ import sh.kettu.android.ui.common.AlertDialog
 import sh.kettu.android.ui.common.AllowLandscapeEffect
 import sh.kettu.android.ui.common.DotMatrix
 import sh.kettu.android.ui.common.DropdownMenu
+import sh.kettu.android.ui.common.LazyListKeyUtils
 import sh.kettu.android.ui.common.KettuButton
 import sh.kettu.android.ui.common.KettuButtonStyle
 import sh.kettu.android.ui.common.KettuCard
@@ -624,6 +625,15 @@ fun ArtifactViewerScreen(
         }
     }
 
+    val exportKind: ArtifactKind? = when (payload) {
+        is ViewerPayload.Document -> ArtifactKind.DOCUMENT
+        is ViewerPayload.Slides -> ArtifactKind.SLIDES
+        is ViewerPayload.Sheet -> ArtifactKind.SHEET
+        is ViewerPayload.Board -> ArtifactKind.CANVAS
+        is ViewerPayload.Page -> if (summary?.kind == ArtifactKind.CANVAS) ArtifactKind.CANVAS else ArtifactKind.WEB
+        is ViewerPayload.Unreadable, null -> summary?.kind
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -638,6 +648,7 @@ fun ArtifactViewerScreen(
             viewingEarlier = viewingEarlier,
             payload = payload,
             summary = summary,
+            exportKind = exportKind,
             desktopView = desktopView,
             showDocumentSource = showDocumentSource,
             activeSheet = activeSheet,
@@ -672,7 +683,8 @@ fun ArtifactViewerScreen(
                 app.showToast(KettuStrings.t("Copied link"))
             },
             onExportFormat = { fmt ->
-                if (!exporting) {
+                val targetKind = exportKind
+                if (!exporting && targetKind != null) {
                     exporting = true
                     scope.launch {
                         exportAndShareArtifact(
@@ -681,7 +693,11 @@ fun ArtifactViewerScreen(
                             artifactId = artifactId,
                             title = titleText,
                             version = shownVersion,
+                            kind = targetKind,
                             format = fmt,
+                            entryPath = (payload as? ViewerPayload.Page)?.entryPath ?: ArtifactPaths.ENTRY,
+                            runtimeScript = runtimeScript,
+                            fileCache = fileCache,
                         ).onFailure { err ->
                             app.showToast(err.message ?: KettuStrings.t("Failed"))
                         }
@@ -987,6 +1003,7 @@ private fun ArtifactViewerTopBar(
     viewingEarlier: Boolean,
     payload: ViewerPayload?,
     summary: ArtifactSummary?,
+    exportKind: ArtifactKind?,
     desktopView: Boolean,
     showDocumentSource: Boolean,
     activeSheet: ViewerSheetKind?,
@@ -1018,13 +1035,6 @@ private fun ArtifactViewerTopBar(
     val isDeleted = summary?.deletedAt != null
     val isPublished = publishedRecord != null
     val publishedAccess = publishedRecord?.access
-    val exportKind = summary?.kind ?: when (payload) {
-        is ViewerPayload.Document -> ArtifactKind.DOCUMENT
-        is ViewerPayload.Slides -> ArtifactKind.SLIDES
-        is ViewerPayload.Sheet -> ArtifactKind.SHEET
-        is ViewerPayload.Board -> ArtifactKind.CANVAS
-        else -> ArtifactKind.WEB
-    }
     val copyPathValue = summary?.copyablePath()
 
     Column(
@@ -1254,7 +1264,7 @@ private fun ArtifactViewerTopBar(
                             onOpenVersions()
                         },
                     )
-                    if (!isDeleted) {
+                    if (!isDeleted && exportKind != null) {
                         exportFormatsForKind(exportKind).forEach { fmt ->
                             DropdownMenuItem(
                                 text = {
@@ -3819,7 +3829,7 @@ private fun VersionsBottomSheet(
                     .heightIn(max = 360.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                items(versions, key = { it.version }) { ver ->
+                items(LazyListKeyUtils.deduplicateByKey(versions) { it.version }, key = { it.version }) { ver ->
                     val selected = ver.version == shownVersion
                     val authorSummary = ver.author?.let { host.sessionSummary(it) }
                     Row(
@@ -4025,7 +4035,8 @@ private fun CommentsBottomSheet(
                         )
                     }
                 }
-                itemsIndexed(openThreads, key = { _, t -> t.id }) { idx, thread ->
+                val uniqueOpenThreads = LazyListKeyUtils.deduplicateByKey(openThreads) { it.id }
+                itemsIndexed(uniqueOpenThreads, key = { _, t -> "open:${t.id}" }) { idx, thread ->
                     CommentThreadRow(
                         host = host,
                         thread = thread,
@@ -4059,11 +4070,12 @@ private fun CommentsBottomSheet(
                     )
                 }
                 if (showResolved) {
-                    itemsIndexed(resolvedThreads, key = { _, t -> "res_${t.id}" }) { idx, thread ->
+                    val uniqueResolvedThreads = LazyListKeyUtils.deduplicateByKey(resolvedThreads) { it.id }
+                    itemsIndexed(uniqueResolvedThreads, key = { _, t -> "res:${t.id}" }) { idx, thread ->
                         CommentThreadRow(
                             host = host,
                             thread = thread,
-                            number = openThreads.size + idx + 1,
+                            number = uniqueOpenThreads.size + idx + 1,
                             replying = false,
                             replyDraft = "",
                             onReplyDraftChange = {},

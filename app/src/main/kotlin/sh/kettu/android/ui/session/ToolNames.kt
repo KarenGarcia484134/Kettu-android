@@ -195,6 +195,7 @@ internal object ToolNames {
         tool: ToolEntry,
         projectPath: String? = null,
         sessionTitleLookup: (String) -> String? = { null },
+        projectRoots: List<String> = emptyList(),
     ): ToolDisplayName? {
         val calls = McpCall.of(tool.title) ?: return null
         val first = calls.firstOrNull() ?: return null
@@ -218,7 +219,7 @@ internal object ToolNames {
         }
         val args = if (first.direct) parseArgs(tool.rawInput) else emptyMap()
         for (target in spec.targets) {
-            val resolved = resolveTarget(target, args, projectPath, sessionTitleLookup)
+            val resolved = resolveTarget(target, args, projectPath, projectRoots, sessionTitleLookup)
             if (resolved != null) {
                 return ToolDisplayName(
                     name = KettuStrings.t(spec.key),
@@ -239,8 +240,9 @@ internal object ToolNames {
         done: Boolean,
         projectPath: String? = null,
         sessionTitleLookup: (String) -> String? = { null },
+        projectRoots: List<String> = emptyList(),
     ): ToolDisplayName {
-        ofMcp(tool, projectPath, sessionTitleLookup)?.let { return it }
+        ofMcp(tool, projectPath, sessionTitleLookup, projectRoots)?.let { return it }
 
         val verb: String? = when (tool.toolKind) {
             ToolEntry.Kind.READ -> KettuStrings.t(if (done) "Read" else "Reading")
@@ -263,7 +265,7 @@ internal object ToolNames {
         return when (tool.toolKind) {
             ToolEntry.Kind.READ, ToolEntry.Kind.EDIT, ToolEntry.Kind.DELETE, ToolEntry.Kind.MOVE -> {
                 if (firstPath != null) {
-                    ToolDisplayName(verb, relativePath(firstPath, projectPath), mono = true, icon = fallbackIcon)
+                    ToolDisplayName(verb, relativePath(firstPath, projectPath, projectRoots), mono = true, icon = fallbackIcon)
                 } else {
                     val lowerTitle = tool.title.lowercase(Locale.ROOT)
                     val prefix = verb.lowercase(Locale.ROOT).take(4)
@@ -296,15 +298,17 @@ internal object ToolNames {
         return KettuStrings.t(spec.key)
     }
 
-    internal fun relativePath(path: String, projectPath: String?): String {
-        if (projectPath.isNullOrBlank()) return path
-        val root = if (projectPath.endsWith("/")) projectPath else "$projectPath/"
-        if (path.startsWith(root)) return path.removePrefix(root)
-        if (path.startsWith("/private$root")) return path.removePrefix("/private$root")
-        if (root.startsWith("/private/") && path.startsWith(root.removePrefix("/private"))) {
-            return path.removePrefix(root.removePrefix("/private"))
-        }
-        return path
+    internal fun relativePath(
+        path: String,
+        projectPath: String?,
+        projectRoots: List<String> = emptyList(),
+    ): String {
+        if (projectPath.isNullOrBlank() && projectRoots.isEmpty()) return path
+        return displayPathRelativeToProject(
+            path = path,
+            projectFolder = projectPath.orEmpty(),
+            projectRoots = projectRoots,
+        )
     }
 
     private fun iconForKettuTool(tool: String): KettuIcon = when {
@@ -367,10 +371,11 @@ internal object ToolNames {
         target: Target,
         args: Map<String, Any?>,
         projectPath: String?,
+        projectRoots: List<String>,
         sessionTitleLookup: (String) -> String?,
     ): Pair<String, Boolean>? = when (target) {
         is Target.Arg -> words(args[target.key])?.let { it to target.mono }
-        is Target.Path -> words(args[target.key])?.let { relativePath(it, projectPath) to true }
+        is Target.Path -> words(args[target.key])?.let { relativePath(it, projectPath, projectRoots) to true }
         is Target.JoinList -> {
             val list = (args[target.key] as? List<*>)?.mapNotNull { words(it) }.orEmpty()
             if (list.isEmpty()) null else list.joinToString(target.separator) to true

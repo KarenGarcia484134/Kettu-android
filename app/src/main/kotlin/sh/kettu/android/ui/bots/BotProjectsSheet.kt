@@ -62,6 +62,7 @@ import sh.kettu.android.ui.common.HostLinkVisual
 import sh.kettu.android.ui.common.KettuCard
 import sh.kettu.android.ui.common.KettuSwitch
 import sh.kettu.android.ui.common.ModalBottomSheet
+import sh.kettu.android.ui.common.collectKeyedHostStates
 import sh.kettu.kit.model.BotChanges
 import sh.kettu.kit.model.BotTargetRef
 import sh.kettu.kit.model.BotView
@@ -102,7 +103,7 @@ internal fun BotProjectsSheet(
 
     val appState by app.state.collectAsState()
     val hostState by host.state.collectAsState()
-    val allHostPairs = appState.hosts.map { it to it.state.collectAsState().value }
+    val allHostPairs = collectKeyedHostStates(appState.hosts)
     val isOnline = hostState.linkVisual == HostLinkVisual.Online
     val liveBot = when (mode) {
         is BotProjectsSheetMode.Live -> hostState.bots.firstOrNull { it.id == mode.bot.id } ?: mode.bot

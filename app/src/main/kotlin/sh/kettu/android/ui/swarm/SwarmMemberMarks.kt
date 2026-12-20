@@ -37,7 +37,6 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.lerp
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
@@ -50,7 +49,6 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.AsyncImage
 import sh.kettu.android.app.AppModel
 import sh.kettu.android.app.KettuStrings
 import sh.kettu.android.theme.KettuIcon
@@ -58,6 +56,7 @@ import sh.kettu.android.theme.KettuIconView
 import sh.kettu.android.theme.KettuType
 import sh.kettu.android.theme.Palette
 import sh.kettu.android.theme.tabular
+import sh.kettu.android.ui.common.AccountAvatarPhoto
 import sh.kettu.kit.account.AccountStatus
 import sh.kettu.kit.model.SwarmActivityCount
 import sh.kettu.kit.model.SwarmMemberColorKey
@@ -243,16 +242,13 @@ fun SwarmYouMark(
                 tint = Color.White,
             )
         }
-        if (avatarUrl != null) {
-            AsyncImage(
-                model = avatarUrl,
-                contentDescription = displayName ?: KettuStrings.t("You"),
-                contentScale = ContentScale.Crop,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .clip(CircleShape),
-            )
-        }
+        AccountAvatarPhoto(
+            avatarUrl = avatarUrl,
+            contentDescription = displayName ?: KettuStrings.t("You"),
+            modifier = Modifier
+                .fillMaxSize()
+                .clip(CircleShape),
+        )
     }
 }
 

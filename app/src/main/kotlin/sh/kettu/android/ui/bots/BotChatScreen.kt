@@ -189,6 +189,7 @@ import sh.kettu.android.ui.common.LocalKettuHazeState
 import sh.kettu.android.ui.common.ModalBottomSheet
 import sh.kettu.android.ui.common.ProjectFolderMark
 import sh.kettu.android.ui.common.ViewerImage
+import sh.kettu.android.ui.common.collectKeyedHostStates
 import sh.kettu.android.ui.common.createRemoteMediaViewerImage
 import sh.kettu.android.ui.common.kettuGlass
 import sh.kettu.android.ui.common.kettuHazeSource
@@ -238,16 +239,24 @@ import sh.kettu.android.ui.session.ReaderScroll
 import sh.kettu.android.ui.session.RemoteDelegationRow
 import sh.kettu.android.ui.session.RemoteMediaPlayerDialog
 import sh.kettu.android.ui.session.SessionJumpButton
+import sh.kettu.android.ui.session.ThreadJumpControl
 import sh.kettu.android.ui.session.VisibleTranscriptRow
+import sh.kettu.android.ui.session.WAITING_CARD_HIGHLIGHT_DURATION_MS
+import sh.kettu.android.ui.session.WaitingBelowChip
+import sh.kettu.android.ui.session.WaitingCardHighlightFrame
 import sh.kettu.android.ui.session.distanceToEnd
+import sh.kettu.android.ui.session.findFirstWaitingCardTarget
 import sh.kettu.android.ui.session.findTranscriptIndexForEntry
 import sh.kettu.android.ui.session.resolveHistoryScrollAnchor
-import sh.kettu.android.ui.session.resolveJumpButtonState
 import sh.kettu.android.ui.session.resolveNoticeCardActionsMap
+import sh.kettu.android.ui.session.resolveThreadJumpControl
 import sh.kettu.android.ui.session.resolveTranscriptFollowAction
 import sh.kettu.android.ui.session.scrollToEnd
+import sh.kettu.android.ui.session.scrollToWaitingCard
 import sh.kettu.android.ui.session.settleToBottom
 import sh.kettu.android.ui.session.shouldAutoLoadOlder
+import sh.kettu.android.ui.session.timelineItemMatchesEntryId
+import sh.kettu.android.ui.session.waitingCardViewportPosition
 import sh.kettu.android.ui.session.SessionTimelineItem
 import sh.kettu.android.ui.session.SshAccessTimelineItem
 import sh.kettu.android.ui.session.SshAlertCard
@@ -391,7 +400,7 @@ fun BotChatScreen(
     val sessionState = sessionModel?.state?.collectAsState()?.value
 
     // Resolve all paired hosts so cross-computer dispatches and approvals can target remote hosts.
-    val allHostPairs = appState.hosts.map { it to it.state.collectAsState().value }
+    val allHostPairs = collectKeyedHostStates(appState.hosts)
     fun resolveTargetHost(targetHostId: String?): HostModel? =
         if (targetHostId.isNullOrBlank()) host else app.hostById(targetHostId)
 
@@ -929,8 +938,18 @@ fun BotChatScreen(
     var hasNewBelow by remember(scrollStateKey) { mutableStateOf(false) }
     var scrollJob by remember(scrollStateKey) { mutableStateOf<Job?>(null) }
     var pageAsked by remember(scrollStateKey) { mutableStateOf<Int?>(null) }
+    var highlightedWaitingEntryId by remember(scrollStateKey) { mutableStateOf<String?>(null) }
+    var highlightedWaitingNonce by remember(scrollStateKey) { mutableIntStateOf(0) }
+
+    LaunchedEffect(highlightedWaitingEntryId, highlightedWaitingNonce) {
+        if (highlightedWaitingEntryId != null) {
+            delay(WAITING_CARD_HIGHLIGHT_DURATION_MS)
+            highlightedWaitingEntryId = null
+        }
+    }
 
     val followSlop = with(density) { 24.dp.toPx() }
+    val waitingEdgeTolerancePx = with(density) { 24.dp.roundToPx() }
     val readerScroll = remember(scrollStateKey) { ReaderScroll() }
 
     val isNearBottom by remember(listState, followSlop) {
@@ -958,6 +977,20 @@ fun BotChatScreen(
             } else {
                 listState.scrollToItem(index)
             }
+        }
+    }
+
+    fun jumpToWaitingCard(lazyIndex: Int, entryId: String, animated: Boolean = true) {
+        if (lazyIndex < 0) return
+        detachFromBottom()
+        highlightedWaitingEntryId = entryId
+        highlightedWaitingNonce += 1
+        scrollJob = scope.launch {
+            listState.scrollToWaitingCard(
+                targetIndex = lazyIndex,
+                readerScroll = readerScroll,
+                animated = animated,
+            )
         }
     }
 
@@ -1504,6 +1537,9 @@ fun BotChatScreen(
                             key = { it.stableKey },
                             contentType = { it.contentType },
                         ) { item ->
+                            val isWaitingHighlighted = highlightedWaitingEntryId != null &&
+                                timelineItemMatchesEntryId(item, highlightedWaitingEntryId!!)
+                            WaitingCardHighlightFrame(highlighted = isWaitingHighlighted) {
                             when (item) {
                                 is SessionTimelineItem.WorkGroup -> WorkGroupRow(
                                     group = item,
@@ -2069,6 +2105,7 @@ fun BotChatScreen(
                                     }
                                 }
                             }
+                            }
                         }
 
                         if (isMainRunning && mainPendingRequests.isEmpty()) {
@@ -2094,7 +2131,48 @@ fun BotChatScreen(
                 }
             }
 
-            // Floating bottom overlay: JumpButton + measured work approval dock & composer tray
+            // Floating bottom overlay: JumpButton / WaitingBelowChip + measured work approval dock & composer tray
+            val firstWaitingTarget = remember(timelineItems, mainPendingRequests, botHeaderCount) {
+                findFirstWaitingCardTarget(
+                    items = timelineItems,
+                    pendingRequests = mainPendingRequests,
+                    headerCount = botHeaderCount,
+                )
+            }
+            val waitingTargetPosition by remember(
+                listState,
+                firstWaitingTarget?.lazyListIndex,
+                waitingEdgeTolerancePx,
+            ) {
+                derivedStateOf {
+                    val targetIdx = firstWaitingTarget?.lazyListIndex ?: return@derivedStateOf null
+                    listState.layoutInfo.waitingCardViewportPosition(
+                        targetLazyIndex = targetIdx,
+                        edgeTolerancePx = waitingEdgeTolerancePx,
+                    )
+                }
+            }
+            val isFirstWaitingDockedAtBottom = firstWaitingTarget?.request?.let { req ->
+                req in dockMainPendingRequests
+            } ?: false
+            val botJumpControl = resolveThreadJumpControl(
+                hasTimelineItems = timelineItems.isNotEmpty(),
+                isNearBottom = isNearBottom,
+                replyInsteadMode = sessionState?.replyInsteadMode == true,
+                hasPendingRequests = mainPendingRequests.isNotEmpty(),
+                firstWaitingTarget = firstWaitingTarget,
+                targetViewportPosition = waitingTargetPosition,
+                isFirstWaitingDockedAtBottom = isFirstWaitingDockedAtBottom,
+                lastTurnFailed = false,
+                isRunning = isMainRunning,
+                hasNewBelow = hasNewBelow,
+            )
+            var lastVisibleBotJumpControl by remember(scrollStateKey) {
+                mutableStateOf<ThreadJumpControl>(ThreadJumpControl.Hidden)
+            }
+            if (botJumpControl !is ThreadJumpControl.Hidden) {
+                lastVisibleBotJumpControl = botJumpControl
+            }
             Column(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
@@ -2102,23 +2180,42 @@ fun BotChatScreen(
                     .imePadding(),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                val jumpVisible = !isNearBottom && timelineItems.isNotEmpty()
-                val botJumpState = resolveJumpButtonState(
-                    hasPendingRequests = mainPendingRequests.isNotEmpty(),
-                    lastTurnFailed = false,
-                    isRunning = isMainRunning,
-                    hasNewBelow = hasNewBelow,
-                )
                 AnimatedVisibility(
-                    visible = jumpVisible,
+                    visible = botJumpControl !is ThreadJumpControl.Hidden,
                     enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.8f, animationSpec = tween(180)),
                     exit = fadeOut(tween(150)) + scaleOut(targetScale = 0.8f, animationSpec = tween(150)),
                     modifier = Modifier.padding(bottom = 12.dp),
                 ) {
-                    SessionJumpButton(
-                        state = botJumpState,
-                        onClick = { jumpToBottom(animated = true) },
-                    )
+                    when (val active = if (botJumpControl !is ThreadJumpControl.Hidden) botJumpControl else lastVisibleBotJumpControl) {
+                        is ThreadJumpControl.WaitingPill -> {
+                            WaitingBelowChip(
+                                direction = active.direction,
+                                onClick = {
+                                    val target = active.target
+                                    if (target != null) {
+                                        val dockIdx = dockMainPendingRequests.indexOfFirst { it.id == target.entryId }
+                                        if (dockIdx >= 0) {
+                                            sessionModel?.setActiveRequestIndex(dockIdx)
+                                        }
+                                        jumpToWaitingCard(
+                                            lazyIndex = target.lazyListIndex,
+                                            entryId = target.entryId,
+                                            animated = true,
+                                        )
+                                    } else {
+                                        jumpToBottom(animated = true)
+                                    }
+                                },
+                            )
+                        }
+                        is ThreadJumpControl.ScrollToLatest -> {
+                            SessionJumpButton(
+                                state = active.state,
+                                onClick = { jumpToBottom(animated = true) },
+                            )
+                        }
+                        ThreadJumpControl.Hidden -> Unit
+                    }
                 }
 
                 Column(
@@ -2225,7 +2322,7 @@ fun BotChatScreen(
                             onJumpToEntry = { entryId ->
                                 val target = findTimelineIndexForEntry(entryId)
                                 if (target >= 0) {
-                                    jumpToTimelineIndex(target)
+                                    jumpToWaitingCard(target, entryId)
                                 } else if (sessionState.hasOlder) {
                                     loadOlder()
                                     app.showToast(KettuStrings.t("Loading earlier messages\u2026"))
@@ -2342,8 +2439,6 @@ fun BotChatScreen(
                                 sessionModel.flushOfflineOutbox()
                             } else {
                                 botComposer.retryNextUnsent(
-                                    bot = bot,
-                                    agentOptions = hostState.agentOptions,
                                     onSuccess = { haptics.confirm() },
                                     onFailure = { msg ->
                                         haptics.reject()
@@ -2358,8 +2453,6 @@ fun BotChatScreen(
                             } else {
                                 botComposer.retryUnsent(
                                     id = unsentId,
-                                    bot = bot,
-                                    agentOptions = hostState.agentOptions,
                                     onSuccess = { haptics.confirm() },
                                     onFailure = { msg ->
                                         haptics.reject()
