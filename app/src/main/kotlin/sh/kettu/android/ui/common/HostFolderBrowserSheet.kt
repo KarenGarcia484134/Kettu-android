@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -29,9 +30,11 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -39,10 +42,12 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -52,6 +57,8 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import sh.kettu.android.app.HostModel
 import sh.kettu.android.app.KettuStrings
@@ -98,16 +105,18 @@ fun HostFolderBrowserSheet(
         // 底部安全距与软键盘抬升由内部 bottomSafeWithImePadding 统一管理，避免双重留白
         contentWindowInsets = { WindowInsets(0, 0, 0, 0) },
     ) {
-        HostFolderBrowserContent(
-            host = host,
-            actionLabel = actionLabel,
-            verbLabel = verbLabel,
-            note = note,
-            opening = opening,
-            onOpeningChange = { opening = it },
-            onDismiss = onDismiss,
-            onChoose = onChoose,
-        )
+        key(host.id) {
+            HostFolderBrowserContent(
+                host = host,
+                actionLabel = actionLabel,
+                verbLabel = verbLabel,
+                note = note,
+                opening = opening,
+                onOpeningChange = { opening = it },
+                onDismiss = onDismiss,
+                onChoose = onChoose,
+            )
+        }
     }
 }
 
@@ -124,16 +133,22 @@ private fun HostFolderBrowserContent(
 ) {
     val colors = Palette.colors
     val scope = rememberCoroutineScope()
-    val hostState by host.state.collectAsState()
+    // Only subscribe to host display name and platform so live CPU/session ticks do not recompose the list during scroll.
+    val hostMeta by remember(host.id) {
+        host.state
+            .map { it.name to it.platform }
+            .distinctUntilChanged()
+    }.collectAsState(initial = host.state.value.let { it.name to it.platform })
+    val (hostName, hostPlatform) = hostMeta
     var homePath by remember(host.id) { mutableStateOf<String?>(null) }
-    val initialPlatform = remember(hostState.platform) {
-        HostFolderPlatform.detect(system = hostState.platform)
+    val initialPlatform = remember(hostPlatform) {
+        HostFolderPlatform.detect(system = hostPlatform)
     }
     val initialHomeListing = HostFolderPath.homeListing(initialPlatform)
 
     var currentDir by remember(host.id) { mutableStateOf(initialHomeListing) }
-    val platform = remember(hostState.platform, homePath, currentDir) {
-        HostFolderPlatform.detect(system = hostState.platform, samplePath = homePath ?: currentDir)
+    val platform = remember(hostPlatform, homePath, currentDir) {
+        HostFolderPlatform.detect(system = hostPlatform, samplePath = homePath ?: currentDir)
     }
     val isWindows = platform == HostFolderPlatform.WINDOWS
     val homeListing = HostFolderPath.homeListing(platform)
@@ -151,7 +166,7 @@ private fun HostFolderBrowserContent(
     var requestSeq by remember(host.id) { mutableIntStateOf(0) }
 
     // Selected child folder not yet entered (null means bottom button opens currentDir)
-    var pickedPath by remember(currentDir) { mutableStateOf<String?>(null) }
+    var pickedPath by remember(host.id) { mutableStateOf<String?>(null) }
     var showHidden by remember(host.id) { mutableStateOf(false) }
 
     // Optional manual path jump / filter bar
@@ -251,8 +266,14 @@ private fun HostFolderBrowserContent(
         loading = false
     }
 
-    val isUnreadable = remember(completion, atDrives) {
-        !atDrives && completion != null && HostFolderPath.isUnreadable(completion!!)
+    val isUnreadable = remember(completion, lastQueriedRaw, atDrives, editingPath, platform) {
+        isFolderBrowserUnreadable(
+            completion = completion,
+            lastQueriedRaw = lastQueriedRaw,
+            atDrives = atDrives,
+            editingPath = editingPath,
+            platform = platform,
+        )
     }
 
     val exactFolderPath = remember(completion, lastQueriedRaw, editingPath, platform) {
@@ -272,7 +293,20 @@ private fun HostFolderBrowserContent(
     val parentDir = remember(shownDir, platform, effectiveSupportsDrives) {
         HostFolderPath.parent(shownDir, platform, supportsDrives = effectiveSupportsDrives)
     }
-    val targetPath = if (atDrives || isUnreadable) null else (pickedPath ?: exactFolderPath ?: completion?.folder)
+    val targetPath = when {
+        atDrives || isUnreadable -> null
+        pickedPath != null -> pickedPath
+        editingPath -> {
+            val comp = completion
+            val querySep = HostFolderPath.separator(lastQueriedRaw, platform)
+            when {
+                exactFolderPath != null -> exactFolderPath
+                comp != null && comp.exact?.kind == "folder" && lastQueriedRaw.endsWith(querySep) -> comp.folder
+                else -> null
+            }
+        }
+        else -> completion?.folder
+    }
     val shortcuts = remember(platform, homePath, shownDir, drives, effectiveSupportsDrives) {
         HostFolderPath.shortcuts(
             platform = platform,
@@ -301,9 +335,12 @@ private fun HostFolderBrowserContent(
         }
     }
 
-    val folderItems = remember(completion, showHidden) {
+    val folderItems = remember(completion, showHidden, platform) {
         val comp = completion ?: return@remember emptyList()
+        val folderSep = HostFolderPath.separator(comp.folder, platform)
+        val prefix = if (comp.folder.endsWith(folderSep)) comp.folder else "${comp.folder}$folderSep"
         comp.entries
+            .asSequence()
             .filter { entry ->
                 entry.kind == "folder" && (showHidden || !entry.name.startsWith("."))
             }
@@ -311,10 +348,31 @@ private fun HostFolderBrowserContent(
             .map { entry ->
                 BrowserFolderEntry(
                     name = entry.name,
-                    path = HostFolderPath.join(comp.folder, entry.name),
+                    path = "$prefix${entry.name}",
                     repo = entry.repo == true,
                 )
             }
+            .toList()
+    }
+
+    val listState = rememberLazyListState()
+    LaunchedEffect(shownDir, atDrives) {
+        listState.scrollToItem(0)
+    }
+    val rowNormalStyle = remember { KettuType.body.copy(fontSize = 15.sp, fontWeight = FontWeight.Normal) }
+    val rowSelectedStyle = remember { KettuType.body.copy(fontSize = 15.sp, fontWeight = FontWeight.Medium) }
+    val repoLabel = KettuStrings.t("Git repository")
+    val onRowClick = remember(host.id) {
+        { item: BrowserFolderEntry ->
+            if (pickedPath == item.path) {
+                jumpTo(item.path)
+            } else {
+                pickedPath = item.path
+            }
+        }
+    }
+    val onEnterFolder = remember(host.id) {
+        { item: BrowserFolderEntry -> jumpTo(item.path) }
     }
 
     val headerTitle = remember(shownDir, homePath, platform, atDrives) {
@@ -331,14 +389,15 @@ private fun HostFolderBrowserContent(
         val trimmed = if (shownDir.length > 1 && shownDir.endsWith(sep)) shownDir.dropLast(1) else shownDir
         trimmed.substringAfterLast(sep).ifEmpty { trimmed }
     }
-    val shortShownPath = remember(shownDir, homePath, atDrives, hostState.name) {
-        if (atDrives) hostState.name else shortenWithHome(shownDir, homePath)
+    val shortShownPath = remember(shownDir, homePath, atDrives, hostName) {
+        if (atDrives) hostName else shortenWithHome(shownDir, homePath)
     }
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .bottomSafeWithImePadding(minBottomWhenNoNavBar = 14.dp),
+            .bottomSafeWithImePadding(minBottomWhenNoNavBar = 14.dp)
+            .blockBottomSheetDrag(),
     ) {
         // 顶部标题栏：关闭 + 目录名/路径 + 返回上一级 / 手动路径切换
         Row(
@@ -407,10 +466,7 @@ private fun HostFolderBrowserContent(
                         .clip(CircleShape)
                         .background(colors.card)
                         .border(0.5.dp, colors.line, CircleShape)
-                        .clickable(enabled = !opening) {
-                            editingPath = false
-                            currentDir = parentDir
-                        }
+                        .clickable(enabled = !opening) { jumpTo(parentDir) }
                         .padding(horizontal = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -751,17 +807,23 @@ private fun HostFolderBrowserContent(
                         }
                     } else {
                         LazyColumn(
+                            state = listState,
                             modifier = Modifier
-                                .fillMaxWidth()
+                                .fillMaxSize()
+                                .alpha(if (loading) 0.55f else 1f)
                                 .padding(4.dp),
                         ) {
-                            items(roots, key = { it }) { drive ->
+                            items(
+                                items = roots,
+                                key = { it },
+                                contentType = { "drive" },
+                            ) { drive ->
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .height(46.dp)
                                         .clip(RoundedCornerShape(11.dp))
-                                        .clickable(enabled = !opening) { jumpTo(drive) }
+                                        .clickable(enabled = !opening && !loading) { jumpTo(drive) }
                                         .padding(horizontal = 12.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -789,7 +851,7 @@ private fun HostFolderBrowserContent(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Text(
-                            text = KettuStrings.tf("This folder can't be read on %@.", hostState.name),
+                            text = KettuStrings.tf("This folder can't be read on %@.", hostName),
                             style = KettuType.body,
                             color = colors.ink,
                         )
@@ -831,7 +893,7 @@ private fun HostFolderBrowserContent(
                         )
                         Text(
                             text = if (HostFolderPath.isMountedVolumePath(shownDir, platform)) {
-                                KettuStrings.tf("You can still open this folder, or check disk permissions on %@.", hostState.name)
+                                KettuStrings.tf("You can still open this folder, or check disk permissions on %@.", hostName)
                             } else {
                                 KettuStrings.t("You can still open this folder.")
                             },
@@ -842,86 +904,34 @@ private fun HostFolderBrowserContent(
                 }
                 else -> {
                     LazyColumn(
+                        state = listState,
                         modifier = Modifier
-                            .fillMaxWidth()
+                            .fillMaxSize()
+                            .alpha(if (loading) 0.55f else 1f)
                             .padding(4.dp),
                     ) {
-                        items(folderItems, key = { it.path }) { item ->
-                            val selected = item.path == pickedPath
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(46.dp)
-                                    .clip(RoundedCornerShape(11.dp))
-                                    .background(if (selected) colors.card else Color.Transparent)
-                                    .then(
-                                        if (selected) Modifier.border(0.5.dp, colors.line, RoundedCornerShape(11.dp))
-                                        else Modifier,
-                                    ),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                // 左侧主点击区：单击选中该目录；再次单击已选中项则直接进入
-                                Row(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(46.dp)
-                                        .clickable(enabled = !opening) {
-                                            if (selected) {
-                                                editingPath = false
-                                                currentDir = item.path
-                                            } else {
-                                                pickedPath = item.path
-                                            }
-                                        }
-                                        .padding(start = 12.dp, end = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                ) {
-                                    KettuIconView(
-                                        icon = if (item.repo) KettuIcon.FolderOpen else KettuIcon.Folder,
-                                        size = 18.dp,
-                                        tint = if (item.repo) colors.control else colors.folder,
-                                    )
-                                    Text(
-                                        text = item.name,
-                                        style = KettuType.body.copy(
-                                            fontSize = 15.sp,
-                                            fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
-                                        ),
-                                        color = colors.ink,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    if (item.repo) {
-                                        Text(
-                                            text = KettuStrings.t("Git repository"),
-                                            style = KettuType.tag,
-                                            color = colors.ink3,
-                                            maxLines = 1,
-                                        )
-                                    }
-                                }
-
-                                // 右侧箭头独立热区：一键进入该子目录
-                                Box(
-                                    modifier = Modifier
-                                        .size(width = 40.dp, height = 46.dp)
-                                        .clickable(enabled = !opening) {
-                                            editingPath = false
-                                            currentDir = item.path
-                                        },
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    KettuIconView(
-                                        icon = KettuIcon.ChevronRight,
-                                        size = 14.dp,
-                                        tint = colors.faint,
-                                    )
-                                }
-                            }
+                        items(
+                            items = folderItems,
+                            key = { it.path },
+                            contentType = { "folder" },
+                        ) { item ->
+                            HostFolderRow(
+                                item = item,
+                                selected = item.path == pickedPath,
+                                enabled = !opening && !loading,
+                                normalStyle = rowNormalStyle,
+                                selectedStyle = rowSelectedStyle,
+                                repoLabel = repoLabel,
+                                onRowClick = onRowClick,
+                                onEnterFolder = onEnterFolder,
+                            )
                         }
                     }
+                }
+            }
+            if (loading && (completion != null || listedDrives != null)) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    DotMatrix(size = 18.dp, color = colors.control, animated = true)
                 }
             }
         }
@@ -1001,7 +1011,7 @@ private fun HostFolderBrowserContent(
 
             KettuButton(
                 text = if (opening) KettuStrings.t("Opening…") else actionLabel,
-                enabled = !opening && !atDrives && !isUnreadable && loadError == null && targetPath != null && completion != null,
+                enabled = !opening && !loading && !atDrives && !isUnreadable && loadError == null && targetPath != null && completion != null,
                 onClick = {
                     val chosen = targetPath ?: return@KettuButton
                     onOpeningChange(true)
@@ -1024,11 +1034,101 @@ private fun HostFolderBrowserContent(
     }
 }
 
+internal fun isFolderBrowserUnreadable(
+    completion: PathCompletion?,
+    lastQueriedRaw: String,
+    atDrives: Boolean,
+    editingPath: Boolean,
+    platform: HostFolderPlatform,
+): Boolean {
+    if (atDrives || completion == null) return false
+    if (!completion.error.isNullOrBlank()) return true
+    if (editingPath) {
+        val sep = HostFolderPath.separator(lastQueriedRaw, platform)
+        if (!lastQueriedRaw.endsWith(sep)) return false
+    }
+    return HostFolderPath.isUnreadable(completion)
+}
+
+@Immutable
 private data class BrowserFolderEntry(
     val name: String,
     val path: String,
     val repo: Boolean,
 )
+
+@Composable
+private fun HostFolderRow(
+    item: BrowserFolderEntry,
+    selected: Boolean,
+    enabled: Boolean,
+    normalStyle: TextStyle,
+    selectedStyle: TextStyle,
+    repoLabel: String,
+    onRowClick: (BrowserFolderEntry) -> Unit,
+    onEnterFolder: (BrowserFolderEntry) -> Unit,
+) {
+    val colors = Palette.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(46.dp)
+            .clip(RoundedCornerShape(11.dp))
+            .background(if (selected) colors.card else Color.Transparent)
+            .then(
+                if (selected) Modifier.border(0.5.dp, colors.line, RoundedCornerShape(11.dp))
+                else Modifier,
+            ),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        // 左侧主点击区：单击选中该目录；再次单击已选中项则直接进入
+        Row(
+            modifier = Modifier
+                .weight(1f)
+                .height(46.dp)
+                .clickable(enabled = enabled) { onRowClick(item) }
+                .padding(start = 12.dp, end = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            KettuIconView(
+                icon = if (item.repo) KettuIcon.FolderOpen else KettuIcon.Folder,
+                size = 18.dp,
+                tint = if (item.repo) colors.control else colors.folder,
+            )
+            Text(
+                text = item.name,
+                style = if (selected) selectedStyle else normalStyle,
+                color = colors.ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (item.repo) {
+                Text(
+                    text = repoLabel,
+                    style = KettuType.tag,
+                    color = colors.ink3,
+                    maxLines = 1,
+                )
+            }
+        }
+
+        // 右侧箭头独立热区：一键进入该子目录
+        Box(
+            modifier = Modifier
+                .size(width = 40.dp, height = 46.dp)
+                .clickable(enabled = enabled) { onEnterFolder(item) },
+            contentAlignment = Alignment.Center,
+        ) {
+            KettuIconView(
+                icon = KettuIcon.ChevronRight,
+                size = 14.dp,
+                tint = colors.faint,
+            )
+        }
+    }
+}
 
 private fun mergePathCompletions(base: PathCompletion, hidden: PathCompletion?): PathCompletion {
     if (hidden == null || hidden.folder != base.folder) return base

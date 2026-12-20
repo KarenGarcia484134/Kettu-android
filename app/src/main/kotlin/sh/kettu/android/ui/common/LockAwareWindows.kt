@@ -3,6 +3,9 @@ package sh.kettu.android.ui.common
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.WindowInsets
@@ -30,10 +33,15 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpOffset
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.PopupProperties
@@ -81,6 +89,41 @@ fun KettuSheetDragHandle(modifier: Modifier = Modifier) {
  */
 internal fun computeSheetTopClearanceDp(statusAndCutoutTopDp: Float): Float =
     statusAndCutoutTopDp.coerceAtLeast(24f) + 24f
+
+/**
+ * Consumes leftover downward vertical nested scroll and fling from scrollable children so reaching
+ * the top edge or flinging downward inside a [ModalBottomSheet] never drags or accidentally
+ * dismisses the sheet, while letting upward pull at the bottom edge reach Android overscroll.
+ */
+internal object BlockSheetDragNestedScrollConnection : NestedScrollConnection {
+    override fun onPostScroll(
+        consumed: Offset,
+        available: Offset,
+        source: NestedScrollSource,
+    ): Offset = if (available.y > 0f) Offset(0f, available.y) else Offset.Zero
+
+    override suspend fun onPostFling(
+        consumed: Velocity,
+        available: Velocity,
+    ): Velocity = if (available.y > 0f) Velocity(0f, available.y) else Velocity.Zero
+}
+
+/**
+ * Keeps vertical drags and downward nested-scroll overscroll/flings inside this sheet from
+ * dragging or accidentally closing an enclosing [ModalBottomSheet], while leaving child vertical
+ * scrolling, bottom overscroll, horizontal scrolling, clicks, scrim tap, close buttons, and Back
+ * navigation unaffected.
+ */
+@Composable
+internal fun Modifier.blockBottomSheetDrag(): Modifier {
+    val noopDragState = rememberDraggableState { /* Absorb vertical drags on non-scrollable regions */ }
+    return this
+        .nestedScroll(BlockSheetDragNestedScrollConnection)
+        .draggable(
+            state = noopDragState,
+            orientation = Orientation.Vertical,
+        )
+}
 
 /** Kettu-styled [androidx.compose.material3.ModalBottomSheet], closed while Kettu is locked. */
 @OptIn(ExperimentalMaterial3Api::class)

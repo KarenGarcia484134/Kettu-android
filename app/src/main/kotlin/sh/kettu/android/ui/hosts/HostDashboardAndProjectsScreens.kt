@@ -95,6 +95,7 @@ import sh.kettu.android.ui.common.LazyListKeyUtils
 import sh.kettu.android.ui.common.ModalBottomSheet
 import sh.kettu.android.ui.common.ProjectIconMark
 import sh.kettu.android.ui.common.ProjectIconPickerSheet
+import sh.kettu.android.ui.common.blockBottomSheetDrag
 import sh.kettu.android.ui.remotedesktop.RemoteDesktopHostNavEntry
 import sh.kettu.android.ui.remotedesktop.rememberRemoteDesktopStatus
 import sh.kettu.kit.client.addProject
@@ -1960,6 +1961,7 @@ fun HostProjectsScreen(
             onDismissRequest = { showAddSheet = false },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
             containerColor = colors.card,
+            dragHandle = null,
         ) {
             AddProjectPathBrowserSheet(
                 host = host,
@@ -2030,6 +2032,7 @@ private fun AddProjectPathBrowserSheet(
         modifier = Modifier
             .fillMaxWidth()
             .navigationBarsPadding()
+            .blockBottomSheetDrag()
             .padding(horizontal = 16.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
@@ -2119,7 +2122,7 @@ private fun AddProjectPathBrowserSheet(
                 }
             } else {
                 LazyColumn(modifier = Modifier.fillMaxSize()) {
-                    items(folders, key = { it.name }) { entry ->
+                    items(folders, key = { it.name }, contentType = { "folder" }) { entry ->
                         val base = (completion?.folder ?: typed).trimEnd('/', '\\')
                         val nextPath = if (base.isEmpty()) "/${entry.name}/" else "$base/${entry.name}/"
                         Row(

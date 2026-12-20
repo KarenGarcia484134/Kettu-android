@@ -1837,6 +1837,7 @@ data class PathCompletion(
     val folder: String,
     val entries: List<Entry> = emptyList(),
     val exact: Exact? = null,
+    val error: String? = null,
 ) {
     @Serializable
     data class Entry(
