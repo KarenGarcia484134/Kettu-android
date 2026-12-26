@@ -4,7 +4,6 @@ import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.widget.MediaController
-import android.widget.VideoView
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -47,11 +46,14 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -75,6 +77,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -84,8 +89,10 @@ import sh.kettu.android.app.AppRoute
 import sh.kettu.android.app.HostModel
 import sh.kettu.android.app.KettuStrings
 import sh.kettu.android.app.SessionRef
+import sh.kettu.android.app.runCatchingActive
 import sh.kettu.android.system.ApkInstallFailureReason
 import sh.kettu.android.system.ApkInstaller
+import sh.kettu.android.system.FocusManagedVideoView
 import sh.kettu.android.system.ApkValidationResult
 import sh.kettu.android.theme.KettuColors
 import sh.kettu.android.theme.KettuIcon
@@ -110,6 +117,7 @@ import sh.kettu.android.ui.common.LinkTapDecision
 import sh.kettu.android.ui.common.ModalBottomSheet
 import sh.kettu.android.ui.common.ViewerImage
 import sh.kettu.android.ui.common.createRemoteMediaViewerImage
+import sh.kettu.android.ui.common.findCaseInsensitiveMatchSpans
 import sh.kettu.android.ui.common.formatApkSize
 import sh.kettu.android.ui.common.kettuGlass
 import sh.kettu.android.ui.common.resolveFileViewerTarget
@@ -117,7 +125,9 @@ import sh.kettu.android.ui.common.routeLinkTap
 import sh.kettu.android.ui.common.shareImage
 import sh.kettu.android.ui.hosts.shareArchiveBytes
 import sh.kettu.android.ui.hosts.shareOrOpenExportedFile
+import sh.kettu.android.ui.main.RegisterTabletWorkbenchHeader
 import sh.kettu.android.ui.main.SecondaryTopBar
+import sh.kettu.android.ui.main.TabletWorkbenchHeaderAction
 import sh.kettu.kit.client.archiveFiles
 import sh.kettu.kit.client.createFile
 import sh.kettu.kit.client.deleteFiles
@@ -185,6 +195,7 @@ fun FilesPanelScreen(
     onNavigate: (AppRoute) -> Unit,
     sessionRef: SessionRef? = null,
     onMentionPath: ((String) -> Unit)? = null,
+    embedded: Boolean = false,
 ) {
     val colors = Palette.colors
     val context = LocalContext.current
@@ -216,7 +227,8 @@ fun FilesPanelScreen(
     var deleteTarget by remember { mutableStateOf<PendingFileTarget?>(null) }
     var permanentDeleteTarget by remember { mutableStateOf<PendingFileTarget?>(null) }
     var crudBusy by remember { mutableStateOf(false) }
-    var editingNewFile by remember { mutableStateOf<String?>(null) }
+    var editingNewFile by rememberSaveable(host.id, projectPath) { mutableStateOf<String?>(null) }
+    var newFileDraftId by rememberSaveable(host.id, projectPath) { mutableStateOf<String?>(null) }
 
     suspend fun loadFiles() {
         loading = fileList == null
@@ -248,6 +260,7 @@ fun FilesPanelScreen(
     // Open newly created file directly in the monospace editor
     val openNewFile = editingNewFile
     if (openNewFile != null) {
+        val activeNewDraftId = newFileDraftId ?: FileEditorDraftStore.newDraftId().also { newFileDraftId = it }
         FileEditorScreen(
             app = app,
             host = host,
@@ -255,15 +268,18 @@ fun FilesPanelScreen(
             filePath = openNewFile,
             initialText = "",
             initialVersion = null,
+            draftId = activeNewDraftId,
             onSaved = { _, _, closeEditor ->
                 scope.launch { loadFiles() }
                 if (closeEditor) {
                     editingNewFile = null
+                    newFileDraftId = null
                     onNavigate(AppRoute.FileViewer(host.id, projectPath, openNewFile, null))
                 }
             },
             onDismiss = {
                 editingNewFile = null
+                newFileDraftId = null
                 scope.launch { loadFiles() }
             },
         )
@@ -285,7 +301,7 @@ fun FilesPanelScreen(
         searchingContent = true
         searchError = null
         delay(240)
-        runCatching {
+        runCatchingActive {
             val res = host.client.searchFiles(projectPath, contentQuery)
             contentMatches = res.matches
             contentTruncated = res.truncated
@@ -316,7 +332,7 @@ fun FilesPanelScreen(
     }
 
     fun copyAbsolutePath(relativePath: String) {
-        val full = FilePath.joinHostPath(projectPath, relativePath)
+        val full = FilePath.absolutePath(projectPath, relativePath)
         clipboard.setText(AnnotatedString(full))
         app.showToast(KettuStrings.t("Path copied"))
     }
@@ -384,109 +400,129 @@ fun FilesPanelScreen(
         }
     }
 
+    val moreDropdownMenu: @Composable () -> Unit = {
+        DropdownMenu(
+            expanded = moreMenuOpen,
+            onDismissRequest = { moreMenuOpen = false },
+            modifier = Modifier.background(colors.card),
+        ) {
+            DropdownMenuItem(
+                text = { Text(KettuStrings.t("New file"), style = KettuType.body, color = colors.ink) },
+                leadingIcon = { KettuIconView(icon = KettuIcon.FileAdd, size = 17.dp, tint = colors.iconInk) },
+                onClick = {
+                    moreMenuOpen = false
+                    newItemRequest = NewItemRequest(folderPath = "", isFolder = false)
+                },
+            )
+            DropdownMenuItem(
+                text = { Text(KettuStrings.t("New folder"), style = KettuType.body, color = colors.ink) },
+                leadingIcon = { KettuIconView(icon = KettuIcon.FolderAdd, size = 17.dp, tint = colors.iconInk) },
+                onClick = {
+                    moreMenuOpen = false
+                    newItemRequest = NewItemRequest(folderPath = "", isFolder = true)
+                },
+            )
+            HorizontalDivider(thickness = 0.5.dp, color = colors.lineSubtle)
+            DropdownMenuItem(
+                text = { Text(KettuStrings.t("Show hidden files"), style = KettuType.body, color = colors.ink) },
+                leadingIcon = {
+                    KettuIconView(
+                        icon = if (showHidden) KettuIcon.Check else KettuIcon.Eye,
+                        size = 17.dp,
+                        tint = if (showHidden) colors.control else colors.iconInk,
+                    )
+                },
+                onClick = {
+                    moreMenuOpen = false
+                    showHidden = !showHidden
+                },
+            )
+            if (openFolders.isNotEmpty()) {
+                DropdownMenuItem(
+                    text = { Text(KettuStrings.t("Collapse all"), style = KettuType.body, color = colors.ink) },
+                    leadingIcon = { KettuIconView(icon = KettuIcon.Shrink, size = 17.dp, tint = colors.iconInk) },
+                    onClick = {
+                        moreMenuOpen = false
+                        openFolders = emptySet()
+                    },
+                )
+            }
+            DropdownMenuItem(
+                text = { Text(KettuStrings.t("Download as ZIP…"), style = KettuType.body, color = colors.ink) },
+                leadingIcon = { KettuIconView(icon = KettuIcon.Archive, size = 17.dp, tint = colors.iconInk) },
+                enabled = !archivingZip,
+                onClick = {
+                    moreMenuOpen = false
+                    scope.launch {
+                        archivingZip = true
+                        runCatching {
+                            val zip = host.client.archiveFiles(
+                                paths = listOf("."),
+                                projectPath = projectPath,
+                                filename = "$projectName.zip",
+                            )
+                            shareArchiveBytes(context, zip.filename, zip.bytes)
+                        }.onFailure { err ->
+                            app.showToast(err.message ?: KettuStrings.t("Download failed"))
+                        }
+                        archivingZip = false
+                    }
+                },
+            )
+            DropdownMenuItem(
+                text = { Text(KettuStrings.t("Refresh"), style = KettuType.body, color = colors.ink) },
+                leadingIcon = { KettuIconView(icon = KettuIcon.Refresh, size = 17.dp, tint = colors.iconInk) },
+                onClick = {
+                    moreMenuOpen = false
+                    scope.launch { loadFiles() }
+                },
+            )
+        }
+    }
+
+    RegisterTabletWorkbenchHeader(
+        enabled = embedded,
+        subtitle = projectName,
+        actions = listOf(
+            TabletWorkbenchHeaderAction(
+                id = "files_more",
+                icon = KettuIcon.More,
+                contentDescription = KettuStrings.t("More"),
+                onClick = { moreMenuOpen = true },
+                menuContent = moreDropdownMenu,
+            ),
+        ),
+    )
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(colors.app)
             .navigationBarsPadding(),
     ) {
-        SecondaryTopBar(
-            title = KettuStrings.t("Files"),
-            subtitle = projectName,
-            onBack = onBack,
-            trailing = {
-                Box {
-                    Box(
-                        modifier = Modifier
-                            .size(36.dp)
-                            .clip(CircleShape)
-                            .background(colors.card)
-                            .border(0.5.dp, colors.line, CircleShape)
-                            .clickable { moreMenuOpen = true },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        KettuIconView(icon = KettuIcon.More, size = 18.dp, tint = colors.ink)
-                    }
-                    DropdownMenu(
-                        expanded = moreMenuOpen,
-                        onDismissRequest = { moreMenuOpen = false },
-                        modifier = Modifier.background(colors.card),
-                    ) {
-                        DropdownMenuItem(
-                            text = { Text(KettuStrings.t("New file"), style = KettuType.body, color = colors.ink) },
-                            leadingIcon = { KettuIconView(icon = KettuIcon.FileAdd, size = 17.dp, tint = colors.iconInk) },
-                            onClick = {
-                                moreMenuOpen = false
-                                newItemRequest = NewItemRequest(folderPath = "", isFolder = false)
-                            },
-                        )
-                        DropdownMenuItem(
-                            text = { Text(KettuStrings.t("New folder"), style = KettuType.body, color = colors.ink) },
-                            leadingIcon = { KettuIconView(icon = KettuIcon.FolderAdd, size = 17.dp, tint = colors.iconInk) },
-                            onClick = {
-                                moreMenuOpen = false
-                                newItemRequest = NewItemRequest(folderPath = "", isFolder = true)
-                            },
-                        )
-                        HorizontalDivider(thickness = 0.5.dp, color = colors.lineSubtle)
-                        DropdownMenuItem(
-                            text = { Text(KettuStrings.t("Show hidden files"), style = KettuType.body, color = colors.ink) },
-                            leadingIcon = {
-                                KettuIconView(
-                                    icon = if (showHidden) KettuIcon.Check else KettuIcon.Eye,
-                                    size = 17.dp,
-                                    tint = if (showHidden) colors.control else colors.iconInk,
-                                )
-                            },
-                            onClick = {
-                                moreMenuOpen = false
-                                showHidden = !showHidden
-                            },
-                        )
-                        if (openFolders.isNotEmpty()) {
-                            DropdownMenuItem(
-                                text = { Text(KettuStrings.t("Collapse all"), style = KettuType.body, color = colors.ink) },
-                                leadingIcon = { KettuIconView(icon = KettuIcon.Shrink, size = 17.dp, tint = colors.iconInk) },
-                                onClick = {
-                                    moreMenuOpen = false
-                                    openFolders = emptySet()
-                                },
-                            )
+        if (!embedded) {
+            SecondaryTopBar(
+                title = KettuStrings.t("Files"),
+                subtitle = projectName,
+                onBack = onBack,
+                trailing = {
+                    Box {
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .background(colors.card)
+                                .border(0.5.dp, colors.line, CircleShape)
+                                .clickable { moreMenuOpen = true },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            KettuIconView(icon = KettuIcon.More, size = 18.dp, tint = colors.ink)
                         }
-                        DropdownMenuItem(
-                            text = { Text(KettuStrings.t("Download as ZIP…"), style = KettuType.body, color = colors.ink) },
-                            leadingIcon = { KettuIconView(icon = KettuIcon.Archive, size = 17.dp, tint = colors.iconInk) },
-                            enabled = !archivingZip,
-                            onClick = {
-                                moreMenuOpen = false
-                                scope.launch {
-                                    archivingZip = true
-                                    runCatching {
-                                        val zip = host.client.archiveFiles(
-                                            paths = listOf("."),
-                                            projectPath = projectPath,
-                                            filename = "$projectName.zip",
-                                        )
-                                        shareArchiveBytes(context, zip.filename, zip.bytes)
-                                    }.onFailure { err ->
-                                        app.showToast(err.message ?: KettuStrings.t("Download failed"))
-                                    }
-                                    archivingZip = false
-                                }
-                            },
-                        )
-                        DropdownMenuItem(
-                            text = { Text(KettuStrings.t("Refresh"), style = KettuType.body, color = colors.ink) },
-                            leadingIcon = { KettuIconView(icon = KettuIcon.Refresh, size = 17.dp, tint = colors.iconInk) },
-                            onClick = {
-                                moreMenuOpen = false
-                                scope.launch { loadFiles() }
-                            },
-                        )
+                        moreDropdownMenu()
                     }
-                }
-            },
-        )
+                },
+            )
+        }
 
         // Search bar + Changes (N) / All files segmented control (collapses while filtering)
         Column(
@@ -938,6 +974,7 @@ fun FilesPanelScreen(
                             FilePath.foldersAbove(fullRelPath).forEach { openFolders = openFolders + it }
                             loadFiles()
                             if (!folder) {
+                                newFileDraftId = FileEditorDraftStore.newDraftId()
                                 editingNewFile = fullRelPath
                             } else {
                                 openFolders = openFolders + fullRelPath
@@ -1352,19 +1389,13 @@ private fun ContentMatchLineRow(
 ) {
     val colors = Palette.colors
     val highlighted = remember(match.text, query, colors.isDark) {
+        val trimmed = match.text.trim()
         buildAnnotatedString {
-            append(match.text.trim())
+            append(trimmed)
             if (query.isNotEmpty()) {
-                val plain = toString().lowercase(Locale.ROOT)
-                val q = query.lowercase(Locale.ROOT)
-                var idx = plain.indexOf(q)
-                while (idx >= 0) {
-                    addStyle(
-                        SpanStyle(background = colors.searchMark, fontWeight = FontWeight.SemiBold),
-                        idx,
-                        idx + q.length,
-                    )
-                    idx = plain.indexOf(q, idx + q.length)
+                val style = SpanStyle(background = colors.searchMark, fontWeight = FontWeight.SemiBold)
+                for (span in findCaseInsensitiveMatchSpans(trimmed, listOf(query), Locale.ROOT)) {
+                    addStyle(style, span.start, span.end)
                 }
             }
         }
@@ -1441,7 +1472,13 @@ fun FileViewerScreen(
     var apkDownloadProgress by remember(host.id, effectiveProjectPath, effectiveFilePath) { mutableStateOf<Pair<Long, Long>?>(null) }
     var apkError by remember(host.id, effectiveProjectPath, effectiveFilePath) { mutableStateOf<String?>(null) }
     var errorText by remember(host.id, effectiveProjectPath, effectiveFilePath) { mutableStateOf<String?>(null) }
-    var editing by remember(host.id, effectiveProjectPath, effectiveFilePath) { mutableStateOf(startInEditMode) }
+    var editing by rememberSaveable(host.id, effectiveProjectPath, effectiveFilePath) {
+        mutableStateOf(startInEditMode)
+    }
+    var editorDraftId by rememberSaveable(host.id, effectiveProjectPath, effectiveFilePath) {
+        mutableStateOf(if (startInEditMode) FileEditorDraftStore.newDraftId() else null)
+    }
+    val editorDraftStore = app.fileEditorDrafts
 
     fun shareExistingOrDownloadFile(preferOpen: Boolean) {
         if (viewerTarget is FileViewerTarget.Invalid) {
@@ -1616,7 +1653,7 @@ fun FileViewerScreen(
             apkDownloadProgress = null
             apkError = null
         }
-        runCatching {
+        runCatchingActive {
             val loaded = host.client.readFile(effectiveProjectPath, effectiveFilePath)
             if (silent && loaded != content) {
                 downloadedApk = null
@@ -1626,7 +1663,7 @@ fun FileViewerScreen(
             if (loaded is FileContent.Media) {
                 when (loaded.media.kind) {
                     MediaKind.IMAGE -> {
-                        val read = runCatching { host.client.readMedia(effectiveProjectPath, effectiveFilePath) }.getOrNull()
+                        val read = runCatchingActive { host.client.readMedia(effectiveProjectPath, effectiveFilePath) }.getOrNull()
                         if (read is MediaRead.Granted) {
                             imageBytes = read.bytes
                             if (previewKind == FilePreviewKind.SVG || loaded.media.mimeType.equals("image/svg+xml", ignoreCase = true)) {
@@ -1644,7 +1681,7 @@ fun FileViewerScreen(
                         }
                     }
                     MediaKind.VIDEO, MediaKind.AUDIO -> {
-                        val downloaded = runCatching {
+                        val downloaded = runCatchingActive {
                             host.client.downloadFileToDir(
                                 cacheRoot = context.cacheDir,
                                 path = effectiveFilePath,
@@ -1658,7 +1695,7 @@ fun FileViewerScreen(
                 }
             }
             if (loaded is FileContent.Text) {
-                val diff = runCatching { host.client.fileDiff(effectiveProjectPath, effectiveFilePath, oldPath = null) }.getOrNull()
+                val diff = runCatchingActive { host.client.fileDiff(effectiveProjectPath, effectiveFilePath, oldPath = null) }.getOrNull()
                 if (diff != null && !diff.binary && !diff.tooLarge && diff.oldText != diff.newText) {
                     val computed = withContext(Dispatchers.Default) {
                         LineDiff.compute(diff.oldText, diff.newText, context = 0)
@@ -1693,24 +1730,41 @@ fun FileViewerScreen(
 
     var savedWhileEditing by remember(host.id, effectiveProjectPath, effectiveFilePath, editing) { mutableStateOf(false) }
     val textContent = content as? FileContent.Text
-    if (editing && textContent != null) {
+    val activeDraftId = if (editing) {
+        editorDraftId ?: FileEditorDraftStore.newDraftId().also { editorDraftId = it }
+    } else {
+        null
+    }
+    val hasOfflineRestorableDraft = editing &&
+        textContent == null &&
+        !loading &&
+        activeDraftId != null &&
+        remember(activeDraftId, host.id, effectiveProjectPath, effectiveFilePath, loading) {
+            editorDraftStore.hasMatchingDraft(activeDraftId, host.id, effectiveProjectPath, effectiveFilePath)
+        }
+    if (editing && (textContent != null || hasOfflineRestorableDraft)) {
         FileEditorScreen(
             app = app,
             host = host,
             projectPath = effectiveProjectPath,
             filePath = effectiveFilePath,
-            initialText = textContent.text,
-            initialVersion = textContent.version,
+            initialText = textContent?.text.orEmpty(),
+            initialVersion = textContent?.version,
             codeChanges = codeChanges,
+            draftId = activeDraftId,
+            hostLoaded = textContent != null,
             onSaved = { updatedText, newVersion, closeEditor ->
                 val currentText = content as? FileContent.Text ?: textContent
-                content = currentText.copy(
-                    text = updatedText,
-                    version = newVersion,
-                    size = updatedText.toByteArray(Charsets.UTF_8).size,
-                )
+                if (currentText != null) {
+                    content = currentText.copy(
+                        text = updatedText,
+                        version = newVersion,
+                        size = updatedText.toByteArray(Charsets.UTF_8).size,
+                    )
+                }
                 if (closeEditor) {
                     editing = false
+                    editorDraftId = null
                     scope.launch { loadFile(silent = true) }
                 } else {
                     savedWhileEditing = true
@@ -1719,6 +1773,7 @@ fun FileViewerScreen(
             onDismiss = {
                 val needsRefresh = savedWhileEditing
                 editing = false
+                editorDraftId = null
                 if (needsRefresh) {
                     scope.launch { loadFile(silent = true) }
                 }
@@ -1840,7 +1895,7 @@ fun FileViewerScreen(
                 modifier = Modifier
                     .clip(RoundedCornerShape(6.dp))
                     .clickable {
-                        val fullPath = FilePath.joinHostPath(effectiveProjectPath, effectiveFilePath)
+                        val fullPath = FilePath.absolutePath(effectiveProjectPath, effectiveFilePath)
                         clipboard.setText(AnnotatedString(fullPath))
                         app.showToast(KettuStrings.t("Path copied"))
                     }
@@ -2143,7 +2198,12 @@ fun FileViewerScreen(
                             modifier = Modifier
                                 .clip(CircleShape)
                                 .background(colors.primaryBg)
-                                .clickable { editing = true }
+                                .clickable {
+                                    if (editorDraftId == null) {
+                                        editorDraftId = FileEditorDraftStore.newDraftId()
+                                    }
+                                    editing = true
+                                }
                                 .padding(horizontal = 16.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -2199,6 +2259,27 @@ internal fun InlineMediaPlayer(
     onSaveOrShare: () -> Unit,
 ) {
     val colors = Palette.colors
+    var videoViewRef by remember(file, isAudio) { mutableStateOf<FocusManagedVideoView?>(null) }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                videoViewRef?.onHostStopped()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    DisposableEffect(file, isAudio) {
+        onDispose {
+            runCatching { videoViewRef?.stopPlayback() }
+            videoViewRef?.releaseAudioFocus()
+            videoViewRef = null
+        }
+    }
+
     Box(modifier = Modifier.fillMaxSize()) {
         if (isAudio) {
             Column(
@@ -2219,39 +2300,47 @@ internal fun InlineMediaPlayer(
                 }
                 Text(text = title, style = KettuType.navTitle, color = colors.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(text = subtitle, style = KettuType.facts, color = colors.ink3)
+                key(file, isAudio) {
+                    AndroidView(
+                        factory = { ctx ->
+                            FocusManagedVideoView(context = ctx, isVideo = false).apply {
+                                val controller = MediaController(ctx)
+                                controller.setAnchorView(this)
+                                setMediaController(controller)
+                                setVideoPath(file.absolutePath)
+                                setOnPreparedListener { start() }
+                                videoViewRef = this
+                            }
+                        },
+                        onRelease = { it.stopPlayback() },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(64.dp),
+                    )
+                }
+            }
+        } else {
+            key(file, isAudio) {
                 AndroidView(
                     factory = { ctx ->
-                        VideoView(ctx).apply {
+                        FocusManagedVideoView(context = ctx, isVideo = true).apply {
                             val controller = MediaController(ctx)
                             controller.setAnchorView(this)
                             setMediaController(controller)
                             setVideoPath(file.absolutePath)
-                            setOnPreparedListener { start() }
+                            setOnPreparedListener { mp ->
+                                mp.isLooping = false
+                                start()
+                            }
+                            videoViewRef = this
                         }
                     },
+                    onRelease = { it.stopPlayback() },
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .height(64.dp),
+                        .fillMaxSize()
+                        .align(Alignment.Center),
                 )
             }
-        } else {
-            AndroidView(
-                factory = { ctx ->
-                    VideoView(ctx).apply {
-                        val controller = MediaController(ctx)
-                        controller.setAnchorView(this)
-                        setMediaController(controller)
-                        setVideoPath(file.absolutePath)
-                        setOnPreparedListener { mp ->
-                            mp.isLooping = false
-                            start()
-                        }
-                    }
-                },
-                modifier = Modifier
-                    .fillMaxSize()
-                    .align(Alignment.Center),
-            )
         }
         Row(
             modifier = Modifier

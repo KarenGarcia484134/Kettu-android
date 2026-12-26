@@ -106,11 +106,11 @@ internal suspend fun sendOverviewUndoHoldOff(
     onShowFeedback: (String) -> Unit,
 ): Result<Unit> = sendOverviewUndoHoldOff(
     sendPrompt = { sid, text ->
-        host.client.prompt(
-            sessionId = sid,
-            content = listOf(UserContent.Text(text)),
-        )
+        host.sendOnce.send("undo", sid, listOf(text)) { requestId ->
+            host.client.prompt(sessionId = sid, content = listOf(UserContent.Text(text)), requestId = requestId)
+        }
     },
+    failureWords = host::sendFailureWords,
     sessionId = sessionId,
     onShowFeedback = onShowFeedback,
 )
@@ -119,6 +119,7 @@ internal suspend fun sendOverviewUndoHoldOff(
     sendPrompt: suspend (sessionId: String, text: String) -> Unit,
     sessionId: String,
     onShowFeedback: (String) -> Unit,
+    failureWords: (Throwable) -> String? = { it.message },
 ): Result<Unit> {
     return try {
         sendPrompt(sessionId, KettuStrings.t(OVERVIEW_UNDO_HOLD_OFF_PROMPT_KEY))
@@ -127,7 +128,7 @@ internal suspend fun sendOverviewUndoHoldOff(
     } catch (e: CancellationException) {
         throw e
     } catch (t: Throwable) {
-        onShowFeedback(t.message?.takeIf { it.isNotBlank() } ?: KettuStrings.t("Undo failed"))
+        onShowFeedback(failureWords(t)?.takeIf { it.isNotBlank() } ?: KettuStrings.t("Undo failed"))
         Result.failure(t)
     }
 }

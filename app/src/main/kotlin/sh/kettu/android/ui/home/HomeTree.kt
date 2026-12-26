@@ -14,10 +14,15 @@ import sh.kettu.kit.model.SessionAttention
 import sh.kettu.kit.model.SessionOrigin
 import sh.kettu.kit.model.SessionStatus
 import sh.kettu.kit.model.SessionSummary
+import sh.kettu.kit.model.SessionWork
 import sh.kettu.kit.model.StepState
 import sh.kettu.kit.model.TaskStatus
 import sh.kettu.kit.model.TaskStepSummary
 import sh.kettu.kit.model.TaskSummary
+import sh.kettu.kit.model.allTaskStepSessionIds
+import sh.kettu.kit.model.buildWorkflowStepRows
+import sh.kettu.kit.model.waitsForTasks
+import sh.kettu.kit.model.work
 import java.util.Locale
 
 // ============================================================================
@@ -35,19 +40,28 @@ internal data class HomeChild(
     val startedHere: Boolean = false,
     val nestedSubagentLastExecutedAt: Double = 0.0,
     val nestedSubagentBackground: Boolean = false,
+    val roundNumber: Int? = null,
+    val isLatestRound: Boolean = true,
+    val sessionIdOverride: String? = null,
+    val agentIdOverride: String? = null,
+    val hostId: String? = null,
+    val hostName: String? = null,
 ) {
     val id: String
         get() = when {
+            step != null && roundNumber != null && !sessionIdOverride.isNullOrBlank() -> "step/${step.id}/$sessionIdOverride"
             step != null -> "step/${step.id}"
             session != null -> session.id
             else -> ""
         }
 
     val sessionId: String?
-        get() = step?.sessionId ?: session?.id
+        get() = sessionIdOverride?.takeIf { it.isNotBlank() }
+            ?: step?.sessionId?.takeIf { it.isNotBlank() }
+            ?: session?.id
 
     val agentId: String?
-        get() = session?.agentId ?: step?.agentId
+        get() = agentIdOverride ?: session?.agentId ?: step?.agentId
 
     val asking: SessionSummary? by lazy(LazyThreadSafetyMode.PUBLICATION) {
         if (session != null && session.isWaitingUser) {
@@ -57,15 +71,28 @@ internal data class HomeChild(
         }
     }
 
-    val waits: Boolean get() = asking != null
+    val waits: Boolean
+        get() = asking != null || (isLatestRound && (step?.state == StepState.NEEDS_YOU || !step?.question.isNullOrBlank()))
+
+    val failed: Boolean
+        get() = (isLatestRound && step?.state == StepState.ERROR) ||
+            session?.lastTurn?.reason == LastTurn.Reason.FAILED ||
+            session?.lastTurn?.reason == LastTurn.Reason.LIMIT
+
+    val interrupted: Boolean
+        get() = session?.isInterrupted == true
+
+    /** Its session replied and background tasks go on: neither running nor done. */
+    val waitsOnBackground: Boolean
+        get() = !waits && !running && session?.waitsForTasks == true
 
     val running: Boolean by lazy(LazyThreadSafetyMode.PUBLICATION) {
         val own = when {
-            step != null -> step.state == StepState.RUNNING
+            step != null -> (isLatestRound && step.state == StepState.RUNNING) || session?.isWorking == true
             session != null -> session.isWorking
             else -> false
         }
-        own || subagents.any { it.isWorking }
+        own || (session?.waitsForTasks != true && subagents.any { it.isWorking })
     }
 
     val hasBackgroundWork: Boolean
@@ -84,9 +111,9 @@ internal data class HomeChild(
     val isUnread: Boolean
         get() = session?.attention == SessionAttention.UNREAD
 
-    /** Whether this child row should render the unread indicator (Waiting > Running > Unread). */
+    /** Whether this child row should render the unread indicator (Waiting > Running > Failed > Interrupted > Unread). */
     val showsUnreadDot: Boolean
-        get() = isUnread && !waits && !running
+        get() = isUnread && !waits && !running && !failed && !interrupted
 }
 
 /** Priority bucket: NeedsYou > Running > Recent. */
@@ -103,6 +130,7 @@ internal data class HomeNode(
     val subagents: List<SessionSummary> = emptyList(),
     val nestedSubagentLastExecutedAt: Double = 0.0,
     val nestedSubagentBackground: Boolean = false,
+    val taskScratch: Boolean = false,
 ) : ProjectOrderItem {
     val parentId: String get() = session?.id ?: task?.id ?: ""
     val id: String get() = "${host.id}/$parentId"
@@ -144,13 +172,34 @@ internal data class HomeNode(
     val projectPath: String
         get() = session?.projectPath ?: task?.projectPath ?: ""
 
+    val projectOwner: String?
+        get() = session?.projectOwner
+
+    /** Originating top-level session adopted under this workflow task, if any. */
+    val startedHereSession: SessionSummary?
+        get() = children.firstOrNull { it.startedHere }?.session
+
     val scratch: Boolean
-        get() = session?.scratch == true
+        get() = session?.scratch ?: taskScratch
+
+    private fun hasUnloadedNeedsYouStep(): Boolean {
+        val currentTask = task ?: return false
+        val needsYouSteps = currentTask.steps.filter { it.state == StepState.NEEDS_YOU }
+        if (needsYouSteps.isEmpty()) {
+            return children.none { it.step != null && it.session != null }
+        }
+        return needsYouSteps.any { step ->
+            children.none { child -> child.step?.id == step.id && child.isLatestRound && child.session != null }
+        }
+    }
 
     val ownWaits: Boolean
         get() = when {
             session != null -> session.isWaitingUser
-            task != null -> task.status == TaskStatus.RUNNING && task.needsYou
+            task != null -> task.hasOwnBlockingTaskNeed(
+                stepSessionWaits = children.any { it.step != null && it.asking != null },
+                hasUnloadedNeedsYouStep = hasUnloadedNeedsYouStep(),
+            )
             else -> false
         }
 
@@ -170,7 +219,8 @@ internal data class HomeNode(
     }
 
     val running: Boolean by lazy(LazyThreadSafetyMode.PUBLICATION) {
-        ownRuns || subagents.any { it.isWorking } || children.any { it.running }
+        // Sub-agents that a reply left running are its background tasks.
+        ownRuns || (session?.waitsForTasks != true && subagents.any { it.isWorking }) || children.any { it.running }
     }
 
     val hasBackgroundWork: Boolean by lazy(LazyThreadSafetyMode.PUBLICATION) {
@@ -183,6 +233,10 @@ internal data class HomeNode(
     /** 是否属于首页顶部「正在运行」分类（包含运行中、启动中、等待审批与后台运行中的会话/任务）。 */
     val isActiveRunning: Boolean
         get() = needsYou || running || task?.status == TaskStatus.RUNNING || hasBackgroundWork
+
+    /** Its session replied and background tasks go on: neither running nor done. */
+    val waitsOnBackground: Boolean
+        get() = !needsYou && !running && session?.waitsForTasks == true
 
     val ownUnread: Boolean
         get() = (session?.attention == SessionAttention.UNREAD) || (task?.unread == true)
@@ -232,7 +286,7 @@ internal data class HomeNode(
         var count = 0
         for (child in children) {
             val childWaits = if (child.step != null) {
-                child.session?.isWaitingUser == false && child.waits
+                child.session?.isWaitingUser != true && child.subagents.any { it.isWaitingUser }
             } else {
                 child.waits
             }
@@ -243,8 +297,12 @@ internal data class HomeNode(
         }
         when {
             session != null && session.isWaitingUser -> count += 1
-            task != null && task.status == TaskStatus.RUNNING && task.needsYou -> {
-                count += maxOf(1, task.steps.count { it.state == StepState.NEEDS_YOU })
+            task != null -> {
+                if (ownWaits) {
+                    count += maxOf(1, task.steps.count { it.state == StepState.NEEDS_YOU })
+                } else {
+                    count += children.count { it.step != null && it.session?.isWaitingUser == true }
+                }
             }
         }
         count
@@ -270,6 +328,12 @@ internal data class HomeNode(
             addAll(children.filter { it.running }.mapNotNull { it.agentId })
         }
 
+    val isInterrupted: Boolean by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        session?.isInterrupted == true ||
+            task?.status == TaskStatus.CANCELLED ||
+            children.any { it.interrupted }
+    }
+
     /** Sessions expand automatically when a sub-session is running or waiting; tasks default collapsed. */
     val defaultOpen: Boolean by lazy(LazyThreadSafetyMode.PUBLICATION) {
         !isTask && children.any { it.running || it.waits }
@@ -293,11 +357,16 @@ internal data class HomeNode(
 internal val SessionSummary.isWaitingUser: Boolean
     get() = permissionCount > 0 || attention == SessionAttention.PERMISSION
 
+/** Whether the agent is at work; not while it only waits on background tasks. */
 internal val SessionSummary.isWorking: Boolean
+    get() = work == SessionWork.Running || status == SessionStatus.STARTING
+
+/** Whether a turn is open that can be stopped, also when it only waits on background tasks. */
+internal val SessionSummary.hasOpenTurn: Boolean
     get() = status.isRunning || status == SessionStatus.STARTING
 
 internal val SessionSummary.hasBackgroundWork: Boolean
-    get() = stillRunning != null || (status == SessionStatus.RUNNING && phase == "waiting_background")
+    get() = waitsForTasks || (stillRunning == null && status == SessionStatus.RUNNING && waitsOnBackground)
 
 internal val SessionSummary.lastExecutedAt: Double
     get() = maxOf(updatedAt, turnStartedAt ?: 0.0, lastTurn?.endedAt ?: 0.0)
@@ -437,7 +506,21 @@ private fun computeHostHomeTree(host: HostModel, state: HostUiState): List<HomeN
     val liveTasks = LazyListKeyUtils.deduplicateByKey(
         state.tasks.filter { it.archivedAt == null },
     ) { it.id }
-    val stepSessionIds = state.tasks.flatMap { it.steps.mapNotNull { st -> st.sessionId } }.toSet()
+    val stepSessionIds = state.tasks.flatMap(::allTaskStepSessionIds).toSet()
+    val allSessionsById = LinkedHashMap<String, SessionSummary>(
+        state.taskSessionsById.size + state.archivedSessions.size + state.sessions.size,
+    )
+    allSessionsById.putAll(state.taskSessionsById)
+    for (s in state.archivedSessions) allSessionsById[s.id] = s
+    for (s in state.sessions) allSessionsById[s.id] = s
+
+    val registeredProjectPaths = registeredProjectPathKeys(state.projects)
+    val scratchSessionPaths = HashSet<String>()
+    for (s in allSessionsById.values) {
+        if (!s.scratch) continue
+        val normalized = normalizeProjectPathKey(s.projectPath)
+        if (normalized.isNotEmpty()) scratchSessionPaths.add(normalized)
+    }
 
     val startedFrom = mutableMapOf<String, String>()
     for (task in liveTasks.sortedByDescending { it.createdAt }) {
@@ -492,32 +575,132 @@ private fun computeHostHomeTree(host: HostModel, state: HostUiState): List<HomeN
             )
             childRows.addAll(collectChildren(originSummary.id, 2, seen))
         }
-        val startedSteps = task.steps
-            .filter { it.rounds > 0 && it.startedAt != null }
-            .sortedWith(compareBy<TaskStepSummary> { it.startedAt ?: 0.0 }.thenBy { it.id })
-        for (step in startedSteps) {
-            val stepSession = step.sessionId?.let { byId[it] }
-            val stepSubagents = step.sessionId?.let { agents[it].orEmpty() } ?: emptyList()
-            val (stepSubLatest, stepSubBg) = step.sessionId?.let { nestedSubagentStats(it) } ?: (0.0 to false)
+        val stepRows = buildWorkflowStepRows(task)
+        for (row in stepRows) {
+            val sid = row.sessionId
+            val stepSession = sid?.let { byId[it] ?: state.taskSessionsById[it] }
+            val stepSubagents = sid?.let { agents[it].orEmpty() } ?: emptyList()
+            val (stepSubLatest, stepSubBg) = sid?.let { nestedSubagentStats(it) } ?: (0.0 to false)
             childRows.add(
                 HomeChild(
                     session = stepSession,
-                    step = step,
+                    step = row.step,
                     level = 1,
                     subagents = stepSubagents,
+                    roundNumber = row.roundNumber,
+                    isLatestRound = row.isLatestRound,
+                    sessionIdOverride = sid,
+                    agentIdOverride = row.agentId,
+                    hostId = row.hostId,
+                    hostName = row.hostName,
                     nestedSubagentLastExecutedAt = stepSubLatest,
                     nestedSubagentBackground = stepSubBg,
                 ),
             )
-            val sid = step.sessionId
             if (sid != null && seen.add(sid)) {
                 childRows.addAll(collectChildren(sid, 2, seen))
             }
         }
-        nodes.add(HomeNode(host = host, hostState = state, task = task, children = childRows))
+        val scratchTask = isScratchWorkflowTask(
+            task = task,
+            origin = originSummary,
+            allSessionsById = allSessionsById,
+            registeredProjectPaths = registeredProjectPaths,
+            scratchSessionPaths = scratchSessionPaths,
+        )
+        nodes.add(
+            HomeNode(
+                host = host,
+                hostState = state,
+                task = task,
+                children = childRows,
+                taskScratch = scratchTask,
+            ),
+        )
     }
 
     return nodes.sortedByDescending { it.updatedAt }
+}
+
+/**
+ * Normalized paths belonging to every registered project on the host (active and archived),
+ * including secondary folders and discovered repositories.
+ */
+internal fun registeredProjectPathKeys(projects: List<Project>): Set<String> {
+    val keys = HashSet<String>(projects.size * 2)
+    for (project in projects) {
+        normalizeProjectPathKey(project.path).takeIf { it.isNotEmpty() }?.let(keys::add)
+        for (folder in project.folders.orEmpty()) {
+            normalizeProjectPathKey(folder).takeIf { it.isNotEmpty() }?.let(keys::add)
+        }
+        for (repo in project.repositories.orEmpty()) {
+            normalizeProjectPathKey(repo.path).takeIf { it.isNotEmpty() }?.let(keys::add)
+        }
+    }
+    return keys
+}
+
+/** Matches generated scratch folder names of the form `scratch-YYYY-MM-DD-xxxxxx`. */
+private fun isGeneratedScratchFolderName(segment: String): Boolean {
+    if (segment.length != 25) return false
+    if (!segment.startsWith("scratch-", ignoreCase = true)) return false
+    if (segment[12] != '-' || segment[15] != '-' || segment[18] != '-') return false
+    val digitIndices = intArrayOf(8, 9, 10, 11, 13, 14, 16, 17)
+    for (idx in digitIndices) {
+        if (segment[idx] !in '0'..'9') return false
+    }
+    for (idx in 19 until 25) {
+        val c = segment[idx]
+        val isHex = c in '0'..'9' || c in 'a'..'f' || c in 'A'..'F'
+        if (!isHex) return false
+    }
+    return true
+}
+
+/**
+ * Whether [path] matches Kettu's scratch workspace layout (`scratch-YYYY-MM-DD-xxxxxx` or a child
+ * folder inside `<Kettu userData>/scratch/...`). Used only as a fallback when no originating or
+ * sibling session summary is present and the path does not belong to a registered project.
+ */
+internal fun isScratchDirectoryPath(path: String): Boolean {
+    val normalized = normalizeProjectPathKey(path)
+    if (normalized.isEmpty()) return false
+    val segments = normalized.split('/', '\\').filter { it.isNotEmpty() }
+    if (segments.isEmpty()) return false
+    if (segments.any(::isGeneratedScratchFolderName)) return true
+    for (i in segments.indices) {
+        if (!segments[i].equals("scratch", ignoreCase = true) || i == 0 || i + 1 >= segments.size) continue
+        val parent = segments[i - 1].lowercase(Locale.ROOT)
+        if (parent == "kettu" || parent == ".kettu" || parent.startsWith("kettu-") || parent.startsWith("kettu ")) {
+            return true
+        }
+    }
+    return false
+}
+
+/**
+ * Classifies whether a workflow [task] belongs under "No project" (scratch) rather than a
+ * registered project.
+ */
+internal fun isScratchWorkflowTask(
+    task: TaskSummary,
+    origin: SessionSummary?,
+    allSessionsById: Map<String, SessionSummary>,
+    registeredProjectPaths: Set<String>,
+    scratchSessionPaths: Set<String>,
+): Boolean {
+    if (origin != null) return origin.scratch
+    task.from?.sessionId?.let { allSessionsById[it] }?.let { return it.scratch }
+
+    val normalizedPath = normalizeProjectPathKey(task.projectPath)
+    if (normalizedPath.isEmpty()) return true
+    if (normalizedPath in registeredProjectPaths) return false
+
+    for (sid in allTaskStepSessionIds(task)) {
+        if (allSessionsById[sid]?.scratch == true) return true
+    }
+    if (normalizedPath in scratchSessionPaths) return true
+    return isScratchDirectoryPath(normalizedPath)
 }
 
 /** Resolves a project's display name on this host. */

@@ -610,6 +610,7 @@ sealed class RemoteDesktopViewerToHostControl {
     data class SessionSetLocalCursor(val localCursor: Boolean) : RemoteDesktopViewerToHostControl()
     data object SessionTakeOver : RemoteDesktopViewerToHostControl()
     data class SessionPing(val id: Int, val sentAtMs: Long) : RemoteDesktopViewerToHostControl()
+    data class Clipboard(val part: RemoteDesktopClipboardPart) : RemoteDesktopViewerToHostControl()
 
     fun toJson(): JsonObject = when (this) {
         is Input -> buildJsonObject {
@@ -654,6 +655,7 @@ sealed class RemoteDesktopViewerToHostControl {
             put("id", id)
             put("sentAtMs", sentAtMs)
         }
+        is Clipboard -> part.toJson()
     }
 }
 
@@ -670,6 +672,8 @@ sealed class RemoteDesktopHostToViewerControl {
         val height: Int,
         val activeController: RemoteDesktopControllerInfo?,
         val agentOperator: RemoteDesktopAgentOperator?,
+        /** The computer shares its clipboard with the device that controls it. */
+        val clipboard: Boolean = false,
     ) : RemoteDesktopHostToViewerControl()
 
     data class DisplaysChanged(
@@ -702,6 +706,11 @@ sealed class RemoteDesktopHostToViewerControl {
         val sentAtMs: Long,
         val hostTimeMs: Long,
     ) : RemoteDesktopHostToViewerControl()
+
+    data class Clipboard(val part: RemoteDesktopClipboardPart) : RemoteDesktopHostToViewerControl()
+
+    /** Something was copied there that is too long to be carried over. */
+    data object ClipboardLong : RemoteDesktopHostToViewerControl()
 
     data class Unknown(val type: String) : RemoteDesktopHostToViewerControl()
 
@@ -737,6 +746,7 @@ sealed class RemoteDesktopHostToViewerControl {
                         height = height,
                         activeController = activeController,
                         agentOperator = agentOperator,
+                        clipboard = obj.bool("clipboard") == true,
                     )
                 }
                 "displays.changed" -> {
@@ -782,6 +792,8 @@ sealed class RemoteDesktopHostToViewerControl {
                     val hostTimeMs = obj.long("hostTimeMs") ?: obj.double("hostTimeMs")?.toLong() ?: 0L
                     SessionPong(id = id, sentAtMs = sentAtMs, hostTimeMs = hostTimeMs)
                 }
+                "clipboard" -> RemoteDesktopClipboardPart.fromJson(obj)?.let(::Clipboard)
+                "clipboard.long" -> ClipboardLong
                 else -> Unknown(type = type)
             }
         }
@@ -862,6 +874,8 @@ data class RemoteDesktopBinaryOpenParams(
     val displayIndex: Int? = null,
     val mapPrimaryModifier: Boolean? = null,
     val localCursor: Boolean? = true,
+    /** This device can take part in sharing the clipboard. */
+    val clipboard: Boolean = false,
     val bypassP2pBackoff: Boolean = false,
 )
 
@@ -1305,6 +1319,7 @@ class RemoteDesktopBinarySession private constructor(
             params.displayIndex?.let { map["displayIndex"] = JsonPrimitive(it) }
             params.mapPrimaryModifier?.let { map["mapPrimaryModifier"] = JsonPrimitive(it) }
             params.localCursor?.let { map["localCursor"] = JsonPrimitive(it) }
+            if (params.clipboard) map["clipboard"] = JsonPrimitive(true)
             return JsonObject(map)
         }
 

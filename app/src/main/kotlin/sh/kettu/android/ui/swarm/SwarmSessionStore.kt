@@ -21,11 +21,14 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import sh.kettu.android.app.AppModel
+import sh.kettu.android.app.AskTarget
 import sh.kettu.android.app.HostModel
 import sh.kettu.android.app.KettuStrings
 import sh.kettu.android.app.SessionAnswers
 import sh.kettu.android.app.answerKey
+import sh.kettu.android.ui.bots.botWorkPermission
 import sh.kettu.android.ui.common.HostLinkVisual
+import sh.kettu.android.ui.requests.buildPermissionRequestPresentation
 import sh.kettu.kit.client.sessionSwarmState
 import sh.kettu.kit.core.HostEvent
 import sh.kettu.kit.model.PermissionKind
@@ -38,12 +41,13 @@ import sh.kettu.kit.model.SwarmBadgeSummary
 import sh.kettu.kit.model.SwarmPendingApproval
 import sh.kettu.kit.model.SwarmSnapshot
 import sh.kettu.kit.model.ThreadRequest
-import sh.kettu.kit.model.ToolEntry
 import sh.kettu.kit.model.countSwarmActivity
 import sh.kettu.kit.model.resolveSwarmMemberSessionId
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
+import sh.kettu.android.ui.requests.AllowStep
+import sh.kettu.android.ui.requests.allowStep
 
 /** One-shot request from the thread-end approval row to pop open a specific waiting approval block. */
 data class SwarmApprovalOpenRequest(
@@ -119,6 +123,8 @@ data class SwarmContextState(
     val loading: Boolean,
     val approvals: List<SwarmPendingApproval>,
     val memberTurnStartedAt: Map<String, Long>,
+    /** How far this phone's clock is ahead of the computer's, whose times the lanes hold. */
+    val clockOffsetMs: Long,
 ) {
     val swarmId: String
         get() = snapshot?.id?.takeIf { it.isNotBlank() } ?: coordinatorSessionId ?: sessionId
@@ -163,6 +169,28 @@ private fun pickRejectOption(options: List<PendingPermission.Option>): PendingPe
     options.firstOrNull { it.kind == PermissionKind.REJECT_ONCE }
         ?: options.firstOrNull { it.kind == PermissionKind.REJECT_ALWAYS }
 
+/** A member's permission request, titled by what it would do. */
+internal fun permissionApproval(
+    request: ThreadRequest.Permission,
+    entryId: String,
+    memberName: String,
+    sessionId: String,
+    requestedAt: Long,
+): SwarmPendingApproval = SwarmPendingApproval(
+    memberName = memberName,
+    sessionId = sessionId,
+    entryId = entryId,
+    requestId = request.permission.requestId,
+    title = buildPermissionRequestPresentation(request).headline,
+    requestedAt = requestedAt,
+    // With no text to decide on, the dialog opens the member's session instead.
+    approveOptionId = pickAllowOption(request.permission.options)?.id?.takeIf {
+        allowStep(buildPermissionRequestPresentation(request), inOwnSession = false) == AllowStep.ANSWER
+    },
+    rejectOptionId = pickRejectOption(request.permission.options)?.id,
+    permission = request,
+)
+
 private fun extractSwarmApproval(
     request: ThreadRequest,
     binding: SwarmMemberSessionBinding,
@@ -173,50 +201,23 @@ private fun extractSwarmApproval(
         ?: binding.summary.updatedAt.takeIf { it.isFinite() && it > 0.0 }?.toLong()
         ?: System.currentTimeMillis()
     return when (request) {
-        is ThreadRequest.Permission -> {
-            val title = request.tool.title.trim().ifEmpty { fallbackTitle }
-            val rawDetail = request.permission.reason?.trim()?.takeIf { it.isNotEmpty() }
-                ?: request.tool.description?.trim()?.takeIf { it.isNotEmpty() }
-                ?: if (request.tool.toolKind == ToolEntry.Kind.EXECUTE) {
-                    request.tool.rawInput?.trim()?.takeIf { it.isNotEmpty() }
-                } else {
-                    null
-                }
-            val ask = rawDetail?.takeIf { it != title }
-            val allow = pickAllowOption(request.permission.options)
-            val reject = pickRejectOption(request.permission.options)
-            SwarmPendingApproval(
-                memberName = binding.memberName,
-                sessionId = binding.sessionId,
-                entryId = request.id,
-                requestId = request.permission.requestId,
-                title = title,
-                ask = ask,
-                requestedAt = requestedAt,
-                approveOptionId = allow?.id,
-                rejectOptionId = reject?.id,
-            )
-        }
+        is ThreadRequest.Permission ->
+            permissionApproval(request, request.id, binding.memberName, binding.sessionId, requestedAt)
         is ThreadRequest.BotWorkRequest -> {
-            val perm = request.entry.permission
-            val title = request.entry.toolTitle.trim().ifEmpty { fallbackTitle }
-            val rawDetail = perm?.reason?.trim()?.takeIf { it.isNotEmpty() }
-                ?: request.entry.reason?.trim()?.takeIf { it.isNotEmpty() }
-                ?: request.entry.rawInput?.trim()?.takeIf { it.isNotEmpty() }
-            val ask = rawDetail?.takeIf { it != title }
-            val allow = perm?.options?.let(::pickAllowOption)
-            val reject = perm?.options?.let(::pickRejectOption)
-            SwarmPendingApproval(
-                memberName = binding.memberName,
-                sessionId = binding.sessionId,
-                entryId = request.id,
-                requestId = perm?.requestId,
-                title = title,
-                ask = ask,
-                requestedAt = requestedAt,
-                approveOptionId = allow?.id,
-                rejectOptionId = reject?.id,
-            )
+            val permission = botWorkPermission(request.entry)
+            if (permission != null) {
+                permissionApproval(permission, request.id, binding.memberName, binding.sessionId, requestedAt)
+            } else {
+                SwarmPendingApproval(
+                    memberName = binding.memberName,
+                    sessionId = binding.sessionId,
+                    entryId = request.id,
+                    requestId = request.entry.permission?.requestId,
+                    title = request.entry.toolTitle.trim().ifEmpty { fallbackTitle },
+                    ask = request.entry.reason?.trim()?.takeIf { it.isNotEmpty() },
+                    requestedAt = requestedAt,
+                )
+            }
         }
         is ThreadRequest.PlanApproval -> SwarmPendingApproval(
             memberName = binding.memberName,
@@ -664,11 +665,11 @@ fun rememberSwarmContext(
     val waitingRefreshKey = remember(waitingBindings) {
         waitingBindings.joinToString("|") { "${it.sessionId}:${it.summary.permissionCount}:${it.summary.updatedAt}" }
     }
-    LaunchedEffect(host.id, waitingRefreshKey) {
+    LaunchedEffect(host.id, waitingRefreshKey, hostUi.onlineEpoch) {
         if (waitingBindings.isNotEmpty()) {
             app.requests.refreshSessionAsks(
                 waitingBindings.map { binding ->
-                    Triple(host, binding.sessionId, binding.summary.updatedAt)
+                    AskTarget(host, binding.sessionId, binding.summary.updatedAt, binding.summary.permissionCount)
                 },
             )
         }
@@ -726,6 +727,7 @@ fun rememberSwarmContext(
         loading = loading,
         approvals = approvals,
         memberTurnStartedAt = memberTurnStartedAt,
+        clockOffsetMs = hostUi.clockOffsetMs,
     )
 }
 

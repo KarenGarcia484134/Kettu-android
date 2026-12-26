@@ -17,7 +17,7 @@ class HomeRunningAndOrderTest {
         updatedAt: Double = 100.0,
         turnStartedAt: Double? = null,
         lastTurn: LastTurn? = null,
-        phase: String? = null,
+        waitsOnBackground: Boolean = false,
         stillRunning: StillRunning? = null,
     ) = SessionSummary(
         id = id,
@@ -27,7 +27,7 @@ class HomeRunningAndOrderTest {
         updatedAt = updatedAt,
         turnStartedAt = turnStartedAt,
         lastTurn = lastTurn,
-        phase = phase,
+        waitsOnBackground = waitsOnBackground,
         stillRunning = stillRunning,
     )
 
@@ -57,18 +57,20 @@ class HomeRunningAndOrderTest {
     @Test
     fun `hasBackgroundWork identifies stillRunning and waiting_background sessions`() {
         val idle = makeSummary(id = "idle")
+        val explicitlyIdle = makeSummary(id = "idle-counted", stillRunning = StillRunning())
         val withBg = makeSummary(
             id = "bg",
-            stillRunning = StillRunning(commands = 1, subagents = 0, reportsBack = false),
+            stillRunning = StillRunning(commands = 1),
         )
         val waitingBg = makeSummary(
             id = "wbg",
             status = SessionStatus.RUNNING,
-            phase = "waiting_background",
+            waitsOnBackground = true,
         )
         val childWithBg = HomeChild(session = withBg)
 
         assertFalse(idle.hasBackgroundWork)
+        assertFalse(explicitlyIdle.hasBackgroundWork)
         assertTrue(withBg.hasBackgroundWork)
         assertTrue(waitingBg.hasBackgroundWork)
         assertTrue(childWithBg.hasBackgroundWork)

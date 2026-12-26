@@ -183,11 +183,7 @@ internal fun buildInstalledAttentionRows(
                 )
             }
             changes != null && changes.count > 0 -> {
-                val warn = if (changes.count == 1) {
-                    KettuStrings.t("1 tool changed")
-                } else {
-                    KettuStrings.tf("%lld tools changed", changes.count)
-                }
+                val warn = KettuStrings.tf("%lld tools changed", changes.count)
                 rows += InstalledAttentionRow(
                     key = "mcp-tools:${srv.id}",
                     title = displayTitle,

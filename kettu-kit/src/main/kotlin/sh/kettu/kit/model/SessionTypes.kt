@@ -451,11 +451,13 @@ data class Project(
     val lastOpenedAt: Double = 0.0,
     /** Project pin timestamp (ms); null when unpinned or on older hosts. */
     val pinnedAt: Double? = null,
+    /** Where this project is pinned (`"sidebar"` for global Pinned; absent/other means on its computer). */
+    val pinScope: PinScope? = null,
     /** Desktop manual order position; null until moved (when host orders by latest opened). */
     val order: Double? = null,
     /** True when the project uses a user-defined display name instead of the folder basename. */
     val customName: Boolean? = null,
-    /** Custom sidebar icon (built-in icon with optional preset color, or emoji); null uses the default folder mark. */
+    /** Custom sidebar icon (built-in icon with optional preset color, emoji, or custom image); null uses the default folder mark. */
     val icon: ProjectIcon? = null,
     /** Every source folder (`path` first) when the project spans multiple folders. */
     val folders: List<String>? = null,
@@ -477,6 +479,15 @@ data class Project(
 
     /** True when this project can be reordered on its host. */
     val canMove: Boolean get() = movable || order != null
+
+    /** True when pinned on its computer or globally. */
+    val isPinned: Boolean get() = pinnedAt != null
+
+    /** True when pinned globally in the top Pinned section (`pinScope == "sidebar"`). */
+    val isPinnedGlobally: Boolean get() = pinnedAt != null && pinScope == PinScope.SIDEBAR
+
+    /** True when pinned on its computer (absent or `"global"`). */
+    val isPinnedOnComputer: Boolean get() = pinnedAt != null && pinScope != PinScope.SIDEBAR
 }
 
 private object ProjectSerializer : KSerializer<Project> {
@@ -494,6 +505,7 @@ private object ProjectSerializer : KSerializer<Project> {
             put("missing", value.missing)
             put("lastOpenedAt", value.lastOpenedAt)
             value.pinnedAt?.let { put("pinnedAt", it) }
+            value.pinScope?.let { put("pinScope", it.rawValue) }
             value.archivedAt?.let { put("archivedAt", it) }
             if (value.order != null) {
                 put("order", value.order)
@@ -521,6 +533,7 @@ private object ProjectSerializer : KSerializer<Project> {
         val missing = obj.bool("missing") ?: false
         val lastOpenedAt = obj.double("lastOpenedAt") ?: 0.0
         val pinnedAt = obj.double("pinnedAt")
+        val pinScope = PinScope.fromWire(obj.str("pinScope"))
         val archivedAt = obj.double("archivedAt")
         val order = obj.double("order")
         val movable = obj.containsKey("order")
@@ -535,6 +548,7 @@ private object ProjectSerializer : KSerializer<Project> {
             missing = missing,
             lastOpenedAt = lastOpenedAt,
             pinnedAt = pinnedAt,
+            pinScope = pinScope,
             order = order,
             customName = customName,
             icon = icon,
@@ -555,12 +569,25 @@ private object ProjectSerializer : KSerializer<Project> {
 @Serializable(with = NoProjectSerializer::class)
 data class NoProject(
     val pinnedAt: Double? = null,
+    val pinScope: PinScope? = null,
+    val sidebarPins: Boolean = false,
     val sessionSort: SessionSort? = null,
     val sessionOrder: List<String>? = null,
     val pinnedSessionSort: SessionSort? = null,
     val pinnedSessionOrder: List<String>? = null,
     val pinnedProjectOrder: List<String>? = null,
-)
+    val pinnedBotOrder: List<String>? = null,
+    val pinnedProjectSort: String? = null,
+) {
+    /** True when No project is pinned on its computer or globally. */
+    val isPinned: Boolean get() = pinnedAt != null
+
+    /** True when No project is pinned globally (`pinScope == "sidebar"`). */
+    val isPinnedGlobally: Boolean get() = pinnedAt != null && pinScope == PinScope.SIDEBAR
+
+    /** True when No project is pinned on its computer (absent or `"global"`). */
+    val isPinnedOnComputer: Boolean get() = pinnedAt != null && pinScope != PinScope.SIDEBAR
+}
 
 private object NoProjectSerializer : KSerializer<NoProject> {
     override val descriptor: SerialDescriptor = buildClassSerialDescriptor("NoProject")
@@ -570,11 +597,15 @@ private object NoProjectSerializer : KSerializer<NoProject> {
             ?: throw SerializationException("NoProject only supports JSON encoding")
         val obj = buildJsonObject {
             value.pinnedAt?.let { put("pinnedAt", it) }
+            value.pinScope?.let { put("pinScope", it.rawValue) }
+            if (value.sidebarPins) put("sidebarPins", true)
             value.sessionSort?.let { put("sessionSort", it.rawValue) }
             value.sessionOrder?.let { put("sessionOrder", JsonArray(it.map { id -> JsonPrimitive(id) })) }
             value.pinnedSessionSort?.let { put("pinnedSessionSort", it.rawValue) }
             value.pinnedSessionOrder?.let { put("pinnedSessionOrder", JsonArray(it.map { id -> JsonPrimitive(id) })) }
             value.pinnedProjectOrder?.let { put("pinnedProjectOrder", JsonArray(it.map { id -> JsonPrimitive(id) })) }
+            value.pinnedBotOrder?.let { put("pinnedBotOrder", JsonArray(it.map { id -> JsonPrimitive(id) })) }
+            value.pinnedProjectSort?.let { put("pinnedProjectSort", it) }
         }
         jsonEncoder.encodeJsonElement(obj)
     }
@@ -586,6 +617,8 @@ private object NoProjectSerializer : KSerializer<NoProject> {
             ?: throw SerializationException("NoProject must be a JSON object")
         return NoProject(
             pinnedAt = obj.double("pinnedAt"),
+            pinScope = PinScope.fromWire(obj.str("pinScope")),
+            sidebarPins = obj.bool("sidebarPins") == true,
             sessionSort = obj.str("sessionSort")?.let { SessionSort.fromRaw(it) },
             sessionOrder = obj["sessionOrder"]?.takeIf { it !is JsonNull }
                 ?.let { runCatching { ModelJson.decodeFromJsonElement<List<String>>(it) }.getOrNull() },
@@ -594,6 +627,9 @@ private object NoProjectSerializer : KSerializer<NoProject> {
                 ?.let { runCatching { ModelJson.decodeFromJsonElement<List<String>>(it) }.getOrNull() },
             pinnedProjectOrder = obj["pinnedProjectOrder"]?.takeIf { it !is JsonNull }
                 ?.let { runCatching { ModelJson.decodeFromJsonElement<List<String>>(it) }.getOrNull() },
+            pinnedBotOrder = obj["pinnedBotOrder"]?.takeIf { it !is JsonNull }
+                ?.let { runCatching { ModelJson.decodeFromJsonElement<List<String>>(it) }.getOrNull() },
+            pinnedProjectSort = obj.str("pinnedProjectSort"),
         )
     }
 }
@@ -942,6 +978,10 @@ data class SessionWorktree(
     /** 例如 `ready`、`setup`、`setup-failed`、`missing`、`removed`、`gone`。 */
     val state: String,
     val failure: WorktreeFailure? = null,
+    /** The repositories the last removal left on disk, and why; null when it left none. */
+    val kept: List<WorktreeKeptRepository>? = null,
+    /** The commits its removal left no branch for; null when there are none and from older hosts. */
+    val saved: List<WorktreeSavedCommits>? = null,
 ) {
     /** Worktree 是否仍存活在磁盘上。 */
     val isLive: Boolean get() = path.isNotEmpty() && state != "removed" && state != "gone"
@@ -975,17 +1015,6 @@ data class PreparedInfo(
     val commands: List<SlashCommand> = emptyList(),
 )
 
-/** Background work currently running for a session (commands, subagents, monitors, or schedules). */
-@Serializable
-data class StillRunning(
-    val commands: Int = 0,
-    val subagents: Int = 0,
-    val monitors: Int? = null,
-    val scheduled: Int? = null,
-    val reportsBack: Boolean = false,
-    val unnamed: Boolean? = null,
-)
-
 /** Persisted metadata describing a running session interrupted by a host restart, update, or crash. */
 @Serializable
 data class SessionInterrupted(
@@ -1001,6 +1030,21 @@ data class SessionInterrupted(
     /** Previous host app version when interrupted by an update restart. */
     val fromVersion: String? = null,
 )
+
+/** Reads a summary's `phase` down to whether it is `waiting_background`. */
+internal object WaitsOnBackgroundSerializer : KSerializer<Boolean> {
+    private const val WAITING_BACKGROUND = "waiting_background"
+    override val descriptor: SerialDescriptor =
+        PrimitiveSerialDescriptor("WaitsOnBackground", PrimitiveKind.STRING)
+
+    override fun serialize(encoder: Encoder, value: Boolean) =
+        encoder.encodeString(if (value) WAITING_BACKGROUND else "")
+
+    override fun deserialize(decoder: Decoder): Boolean {
+        val element = (decoder as? JsonDecoder)?.decodeJsonElement() ?: return decoder.decodeString() == WAITING_BACKGROUND
+        return (element as? JsonPrimitive)?.content == WAITING_BACKGROUND
+    }
+}
 
 /**
  * Backward- and forward-compatible serializer for `interrupted` fields on session models:
@@ -1050,13 +1094,14 @@ object SessionInterruptedSerializer : KSerializer<SessionInterrupted?> {
         }
     }
 }
+
 /** 会话列表中的单条会话摘要。 */
 @Serializable
 data class SessionSummary(
     val id: String,
     val agentId: String,
     val projectPath: String,
-    /** Primary path of the owning project when `projectPath` is an additional source folder. */
+    /** Primary project path when [projectPath] is an additional source folder of a multi-folder project. */
     val projectOwner: String? = null,
     val scratch: Boolean = false,
     val title: String? = null,
@@ -1080,6 +1125,8 @@ data class SessionSummary(
     val model: String? = null,
     val provider: SessionProviderView? = null,
     val pinnedAt: Double? = null,
+    @Serializable(with = PinScopeNullableSerializer::class)
+    val pinScope: PinScope? = null,
     val archivedAt: Double? = null,
     /** 预热会话信息（首条消息发送前不展示在普通列表中）。 */
     val prepared: PreparedInfo? = null,
@@ -1087,10 +1134,6 @@ data class SessionSummary(
     val plan: PlanProgress? = null,
     /** 当前运行轮次开始时间（毫秒）。 */
     val turnStartedAt: Double? = null,
-    /** 当前运行回合所处阶段（如 thinking / writing / waiting_background），旧主机为空。 */
-    val phase: String? = null,
-    /** 后台持续运行中的命令、子代理、监控或定时任务，旧主机为空。 */
-    val stillRunning: StillRunning? = null,
     /** 若会话运行在 Worktree 中则非空。 */
     val worktree: SessionWorktree? = null,
     /** 上一轮结束原因（限额/出错/取消/正常完成等）。 */
@@ -1106,12 +1149,34 @@ data class SessionSummary(
     /** Persisted interruption metadata when a running turn was interrupted by a host restart, update, or crash. */
     @Serializable(with = SessionInterruptedSerializer::class)
     val interrupted: SessionInterrupted? = null,
+    /**
+     * True while the running turn only waits on background work. Every other phase reads as false,
+     * so that a turn's many phase changes do not make a new summary of it.
+     */
+    @SerialName("phase")
+    @Serializable(with = WaitsOnBackgroundSerializer::class)
+    val waitsOnBackground: Boolean = false,
+    /** What runs in the background; null when the host is too old to tell. */
+    @Serializable(with = StillRunningSerializer::class)
+    val stillRunning: StillRunning? = null,
 ) {
     /** 实际工作目录：有 Worktree 时为其目录，否则为项目目录。 */
     val folder: String get() = worktree?.path ?: projectPath
 
     /** 是否已置顶。 */
     val isPinned: Boolean get() = pinnedAt != null
+
+    /** Effective pin place when pinned (absent or unknown reads as on its computer). */
+    val effectivePinScope: PinScope? get() = if (pinnedAt != null) (pinScope ?: PinScope.GLOBAL) else null
+
+    /** True when pinned globally in the top Pinned section. */
+    val isPinnedGlobally: Boolean get() = pinnedAt != null && pinScope == PinScope.SIDEBAR
+
+    /** True when pinned on its computer (absent or `"global"`). */
+    val isPinnedOnComputer: Boolean get() = pinnedAt != null && (pinScope == null || pinScope == PinScope.GLOBAL)
+
+    /** True when pinned at the top of its project (or No project). */
+    val isPinnedInProject: Boolean get() = pinnedAt != null && pinScope == PinScope.PROJECT
 
     /** 是否处于未读状态。 */
     val isUnread: Boolean get() = attention == SessionAttention.UNREAD
@@ -1613,6 +1678,8 @@ data class ConfigOption(
         val group: String? = null,
         /** Canonical model identifier this choice represents, when reported by the host. */
         val modelId: String? = null,
+        /** The value of the choice a menu shows in place of this one, when it is another name for it. */
+        val shownAs: String? = null,
     )
 
     /** Selected string value when this option holds a text/select choice. */
@@ -1958,7 +2025,12 @@ fun orderStartOptionIds(
     return ids.sortedBy(::rank)
 }
 
-/** Overlays pending local picks onto current options and aligns per-model effort levels and cross-form speed picks. */
+/**
+ * Overlays pending local picks onto current options and aligns per-model effort levels and cross-form
+ * speed picks. While another model is picked, the level is the one that model offered when last seen;
+ * for the model in use these options hold the host's own answer, which [levels] and [noLevels], long
+ * out of date as they may be, never replace.
+ */
 fun List<ConfigOption>.showing(
     picks: Map<String, ConfigValue>,
     levels: Map<String, ConfigOption> = emptyMap(),
@@ -1967,12 +2039,11 @@ fun List<ConfigOption>.showing(
     val modelOption = firstOrNull { it.category == ConfigOption.Category.MODEL && !it.isBoolean }
     val pickedModel = modelOption?.let { opt ->
         val chosen = picks[opt.id] as? ConfigValue.Text
-        if (chosen != null && opt.takes(chosen)) chosen.value else null
+        chosen?.value?.takeIf { it != opt.stringValue && opt.takes(chosen) }
     }
-    val activeModel = pickedModel ?: modelOption?.stringValue
-    val hidesLevel = activeModel != null && activeModel in noLevels
+    val hidesLevel = pickedModel != null && pickedModel in noLevels
     val hasLevel = any { it.category == ConfigOption.Category.THOUGHT_LEVEL }
-    val addedLevel = if (!hasLevel && !hidesLevel && activeModel != null) levels[activeModel] else null
+    val addedLevel = if (!hasLevel && !hidesLevel && pickedModel != null) levels[pickedModel] else null
 
     fun applyPick(raw: ConfigOption): ConfigOption {
         val directPick = picks[raw.id]
@@ -1993,10 +2064,10 @@ fun List<ConfigOption>.showing(
     for (raw in this) {
         var option = raw
         if (option.category == ConfigOption.Category.THOUGHT_LEVEL) {
-            // Hide thought_level when the active model is known not to offer effort levels.
+            // Hide thought_level when the picked model is known not to offer effort levels.
             if (hidesLevel) continue
-            if (activeModel != null) {
-                levels[activeModel]?.let { option = it }
+            if (pickedModel != null) {
+                levels[pickedModel]?.let { option = it }
             }
         }
         resolved.add(applyPick(option))
@@ -2821,6 +2892,10 @@ data class SubagentInfo(
     val stopReason: String? = null,
     /** Swarm member ownership metadata when this sub-agent belongs to a Swarm. */
     val swarmMember: SwarmMemberInfo? = null,
+    /** The id of the model it runs on; null when its agent does not say, and on older hosts. */
+    val model: String? = null,
+    /** The id of its reasoning effort; null for a model without one, and on older hosts. */
+    val effort: String? = null,
 )
 
 /** 会话错误信息。 */
@@ -3466,45 +3541,6 @@ data class SessionViewer(
     }
 }
 
-/** 移除 Worktree 前的安全性检查结果。 */
-@Serializable
-data class WorktreeInspection(
-    val exists: Boolean,
-    val branchExists: Boolean,
-    val head: String? = null,
-    val uncommitted: Int = 0,
-    val unpushed: Int = 0,
-    val merged: Boolean = false,
-    val others: List<String> = emptyList(),
-) {
-    enum class Choice {
-        /** 移除 Worktree 及其已合并分支，无数据丢失。 */
-        BRANCH,
-        /** 仅移除目录，保留分支，无数据丢失。 */
-        WORKTREE,
-        /** 存在未提交或未推送变更，移除会丢失内容。 */
-        AT_STAKE,
-    }
-
-    /** 根据检查结果判定默认移除选项（与桌面端一致）。 */
-    val choice: Choice
-        get() {
-            val clean = uncommitted == 0 && (unpushed == 0 || merged)
-            if (!clean) return Choice.AT_STAKE
-            return if (merged && branchExists) Choice.BRANCH else Choice.WORKTREE
-        }
-
-    /** 构造 `worktrees.remove` 乐观锁校验的 `expected` 对象。 */
-    fun expectedJson(): JsonObject = jsonObjNullable(
-        "exists" to exists,
-        "branchExists" to branchExists,
-        "head" to head,
-        "uncommitted" to uncommitted,
-        "unpushed" to unpushed,
-        "merged" to merged,
-    )
-}
-
 /** 会话大纲条目（对应一条用户消息）。 */
 @Serializable
 data class OutlineEntry(
@@ -3858,6 +3894,8 @@ sealed class HostEventMessage {
     data class BotRequestUpdated(val request: BotRequest) : HostEventMessage()
     /** Plugin-provided Bot channel states or host-level configuration changed. */
     data class BotChannelsChanged(val channels: List<BotChannelView>) : HostEventMessage()
+    /** Host-side Bot groups or Bot pin state changed (`bot.groupsChanged`). */
+    data class BotGroupsChanged(val state: BotGroupsState) : HostEventMessage()
     /** Pending external-channel Bot memory write proposals updated for a Bot. */
     data class BotMemoryProposals(val botId: String, val proposals: List<BotMemoryProposal>) : HostEventMessage()
     /** Available cross-computer Bot targets changed (paired host came online, projects changed, etc.). */
@@ -3935,6 +3973,13 @@ sealed class HostEventMessage {
                         obj?.get("channels") ?: JsonArray(emptyList()),
                     ),
                 )
+                "bot.groupsChanged" -> {
+                    val stateObj = (obj?.get("state") as? JsonObject)
+                        ?: (obj?.get("botGroups") as? JsonObject)
+                        ?: obj
+                        ?: JsonObject(emptyMap())
+                    BotGroupsChanged(BotGroupsState.fromJson(stateObj))
+                }
                 "bot.memoryProposals" -> BotMemoryProposals(
                     botId = obj.str("botId") ?: "",
                     proposals = ModelJson.decodeFromJsonElement<List<BotMemoryProposal>>(

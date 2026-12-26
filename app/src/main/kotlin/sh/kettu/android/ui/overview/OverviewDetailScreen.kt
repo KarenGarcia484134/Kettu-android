@@ -64,6 +64,7 @@ import sh.kettu.android.ui.home.formatRelativeClock
 import sh.kettu.android.ui.home.formatShortAgo
 import sh.kettu.android.ui.home.hostHomeDerivedCache
 import sh.kettu.android.ui.home.projectDisplayName
+import sh.kettu.android.ui.main.RegisterTabletWorkbenchHeader
 import sh.kettu.android.ui.main.SecondaryTopBar
 import sh.kettu.kit.client.task
 import sh.kettu.kit.model.BlockedReason
@@ -75,16 +76,19 @@ import sh.kettu.kit.model.TaskDeliveryEntry
 import sh.kettu.kit.model.TaskNeed
 import sh.kettu.kit.model.TaskStatus
 import sh.kettu.kit.model.TaskView
+import sh.kettu.kit.model.formatWorkflowQuestionPreview
 
-/** Four-state work bucket used by Home greeting ready counts and [OverviewDetailScreen]. */
+/** Work bucket used by Home greeting ready counts and [OverviewDetailScreen]. */
 internal enum class OverviewBucket {
     NeedsYou,
     Ready,
     Running,
+    /** Replied, while background tasks go on: neither running nor ready. */
+    Background,
     Stopped,
 }
 
-/** Classifies a [HomeNode] into its four-state [OverviewBucket]. */
+/** Classifies a [HomeNode] into its [OverviewBucket]. */
 internal fun classifyOverviewBucket(
     node: HomeNode,
     outputs: SessionOutputs? = null,
@@ -92,6 +96,7 @@ internal fun classifyOverviewBucket(
 ): OverviewBucket {
     if (node.needsYou) return OverviewBucket.NeedsYou
     if (node.running || node.task?.status == TaskStatus.RUNNING) return OverviewBucket.Running
+    if (node.waitsOnBackground) return OverviewBucket.Background
 
     val task = node.task
     if (task != null) {
@@ -149,6 +154,7 @@ private data class OverviewDetailItem(
             taskView?.needs?.firstOrNull()?.let { need ->
                 return describeDetailTaskNeed(need, taskView)
             }
+            node.task?.askingQuestionStep?.question?.let(::formatWorkflowQuestionPreview)?.let { return it }
             outputs?.reply?.lineSequence()?.firstOrNull { it.isNotBlank() }?.let { return it.trim() }
             node.session?.description?.takeIf { it.isNotBlank() }?.let { return it }
             return taskView?.text?.lineSequence()?.firstOrNull { it.isNotBlank() }?.trim()
@@ -163,6 +169,7 @@ fun OverviewDetailScreen(
     parentId: String,
     onBack: () -> Unit,
     onNavigate: (AppRoute) -> Unit,
+    embedded: Boolean = false,
 ) {
     val langVersion = LocalLanguageVersion.current
     @Suppress("UNUSED_VARIABLE")
@@ -172,14 +179,37 @@ fun OverviewDetailScreen(
     val host = remember(hostId) { app.hostById(hostId) }
     var pendingExternalUrl by remember { mutableStateOf<String?>(null) }
 
-    if (host == null) {
+    val hostState = host?.state?.collectAsState()?.value
+    val hostOutputs = host?.sessionOutputs?.collectAsState()?.value.orEmpty()
+    val node = remember(host, hostState, parentId) {
+        if (host != null && hostState != null) {
+            buildHostHomeTree(host, hostState).firstOrNull { it.parentId == parentId }
+        } else {
+            null
+        }
+    }
+
+    val headerTitle = when {
+        node == null -> KettuStrings.t("Details")
+        node.isTask -> KettuStrings.t("Task overview")
+        else -> KettuStrings.t("Session overview")
+    }
+    RegisterTabletWorkbenchHeader(
+        enabled = embedded,
+        title = headerTitle,
+        subtitle = hostState?.name?.takeIf { it.isNotBlank() },
+    )
+
+    if (host == null || hostState == null) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .background(colors.desk)
                 .navigationBarsPadding(),
         ) {
-            SecondaryTopBar(title = KettuStrings.t("Overview"), onBack = onBack)
+            if (!embedded) {
+                SecondaryTopBar(title = KettuStrings.t("Overview"), onBack = onBack)
+            }
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text(text = KettuStrings.t("Computer not found"), style = KettuType.body, color = colors.ink3)
             }
@@ -187,11 +217,6 @@ fun OverviewDetailScreen(
         return
     }
 
-    val hostState by host.state.collectAsState()
-    val hostOutputs by host.sessionOutputs.collectAsState()
-    val node = remember(hostState, parentId) {
-        buildHostHomeTree(host, hostState).firstOrNull { it.parentId == parentId }
-    }
     val outputs = node?.session?.id?.let { hostOutputs[it] }
     var taskView by remember { mutableStateOf<TaskView?>(null) }
 
@@ -224,7 +249,9 @@ fun OverviewDetailScreen(
                 .background(colors.desk)
                 .navigationBarsPadding(),
         ) {
-            SecondaryTopBar(title = KettuStrings.t("Overview"), onBack = onBack)
+            if (!embedded) {
+                SecondaryTopBar(title = KettuStrings.t("Overview"), onBack = onBack)
+            }
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text(text = KettuStrings.t("Session or task no longer exists"), style = KettuType.body, color = colors.ink3)
             }
@@ -247,11 +274,13 @@ fun OverviewDetailScreen(
             .background(colors.desk),
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            SecondaryTopBar(
-                title = if (node.isTask) KettuStrings.t("Task overview") else KettuStrings.t("Session overview"),
-                subtitle = hostState.name,
-                onBack = onBack,
-            )
+            if (!embedded) {
+                SecondaryTopBar(
+                    title = if (node.isTask) KettuStrings.t("Task overview") else KettuStrings.t("Session overview"),
+                    subtitle = hostState.name,
+                    onBack = onBack,
+                )
+            }
 
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
@@ -523,7 +552,12 @@ fun OverviewDetailScreen(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     ) {
-                                        KettuIconView(icon = KettuIcon.Subagent, size = 16.dp, tint = colors.iconInk)
+                                        AgentMark(
+                                            agentId = sub.agentId,
+                                            size = 16.dp,
+                                            color = node.hostState.agentColor(sub.agentId),
+                                            dotRingColor = colors.subtle,
+                                        )
                                         Text(
                                             text = sub.displayTitle,
                                             style = KettuType.facts,
@@ -598,9 +632,18 @@ private fun DetailBranchRow(child: HomeChild, onClick: () -> Unit) {
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        KettuIconView(icon = KettuIcon.Subsession, size = 15.dp, tint = colors.iconInk)
+        KettuIconView(
+            icon = if (child.startedHere) KettuIcon.Chat else KettuIcon.Subsession,
+            size = 15.dp,
+            tint = colors.iconInk,
+        )
+        val rowLabel = when {
+            child.startedHere -> KettuStrings.t("Started here")
+            child.step != null && child.roundNumber != null -> KettuStrings.tf("%@ · Round %lld", child.step.name, child.roundNumber)
+            else -> child.session?.displayTitle ?: child.step?.name ?: KettuStrings.t("Untitled")
+        }
         Text(
-            text = child.session?.displayTitle ?: child.step?.name ?: KettuStrings.t("Untitled"),
+            text = rowLabel,
             style = KettuType.facts,
             color = colors.ink,
             maxLines = 1,
@@ -620,6 +663,8 @@ private fun OverviewDetailBucketBadge(bucket: OverviewBucket) {
         OverviewBucket.NeedsYou -> Triple(KettuStrings.t("Needs you"), colors.att, colors.attTint)
         OverviewBucket.Ready -> Triple(KettuStrings.t("Ready to deliver"), colors.success, colors.successTint)
         OverviewBucket.Running -> Triple(KettuStrings.t("Running"), colors.fox, colors.attTint)
+        OverviewBucket.Background ->
+            Triple(KettuStrings.t("Still running in background"), colors.ink2, colors.subtle)
         OverviewBucket.Stopped -> Triple(KettuStrings.t("Stopped"), colors.ink2, colors.subtle)
     }
     KettuTag(text = label, color = fg, background = bg)
@@ -630,7 +675,8 @@ private fun describeDetailTaskNeed(need: TaskNeed, view: TaskView): String {
     return when (need) {
         is TaskNeed.Person -> KettuStrings.tf("Your input is needed for %@", stepName)
         is TaskNeed.Review -> KettuStrings.tf("Ready for your review: %@", stepName)
-        is TaskNeed.Asking -> KettuStrings.tf("Agent is asking in %@", stepName)
+        is TaskNeed.Asking -> need.question?.takeIf { it.isNotBlank() }?.let(::formatWorkflowQuestionPreview)
+            ?: KettuStrings.tf("Agent is asking in %@", stepName)
         is TaskNeed.Blocked -> when (val r = need.reason) {
             is BlockedReason.Limit -> KettuStrings.tf("Paused at limit for %@", r.agentId)
             is BlockedReason.Unusable -> KettuStrings.tf("%@ unavailable: %@", r.agentId, r.why)
@@ -641,6 +687,7 @@ private fun describeDetailTaskNeed(need: TaskNeed, view: TaskView): String {
         }
         is TaskNeed.Stuck -> need.detail?.takeIf { it.isNotBlank() } ?: KettuStrings.tf("Stuck at %@", stepName)
         is TaskNeed.EndMerge -> need.error?.takeIf { it.isNotBlank() } ?: KettuStrings.t("Merge conflicts need attention")
+        is TaskNeed.CircuitBreaker -> KettuStrings.t("Task paused by circuit breaker")
         TaskNeed.Unknown -> KettuStrings.t("Needs your attention")
     }
 }

@@ -57,8 +57,6 @@ internal sealed class KettuLinkResolution {
         val noticeKey: String? = null,
         val noticeArg: String? = null,
     ) : KettuLinkResolution()
-
-    data class OAuth(val rawUri: String) : KettuLinkResolution()
 }
 
 /**
@@ -81,7 +79,6 @@ internal suspend fun resolveKettuLink(
         ?: return KettuLinkResolution.Notice("Unsupported Kettu link.")
 
     return when (parsed) {
-        KettuLink.OAuthCallback -> KettuLinkResolution.OAuth(rawUri)
         is KettuLink.Invalid -> invalidNotice(parsed.reason)
         is KettuLink.Artifact -> resolveArtifactLink(
             link = parsed,

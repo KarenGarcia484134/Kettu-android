@@ -311,6 +311,7 @@ class SessionEditUnsentSwitchProviderTest {
             assertEquals(SessionProviderArg.Provider(expectedProvider), persisted.resolveSwitchProviderArg())
         } finally {
             host.stop()
+            drafts.flushNow()
         }
 
         // Cold-start after editing still retains the restored provider and sends it intact on resend.
@@ -345,6 +346,7 @@ class SessionEditUnsentSwitchProviderTest {
             assertEquals("anthropic", providerObj.str("protocol"))
         } finally {
             coldHost.stop()
+            coldDrafts.flushNow()
         }
     }
 
@@ -423,6 +425,7 @@ class SessionEditUnsentSwitchProviderTest {
             assertEquals("claude-opus-4-6", resentParams!!.obj("options")?.str("model"))
         } finally {
             host.stop()
+            drafts.flushNow()
         }
     }
 
@@ -482,6 +485,7 @@ class SessionEditUnsentSwitchProviderTest {
             assertFalse(resentParams!!.containsKey("provider"))
         } finally {
             host.stop()
+            drafts.flushNow()
         }
     }
 
@@ -546,6 +550,7 @@ class SessionEditUnsentSwitchProviderTest {
             assertEquals(JsonNull, resentParams!!["provider"])
         } finally {
             host.stop()
+            drafts.flushNow()
         }
     }
 
@@ -612,6 +617,7 @@ class SessionEditUnsentSwitchProviderTest {
             assertFalse(session.state.value.summarizeBeforeSwitch)
         } finally {
             host.stop()
+            drafts.flushNow()
         }
     }
 
@@ -694,6 +700,7 @@ class SessionEditUnsentSwitchProviderTest {
             assertNull(session.state.value.providerSwitchNotice)
         } finally {
             host.stop()
+            drafts.flushNow()
         }
     }
 
@@ -738,17 +745,19 @@ class SessionEditUnsentSwitchProviderTest {
             firstDrafts.flushNow()
         } finally {
             firstHost.stop()
+            firstDrafts.flushNow()
         }
 
         // Cold start while message is still in unsent, then click Edit and resend.
         var resentParams: JsonObject? = null
+        val coldDrafts = DraftStore(folder = tempDir, delayMillis = 0L)
         val coldHost = sampleHost(
             channel = baseChannel(
                 sessionId = "sess-cold-unsent",
                 agentId = "codex",
                 onSwitchAgent = { resentParams = it },
             ),
-            drafts = DraftStore(folder = tempDir, delayMillis = 0L),
+            drafts = coldDrafts,
         )
         try {
             val session = coldHost.sessionModel("sess-cold-unsent")
@@ -769,6 +778,7 @@ class SessionEditUnsentSwitchProviderTest {
             assertEquals("anthropic", providerObj.str("protocol"))
         } finally {
             coldHost.stop()
+            coldDrafts.flushNow()
         }
     }
 }

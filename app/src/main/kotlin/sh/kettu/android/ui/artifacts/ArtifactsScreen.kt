@@ -1,4 +1,5 @@
 package sh.kettu.android.ui.artifacts
+import sh.kettu.android.app.CountForms
 import sh.kettu.android.ui.common.topSafeInsetPadding
 
 import android.content.Intent
@@ -82,6 +83,7 @@ import sh.kettu.android.app.HostModel
 import sh.kettu.android.app.KettuStrings
 import sh.kettu.android.app.NewSessionTarget
 import sh.kettu.android.app.SessionRef
+import sh.kettu.android.app.runCatchingActive
 import sh.kettu.android.theme.AgentMark
 import sh.kettu.android.theme.HostSystemIcon
 import sh.kettu.android.theme.KettuIcon
@@ -193,6 +195,22 @@ internal fun artifactKindPalette(kind: ArtifactKind): ArtifactKindPalette {
             tileIcon = KettuIcon.Table,
             symbolIcon = KettuIcon.Table,
         )
+        ArtifactKind.DIAGRAM -> ArtifactKindPalette(
+            color = if (isDark) Color(0xFFEF93B8) else Color(0xFFA8386B),
+            tint = if (isDark) Color(0xFF38232D) else Color(0xFFF6E9EF),
+            glowPrimary = Color(0xFFEF93B8),
+            glowSecondary = glowCanvas,
+            tileIcon = KettuIcon.Flowchart,
+            symbolIcon = KettuIcon.Flowchart,
+        )
+        ArtifactKind.UNKNOWN -> ArtifactKindPalette(
+            color = Palette.colors.ink2,
+            tint = Palette.colors.subtle,
+            glowPrimary = Palette.colors.ink3,
+            glowSecondary = Palette.colors.line,
+            tileIcon = KettuIcon.Artifacts,
+            symbolIcon = KettuIcon.Artifacts,
+        )
     }
 }
 
@@ -202,6 +220,8 @@ internal fun artifactKindShortName(kind: ArtifactKind): String = when (kind) {
     ArtifactKind.DOCUMENT -> KettuStrings.t("Document")
     ArtifactKind.SLIDES -> KettuStrings.t("Slides")
     ArtifactKind.SHEET -> KettuStrings.t("Sheet")
+    ArtifactKind.DIAGRAM -> KettuStrings.t("Diagram")
+    ArtifactKind.UNKNOWN -> KettuStrings.t("Artifact")
 }
 
 internal fun artifactKindPluralName(kind: ArtifactKind): String = when (kind) {
@@ -210,6 +230,8 @@ internal fun artifactKindPluralName(kind: ArtifactKind): String = when (kind) {
     ArtifactKind.DOCUMENT -> KettuStrings.t("Documents")
     ArtifactKind.SLIDES -> KettuStrings.t("Slides")
     ArtifactKind.SHEET -> KettuStrings.t("Sheets")
+    ArtifactKind.DIAGRAM -> KettuStrings.t("Diagrams")
+    ArtifactKind.UNKNOWN -> KettuStrings.t("Artifacts")
 }
 
 internal fun artifactHostProjectName(host: HostModel, projectPath: String, scratch: Boolean): String {
@@ -302,6 +324,7 @@ private enum class ArtifactTabFilter {
     DOCUMENTS,
     SLIDES,
     SHEETS,
+    DIAGRAMS,
     CANVASES,
 }
 
@@ -572,6 +595,7 @@ fun ArtifactsTabScreen(
                     ArtifactTabFilter.DOCUMENTS -> item.artifact.kind == ArtifactKind.DOCUMENT
                     ArtifactTabFilter.SLIDES -> item.artifact.kind == ArtifactKind.SLIDES
                     ArtifactTabFilter.SHEETS -> item.artifact.kind == ArtifactKind.SHEET
+                    ArtifactTabFilter.DIAGRAMS -> item.artifact.kind == ArtifactKind.DIAGRAM
                     ArtifactTabFilter.CANVASES -> item.artifact.kind == ArtifactKind.CANVAS
                 }
                 if (!kindOk) return@filter false
@@ -852,6 +876,7 @@ fun ArtifactsTabScreen(
                                         ArtifactTabFilter.DOCUMENTS to KettuStrings.t("Documents"),
                                         ArtifactTabFilter.SLIDES to KettuStrings.t("Slides"),
                                         ArtifactTabFilter.SHEETS to KettuStrings.t("Sheets"),
+                                        ArtifactTabFilter.DIAGRAMS to KettuStrings.t("Diagrams"),
                                         ArtifactTabFilter.CANVASES to KettuStrings.t("Canvases"),
                                     )
                                     chips.forEach { (kind, label) ->
@@ -1507,14 +1532,18 @@ fun ArtifactsTabScreen(
                             },
                         )
                     }
-                    SheetActionRow(
-                        icon = KettuIcon.Share,
-                        title = KettuStrings.t("Share…"),
-                        onClick = {
-                            actionTarget = null
-                            openArtifactItem(item, initialSheet = "share")
-                        },
-                    )
+                    val hostSupportsSharing = buckets[item.host.id]?.sharing != null
+                    val canShareItem = hostSupportsSharing && (!item.artifact.isUnknownType || item.published != null)
+                    if (canShareItem) {
+                        SheetActionRow(
+                            icon = KettuIcon.Share,
+                            title = KettuStrings.t("Share…"),
+                            onClick = {
+                                actionTarget = null
+                                openArtifactItem(item, initialSheet = "share")
+                            },
+                        )
+                    }
                     SheetActionRow(
                         icon = KettuIcon.History,
                         title = KettuStrings.t("Version history"),
@@ -1523,14 +1552,16 @@ fun ArtifactsTabScreen(
                             openArtifactItem(item, initialSheet = "versions")
                         },
                     )
-                    SheetActionRow(
-                        icon = KettuIcon.Comment,
-                        title = KettuStrings.t("Comments"),
-                        onClick = {
-                            actionTarget = null
-                            openArtifactItem(item, initialSheet = "comments")
-                        },
-                    )
+                    if (!item.artifact.isUnknownType || item.openComments > 0) {
+                        SheetActionRow(
+                            icon = KettuIcon.Comment,
+                            title = KettuStrings.t("Comments"),
+                            onClick = {
+                                actionTarget = null
+                                openArtifactItem(item, initialSheet = "comments")
+                            },
+                        )
+                    }
                     exportFormatsForKind(item.artifact.kind).forEach { format ->
                         SheetActionRow(
                             icon = if (format == ArtifactExportFormat.PDF) KettuIcon.Pdf else KettuIcon.Download,
@@ -1628,8 +1659,11 @@ fun ArtifactsTabScreen(
             if (KettuStrings.isChinese()) {
                 "这些产物将移到「最近删除」保留 30 天。其中 $publishedCount 个已发布的链接在删除期间将无法访问。"
             } else {
-                val linkWord = if (publishedCount == 1) "1 published link" else "$publishedCount published links"
-                "They move to Recently deleted for 30 days. $linkWord will stop working while deleted."
+                CountForms.english(
+                    "They move to Recently deleted for 30 days. " +
+                        "%lld published {link|links} will stop working while deleted.",
+                    publishedCount,
+                )
             }
         } else {
             KettuStrings.t("They move to Recently deleted and stay there for 30 days before being removed for good.")
@@ -1674,7 +1708,7 @@ fun ArtifactsTabScreen(
                                     if (KettuStrings.isChinese()) {
                                         "已将 ${deleted.size} 个产物移到最近删除"
                                     } else {
-                                        "Moved ${deleted.size} artifacts to Recently deleted"
+                                        CountForms.english("Moved %lld {artifact|artifacts} to Recently deleted", deleted.size)
                                     }
                                 }
                                 app.showAsyncToast(
@@ -1773,6 +1807,7 @@ fun ArtifactsTabScreen(
                         scope.launch {
                             runCatching { item.host.client.deleteArtifact(item.artifact.id, permanently = true) }
                                 .onSuccess {
+                                    clearArtifactWebStorage(item.host.id, item.artifact.id)
                                     loadHost(item.host)
                                     app.showToast(KettuStrings.t("Deleted"))
                                 }
@@ -1828,9 +1863,9 @@ fun SessionArtifactsPanelScreen(
     LaunchedEffect(host.id, sessionRef.sessionId, reloadTick) {
         loading = true
         error = null
-        runCatching {
+        runCatchingActive {
             val list = host.client.artifacts(deleted = false)
-            val sh = runCatching { if (host.client.publishes()) host.client.sharingStatus() else null }.getOrNull()
+            val sh = runCatchingActive { if (host.client.publishes()) host.client.sharingStatus() else null }.getOrNull()
             allArtifacts = list
             sharing = sh
             // 若当前会话尚无产物但同项目下有产物，自动切到展示同项目产物，避免空屏幕
@@ -1847,7 +1882,7 @@ fun SessionArtifactsPanelScreen(
             coroutineScope {
                 relevant.take(20).map { art ->
                     async {
-                        val threads = runCatching { host.client.artifactComments(art.id) }.getOrNull()
+                        val threads = runCatchingActive { host.client.artifactComments(art.id) }.getOrNull()
                         if (threads != null) art.id to threads.count { !it.isResolved } else null
                     }
                 }.awaitAll().filterNotNull().forEach { (id, cnt) -> counts[id] = cnt }
@@ -2101,7 +2136,7 @@ private fun ArtifactGalleryCard(
     val kindPal = artifactKindPalette(art.kind)
     val agentId = item.host.sessionSummary(art.sessionId)?.agentId
     val projectName = artifactHostProjectName(item.host, art.project, art.scratch)
-    val versionLabel = if (art.kind == ArtifactKind.CANVAS && art.pages >= 2) {
+    val versionLabel = if ((art.kind == ArtifactKind.CANVAS || art.kind == ArtifactKind.DIAGRAM) && art.pages >= 2) {
         KettuStrings.tf("%lld pages", art.pages)
     } else {
         "v${art.version}"
@@ -2213,7 +2248,7 @@ private fun ArtifactGalleryCard(
                 modifier = Modifier.weight(1f),
             )
             if (inTrash && art.deletedAt != null) {
-                val daysLeft = Artifacts.daysLeft(art.deletedAt!!, System.currentTimeMillis().toDouble())
+                val daysLeft = Artifacts.daysLeft(art.deletedAt!!, item.host.state.value.hostNow())
                 Text(
                     text = KettuStrings.tf("%lld days left", daysLeft),
                     style = KettuType.tag.copy(fontWeight = FontWeight.Medium),
@@ -2470,6 +2505,91 @@ internal fun ArtifactCardPreviewPanel(
                     }
                 }
             }
+            ArtifactKind.DIAGRAM -> {
+                Box(
+                    modifier = Modifier
+                        .padding(top = 14.dp)
+                        .width(114.dp)
+                        .height(100.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(pageBg)
+                        .border(0.5.dp, colors.line, RoundedCornerShape(6.dp))
+                        .padding(8.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val w = size.width
+                        val h = size.height
+                        val stroke = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.4f)
+                        val edgeColor = strongColor
+                        val accent = kindPal.color
+                        val tint = kindPal.tint
+                        // Top rounded node
+                        drawRoundRect(
+                            color = tint,
+                            topLeft = Offset(w * 0.28f, h * 0.04f),
+                            size = androidx.compose.ui.geometry.Size(w * 0.44f, h * 0.22f),
+                            cornerRadius = androidx.compose.ui.geometry.CornerRadius(6f, 6f),
+                        )
+                        drawRoundRect(
+                            color = accent.copy(alpha = 0.8f),
+                            topLeft = Offset(w * 0.28f, h * 0.04f),
+                            size = androidx.compose.ui.geometry.Size(w * 0.44f, h * 0.22f),
+                            cornerRadius = androidx.compose.ui.geometry.CornerRadius(6f, 6f),
+                            style = stroke,
+                        )
+                        // Center connector down to diamond
+                        drawLine(edgeColor, Offset(w * 0.5f, h * 0.26f), Offset(w * 0.5f, h * 0.37f), strokeWidth = 1.4f)
+                        // Decision diamond
+                        val diamond = androidx.compose.ui.graphics.Path().apply {
+                            moveTo(w * 0.5f, h * 0.37f)
+                            lineTo(w * 0.66f, h * 0.51f)
+                            lineTo(w * 0.5f, h * 0.65f)
+                            lineTo(w * 0.34f, h * 0.51f)
+                            close()
+                        }
+                        drawPath(diamond, color = pageBg)
+                        drawPath(diamond, color = accent.copy(alpha = 0.85f), style = stroke)
+                        // Branch connectors to bottom two nodes
+                        drawLine(edgeColor, Offset(w * 0.34f, h * 0.51f), Offset(w * 0.22f, h * 0.51f), strokeWidth = 1.4f)
+                        drawLine(edgeColor, Offset(w * 0.22f, h * 0.51f), Offset(w * 0.22f, h * 0.74f), strokeWidth = 1.4f)
+                        drawLine(edgeColor, Offset(w * 0.66f, h * 0.51f), Offset(w * 0.78f, h * 0.51f), strokeWidth = 1.4f)
+                        drawLine(edgeColor, Offset(w * 0.78f, h * 0.51f), Offset(w * 0.78f, h * 0.74f), strokeWidth = 1.4f)
+                        // Two bottom nodes
+                        drawRoundRect(
+                            color = lineColor,
+                            topLeft = Offset(w * 0.04f, h * 0.74f),
+                            size = androidx.compose.ui.geometry.Size(w * 0.36f, h * 0.22f),
+                            cornerRadius = androidx.compose.ui.geometry.CornerRadius(5f, 5f),
+                        )
+                        drawRoundRect(
+                            color = tint,
+                            topLeft = Offset(w * 0.60f, h * 0.74f),
+                            size = androidx.compose.ui.geometry.Size(w * 0.36f, h * 0.22f),
+                            cornerRadius = androidx.compose.ui.geometry.CornerRadius(5f, 5f),
+                        )
+                        drawRoundRect(
+                            color = accent.copy(alpha = 0.75f),
+                            topLeft = Offset(w * 0.60f, h * 0.74f),
+                            size = androidx.compose.ui.geometry.Size(w * 0.36f, h * 0.22f),
+                            cornerRadius = androidx.compose.ui.geometry.CornerRadius(5f, 5f),
+                            style = stroke,
+                        )
+                    }
+                }
+            }
+            ArtifactKind.UNKNOWN -> {
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    KettuIconView(
+                        icon = KettuIcon.Artifacts,
+                        size = 24.dp,
+                        tint = colors.ink3,
+                    )
+                }
+            }
         }
 
         // Loading diagonal shimmer sweep locked to the shared 30 fps draw-phase clock
@@ -2611,6 +2731,11 @@ private fun ArtifactsEmptyGuide(onNavigate: (AppRoute) -> Unit) {
             ArtifactKind.SHEET,
             KettuStrings.t("A spreadsheet workbook, exports to Excel or CSV"),
             KettuStrings.t("Make a spreadsheet artifact: "),
+        ),
+        Triple(
+            ArtifactKind.DIAGRAM,
+            KettuStrings.t("A flowchart, swimlanes or architecture map"),
+            KettuStrings.t("Make a diagram artifact: "),
         ),
         Triple(
             ArtifactKind.WEB,

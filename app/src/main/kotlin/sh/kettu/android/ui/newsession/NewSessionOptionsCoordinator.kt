@@ -14,27 +14,37 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import sh.kettu.android.app.HostModel
+import sh.kettu.android.app.HostUiState
 import sh.kettu.android.app.KettuStrings
+import sh.kettu.android.app.modelOrigin
 import sh.kettu.android.ui.composer.compactModeLabel
 import sh.kettu.android.ui.composer.formatModelAccessibilityLabel
 import sh.kettu.android.ui.composer.isFullAccessMode
-import sh.kettu.android.ui.composer.splitModelChoice
+import sh.kettu.android.ui.home.normalizeProjectPathKey
 import sh.kettu.kit.client.setSessionProvider
 import sh.kettu.kit.core.HostRpcException
 import sh.kettu.kit.model.ActiveSpeed
 import sh.kettu.kit.model.AgentOptions
+import sh.kettu.kit.model.AgentProviderRouting
 import sh.kettu.kit.model.ConfigOption
 import sh.kettu.kit.model.ConfigValue
+import sh.kettu.kit.model.HostModelProvider
 import sh.kettu.kit.model.KettuCommand
+import sh.kettu.kit.model.ModelOrigin
 import sh.kettu.kit.model.SessionProviderArg
+import sh.kettu.kit.model.SessionProviderView
 import sh.kettu.kit.model.SessionSummary
 import sh.kettu.kit.model.SlashCommand
 import sh.kettu.kit.model.activeSpeed
 import sh.kettu.kit.model.applyConfigOptionPick
 import sh.kettu.kit.model.harnessOf
+import sh.kettu.kit.model.menuAgents
 import sh.kettu.kit.model.mergedWithKettu
+import sh.kettu.kit.model.modelName
+import sh.kettu.kit.model.onOwnAccount
 import sh.kettu.kit.model.orderStartOptionIds
 import sh.kettu.kit.model.resolveCrossSpeedPick
+import sh.kettu.kit.model.served
 import sh.kettu.kit.model.showing
 import sh.kettu.kit.model.shownEffortLabel
 import sh.kettu.kit.model.switches
@@ -56,6 +66,9 @@ internal fun newSessionStartKey(
  *   update immediately after model switches and host model-list refreshes.
  * - Falls back to cached [agentOptions] (`startConfig`) before the prepared session responds or
  *   when offline / talking to an older host without `sessions.prepare`.
+ * - While [provider] serves the model, the levels are the ones the prepared session reported on it, or
+ *   until it has, the ones the provider's model offers, at the value picked;
+ *   back on the agent's own account, the models have the agent's own names.
  */
 internal fun resolveNewSessionOptions(
     prepared: SessionSummary?,
@@ -64,6 +77,8 @@ internal fun resolveNewSessionOptions(
     agentId: String?,
     agentOptions: List<AgentOptions>,
     picks: Map<String, ConfigValue>,
+    provider: SessionProviderView? = null,
+    providers: List<HostModelProvider> = emptyList(),
 ): List<ConfigOption> {
     if (agentId.isNullOrBlank()) return emptyList()
     val known = agentOptions.firstOrNull { it.agentId == agentId }
@@ -74,17 +89,34 @@ internal fun resolveNewSessionOptions(
         prepared.agentId == agentId
     ) {
         prepared.prepared?.config?.takeIf { it.isNotEmpty() }
+            ?.let { if (provider == null) it.onOwnAccount(known) else it }
     } else {
         null
     }
-    if (liveConfig != null) {
-        return liveConfig.showing(
-            picks = picks,
-            levels = known?.levels.orEmpty(),
-            noLevels = known?.noLevels.orEmpty(),
-        )
-    }
-    return known?.startConfig(picks = picks).orEmpty()
+    val own = liveConfig?.showing(
+        picks = picks,
+        levels = known?.levels.orEmpty(),
+        noLevels = known?.noLevels.orEmpty(),
+    ) ?: known?.startConfig(picks = picks).orEmpty()
+    return own.served(
+        by = provider,
+        agentId = agentId,
+        record = providers.firstOrNull { it.id == provider?.providerId },
+        levels = known?.levels,
+        picks = picks,
+        reportedOn = prepared?.provider.takeIf { liveConfig != null },
+    )
+}
+
+/** The model provider a new session starts on: the one picked here, else the agent's default. */
+internal fun newSessionProvider(
+    draft: SessionProviderArg?,
+    host: HostUiState,
+    agentId: String,
+): SessionProviderView? {
+    val picked = draft?.takeUnless { it is SessionProviderArg.Official && host.isOfficialDisabled(agentId) }
+        ?: return host.defaultProviderView(agentId)
+    return picked.viewOrNull
 }
 
 /**
@@ -229,7 +261,7 @@ internal fun resolveNewSessionComposerPills(
         val modelName = modelOption?.let { opt ->
             val curVal = (opt.value as? ConfigValue.Text)?.value
             val choice = opt.choices?.firstOrNull { it.value == curVal }
-            if (choice != null) splitModelChoice(choice).first else opt.valueName
+            choice?.modelName?.short ?: opt.valueName
         }?.takeIf { it.isNotBlank() }
             ?: agentName?.takeIf { it.isNotBlank() }
             ?: agentId?.takeIf { it.isNotBlank() }
@@ -254,6 +286,153 @@ internal fun resolveNewSessionComposerPills(
         model = modelPill,
         modelSheetOptions = nonModeOptions,
     )
+}
+
+/** Resolved model, provider, speed, and effort presentation shared by New Session and entry bars. */
+internal data class NewSessionModelDisplay(
+    val agentId: String,
+    val modelName: String,
+    val origin: ModelOrigin?,
+    val activeSpeed: ActiveSpeed?,
+    val effortLabel: String?,
+    val ultracodeOn: Boolean,
+    val hasResolvedModel: Boolean,
+    val compactLabel: String,
+)
+
+/**
+ * Resolves the displayed model, provider origin, speed, and effort for [agentId] on [hostState]
+ * from [options] and [provider]. Shared between the New Session composer pill and the Project page
+ * New Session entry bar so both surfaces agree before and after opening New Session.
+ */
+internal fun resolveNewSessionModelDisplay(
+    hostState: HostUiState?,
+    agentId: String,
+    options: List<ConfigOption>,
+    provider: SessionProviderView?,
+    pillsState: NewSessionComposerPillsState = resolveNewSessionComposerPills(
+        options = options,
+        agentId = agentId,
+        agentName = hostState?.agents?.firstOrNull { it.id == agentId }?.name,
+    ),
+    noSourcesLabel: String = KettuStrings.t("No sources"),
+): NewSessionModelDisplay {
+    val agentName = hostState?.agents?.firstOrNull { it.id == agentId }?.name?.takeIf { it.isNotBlank() }
+    val agentFallbackName = agentName ?: agentId
+    val agentOfficialDisabled = hostState?.isOfficialDisabled(agentId) == true
+    val activeProvRecord = provider?.let { ap ->
+        hostState?.providers?.firstOrNull { it.id == ap.providerId }
+    }
+    val activeProvModel = provider?.let { ap ->
+        AgentProviderRouting.displayModelName(
+            ap.model,
+            activeProvRecord?.models?.firstOrNull { it.id == ap.model }?.name,
+        )
+    }
+    val modelOrigin = if (provider == null && agentOfficialDisabled) {
+        null
+    } else {
+        hostState?.modelOrigin(
+            agentId = agentId,
+            provider = provider,
+            options = pillsState.modelSheetOptions,
+        )
+    }
+    val modelOption = options.firstOrNull { it.category == ConfigOption.Category.MODEL && !it.isBoolean }
+    val resolvedOptionModelName = modelOption?.let { opt ->
+        val curVal = (opt.value as? ConfigValue.Text)?.value
+        val choice = opt.choices?.firstOrNull { it.value == curVal }
+        choice?.modelName?.short ?: opt.valueName
+    }?.takeIf { it.isNotBlank() }
+
+    val hasResolvedModel = activeProvModel != null || agentOfficialDisabled || resolvedOptionModelName != null
+    val displayModelName = when {
+        activeProvModel != null -> activeProvModel
+        agentOfficialDisabled -> noSourcesLabel
+        resolvedOptionModelName != null -> resolvedOptionModelName
+        else -> agentFallbackName
+    }
+    val effectiveSpeed = if (provider != null || agentOfficialDisabled) null else pillsState.model?.activeSpeed
+    val effectiveEffortLabel = if (agentOfficialDisabled && provider == null) null else pillsState.model?.effortLabel
+    val effectiveUltracodeOn = if (agentOfficialDisabled && provider == null) false else pillsState.model?.ultracodeOn == true
+
+    val compactLabel = if (!hasResolvedModel) {
+        agentFallbackName
+    } else {
+        val suffix = when {
+            effectiveUltracodeOn -> "Ultracode"
+            !effectiveEffortLabel.isNullOrBlank() -> effectiveEffortLabel
+            else -> null
+        }
+        if (suffix != null) "$displayModelName $suffix" else displayModelName
+    }
+    return NewSessionModelDisplay(
+        agentId = agentId,
+        modelName = displayModelName,
+        origin = modelOrigin,
+        activeSpeed = effectiveSpeed,
+        effortLabel = effectiveEffortLabel,
+        ultracodeOn = effectiveUltracodeOn,
+        hasResolvedModel = hasResolvedModel,
+        compactLabel = compactLabel,
+    )
+}
+
+/** True when [prepared] is a live prepared session targeting ([agentId], [projectPath]). */
+private fun matchesPreparedTarget(
+    prepared: SessionSummary?,
+    agentId: String,
+    projectPath: String?,
+): Boolean {
+    if (prepared == null || prepared.prepared == null || prepared.agentId != agentId) return false
+    return if (projectPath == null) {
+        prepared.scratch
+    } else {
+        !prepared.scratch && normalizeProjectPathKey(prepared.projectPath) == normalizeProjectPathKey(projectPath)
+    }
+}
+
+/**
+ * Resolves the `(agentId, label)` badge for the Project page's floating New Session entry bar
+ * using the same agent, provider, option, and model-display rules as [NewSessionScreen].
+ * Falls back to the agent's own name whenever the model cannot be resolved yet.
+ */
+internal fun resolveNewSessionEntryBadge(
+    hostState: HostUiState,
+    projectPath: String?,
+    noSourcesLabel: String = KettuStrings.t("No sources"),
+): Pair<String, String>? {
+    val agents = hostState.agents.menuAgents()
+    val pickedId = resolveNewSessionAgentId(
+        usableAgents = agents,
+        configuredDefaultAgentId = hostState.defaultAgentId,
+        disabledAgentIds = hostState.disabledAgentIds,
+    ) ?: return null
+    val provider = newSessionProvider(draft = null, host = hostState, agentId = pickedId)
+    val expectedKey = newSessionStartKey(
+        hostId = hostState.id,
+        agentId = pickedId,
+        projectPath = projectPath,
+    )
+    val preparedForKey = expectedKey.takeIf { matchesPreparedTarget(hostState.prepared, pickedId, projectPath) }
+    val options = resolveNewSessionOptions(
+        prepared = hostState.prepared,
+        preparedForKey = preparedForKey,
+        expectedKey = expectedKey,
+        agentId = pickedId,
+        agentOptions = hostState.agentOptions,
+        picks = emptyMap(),
+        provider = provider,
+        providers = hostState.providers,
+    )
+    val display = resolveNewSessionModelDisplay(
+        hostState = hostState,
+        agentId = pickedId,
+        options = options,
+        provider = provider,
+        noSourcesLabel = noSourcesLabel,
+    )
+    return pickedId to display.compactLabel
 }
 
 /** Observable state of the New Session prepared-session coordinator. */

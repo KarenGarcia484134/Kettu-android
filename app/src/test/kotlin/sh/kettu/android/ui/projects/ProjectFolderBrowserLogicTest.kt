@@ -8,7 +8,7 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
-import sh.kettu.android.ui.common.BlockSheetDragNestedScrollConnection
+import sh.kettu.android.ui.common.SheetScrollDismissBarrier
 import sh.kettu.android.ui.common.isFolderBrowserUnreadable
 import sh.kettu.kit.model.HostFolderPath
 import sh.kettu.kit.model.HostFolderPlatform
@@ -161,22 +161,22 @@ class ProjectFolderBrowserLogicTest {
     }
 
     @Test
-    fun `BlockSheetDragNestedScrollConnection absorbs downward drag and fling while preserving upward bottom overscroll`() = runTest {
+    fun `SheetScrollDismissBarrier absorbs downward drag and fling while preserving upward bottom overscroll`() = runTest {
         assertEquals(
             Offset.Zero,
-            BlockSheetDragNestedScrollConnection.onPreScroll(
+            SheetScrollDismissBarrier.onPreScroll(
                 available = Offset(12f, 48f),
                 source = NestedScrollSource.UserInput,
             ),
         )
         assertEquals(
             Velocity.Zero,
-            BlockSheetDragNestedScrollConnection.onPreFling(available = Velocity(100f, 1800f)),
+            SheetScrollDismissBarrier.onPreFling(available = Velocity(100f, 1800f)),
         )
         // Downward pull at top edge is absorbed so the sheet never drags or closes.
         assertEquals(
             Offset(0f, 64f),
-            BlockSheetDragNestedScrollConnection.onPostScroll(
+            SheetScrollDismissBarrier.onPostScroll(
                 consumed = Offset(0f, 10f),
                 available = Offset(12f, 64f),
                 source = NestedScrollSource.UserInput,
@@ -185,7 +185,7 @@ class ProjectFolderBrowserLogicTest {
         // Upward pull at bottom edge passes through so Android stretch overscroll remains intact.
         assertEquals(
             Offset.Zero,
-            BlockSheetDragNestedScrollConnection.onPostScroll(
+            SheetScrollDismissBarrier.onPostScroll(
                 consumed = Offset.Zero,
                 available = Offset(-5f, -32f),
                 source = NestedScrollSource.UserInput,
@@ -193,14 +193,14 @@ class ProjectFolderBrowserLogicTest {
         )
         assertEquals(
             Velocity(0f, 2400f),
-            BlockSheetDragNestedScrollConnection.onPostFling(
+            SheetScrollDismissBarrier.onPostFling(
                 consumed = Velocity(0f, 300f),
                 available = Velocity(150f, 2400f),
             ),
         )
         assertEquals(
             Velocity.Zero,
-            BlockSheetDragNestedScrollConnection.onPostFling(
+            SheetScrollDismissBarrier.onPostFling(
                 consumed = Velocity.Zero,
                 available = Velocity(0f, -1800f),
             ),

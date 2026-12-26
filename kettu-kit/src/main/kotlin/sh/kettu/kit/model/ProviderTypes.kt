@@ -84,7 +84,8 @@ private object ProviderAuthKindSerializer : KSerializer<ProviderAuthKind> {
 enum class ProviderPresetCategory(val rawValue: String) {
     OFFICIAL("official"),
     CODING_PLAN("coding_plan"),
-    AGGREGATOR("aggregator");
+    AGGREGATOR("aggregator"),
+    LOCAL("local");
 
     companion object {
         fun fromRaw(raw: String?): ProviderPresetCategory =
@@ -439,15 +440,25 @@ data class ProviderPresetModel(
 }
 
 @Serializable
+data class ProviderPresetRoute(
+    val id: String,
+    val label: String = "",
+    val zhLabel: String? = null,
+    val endpoints: ProviderEndpoints = ProviderEndpoints(),
+)
+
+@Serializable
 data class ProviderPreset(
     val id: String,
     val name: String,
+    val zhName: String? = null,
     val icon: String = "",
     val category: ProviderPresetCategory = ProviderPresetCategory.OFFICIAL,
     val currency: String? = null,
     val keyUrl: String? = null,
     val isCodingPlan: Boolean? = null,
     val endpoints: ProviderEndpoints = ProviderEndpoints(),
+    val routes: List<ProviderPresetRoute> = emptyList(),
     val authKind: ProviderAuthKind = ProviderAuthKind.BEARER,
     val headers: Map<String, String>? = null,
     val balance: ProviderBalanceSpec? = null,
@@ -722,6 +733,24 @@ data class AgentProviderBinding(
     val subagentModel: String? = null,
     val contextWindow: Int? = null,
     val convert: Boolean? = null,
+) {
+    /** What is left out stays as the host has it. */
+    fun toJson(): JsonObject = buildJsonObject {
+        put("providerId", providerId)
+        if (mainModel.isNotEmpty()) put("mainModel", mainModel)
+        fastModel?.let { put("fastModel", it) }
+        subagentModel?.let { put("subagentModel", it) }
+        contextWindow?.let { put("contextWindow", it) }
+        convert?.let { put("convert", it) }
+    }
+}
+
+/** What turning a provider on or off for several agents came to. */
+data class ProviderAgentsChange(
+    /** The agents it worked for, with the providers they use now. */
+    val configs: Map<String, AgentProvidersConfig>,
+    /** The agents it did not work for, with the reason. */
+    val failures: Map<String, String>,
 )
 
 /** Default model/provider selection remembered for new sessions of an agent. */

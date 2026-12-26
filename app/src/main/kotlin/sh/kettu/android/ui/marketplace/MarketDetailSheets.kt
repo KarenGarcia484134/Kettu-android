@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -55,9 +56,11 @@ import sh.kettu.android.ui.common.KettuCard
 import sh.kettu.android.ui.common.KettuMarkdown
 import sh.kettu.android.ui.common.KettuSegmentedControl
 import sh.kettu.android.ui.common.KettuSwitch
+import sh.kettu.android.ui.common.kettuSwitchRow
 import sh.kettu.android.ui.common.KettuTag
 import sh.kettu.android.ui.common.ModalBottomSheet
 import sh.kettu.android.ui.hosts.formatMemoryLayersList
+import sh.kettu.android.ui.requests.CompactDiffPreview
 import sh.kettu.kit.client.addCommunityWorkflow
 import sh.kettu.kit.client.addMcp
 import sh.kettu.kit.client.addSkill
@@ -93,6 +96,7 @@ import sh.kettu.kit.model.CommunityItem
 import sh.kettu.kit.model.CommunityListing
 import sh.kettu.kit.model.CommunityWorkflow
 import sh.kettu.kit.model.InstalledKettuPlugin
+import sh.kettu.kit.model.LineDiff
 import sh.kettu.kit.model.MarketServer
 import sh.kettu.kit.model.MarketSettings
 import sh.kettu.kit.model.McpDiscoveryRow
@@ -105,6 +109,9 @@ import sh.kettu.kit.model.McpTerminalDrift
 import sh.kettu.kit.model.McpTerminalOffPlan
 import sh.kettu.kit.model.McpTerminalPlan
 import sh.kettu.kit.model.McpTerminalRow
+import sh.kettu.kit.model.areDecided
+import sh.kettu.kit.model.commandLine
+import sh.kettu.kit.model.firstChoices
 import sh.kettu.kit.model.PluginPermission
 import sh.kettu.kit.model.PluginPlan
 import sh.kettu.kit.model.PluginRisk
@@ -133,6 +140,10 @@ internal sealed interface TerminalSheetAction {
     data class ResolveDrift(val row: McpTerminalRow) : TerminalSheetAction
     data class Backups(val row: McpTerminalRow) : TerminalSheetAction
 }
+
+/** What the switch of a terminal asks for: the sheet with the plan, in both directions. */
+internal fun terminalSwitchAction(row: McpTerminalRow, on: Boolean): TerminalSheetAction =
+    if (on) TerminalSheetAction.TurnOn(row) else TerminalSheetAction.TurnOff(row)
 
 /** 市场条目详情 BottomSheet（接通 communityListing / communityWorkflow / reportCommunity）。 */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -827,6 +838,7 @@ internal fun BundleConfigSheet(
                         KettuSwitch(
                             checked = boolVal,
                             onCheckedChange = { values[inp.key] = it.toString() },
+                            label = inp.title,
                         )
                     } else {
                         MarketTextField(
@@ -1384,9 +1396,23 @@ internal fun McpImportSheet(
 
             picks.forEachIndexed { idx, pick ->
                 val row = rowById[pick.rowId] ?: return@forEachIndexed
+                val onTogglePick: (Boolean) -> Unit = { checked ->
+                    picks = picks.toMutableList().also { it[idx] = pick.copy(checked = checked) }
+                }
                 KettuCard(modifier = Modifier.fillMaxWidth(), backgroundColor = colors.subtle) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .then(
+                                if (!isAddMode) {
+                                    Modifier.kettuSwitchRow(
+                                        checked = pick.checked,
+                                        onCheckedChange = onTogglePick,
+                                    )
+                                } else {
+                                    Modifier
+                                },
+                            ),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
@@ -1402,9 +1428,8 @@ internal fun McpImportSheet(
                         if (!isAddMode) {
                             KettuSwitch(
                                 checked = pick.checked,
-                                onCheckedChange = { checked ->
-                                    picks = picks.toMutableList().also { it[idx] = pick.copy(checked = checked) }
-                                },
+                                onCheckedChange = onTogglePick,
+                                decorative = true,
                             )
                         }
                     }
@@ -1486,6 +1511,65 @@ internal fun McpImportSheet(
     }
 }
 
+/** An entry changed outside Kettu: what the file has now and what Kettu would put back, one of them picked. */
+@Composable
+private fun McpDriftCard(
+    drift: McpTerminalDrift,
+    agent: String,
+    isApp: Boolean,
+    kettuCommand: String?,
+    picked: String?,
+    onPick: (String) -> Unit,
+) {
+    val colors = Palette.colors
+    val fileNow = when {
+        drift.isRemoved && isApp -> KettuStrings.tf("%@ goes without this server", agent)
+        drift.isRemoved -> KettuStrings.tf("%@ goes without this server in a terminal", agent)
+        !drift.isReadable -> KettuStrings.t("What the file has now can’t be read. Look at it on the computer before you choose.")
+        else -> listOfNotNull(
+            listOfNotNull(drift.command, KettuStrings.t("has a key").takeIf { drift.keys == true }).joinToString(" · "),
+            KettuStrings.tf("%@ runs it itself, and Kettu lists it under Found elsewhere", agent),
+        ).joinToString("\n")
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(colors.subtle)
+            .selectableGroup(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 16.dp, end = 16.dp, top = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(text = drift.name, style = KettuType.rowTitle, color = colors.ink, modifier = Modifier.weight(1f))
+            Text(
+                text = if (drift.isRemoved) KettuStrings.t("Removed") else KettuStrings.t("Changed"),
+                style = KettuType.tag,
+                color = if (drift.isRemoved) colors.ink3 else colors.warning,
+            )
+        }
+        MarketRadioRow(
+            selected = picked == "file",
+            title = if (drift.isRemoved) KettuStrings.t("Leave it out") else KettuStrings.t("Keep the file’s version"),
+            subtitle = fileNow,
+            onClick = { onPick("file") },
+        )
+        MarketRadioRow(
+            selected = picked == "kettu",
+            title = KettuStrings.t("Put Kettu’s back"),
+            subtitle = listOfNotNull(
+                kettuCommand?.takeIf { it.isNotBlank() },
+                KettuStrings.tf("%@ gets it through Kettu again", agent),
+            ).joinToString("\n"),
+            onClick = { onPick("kettu") },
+        )
+    }
+}
+
 /** 终端与第三方应用 MCP 接管预览、关闭还原、漂移解决与备份恢复弹窗。 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -1515,6 +1599,7 @@ internal fun McpTerminalActionSheet(
     var offPlan by remember(action) { mutableStateOf<McpTerminalOffPlan?>(null) }
     var drifts by remember(action) { mutableStateOf<List<McpTerminalDrift>>(emptyList()) }
     val driftChoices = remember(action) { mutableStateMapOf<String, String>() }
+    var kettuCommands by remember(action) { mutableStateOf<Map<String, String>>(emptyMap()) }
     var backups by remember(action) { mutableStateOf<List<McpTerminalBackup>>(emptyList()) }
 
     LaunchedEffect(action) {
@@ -1526,8 +1611,12 @@ internal fun McpTerminalActionSheet(
                 is TerminalSheetAction.TurnOff -> offPlan = host.client.mcpTerminalOffPlan(targetRow.target)
                 is TerminalSheetAction.ResolveDrift -> {
                     val list = host.client.mcpTerminalDrift(targetRow.target)
+                    driftChoices.putAll(list.firstChoices())
+                    // Only what Kettu's side shows; the choice is there without it.
+                    kettuCommands = runCatching {
+                        host.client.marketplace().mcp.associate { it.name to it.spec.commandLine }
+                    }.getOrDefault(emptyMap())
                     drifts = list
-                    list.forEach { d -> driftChoices[d.name] = "kettu" }
                 }
                 is TerminalSheetAction.Backups -> backups = host.client.mcpTerminalBackups(targetRow.target)
             }
@@ -1589,6 +1678,14 @@ internal fun McpTerminalActionSheet(
                                     Text(text = plan.entries.joinToString(", ") { it.name }, style = KettuType.facts, color = colors.ink2)
                                 }
                             }
+                            plan.files.forEach { file ->
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(text = file.path, style = KettuType.code, color = colors.ink3)
+                                    CompactDiffPreview(
+                                        remember(file) { LineDiff.compute(file.before, file.after, context = 2) },
+                                    )
+                                }
+                            }
                             KettuButton(
                                 text = if (busy) KettuStrings.t("Applying…") else KettuStrings.t("Turn on"),
                                 enabled = !busy,
@@ -1620,6 +1717,21 @@ internal fun McpTerminalActionSheet(
                                 style = KettuType.facts,
                                 color = colors.ink2,
                             )
+                            KettuCard(modifier = Modifier.fillMaxWidth(), backgroundColor = colors.subtle) {
+                                Text(text = targetRow.file, style = KettuType.code, color = colors.ink3)
+                                plan.removed.forEach { name ->
+                                    Text(text = "− $name", style = KettuType.code, color = colors.removed)
+                                }
+                                plan.back.forEach { entry ->
+                                    // A key is never shown; the line then says only that the entry comes back.
+                                    val command = entry.command.takeIf { !entry.keys && it.isNotBlank() }
+                                    Text(
+                                        text = listOfNotNull("+ ${entry.name}", command).joinToString(": "),
+                                        style = KettuType.code,
+                                        color = colors.added,
+                                    )
+                                }
+                            }
                             KettuButton(
                                 text = if (busy) KettuStrings.t("Restoring…") else KettuStrings.t("Turn off & restore"),
                                 style = KettuButtonStyle.Danger,
@@ -1641,26 +1753,32 @@ internal fun McpTerminalActionSheet(
                     }
 
                     is TerminalSheetAction.ResolveDrift -> {
+                        Text(
+                            text = KettuStrings.tf(
+                                "In %@, entries Kettu wrote were changed outside Kettu. Kettu won’t change them back on its own.",
+                                targetRow.file,
+                            ),
+                            style = KettuType.facts,
+                            color = colors.ink2,
+                        )
                         drifts.forEach { d ->
-                            val picked = driftChoices[d.name] ?: "kettu"
-                            KettuCard(modifier = Modifier.fillMaxWidth(), backgroundColor = colors.subtle) {
-                                Text(text = "${d.name} (${d.kind})", style = KettuType.rowTitle, color = colors.ink)
-                                d.command?.let { Text(text = it, style = KettuType.code, color = colors.ink3) }
-                                Spacer(Modifier.height(8.dp))
-                                KettuSegmentedControl(
-                                    options = listOf(
-                                        "kettu" to KettuStrings.t("Use Kettu"),
-                                        "file" to KettuStrings.t("Keep file"),
-                                    ),
-                                    selected = picked,
-                                    onSelect = { driftChoices[d.name] = it },
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
-                            }
+                            McpDriftCard(
+                                drift = d,
+                                agent = displayName,
+                                isApp = McpTerminalApps.appOf(targetRow.target) != null,
+                                kettuCommand = kettuCommands[d.name],
+                                picked = driftChoices[d.name],
+                                onPick = { driftChoices[d.name] = it },
+                            )
                         }
+                        Text(
+                            text = KettuStrings.t("Kettu backs up the file again before it writes."),
+                            style = KettuType.facts,
+                            color = colors.ink3,
+                        )
                         KettuButton(
                             text = if (busy) KettuStrings.t("Applying…") else KettuStrings.t("Apply choices"),
-                            enabled = !busy && drifts.isNotEmpty(),
+                            enabled = !busy && drifts.areDecided(driftChoices),
                             modifier = Modifier.fillMaxWidth(),
                             onClick = {
                                 busy = true

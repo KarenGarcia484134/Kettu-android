@@ -22,6 +22,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import sh.kettu.android.app.KettuStrings
 import sh.kettu.android.theme.KettuBrandIcon
@@ -30,6 +31,8 @@ import sh.kettu.android.theme.KettuIconView
 import sh.kettu.android.theme.KettuProtectedSurface
 import sh.kettu.android.theme.KettuType
 import sh.kettu.android.theme.Palette
+import sh.kettu.android.ui.common.KettuButton
+import sh.kettu.android.ui.common.KettuButtonStyle
 
 /**
  * Centered 64 dp Kettu brand icon badge displayed over the multitasking privacy blur in Android
@@ -75,6 +78,8 @@ fun RecentsPrivacyBlurOverlay(
 fun KettuLockCoverScreen(
     onUnlock: () -> Unit,
     modifier: Modifier = Modifier,
+    failure: AppLockFailure? = null,
+    onOpenSecuritySettings: (() -> Unit)? = null,
 ) {
     KettuProtectedSurface {
         val colors = Palette.colors
@@ -99,6 +104,25 @@ fun KettuLockCoverScreen(
                 style = KettuType.navTitle,
                 color = colors.ink,
             )
+            if (failure != null) {
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    text = failure.message,
+                    style = KettuType.facts,
+                    color = colors.dangerStrong,
+                    textAlign = TextAlign.Center,
+                )
+                if (failure.needsDeviceSetup && onOpenSecuritySettings != null) {
+                    Spacer(Modifier.height(14.dp))
+                    KettuButton(
+                        text = KettuStrings.t("Open security settings"),
+                        icon = KettuIcon.External,
+                        style = KettuButtonStyle.Subtle,
+                        compact = true,
+                        onClick = onOpenSecuritySettings,
+                    )
+                }
+            }
             Spacer(Modifier.weight(1f))
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,

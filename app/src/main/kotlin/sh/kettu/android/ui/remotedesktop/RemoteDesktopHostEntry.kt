@@ -23,6 +23,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.unit.dp
 import sh.kettu.android.app.HostModel
 import sh.kettu.android.app.KettuStrings
+import sh.kettu.android.app.RelayDisplay
 import sh.kettu.android.theme.KettuIcon
 import sh.kettu.android.theme.KettuIconView
 import sh.kettu.android.theme.KettuType
@@ -34,6 +35,12 @@ import sh.kettu.android.ui.common.KettuTag
 import sh.kettu.android.ui.hosts.HostNavRow
 import sh.kettu.kit.model.RemoteDesktopEvent
 import sh.kettu.kit.model.RemoteDesktopHostStatus
+
+/** How Remote Desktop reaches the computer, or null while that computer does not allow remote control. */
+internal fun remoteDesktopPathText(
+    route: RelayDisplay.HostDetailRouteStatus,
+    status: RemoteDesktopHostStatus?,
+): String? = route.rdStatusText.takeIf { status?.isOffered == true }
 
 /**
  * Queries `remoteDesktop.status` when the host is online and stays subscribed to live
@@ -69,14 +76,6 @@ internal fun remoteDesktopSetupExplanation(
     status: RemoteDesktopHostStatus,
     hostName: String,
 ): String = when {
-    !status.installed -> KettuStrings.tf(
-        "Install and turn on Remote Desktop in Settings on %@. For security, it can only be enabled on the computer.",
-        hostName,
-    )
-    !status.enabled -> KettuStrings.tf(
-        "Turn on Remote Desktop in Settings › Remote access on %@. Remote devices cannot enable it.",
-        hostName,
-    )
     !status.permissionsReady -> {
         val missing = buildList {
             if (!status.permissions.screenRecording) add(KettuStrings.t("Screen Recording"))
@@ -106,7 +105,7 @@ internal fun RemoteDesktopHostNavEntry(
     online: Boolean,
     onOpenViewer: () -> Unit,
 ) {
-    if (!status.supported) return
+    if (!status.isOffered) return
     val colors = Palette.colors
     var showHint by remember(status.isReady) { mutableStateOf(!status.isReady) }
 
@@ -131,7 +130,7 @@ internal fun RemoteDesktopHostNavEntry(
             tagText = if (status.isReady) {
                 if (status.viewerCount > 0) KettuStrings.t("Live") else null
             } else {
-                KettuStrings.t("Enable on computer")
+                KettuStrings.t("Allow at the computer")
             },
             tagColor = if (status.isReady) colors.success else colors.warning,
             tagBg = if (status.isReady) colors.successTint else colors.warningTint,
@@ -176,7 +175,7 @@ internal fun RemoteDesktopSettingsSection(
     online: Boolean,
     onOpenViewer: () -> Unit,
 ) {
-    if (!status.supported) return
+    if (!status.isOffered) return
     val colors = Palette.colors
 
     Column(modifier = Modifier.fillMaxWidth()) {
@@ -208,7 +207,7 @@ internal fun RemoteDesktopSettingsSection(
                                 KettuStrings.t("View and control this computer’s screen")
                             }
                         } else {
-                            KettuStrings.t("Must be turned on locally on this computer")
+                            KettuStrings.t("Its system has to allow this first")
                         },
                         style = KettuType.facts,
                         color = colors.ink3,
@@ -218,7 +217,7 @@ internal fun RemoteDesktopSettingsSection(
                     text = if (status.isReady) {
                         KettuStrings.t("Ready")
                     } else {
-                        KettuStrings.t("Enable on computer")
+                        KettuStrings.t("Allow at the computer")
                     },
                     color = if (status.isReady) colors.success else colors.warning,
                     background = if (status.isReady) colors.successTint else colors.warningTint,

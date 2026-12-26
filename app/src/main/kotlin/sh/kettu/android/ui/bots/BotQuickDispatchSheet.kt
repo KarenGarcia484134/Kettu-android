@@ -52,6 +52,7 @@ import sh.kettu.android.ui.common.DropdownMenu
 import sh.kettu.android.ui.common.KettuButton
 import sh.kettu.android.ui.common.KettuButtonStyle
 import sh.kettu.android.ui.common.KettuSwitch
+import sh.kettu.android.ui.common.kettuSwitchRow
 import sh.kettu.android.ui.common.ModalBottomSheet
 import sh.kettu.kit.model.BotDispatchParams
 import sh.kettu.kit.model.BotDispatchTargetOption
@@ -340,7 +341,10 @@ fun BotQuickDispatchSheet(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable { useWorktree = !useWorktree }
+                        .kettuSwitchRow(
+                            checked = useWorktree,
+                            onCheckedChange = { useWorktree = it },
+                        )
                         .padding(horizontal = 14.dp, vertical = 11.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -357,7 +361,7 @@ fun BotQuickDispatchSheet(
                             color = colors.ink3,
                         )
                     }
-                    KettuSwitch(checked = useWorktree, onCheckedChange = { useWorktree = it })
+                    KettuSwitch(checked = useWorktree, onCheckedChange = { useWorktree = it }, decorative = true)
                 }
                 HorizontalDivider(thickness = 0.5.dp, color = colors.lineSubtle)
                 Row(

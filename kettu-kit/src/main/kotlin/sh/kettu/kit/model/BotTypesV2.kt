@@ -963,6 +963,8 @@ data class BotDelivery(
     val cleanedAt: Double? = null,
     val empty: Boolean? = null,
     val stoppedAt: Double? = null,
+    /** When the user moved on in chat, or its session went back to work, so the delivery stops waiting. */
+    val passedAt: Double? = null,
     val reportedAt: Double = 0.0,
 ) {
     /** True once the `merge` step has completed, even if worktree cleanup is still deferred. */
@@ -973,14 +975,21 @@ data class BotDelivery(
     val prNumber: Int?
         get() = steps.firstOrNull { it.kind == BotDeliveryStepKind.PR }?.pr
 
+    /** Nothing is decided yet: the user has not gone on in chat, and it is not merged, discarded or cleaned up. */
+    private val isOpen: Boolean
+        get() = empty != true && choice != BotDeliveryChoice.DISCARD && cleanedAt == null && passedAt == null && !isMerged
+
+    /** The user went on in chat, or its session is back at work, so nothing is answered on it any more. */
+    val isPassed: Boolean
+        get() = passedAt != null && choice != BotDeliveryChoice.DISCARD && cleanedAt == null && !isMerged
+
     /**
      * First non-cleanup step that failed, or (once `stoppedAt` is set) remains unfinished while
      * not intentionally held at `merge`. Matches desktop `botDeliveryStuck`.
      */
     val stuck: BotDeliveryStuck?
         get() {
-            if (empty == true || choice == BotDeliveryChoice.DISCARD) return null
-            if (cleanedAt != null || isMerged) return null
+            if (!isOpen) return null
             val nonCleanup = steps.filter { it.kind != BotDeliveryStepKind.CLEANUP }
             val failed = nonCleanup.firstOrNull { it.state == BotDeliveryStepState.FAILED }
             if (failed != null) return BotDeliveryStuck(step = failed, failed = true)
@@ -995,32 +1004,34 @@ data class BotDelivery(
     val isUnfinished: Boolean
         get() = stuck != null
 
-    /** True when no automatic delivery rule exists and the owner has not chosen or merged yet. */
+    /** True when no step delivers the change by itself and the user has not picked what happens to it. */
     val awaitsChoice: Boolean
-        get() = !isMerged && rule == null && choice == null && empty != true && cleanedAt == null
+        get() = isOpen && choice == null && steps.none { it.kind != BotDeliveryStepKind.CLEANUP }
+
+    /**
+     * Whether it waits for the user, matching desktop `botDeliveryWaits`. Its card in the thread, the
+     * Bot's page and the timeline all go by this.
+     */
+    val waits: Boolean
+        get() = awaitsChoice || isUnfinished
+
+    /** True while the user holds it before its merge. */
+    val isHeld: Boolean
+        get() = isOpen && held == true
 
     /**
      * Whether this delivery is waiting on a user decision (`Merge` / `Push & open PR` / `Discard` / `Continue`),
      * matching desktop `isBotDeliveryPendingDecision`.
      */
     val isPendingDecision: Boolean
-        get() {
-            if (empty == true) return false
-            if (cleanedAt != null || choice == BotDeliveryChoice.DISCARD) return false
-            if (isMerged) return false
-            if (held == true) return true
-            val awaitingChoice = choice == null && (rule == null || steps.isEmpty())
-            return awaitingChoice || stuck != null
-        }
+        get() = isHeld || waits
 
     /** True while an automatic delivery rule is progressing and can still be held. */
     val canHold: Boolean
-        get() = !isMerged &&
+        get() = isOpen &&
             rule != null &&
             held != true &&
             stoppedAt == null &&
-            cleanedAt == null &&
-            empty != true &&
             steps.any { it.state == BotDeliveryStepState.TODO || it.state == BotDeliveryStepState.RUNNING }
 }
 
@@ -1186,6 +1197,21 @@ data class BotChannelConnectionSpec(
     fun shownHelp(locale: String): String? {
         val map = help?.takeIf { it.isNotEmpty() } ?: return null
         return PluginText.pick(map, "", locale).takeIf { it.isNotEmpty() }
+    }
+
+    /**
+     * What each field of the form starts at: the value the connection keeps, else the plugin's own
+     * default. A secret starts empty, and a kept choice the
+     * plugin no longer offers falls back to the default.
+     */
+    fun startingValues(existing: BotChannelConnectionView?): Map<String, String> = fields.associate { field ->
+        val start = if (field.isSecret) {
+            null
+        } else {
+            existing?.fields?.get(field.key)?.takeIf(field::offers)
+                ?: (field.defaultValue as? PluginSettingValue.TextVal)?.value
+        }
+        field.key to start.orEmpty()
     }
 }
 

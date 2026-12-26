@@ -58,6 +58,7 @@ import sh.kettu.android.ui.common.KettuButtonStyle
 import sh.kettu.android.ui.common.KettuMarkdown
 import sh.kettu.android.ui.common.KettuSegmentedControl
 import sh.kettu.android.ui.common.LazyListKeyUtils
+import sh.kettu.android.ui.artifacts.artifactKindPalette
 import sh.kettu.android.ui.common.ModalBottomSheet
 import sh.kettu.android.ui.home.formatShortAgo
 import sh.kettu.kit.client.artifactFile
@@ -65,6 +66,7 @@ import sh.kettu.kit.client.readArtifact
 import sh.kettu.kit.client.task
 import sh.kettu.kit.model.AgentInboxArtifact
 import sh.kettu.kit.model.ArtifactContent
+import sh.kettu.kit.model.ArtifactKind
 import sh.kettu.kit.model.DiffLine
 import sh.kettu.kit.model.PlanItem
 import sh.kettu.kit.model.SessionOutputs
@@ -121,8 +123,9 @@ internal fun ReviewContextChipsRow(
             )
         }
         artifacts.take(2).forEach { art ->
+            val chipKind = ArtifactKind.fromWireKind(art.kind)
             ContextChipPill(
-                icon = KettuIcon.File,
+                icon = artifactKindPalette(chipKind).symbolIcon,
                 label = KettuStrings.tf("Artifact · %@", art.title),
                 onClick = { onOpenArtifact(art.id) },
             )
@@ -257,7 +260,7 @@ internal fun OverviewContextBottomSheet(
         artifactPreviewMarkdown = null
         val loaded = runCatching { subject.host.client.readArtifact(art.id, art.version) }.getOrNull()
         artifactContent = loaded
-        if (loaded != null) {
+        if (loaded != null && !loaded.isUnknown) {
             val mdFile = loaded.files.firstOrNull {
                 it.path.endsWith(".md", ignoreCase = true) || it.path.endsWith(".txt", ignoreCase = true)
             }
@@ -599,7 +602,40 @@ private fun ContextArtifactTabBody(
                 }
             } else {
                 val previewText = previewMarkdown?.trim()?.takeIf { it.isNotEmpty() }
-                if (previewText != null) {
+                val isUnknown = content?.isUnknown == true ||
+                    (content == null && activeArtifact.kind != null && ArtifactKind.fromWireKind(activeArtifact.kind) == ArtifactKind.UNKNOWN)
+                if (isUnknown) {
+                    val rawType = content?.unknownTypeName ?: activeArtifact.kind?.trim()?.takeIf { it.isNotEmpty() }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(colors.subtle)
+                            .border(0.5.dp, colors.line, RoundedCornerShape(10.dp))
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = KettuStrings.t("This Kettu can't show it yet"),
+                            style = KettuType.rowTitle,
+                            color = colors.ink,
+                        )
+                        Text(
+                            text = KettuStrings.t("It was made with a newer Kettu. Update this app to see it, or open it on your computer."),
+                            style = KettuType.facts,
+                            color = colors.ink3,
+                        )
+                        if (rawType != null) {
+                            Text(
+                                text = rawType.take(32),
+                                style = KettuType.tag,
+                                color = colors.ink2,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                } else if (previewText != null) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -612,8 +648,18 @@ private fun ContextArtifactTabBody(
                     }
                 } else {
                     val meta = buildList {
-                        content?.type?.name?.takeIf { it.isNotBlank() }?.let { add(it) }
-                            ?: activeArtifact.kind?.takeIf { it.isNotBlank() }?.let { add(it) }
+                        val rawType = content?.type?.name?.takeIf { it.isNotBlank() }
+                            ?: activeArtifact.kind?.takeIf { it.isNotBlank() }
+                        val resolvedKind = ArtifactKind.fromWireKind(rawType)
+                        if (rawType != null) {
+                            add(
+                                if (resolvedKind != ArtifactKind.UNKNOWN) {
+                                    sh.kettu.android.ui.artifacts.artifactKindShortName(resolvedKind)
+                                } else {
+                                    rawType
+                                },
+                            )
+                        }
                         content?.version?.let { add("v$it") }
                         val count = content?.files?.size ?: 0
                         if (count > 0) add(KettuStrings.tf("%lld files (overview)", count.toLong()))

@@ -51,12 +51,14 @@ import sh.kettu.android.theme.KettuType
 import sh.kettu.android.theme.Palette
 import sh.kettu.android.theme.tabular
 import sh.kettu.android.ui.common.AttentionDot
+import sh.kettu.android.ui.common.BackgroundTasksMark
 import sh.kettu.android.ui.common.DotMatrix
 import sh.kettu.android.ui.common.HostLinkVisual
 import sh.kettu.android.ui.common.KettuButton
 import sh.kettu.android.ui.common.KettuButtonStyle
 import sh.kettu.android.ui.common.KettuCard
 import sh.kettu.android.ui.common.KettuGlassStyle
+import sh.kettu.android.ui.common.KettuMarkdown
 import sh.kettu.android.ui.common.KettuTag
 import sh.kettu.android.ui.common.kettuGlass
 import sh.kettu.android.ui.composer.PlanLimitSingleRing
@@ -80,6 +82,7 @@ import sh.kettu.kit.model.UserEntry
 import sh.kettu.kit.model.describeFileAccessPath
 import sh.kettu.kit.model.inferFileAccessHomeDir
 import sh.kettu.kit.model.plainText
+import sh.kettu.kit.model.waitsForTasks
 import java.text.DateFormat
 import java.util.Calendar
 import java.util.Date
@@ -402,14 +405,15 @@ internal fun RemoteDelegationRow(
             targetSession?.status == SessionStatus.FAILED ||
             targetSession?.status == SessionStatus.AUTH_REQUIRED
         val stopped = reportedOutcome == "stopped"
-        val running = reportedOutcome == null && !failed && (
+        val background = targetSession?.takeIf { reportedOutcome == null && !failed && it.waitsForTasks }
+        val running = reportedOutcome == null && !failed && background == null && (
             targetSession?.status == SessionStatus.RUNNING ||
                 targetSession?.status == SessionStatus.AWAITING_PERMISSION ||
                 targetSession?.status == SessionStatus.STARTING ||
                 (targetSession == null && !hostOffline)
             )
         val done = reportedOutcome == "completed" || (
-            reportedOutcome == null && !failed && !running && (
+            reportedOutcome == null && !failed && !running && background == null && (
                 targetSession?.status == SessionStatus.READY ||
                     targetSession?.status == SessionStatus.CLOSED
                 )
@@ -492,6 +496,7 @@ internal fun RemoteDelegationRow(
                 stopped -> Text(text = KettuStrings.t("Stopped"), style = KettuType.tag, color = colors.ink3)
                 hostOffline && !done -> Text(text = KettuStrings.t("Offline"), style = KettuType.tag, color = colors.ink3)
                 running -> DotMatrix(size = 11.dp, color = colors.info, animated = true)
+                background != null -> BackgroundTasksMark(session = background, size = 11.dp)
                 done -> Text(text = KettuStrings.t("Done"), style = KettuType.tag, color = colors.ink3)
             }
             if (canOpen) {
@@ -1003,27 +1008,38 @@ private fun formatLimitTime(epochMs: Double): String = runCatching {
 
 private val StepCheckJson = Json { ignoreUnknownKeys = true; isLenient = true }
 
-@Composable
-internal fun StepCheckCard(
-    tool: ToolEntry,
-    modifier: Modifier = Modifier,
-) {
-    val colors = Palette.colors
-    var showFeedback by remember(tool.id) { mutableStateOf(false) }
+internal data class StepCheckCardModel(
+    val callTool: String,
+    val outcome: String?,
+    val waitingForUserQuestion: String?,
+    val summary: String?,
+    val kettuReply: String,
+    val refused: Boolean,
+    val running: Boolean,
+    val checkLines: List<Pair<Boolean, String>>,
+    val nextKind: String?,
+    val headerTitle: String,
+    val showStatusTag: Boolean,
+    val nextLineText: String?,
+)
 
-    val callTool = remember(tool.title) { McpCall.of(tool.title)?.singleOrNull()?.tool.orEmpty() }
-    val parsedInput = remember(tool.rawInput) {
-        tool.rawInput?.let { runCatching { StepCheckJson.parseToJsonElement(it) as? JsonObject }.getOrNull() }
+internal fun parseStepCheckCardModel(tool: ToolEntry): StepCheckCardModel {
+    val callTool = McpCall.of(tool.title)?.singleOrNull()?.tool.orEmpty()
+    val parsedInput = tool.rawInput?.let {
+        runCatching { StepCheckJson.parseToJsonElement(it) as? JsonObject }.getOrNull()
     }
     val structuredObj = tool.structured as? JsonObject
-    val outcome = (parsedInput?.get("outcome") as? JsonPrimitive)?.content
+    val outcome = (parsedInput?.get("outcome") as? JsonPrimitive)?.content?.takeIf { it.isNotBlank() }
+    val waitingForUserQuestion = if (callTool == "report_step") {
+        (parsedInput?.get("waiting_for_user") as? JsonPrimitive)?.content?.trim()?.takeIf { it.isNotEmpty() }
+    } else {
+        null
+    }
     val summary = (parsedInput?.get("summary") as? JsonPrimitive)?.content
         ?: (parsedInput?.get("note") as? JsonPrimitive)?.content
-    val kettuReply = remember(tool.content) {
-        tool.content.filterIsInstance<ToolContent.Markdown>()
-            .joinToString("\n\n") { stripToolMarkdownFence(it.markdown).trim() }
-            .trim()
-    }
+    val kettuReply = tool.content.filterIsInstance<ToolContent.Markdown>()
+        .joinToString("\n\n") { stripToolMarkdownFence(it.markdown).trim() }
+        .trim()
     val acceptedFromStructured = (structuredObj?.get("accepted") as? JsonPrimitive)?.content?.toBooleanStrictOrNull()
     val refused = if (acceptedFromStructured != null) {
         !acceptedFromStructured
@@ -1033,16 +1049,54 @@ internal fun StepCheckCard(
             kettuReply.contains("rejected", ignoreCase = true)
     }
     val running = tool.status == ToolEntry.Status.IN_PROGRESS || tool.status == ToolEntry.Status.PENDING
+    val checkLines = parseStepCheckLines(structuredObj, outcome)
+    val nextObj = structuredObj?.get("next") as? JsonObject
+    val nextKind = (nextObj?.get("kind") as? JsonPrimitive)?.content?.takeIf { it.isNotBlank() }
 
-    val checkLines = remember(structuredObj, outcome) {
-        parseStepCheckLines(structuredObj, outcome)
+    val headerTitle = when {
+        callTool == "pick_step_agents" -> KettuStrings.t("Pick step agents")
+        waitingForUserQuestion != null -> KettuStrings.t("Waiting for you (step)")
+        !outcome.isNullOrBlank() -> KettuStrings.tf("Report step · %@", outcome)
+        else -> KettuStrings.t("Report step")
     }
+    // Mirror desktop: hide the "Accepted" badge on an accepted waiting_for_user question card.
+    val showStatusTag = !running && (refused || waitingForUserQuestion == null)
+    val nextLineText = when (nextKind) {
+        "user" -> KettuStrings.t("Reply here and the step goes on.")
+        else -> null
+    }
+    return StepCheckCardModel(
+        callTool = callTool,
+        outcome = outcome,
+        waitingForUserQuestion = waitingForUserQuestion,
+        summary = summary,
+        kettuReply = kettuReply,
+        refused = refused,
+        running = running,
+        checkLines = checkLines,
+        nextKind = nextKind,
+        headerTitle = headerTitle,
+        showStatusTag = showStatusTag,
+        nextLineText = nextLineText,
+    )
+}
+
+@Composable
+internal fun StepCheckCard(
+    tool: ToolEntry,
+    modifier: Modifier = Modifier,
+    showSpinner: Boolean = false,
+) {
+    val colors = Palette.colors
+    var showFeedback by remember(tool.id) { mutableStateOf(false) }
+
+    val model = remember(tool, KettuStrings.currentLocale) { parseStepCheckCardModel(tool) }
+    val refused = model.refused
+    val running = model.running
+    val isWaitingQuestion = model.waitingForUserQuestion != null
 
     val cardShape = RoundedCornerShape(14.dp)
-    val borderColor = when {
-        refused -> colors.dangerBorder
-        else -> colors.line
-    }
+    val borderColor = if (refused) colors.dangerBorder else colors.line
 
     // Clean full-border card with ZERO colored left vertical bar (per g7-flow & iOS StepCheckCards.swift).
     Surface(
@@ -1064,30 +1118,29 @@ internal fun StepCheckCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                if (running) {
+                if (showSpinner) {
                     DotMatrix(size = 12.dp, color = colors.fox, animated = true)
                 } else {
                     KettuIconView(
-                        icon = if (callTool == "pick_step_agents") KettuIcon.Users else KettuIcon.Workflow,
+                        icon = if (model.callTool == "pick_step_agents") KettuIcon.Users else KettuIcon.Workflow,
                         size = 15.dp,
-                        tint = if (refused) colors.dangerStrong else colors.ok,
+                        tint = when {
+                            running -> colors.threadMuted
+                            refused -> colors.dangerStrong
+                            isWaitingQuestion -> colors.att
+                            else -> colors.ok
+                        },
                     )
                 }
                 Text(
-                    text = if (callTool == "pick_step_agents") {
-                        KettuStrings.t("Pick step agents")
-                    } else if (!outcome.isNullOrBlank()) {
-                        KettuStrings.tf("Report step · %@", outcome)
-                    } else {
-                        KettuStrings.t("Report step")
-                    },
+                    text = model.headerTitle,
                     style = KettuType.facts.copy(fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
                     color = colors.ink,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                if (!running) {
+                if (model.showStatusTag) {
                     KettuTag(
                         text = if (refused) KettuStrings.t("Refused") else KettuStrings.t("Accepted"),
                         color = if (refused) colors.dangerStrong else colors.ok,
@@ -1096,9 +1149,16 @@ internal fun StepCheckCard(
                 }
             }
 
-            if (checkLines.isNotEmpty()) {
+            if (model.waitingForUserQuestion != null) {
+                KettuMarkdown(
+                    markdown = model.waitingForUserQuestion,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+
+            if (model.checkLines.isNotEmpty()) {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    checkLines.forEach { (ok, label) ->
+                    model.checkLines.forEach { (ok, label) ->
                         Row(
                             verticalAlignment = Alignment.Top,
                             horizontalArrangement = Arrangement.spacedBy(7.dp),
@@ -1119,9 +1179,9 @@ internal fun StepCheckCard(
                 }
             }
 
-            if (!summary.isNullOrBlank()) {
+            if (!model.summary.isNullOrBlank()) {
                 Text(
-                    text = summary,
+                    text = model.summary,
                     style = KettuType.facts,
                     color = colors.ink2,
                     maxLines = 3,
@@ -1129,7 +1189,15 @@ internal fun StepCheckCard(
                 )
             }
 
-            if (kettuReply.isNotEmpty()) {
+            if (model.nextLineText != null) {
+                Text(
+                    text = model.nextLineText,
+                    style = KettuType.facts,
+                    color = colors.ink2,
+                )
+            }
+
+            if (model.kettuReply.isNotEmpty()) {
                 Row(
                     modifier = Modifier
                         .clip(RoundedCornerShape(6.dp))
@@ -1158,7 +1226,7 @@ internal fun StepCheckCard(
                             .padding(horizontal = 10.dp, vertical = 8.dp),
                     ) {
                         SelectionContainer {
-                            Text(text = kettuReply, style = KettuType.facts, color = colors.ink2)
+                            Text(text = model.kettuReply, style = KettuType.facts, color = colors.ink2)
                         }
                     }
                 }

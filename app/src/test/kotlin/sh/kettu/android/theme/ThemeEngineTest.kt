@@ -1,6 +1,10 @@
 package sh.kettu.android.theme
 
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontListFontFamily
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
@@ -30,6 +34,8 @@ import sh.kettu.kit.model.InstalledThemePlugin
 import sh.kettu.kit.model.KettuColorModePolicy
 import sh.kettu.kit.model.KettuColorModePreference
 import sh.kettu.kit.model.KettuNotificationSoundScenario
+import sh.kettu.kit.model.KettuResolvedFontChoice
+import sh.kettu.kit.model.KettuResolvedFonts
 import sh.kettu.kit.model.KettuThemeBackground
 import sh.kettu.kit.model.KettuThemeCache
 import sh.kettu.kit.model.KettuThemeConstants
@@ -826,5 +832,145 @@ class ThemeEngineTest {
                 summary(SessionOrigin.BOT_MAIN),
             ),
         )
+    }
+
+    @Test
+    fun fontPreferenceResolvesTypographyAcrossKettuTypeAndMaterialTokens() {
+        // Default + built-in theme keeps built-in tokens unchanged.
+        val defaultFonts = ThemeFontLoader.resolve(
+            resolved = KettuResolvedFonts.BUILT_IN,
+            cachedAssets = emptyMap(),
+            userFontPref = ThemeFontPreference.Default,
+        )
+        assertEquals(ActiveThemeFonts.BUILT_IN, defaultFonts)
+        val defaultType = KettuTypography.from(defaultFonts)
+        assertEquals(KettuTypography.BUILT_IN, defaultType)
+        assertNull(defaultType.body.fontFamily)
+        assertNull(defaultType.rowTitle.fontFamily)
+        assertNull(defaultType.navTitle.fontFamily)
+        assertEquals(KettuSerifFont, defaultType.proseGreeting.fontFamily)
+        assertEquals(KettuMonoFont, defaultType.code.fontFamily)
+        assertEquals(KettuMonoFont, defaultType.mono.fontFamily)
+
+        // Serif applies KettuSerifFont to every UI, heading, and prose token while keeping code monospace.
+        val serifFonts = ThemeFontLoader.resolve(
+            resolved = KettuResolvedFonts.BUILT_IN,
+            cachedAssets = emptyMap(),
+            userFontPref = ThemeFontPreference.Serif,
+        )
+        assertEquals(KettuSerifFont, serifFonts.ui)
+        assertEquals(KettuSerifFont, serifFonts.prose)
+        assertEquals(KettuSerifFont, serifFonts.heading)
+        assertNull(serifFonts.code)
+
+        val serifType = KettuTypography.from(serifFonts)
+        val serifTokens = listOf(
+            serifType.hello,
+            serifType.pageTitle,
+            serifType.navTitle,
+            serifType.rowTitle,
+            serifType.body,
+            serifType.facts,
+            serifType.section,
+            serifType.buttonSmall,
+            serifType.button,
+            serifType.buttonLarge,
+            serifType.pill,
+            serifType.tag,
+            serifType.proseGreeting,
+        )
+        serifTokens.forEach { style ->
+            assertEquals(KettuSerifFont, style.fontFamily)
+        }
+        assertEquals(KettuMonoFont, serifType.code.fontFamily)
+        assertEquals(KettuMonoFont, serifType.mono.fontFamily)
+
+        val serifMaterial = kettuMaterialTypography(serifFonts)
+        listOf(
+            serifMaterial.displayLarge,
+            serifMaterial.displayMedium,
+            serifMaterial.displaySmall,
+            serifMaterial.headlineLarge,
+            serifMaterial.headlineMedium,
+            serifMaterial.headlineSmall,
+            serifMaterial.titleLarge,
+            serifMaterial.titleMedium,
+            serifMaterial.titleSmall,
+            serifMaterial.bodyLarge,
+            serifMaterial.bodyMedium,
+            serifMaterial.bodySmall,
+            serifMaterial.labelLarge,
+            serifMaterial.labelMedium,
+            serifMaterial.labelSmall,
+        ).forEach { style ->
+            assertEquals(KettuSerifFont, style.fontFamily)
+        }
+
+        // Monospace maps all UI, heading, prose, and greeting tokens to KettuMonoFont.
+        val monoFonts = ThemeFontLoader.resolve(
+            resolved = KettuResolvedFonts.BUILT_IN,
+            cachedAssets = emptyMap(),
+            userFontPref = ThemeFontPreference.Monospace,
+        )
+        val monoType = KettuTypography.from(monoFonts)
+        assertEquals(KettuMonoFont, monoType.body.fontFamily)
+        assertEquals(KettuMonoFont, monoType.rowTitle.fontFamily)
+        assertEquals(KettuMonoFont, monoType.navTitle.fontFamily)
+        assertEquals(KettuMonoFont, monoType.proseGreeting.fontFamily)
+        assertEquals(KettuMonoFont, kettuMaterialTypography(monoFonts).bodyLarge.fontFamily)
+
+        // Explicit user Serif overrides a theme's UI/prose/heading fonts while preserving its code font;
+        // Default delegates to the theme's per-role fonts.
+        val themedSpec = KettuResolvedFonts(
+            ui = KettuResolvedFontChoice.BuiltIn("inter"),
+            prose = KettuResolvedFontChoice.BuiltIn("source-serif-4"),
+            heading = KettuResolvedFontChoice.System,
+            code = KettuResolvedFontChoice.System,
+        )
+        val themedWithDefault = ThemeFontLoader.resolve(
+            resolved = themedSpec,
+            cachedAssets = emptyMap(),
+            userFontPref = ThemeFontPreference.Default,
+        )
+        assertEquals(FontFamily.SansSerif, themedWithDefault.ui)
+        assertEquals(KettuSerifFont, themedWithDefault.prose)
+        assertEquals(FontFamily.Default, themedWithDefault.heading)
+        assertEquals(FontFamily.Monospace, themedWithDefault.code)
+        val themedType = KettuTypography.from(themedWithDefault)
+        assertEquals(FontFamily.SansSerif, themedType.rowTitle.fontFamily)
+        assertEquals(KettuSerifFont, themedType.body.fontFamily)
+        assertEquals(FontFamily.Default, themedType.navTitle.fontFamily)
+        assertEquals(FontFamily.Monospace, themedType.code.fontFamily)
+
+        val themedWithUserSerif = ThemeFontLoader.resolve(
+            resolved = themedSpec,
+            cachedAssets = emptyMap(),
+            userFontPref = ThemeFontPreference.Serif,
+        )
+        assertEquals(KettuSerifFont, themedWithUserSerif.ui)
+        assertEquals(KettuSerifFont, themedWithUserSerif.prose)
+        assertEquals(KettuSerifFont, themedWithUserSerif.heading)
+        assertEquals(FontFamily.Monospace, themedWithUserSerif.code)
+    }
+
+    @Test
+    fun kettuSerifFontProvidesSerifFallbackFontsForAllWeightsAndItalics() {
+        val fontList = KettuSerifFont as FontListFontFamily
+        val entries = fontList.fonts.filterIsInstance<SerifFallbackResourceFont>()
+        assertEquals(fontList.fonts.size, entries.size)
+        val expectedWeights = listOf(
+            FontWeight.Normal,
+            FontWeight.Medium,
+            FontWeight.SemiBold,
+            FontWeight.Bold,
+        )
+        for (weight in expectedWeights) {
+            assertTrue(entries.any { it.weight == weight && it.style == FontStyle.Normal })
+            assertTrue(entries.any { it.weight == weight && it.style == FontStyle.Italic })
+        }
+        val first = entries.first()
+        val copy = SerifFallbackResourceFont(first.resId, first.weight, first.style)
+        assertEquals(first, copy)
+        assertEquals(first.hashCode(), copy.hashCode())
     }
 }

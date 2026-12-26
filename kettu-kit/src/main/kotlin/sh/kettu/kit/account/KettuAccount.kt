@@ -21,6 +21,7 @@ import sh.kettu.kit.remote.Relay
 import sh.kettu.kit.remote.SecretStore
 import java.net.URI
 import java.net.URLDecoder
+import java.security.MessageDigest
 
 /**
  * 持久化保存本机登录态（仅存 refreshToken 与最近拉取的账号档案，accessToken 只保存在内存中）。
@@ -138,6 +139,10 @@ class KettuAccount(
     /** 每次切换账号、取消或登出递增，用于丢弃过期并发请求的返回结果。 */
     private var generation: Long = 0L
 
+    /** State parameter of an active in-process browser sign-in, used to match callbacks before consuming them. */
+    @Volatile
+    private var activeSignInState: String? = null
+
     /** 客户端元数据同步去重与串行队列状态（对齐桌面端 `syncClientName()`）。 */
     private var syncedClientMetadata: ClientMetadataTarget? = null
     private var reportedClientState: ReportedClientState? = null
@@ -182,6 +187,7 @@ class KettuAccount(
             val s = randomToken(24)
             generation += 1L
             val gen = generation
+            activeSignInState = s
             setStatusLocked(AccountStatus.SigningIn)
             val url = service.signInUrl(challenge = p.challenge, state = s, client = clientProvider(), language = language())
             Quadruple(gen, p, s, url)
@@ -192,6 +198,7 @@ class KettuAccount(
         val callbackUrl = try {
             openWeb(signInUrl)
         } catch (e: Throwable) {
+            if (activeSignInState == state) activeSignInState = null
             // A caller that went away, as a page closed with its activity, leaves the callback to completeSignIn.
             if (e !is CancellationException) dropPending()
             return mutex.withLock {
@@ -203,25 +210,55 @@ class KettuAccount(
                 }
             }
         }
+        if (activeSignInState == state) activeSignInState = null
         dropPending()
         return finishSignIn(signingGen, pkce.verifier, state, callbackUrl)
+    }
+
+    /** True when [rawUri] matches this account service's canonical OAuth redirect URI. */
+    fun isCallbackAddress(rawUri: String): Boolean =
+        Companion.isCallbackAddress(rawUri, service.redirectUri)
+
+    /**
+     * True when [rawUri] is a canonical OAuth callback whose `state` matches the in-process
+     * browser sign-in currently waiting in [signIn].
+     */
+    fun matchesActiveSignIn(rawUri: String): Boolean {
+        val expectedState = activeSignInState ?: return false
+        return matchesExpectedCallback(rawUri, expectedState)
     }
 
     /**
      * Completes a sign-in whose callback came with no sign-in waiting for it, as after Android
      * ended the app while the browser was open, with the verifier and state kept when it started;
-     * null when no such sign-in was started, or another one is under way.
+     * null when no such sign-in was started, the callback does not match the pending state, or
+     * another sign-in is under way.
      */
     suspend fun completeSignIn(callbackUrl: String): AccountStatus? {
+        if (!isCallbackAddress(callbackUrl)) return null
+        val query = parseQueryParams(callbackUrl)
+        val incomingState = query["state"]?.takeIf { it.isNotEmpty() } ?: return null
+        if (query["code"].isNullOrEmpty() && query["error"].isNullOrEmpty()) return null
+
         val pending = withContext(Dispatchers.IO) { runCatching { store.readPending() }.getOrNull() } ?: return null
-        dropPending()
+        if (!constantTimeEquals(incomingState, pending.state)) return null
+
         val signingGen = mutex.withLock {
             if (_status.value !is AccountStatus.SignedOut) return null
             generation += 1L
             setStatusLocked(AccountStatus.SigningIn)
             generation
         }
+        dropPending()
         return finishSignIn(signingGen, pending.verifier, pending.state, callbackUrl)
+    }
+
+    private fun matchesExpectedCallback(rawUri: String, expectedState: String): Boolean {
+        if (!isCallbackAddress(rawUri)) return false
+        val query = parseQueryParams(rawUri)
+        val incomingState = query["state"]?.takeIf { it.isNotEmpty() } ?: return false
+        if (query["code"].isNullOrEmpty() && query["error"].isNullOrEmpty()) return false
+        return constantTimeEquals(incomingState, expectedState)
     }
 
     private suspend fun keepPending(pending: AccountStore.PendingSignIn) {
@@ -285,6 +322,7 @@ class KettuAccount(
         mutex.withLock {
             if (_status.value !is AccountStatus.SigningIn) return
             generation += 1L
+            activeSignInState = null
             setStatusLocked(AccountStatus.PlainSignedOut)
         }
         dropPending()
@@ -295,6 +333,7 @@ class KettuAccount(
         val tokenToRevoke = mutex.withLock {
             if (_status.value is AccountStatus.SigningIn) {
                 generation += 1L
+                activeSignInState = null
                 setStatusLocked(AccountStatus.PlainSignedOut)
                 return
             }
@@ -839,6 +878,32 @@ class KettuAccount(
     private data class Quadruple<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 
     companion object {
+        /**
+         * Returns true only when [rawUri] has the exact scheme, authority, and path of
+         * [expectedRedirectUri] (defaulting to [AccountService.DEFAULT_REDIRECT_URI]).
+         */
+        fun isCallbackAddress(
+            rawUri: String,
+            expectedRedirectUri: String = AccountService.DEFAULT_REDIRECT_URI,
+        ): Boolean {
+            val trimmed = rawUri.trim()
+            if (trimmed.isEmpty() || trimmed.any { it.code <= 0x1F || it.code == 0x7F }) return false
+            val incoming = runCatching { URI(trimmed) }.getOrNull() ?: return false
+            val expected = runCatching { URI(expectedRedirectUri.trim()) }.getOrNull() ?: return false
+            val incomingScheme = incoming.scheme ?: return false
+            val expectedScheme = expected.scheme ?: return false
+            if (!incomingScheme.equals(expectedScheme, ignoreCase = true)) return false
+            val incomingAuth = incoming.rawAuthority.orEmpty()
+            val expectedAuth = expected.rawAuthority.orEmpty()
+            if (!incomingAuth.equals(expectedAuth, ignoreCase = true)) return false
+            val incomingPath = incoming.rawPath.orEmpty().trimEnd('/')
+            val expectedPath = expected.rawPath.orEmpty().trimEnd('/')
+            return incomingPath == expectedPath
+        }
+
+        private fun constantTimeEquals(a: String, b: String): Boolean =
+            MessageDigest.isEqual(a.toByteArray(Charsets.UTF_8), b.toByteArray(Charsets.UTF_8))
+
         internal fun parseQueryParams(url: String): Map<String, String> {
             val rawQuery = try {
                 URI(url).rawQuery

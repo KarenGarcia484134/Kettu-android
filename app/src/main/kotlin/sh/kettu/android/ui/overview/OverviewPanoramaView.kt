@@ -2,16 +2,17 @@ package sh.kettu.android.ui.overview
 
 import android.net.Uri
 import androidx.browser.customtabs.CustomTabsIntent
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -45,8 +46,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -77,12 +76,15 @@ import sh.kettu.android.theme.Palette
 import sh.kettu.android.theme.tabular
 import sh.kettu.android.ui.bots.BotAvatarView
 import sh.kettu.android.ui.common.AlertDialog
+import sh.kettu.android.ui.common.ConcentricLimitRings
 import sh.kettu.android.ui.common.HostLinkVisual
 import sh.kettu.android.ui.common.KettuButton
 import sh.kettu.android.ui.common.KettuButtonStyle
 import sh.kettu.android.ui.common.LinkConfirmationDialog
 import sh.kettu.android.ui.home.formatElapsedSince
 import sh.kettu.android.ui.home.formatShortAgo
+import sh.kettu.android.ui.usage.planPoolSubject
+import sh.kettu.android.ui.usage.planUsedUpText
 import sh.kettu.kit.client.artifacts
 import sh.kettu.kit.client.cancelRun
 import sh.kettu.kit.client.cancelTask
@@ -94,8 +96,8 @@ import sh.kettu.kit.model.BotRequestStatus
 import sh.kettu.kit.model.BotView
 import sh.kettu.kit.model.HostPlanSnapshot
 import sh.kettu.kit.model.OverviewDecisionCounts
-import sh.kettu.kit.model.PlanLimitLevel
 import sh.kettu.kit.model.Routine
+import sh.kettu.kit.model.PlanPool
 import sh.kettu.kit.model.pickFullestPlanLimit
 import kotlin.math.roundToInt
 
@@ -267,10 +269,10 @@ internal fun OverviewPanoramaView(
 
     // Upcoming routines (auto-hidden when none)
     val upcomingRoutines: List<Pair<HostModel, Routine>> = remember(scopedHosts, routinesByHost, nowMs) {
-        scopedHosts.flatMap { (host, _) ->
+        scopedHosts.flatMap { (host, st) ->
             routinesByHost[host.id].orEmpty()
                 .filter { rt ->
-                    val nextAt = rt.nextRunAt
+                    val nextAt = rt.nextRunAt?.let(st::phoneTime)
                     rt.enabled && rt.state is Routine.State.On &&
                         nextAt != null && nextAt > nowMs.toDouble()
                 }
@@ -306,7 +308,7 @@ internal fun OverviewPanoramaView(
                 }
                 val liveTile: @Composable (Modifier) -> Unit = { m ->
                     PulseLiveCard(
-                        liveJobs = liveJobs,
+                        liveJobs = remember(liveJobs) { runningLiveJobs(liveJobs) },
                         onClick = { scope.launch { listState.animateScrollToItem(1) } },
                         modifier = m,
                     )
@@ -331,31 +333,32 @@ internal fun OverviewPanoramaView(
                     )
                 }
 
+                // The plan card can have a line more than its neighbours; the cards of a row end together.
                 if (isWide) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Max),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        reviewTile(Modifier.weight(1f))
-                        liveTile(Modifier.weight(1f))
-                        loadTile(Modifier.weight(1f))
-                        quotaTile(Modifier.weight(1f))
+                        reviewTile(Modifier.weight(1f).fillMaxHeight())
+                        liveTile(Modifier.weight(1f).fillMaxHeight())
+                        loadTile(Modifier.weight(1f).fillMaxHeight())
+                        quotaTile(Modifier.weight(1f).fillMaxHeight())
                     }
                 } else {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Max),
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            reviewTile(Modifier.weight(1f))
-                            liveTile(Modifier.weight(1f))
+                            reviewTile(Modifier.weight(1f).fillMaxHeight())
+                            liveTile(Modifier.weight(1f).fillMaxHeight())
                         }
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Max),
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            loadTile(Modifier.weight(1f))
-                            quotaTile(Modifier.weight(1f))
+                            loadTile(Modifier.weight(1f).fillMaxHeight())
+                            quotaTile(Modifier.weight(1f).fillMaxHeight())
                         }
                     }
                 }
@@ -776,7 +779,7 @@ private fun PulseLiveCard(
                 color = colors.ink,
             )
             Text(
-                text = KettuStrings.t("jobs (overview)"),
+                text = KettuStrings.t(if (liveJobs.size == 1) "job (overview)" else "jobs (overview)"),
                 style = KettuType.tag,
                 color = colors.ink3,
                 modifier = Modifier.padding(bottom = 2.dp),
@@ -919,15 +922,8 @@ private fun PulseQuotaCard(
     modifier: Modifier = Modifier,
 ) {
     val colors = Palette.colors
-    val pct = fullest?.window?.percent?.coerceIn(0, 100)
-    val reached = fullest?.window?.reached == true
-    val ringColor = when {
-        fullest == null -> colors.ringTrack
-        reached || fullest.window.level == PlanLimitLevel.BAD || (pct ?: 0) >= 90 -> colors.limitBad
-        fullest.window.level == PlanLimitLevel.WARN || (pct ?: 0) >= 70 -> colors.limitWarn
-        else -> colors.limitOk
-    }
-    val trackColor = colors.ringTrack
+    val pools = fullest?.summary?.pools.orEmpty()
+    val lead = pools.firstOrNull()
 
     PulseCardSurface(onClick = onClick, modifier = modifier) {
         Row(
@@ -941,59 +937,67 @@ private fun PulseQuotaCard(
                 color = colors.ink3,
                 maxLines = 1,
             )
-            if (pct != null) {
-                Canvas(modifier = Modifier.size(16.dp)) {
-                    val stroke = Stroke(width = 2.4.dp.toPx(), cap = StrokeCap.Round)
-                    drawArc(
-                        color = trackColor,
-                        startAngle = 0f,
-                        sweepAngle = 360f,
-                        useCenter = false,
-                        style = stroke,
-                    )
-                    drawArc(
-                        color = ringColor,
-                        startAngle = -90f,
-                        sweepAngle = (pct / 100f) * 360f,
-                        useCenter = false,
-                        style = stroke,
-                    )
-                }
-            }
+            if (pools.size == 1) PlanPoolRing(pools.single())
         }
-        Row(
-            verticalAlignment = Alignment.Bottom,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            if (fullest != null && pct != null) {
+        when {
+            fullest == null || lead == null -> Text(
+                text = "—",
+                style = KettuType.navTitle.copy(fontSize = 22.sp, fontWeight = FontWeight.SemiBold),
+                color = colors.ink3,
+            )
+            pools.size == 1 -> Row(
+                verticalAlignment = Alignment.Bottom,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
                 Text(
-                    text = "$pct%",
+                    text = "${lead.usedPercent}%",
                     style = KettuType.navTitle.copy(fontSize = 22.sp, fontWeight = FontWeight.SemiBold).tabular,
-                    color = if (reached) colors.danger else colors.ink,
+                    color = if (lead.window.reached) colors.danger else colors.ink,
                 )
                 Text(
-                    text = fullest.label,
+                    text = planPoolSubject(fullest.label, lead),
                     style = KettuType.tag,
                     color = colors.ink3,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.padding(bottom = 2.dp),
                 )
-            } else {
-                Text(
-                    text = "—",
-                    style = KettuType.navTitle.copy(fontSize = 22.sp, fontWeight = FontWeight.SemiBold),
-                    color = colors.ink3,
-                )
+            }
+            else -> Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                pools.forEach { pool ->
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        PlanPoolRing(pool)
+                        Text(
+                            text = pool.name.orEmpty(),
+                            style = KettuType.tag,
+                            color = colors.ink2,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            text = "${pool.usedPercent}%",
+                            style = KettuType.tag.copy(fontWeight = FontWeight.SemiBold).tabular,
+                            color = if (pool.window.reached) colors.danger else colors.ink,
+                            maxLines = 1,
+                        )
+                    }
+                }
             }
         }
+        val resetText = lead?.window?.limit?.resetsAt
+            ?.let { formatOverviewCountdown(it - nowMs.toDouble()) }
+            ?.takeIf { it.isNotEmpty() }
         val subText = when {
-            fullest == null -> KettuStrings.t("No active plan windows")
-            reached -> KettuStrings.t("Limit reached")
-            fullest.window.limit.resetsAt != null -> {
-                val cd = formatOverviewCountdown(fullest.window.limit.resetsAt!! - nowMs.toDouble())
-                if (cd.isNotEmpty()) KettuStrings.tf("Resets in %@", cd) else KettuStrings.t("View usage")
-            }
+            fullest == null || lead == null -> KettuStrings.t("No active plan windows")
+            fullest.summary.usedUp -> KettuStrings.t("Limit reached")
+            // The rows name the pools, so this line says whose they are.
+            pools.size > 1 -> fullest.label
+            lead.window.reached -> planUsedUpText(fullest)
+            resetText != null -> KettuStrings.tf("Resets in %@", resetText)
             else -> KettuStrings.t("View usage")
         }
         Text(
@@ -1004,6 +1008,14 @@ private fun PulseQuotaCard(
             overflow = TextOverflow.Ellipsis,
         )
     }
+}
+
+private val PlanPool.usedPercent: Int
+    get() = if (window.reached) 100 else window.percent.coerceIn(0, 100)
+
+@Composable
+private fun PlanPoolRing(pool: PlanPool) {
+    ConcentricLimitRings(ratios = listOf(pool.usedPercent / 100f), size = 16.dp, strokeWidth = 2.4.dp)
 }
 
 // ============================================================================
@@ -1177,7 +1189,7 @@ private fun PanoramaLiveJobRow(
     val dotColor = when (job.state) {
         OverviewLiveJobState.NeedsYou -> colors.attDot
         OverviewLiveJobState.Running -> colors.ok
-        OverviewLiveJobState.Paused -> colors.faint
+        OverviewLiveJobState.Background, OverviewLiveJobState.Paused -> colors.faint
     }
     val elapsed = if (job.startedAtMs > 0L) formatElapsedSince(job.startedAtMs.toDouble()) else ""
 
@@ -1427,12 +1439,14 @@ private fun PanoramaDeliveriesSection(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 items(artifacts, key = { "${it.first}/${it.second.id}" }) { (hostId, art) ->
-                    val kindLabel = when (art.kind) {
-                        ArtifactKind.DOCUMENT -> KettuStrings.t("Doc")
-                        ArtifactKind.SLIDES -> KettuStrings.t("Slides")
-                        ArtifactKind.SHEET -> KettuStrings.t("Sheet")
-                        ArtifactKind.CANVAS -> KettuStrings.t("Canvas")
-                        ArtifactKind.WEB -> KettuStrings.t("Web")
+                    val (kindIcon, kindLabel) = when (art.kind) {
+                        ArtifactKind.DOCUMENT -> KettuIcon.Doc to KettuStrings.t("Doc")
+                        ArtifactKind.SLIDES -> KettuIcon.Slides to KettuStrings.t("Slides")
+                        ArtifactKind.SHEET -> KettuIcon.Table to KettuStrings.t("Sheet")
+                        ArtifactKind.DIAGRAM -> KettuIcon.Flowchart to KettuStrings.t("Diagram")
+                        ArtifactKind.CANVAS -> KettuIcon.Paint to KettuStrings.t("Canvas")
+                        ArtifactKind.WEB -> KettuIcon.Globe to KettuStrings.t("Web")
+                        ArtifactKind.UNKNOWN -> KettuIcon.Artifacts to KettuStrings.t("Artifact")
                     }
                     Column(
                         modifier = Modifier
@@ -1448,7 +1462,7 @@ private fun PanoramaDeliveriesSection(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(5.dp),
                         ) {
-                            KettuIconView(icon = KettuIcon.File, size = 13.dp, tint = colors.ink2)
+                            KettuIconView(icon = kindIcon, size = 13.dp, tint = colors.ink2)
                             Text(
                                 text = kindLabel,
                                 style = KettuType.tag.copy(fontSize = 10.5.sp, fontWeight = FontWeight.Medium),
@@ -1625,7 +1639,7 @@ private fun PanoramaUpcomingRoutinesSection(
         ) {
             routines.forEachIndexed { idx, (host, routine) ->
                 if (idx > 0) HorizontalDivider(thickness = 0.5.dp, color = colors.lineSubtle)
-                val nextAt = routine.nextRunAt
+                val nextAt = routine.nextRunAt?.let(host.state.value::phoneTime)
                 val cd = nextAt?.let { formatOverviewCountdown(it - nowMs.toDouble()) }?.takeIf { it.isNotEmpty() }
                 Row(
                     modifier = Modifier

@@ -66,6 +66,10 @@ import sh.kettu.kit.model.SurfaceAccessEntry
 import sh.kettu.kit.model.ThreadEntry
 import sh.kettu.kit.model.ThreadRequest
 import sh.kettu.kit.model.WorkflowSuggestion
+import java.util.concurrent.ConcurrentHashMap
+
+/** How long the computer may take to drop what [RequestAnswerer.givenHere] answered. */
+private const val GIVEN_HERE_MS = 10_000L
 
 /** What one session's requests look like after the answers given on this device. */
 data class SessionAnswers(
@@ -86,7 +90,7 @@ data class SessionAnswers(
 /**
  * Sends the answers to one computer's requests, wherever they are given: a session's dock, Home's
  * Needs you card or a notification. A request hides as soon as its answer goes and comes back,
- * with why, if the answer fails; one answered first on another device stays gone without a word.
+ * with why, if the answer fails; one that was gone already stays gone, and [gone] says so.
  * The computer never asks twice under one request id, so a request answered here stays hidden.
  */
 class RequestAnswerer(
@@ -98,6 +102,9 @@ class RequestAnswerer(
     private val answered: (sessionId: String) -> Unit = {},
     /** Whenever what the session's requests look like changes. */
     private val changed: (sessionId: String, answers: SessionAnswers) -> Unit = { _, _ -> },
+    private val now: () -> Long = System::currentTimeMillis,
+    /** When the computer said that a request of the session no longer waits, so the answer did nothing. */
+    private val gone: (sessionId: String) -> Unit = {},
 ) {
     private val _state = MutableStateFlow<Map<String, SessionAnswers>>(emptyMap())
 
@@ -109,6 +116,33 @@ class RequestAnswerer(
 
     /** Returns true while an answer for [requestId] in [sessionId] is already in flight. */
     fun isSending(sessionId: String, requestId: String): Boolean = (sessionId to requestId) in sending
+
+    /** Until when an answer given outside [answer] counts as given here, by what it answers. */
+    private val givenHere = ConcurrentHashMap<String, Long>()
+
+    /**
+     * Runs [send], which answers what [key] names by its own call rather than through [answer], so
+     * that a page which sees it go knows it was not handled elsewhere. A failed one does not count.
+     */
+    suspend fun <T> givenHere(key: String, send: suspend () -> Result<T>): Result<T> {
+        givenHere[key] = Long.MAX_VALUE
+        var sent = false
+        try {
+            return send().also { sent = it.isSuccess }
+        } finally {
+            if (sent) givenHere[key] = now() + GIVEN_HERE_MS else givenHere.remove(key)
+        }
+    }
+
+    /** Whether what [key] names has just been answered through [givenHere]. */
+    fun wasGivenHere(key: String): Boolean = givenHere[key]?.let { now() < it } == true
+
+    /** Whether this device answered [request], now that it no longer waits. */
+    fun answeredHere(sessionId: String, request: ThreadRequest): Boolean =
+        of(sessionId).hides(request) ||
+            wasGivenHere(request.answerKey) ||
+            (request is ThreadRequest.BotDelivery && wasGivenHere(request.entry.requestId)) ||
+            (request is ThreadRequest.BotChannelReply && wasGivenHere(request.entry.replyId))
 
     fun of(sessionId: String): SessionAnswers = _state.value[sessionId] ?: SessionAnswers()
 
@@ -191,7 +225,7 @@ class RequestAnswerer(
         )
     }
 
-    /** Sends [call] as the answer to the request [requestId] names, its [answerKey]. */
+    /** Sends [call] as the answer to the request [requestId] names, its [answerKey]. [onGone] takes the place of [gone]. */
     fun send(
         sessionId: String,
         requestId: String,
@@ -202,6 +236,7 @@ class RequestAnswerer(
         onRestrictedFailure: (() -> Unit)? = null,
         onAccepted: () -> Unit = {},
         onFailed: (String) -> Unit = {},
+        onGone: () -> Unit = { gone(sessionId) },
         onSettled: () -> Unit = {},
         onAnswered: (Any?) -> Unit = {},
     ): Boolean {
@@ -219,7 +254,10 @@ class RequestAnswerer(
                     throw e
                 } catch (e: Throwable) {
                     // Answered first on another device, or ended: nothing waits for this answer any more.
-                    if (e is HostRpcException && e.code == "not_found") return@launch
+                    if (e is HostRpcException && e.code == "not_found") {
+                        onGone()
+                        return@launch
+                    }
                     if (e is HostRpcException && e.code == "restricted") {
                         if (fallbackOnRestricted != null) {
                             try {
@@ -231,7 +269,10 @@ class RequestAnswerer(
                                 edit(sessionId) { it.copy(hidden = it.hidden - requestId) }
                                 throw fe
                             } catch (fe: Throwable) {
-                                if (fe is HostRpcException && fe.code == "not_found") return@launch
+                                if (fe is HostRpcException && fe.code == "not_found") {
+                                    onGone()
+                                    return@launch
+                                }
                                 onRestrictedFailure?.invoke()
                                 val words = failureWords(fe, computerName())
                                 edit(sessionId) { it.copy(hidden = it.hidden - requestId, failures = it.failures + (requestId to words)) }
@@ -577,7 +618,7 @@ internal fun failureWords(error: Throwable, computer: String): String {
         error.code == "busy" && (error.message.isBlank() || error.message.equals("busy", ignoreCase = true)) ->
             KettuStrings.tf("%@ is busy with this right now. Try again in a moment.", computer)
         error.code == "restricted" && error.isOfficialRelayRestricted ->
-            KettuStrings.t("Remote Desktop is not available over the Community Sponsored Pool or main relay. Connect on the same network, via VPN, peer-to-peer, Official Relay (Pro), or a self-hosted relay.")
+            KettuStrings.t("Remote Desktop is not available over the Community Sponsored Pool or main relay. Connect on the same network, via VPN, peer-to-peer, Official Relay, or a self-hosted relay.")
         error.message.isNotBlank() -> error.message
         else -> KettuStrings.t("Something went wrong on this phone. Try again.")
     }

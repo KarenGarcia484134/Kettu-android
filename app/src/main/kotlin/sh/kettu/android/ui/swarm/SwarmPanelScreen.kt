@@ -13,10 +13,12 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -27,11 +29,18 @@ import sh.kettu.android.app.AppModel
 import sh.kettu.android.app.AppRoute
 import sh.kettu.android.app.HostModel
 import sh.kettu.android.app.KettuStrings
+import sh.kettu.android.app.ModelMenus
+import sh.kettu.android.app.RunsOn
 import sh.kettu.android.app.SessionRef
+import sh.kettu.android.app.names
 import sh.kettu.android.theme.KettuType
 import sh.kettu.android.theme.Palette
+import sh.kettu.android.ui.main.RegisterTabletWorkbenchHeader
 import sh.kettu.android.ui.main.SecondaryTopBar
+import sh.kettu.kit.model.SubagentNames
+import sh.kettu.kit.model.SubagentRan
 import sh.kettu.kit.model.SwarmLaneTaskStatus
+import sh.kettu.kit.model.SwarmMember
 import sh.kettu.kit.model.computeSwarmTimelineSpan
 import sh.kettu.kit.model.deriveSwarmBoardMessages
 import sh.kettu.kit.model.deriveSwarmLanes
@@ -40,6 +49,38 @@ import java.util.Locale
 private const val DONE_FREEZE_PAD_MS: Long = 2L * 60_000L
 private val WIDE_PANEL_BREAKPOINT = 700.dp
 private val WIDE_BOARD_MAX_WIDTH = 880.dp
+
+/** The key of a member in a map of them: its name in any case. */
+internal fun swarmMemberKey(name: String): String = name.trim().lowercase(Locale.ROOT)
+
+/** What each member runs on, named by the menus of the Coordinator's session; empty until those are read. */
+@Composable
+private fun rememberMemberModels(
+    host: HostModel,
+    sessionId: String,
+    coordinatorId: String?,
+    members: List<SwarmMember>?,
+): Map<String, SubagentNames> {
+    val hostState by host.state.collectAsState()
+    val open by host.sessionModel(sessionId).state.collectAsState()
+    // The Coordinator can change its model provider while the panel is open beside it.
+    val coordinator = open.sessionView.takeIf { sessionId == coordinatorId }
+    var menus by remember(host, coordinatorId) {
+        mutableStateOf(coordinatorId?.let(host.subagentReads::openMenus))
+    }
+    LaunchedEffect(host, coordinatorId, coordinator?.provider, coordinator?.config) {
+        if (coordinatorId == null) return@LaunchedEffect
+        val agentId = hostState.session(coordinatorId)?.agentId.orEmpty()
+        menus = runCatching { host.subagentReads.menusFrom(coordinatorId, agentId) }.getOrDefault(ModelMenus(agentId))
+    }
+    return remember(members, menus, hostState.agents, hostState.providers, hostState.agentProviders) {
+        val read = menus ?: return@remember emptyMap()
+        members.orEmpty().associate { member ->
+            val ran = SubagentRan(member.model?.trim()?.ifEmpty { null })
+            swarmMemberKey(member.name) to hostState.names(RunsOn(read, ran))
+        }
+    }
+}
 
 /**
  * Unified Swarm panel: member swim lanes on top, shared collaboration message board below.
@@ -62,7 +103,7 @@ fun SwarmPanelScreen(
     val swarmId = ctx.swarmId
     val focusedAgentId = SwarmUiCoordinator.focusOf(swarmId)
 
-    var tickNow by remember(swarmId) { mutableLongStateOf(System.currentTimeMillis()) }
+    var tickNow by remember(swarmId) { mutableLongStateOf(System.currentTimeMillis() - ctx.clockOffsetMs) }
     var activeTaskId by remember(swarmId) { mutableStateOf<String?>(null) }
 
     // Probe whether any open work stretch (running, waiting approval, or unclosed stall) exists.
@@ -71,7 +112,7 @@ fun SwarmPanelScreen(
             deriveSwarmLanes(
                 snapshot = it,
                 pendingApprovals = ctx.approvals,
-                now = System.currentTimeMillis(),
+                now = System.currentTimeMillis() - ctx.clockOffsetMs,
                 memberTurnStartedAt = ctx.memberTurnStartedAt,
             )
         }
@@ -84,11 +125,13 @@ fun SwarmPanelScreen(
             )
     }
 
+    val clockOffsetMs by rememberUpdatedState(ctx.clockOffsetMs)
+
     // Tick at 1s cadence only while live work, pending approvals, or an open stall is active.
     LaunchedEffect(swarmId, hasOpenBlock) {
         if (!hasOpenBlock) return@LaunchedEffect
         while (isActive) {
-            tickNow = System.currentTimeMillis()
+            tickNow = System.currentTimeMillis() - clockOffsetMs
             delay(1000L)
         }
     }
@@ -116,15 +159,7 @@ fun SwarmPanelScreen(
         snapshot?.let { deriveSwarmBoardMessages(it, ctx.approvals) } ?: emptyList()
     }
 
-    val modelByMember = remember(snapshot) {
-        snapshot?.members
-            ?.mapNotNull { member ->
-                val model = member.model?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-                member.name.trim().lowercase(Locale.ROOT) to model
-            }
-            ?.toMap()
-            ?: emptyMap()
-    }
+    val modelByMember = rememberMemberModels(host, sessionRef.sessionId, ctx.coordinatorSessionId, snapshot?.members)
 
     // Consume one-shot approval open requests emitted by the thread's `Open` button.
     val openReq = SwarmUiCoordinator.approvalOpenRequest
@@ -161,6 +196,11 @@ fun SwarmPanelScreen(
     val panelTitle = snapshot?.title?.takeIf { it.isNotBlank() }
         ?: ctx.badge?.title?.takeIf { it.isNotBlank() }
         ?: KettuStrings.t("Untitled Swarm")
+
+    RegisterTabletWorkbenchHeader(
+        enabled = embedded,
+        subtitle = panelTitle.takeIf { it.isNotBlank() },
+    )
 
     Column(
         modifier = Modifier
@@ -224,6 +264,7 @@ fun SwarmPanelScreen(
                         SwarmLanesCard(
                             title = panelTitle,
                             lanes = lanes,
+                            modelByMember = modelByMember,
                             spanMs = spanMs,
                             focusedAgentId = focusedAgentId,
                             activeTaskId = activeTaskId,

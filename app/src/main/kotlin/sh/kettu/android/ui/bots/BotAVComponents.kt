@@ -58,6 +58,7 @@ import sh.kettu.android.theme.KettuMonoFont
 import sh.kettu.android.theme.KettuType
 import sh.kettu.android.theme.Palette
 import sh.kettu.android.theme.tabular
+import sh.kettu.android.ui.common.AnswerRow
 import sh.kettu.android.ui.common.AttentionDot
 import sh.kettu.android.ui.common.DotMatrix
 import sh.kettu.android.ui.common.HostLinkVisual
@@ -258,19 +259,22 @@ fun BotAVSegmentedBar(
     waitingTasksCount: Int,
     memoryProposalsCount: Int,
     modifier: Modifier = Modifier,
+    /** Opens the terminals of the chat on a page of their own; null where there are none to open. */
+    onOpenTerminal: (() -> Unit)? = null,
 ) {
     val colors = Palette.colors
     val containerShape = RoundedCornerShape(12.dp)
     val itemShape = RoundedCornerShape(9.5.dp)
 
-    Row(
+    // Each name keeps the room it needs, on a second row where large text leaves none.
+    AnswerRow(
         modifier = modifier
             .fillMaxWidth()
             .clip(containerShape)
             .background(colors.subtle)
             .border(0.5.dp, colors.lineSubtle, containerShape)
             .padding(3.dp),
-        horizontalArrangement = Arrangement.spacedBy(3.dp),
+        spacing = 3.dp,
     ) {
         BotPanelSection.entries.forEach { section ->
             val isSelected = selected == section
@@ -282,6 +286,7 @@ fun BotAVSegmentedBar(
             Row(
                 modifier = Modifier
                     .weight(1f)
+                    .then(if (section == BotPanelSection.Tasks) Modifier.mainAnswer() else Modifier)
                     .clip(itemShape)
                     .background(if (isSelected) colors.card else Color.Transparent)
                     .then(
@@ -325,6 +330,25 @@ fun BotAVSegmentedBar(
                         )
                     }
                 }
+            }
+        }
+        if (onOpenTerminal != null) {
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(itemShape)
+                    .clickable(onClick = onOpenTerminal)
+                    .padding(horizontal = 6.dp, vertical = 7.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = KettuStrings.t("Terminal"),
+                    style = KettuType.buttonSmall.copy(fontWeight = FontWeight.Medium),
+                    color = colors.ink2,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
     }
@@ -666,7 +690,7 @@ fun BotAVSegmentPreview(
                                             overflow = TextOverflow.Ellipsis,
                                         )
                                     }
-                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    AnswerRow {
                                         val busy = answeringProposalId == prop.id
                                         KettuButton(
                                             text = KettuStrings.t("Remember"),
@@ -682,6 +706,7 @@ fun BotAVSegmentPreview(
                                                     answeringProposalId = null
                                                 }
                                             },
+                                            modifier = Modifier.mainAnswer(),
                                         )
                                         KettuButton(
                                             text = KettuStrings.t("Don’t"),
@@ -1383,6 +1408,7 @@ fun BotColumnSheet(
     activeCount: Int,
     onOpenSettings: () -> Unit,
     onOpenPanel: (BotPanelSection) -> Unit,
+    onOpenTerminal: (() -> Unit)?,
     onOpenWorkRecord: () -> Unit,
     onOpenTask: (String) -> Unit,
     onOpenChat: (String) -> Unit,
@@ -1509,6 +1535,12 @@ fun BotColumnSheet(
                 onSelect = { selectedSegment = it },
                 waitingTasksCount = waitingCount,
                 memoryProposalsCount = memoryProposals.size,
+                onOpenTerminal = onOpenTerminal?.let { open ->
+                    {
+                        onDismiss()
+                        open()
+                    }
+                },
             )
 
             BotAVSegmentPreview(

@@ -60,7 +60,7 @@ class MobileDeviceListWatcherTest {
     }
 
     @Test
-    fun `RemoteChannel advertises device-list-watch in hello features`() = runBlocking {
+    fun `RemoteChannel advertises device-list-watch in hello features`() = runBlocking<Unit> {
         val hostKey = NoiseKeyPair.generate()
         val deviceKey = NoiseKeyPair.generate()
         val (clientTransport, serverTransport) = MemoryTransport.pair()

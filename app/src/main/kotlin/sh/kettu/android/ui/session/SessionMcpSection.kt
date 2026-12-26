@@ -66,6 +66,7 @@ import sh.kettu.android.app.KettuStrings
 import sh.kettu.android.app.MarketTabKind
 import sh.kettu.android.app.SessionModel
 import sh.kettu.android.app.failureWords
+import sh.kettu.android.system.copySensitiveText
 import sh.kettu.android.theme.KettuIcon
 import sh.kettu.android.theme.KettuIconView
 import sh.kettu.android.theme.KettuType
@@ -2080,8 +2081,7 @@ private fun SessionMcpSignInSheet(
                                 style = KettuButtonStyle.Subtle,
                                 compact = true,
                                 onClick = {
-                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                    cm?.setPrimaryClip(ClipData.newPlainText("code", device.userCode))
+                                    copySensitiveText(context, "code", device.userCode)
                                     host.app?.showToast(KettuStrings.t("Device code copied"))
                                 },
                             )

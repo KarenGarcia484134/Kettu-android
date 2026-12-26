@@ -1,7 +1,5 @@
 package sh.kettu.android.ui.marketplace
 
-import android.net.Uri
-import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
@@ -67,11 +65,14 @@ import sh.kettu.android.theme.ThemePreviewColors
 import sh.kettu.android.theme.ThemeStore
 import sh.kettu.android.theme.ThemeStoreState
 import sh.kettu.android.ui.common.AlertDialog
+import sh.kettu.android.ui.common.BoundedFileRead
+import sh.kettu.android.ui.common.DataUrlImageProfile
 import sh.kettu.android.ui.common.DotMatrix
 import sh.kettu.android.ui.common.KettuButton
 import sh.kettu.android.ui.common.KettuButtonStyle
 import sh.kettu.android.ui.common.KettuSegmentedControl
 import sh.kettu.android.ui.common.KettuTag
+import sh.kettu.android.ui.common.readPickedUriBounded
 import sh.kettu.android.ui.settings.SettingsGroupSection
 import sh.kettu.android.ui.settings.SettingsLazyPage
 import sh.kettu.android.ui.settings.SettingsRowDivider
@@ -87,6 +88,7 @@ import sh.kettu.kit.model.KettuThemeMode
 import sh.kettu.kit.model.KettuThemeOptionValue
 import sh.kettu.kit.model.MarketThemePart
 import sh.kettu.kit.model.MarketThemeSummary
+import sh.kettu.kit.model.ThemeFileError
 
 // ============================================================================
 // Marketplace Themes UI:
@@ -187,10 +189,18 @@ internal fun ThemeCardSwatch(
     val isDataUrl = trimmedImage != null && trimmedImage.startsWith("data:image/", ignoreCase = true)
 
     val decodedBitmap by produceState<ImageBitmap?>(
-        initialValue = if (isDataUrl) MarketDataUrlImageCache.peek(trimmedImage!!) else null,
+        initialValue = if (isDataUrl) {
+            MarketDataUrlImageCache.peek(trimmedImage!!, DataUrlImageProfile.THEME_SWATCH)
+        } else {
+            null
+        },
         key1 = trimmedImage,
     ) {
-        value = if (isDataUrl) MarketDataUrlImageCache.decode(trimmedImage!!) else null
+        value = if (isDataUrl) {
+            MarketDataUrlImageCache.decode(trimmedImage!!, DataUrlImageProfile.THEME_SWATCH)
+        } else {
+            null
+        }
     }
 
     Box(
@@ -507,10 +517,18 @@ internal fun ThemeDetailPreviewCard(
     val trimmedImage = imageUrl?.trim()?.takeIf { it.isNotEmpty() }
     val isDataUrl = trimmedImage != null && trimmedImage.startsWith("data:image/", ignoreCase = true)
     val decodedBitmap by produceState<ImageBitmap?>(
-        initialValue = if (isDataUrl) MarketDataUrlImageCache.peek(trimmedImage!!) else null,
+        initialValue = if (isDataUrl) {
+            MarketDataUrlImageCache.peek(trimmedImage!!, DataUrlImageProfile.THEME_PREVIEW)
+        } else {
+            null
+        },
         key1 = trimmedImage,
     ) {
-        value = if (isDataUrl) MarketDataUrlImageCache.decode(trimmedImage!!) else null
+        value = if (isDataUrl) {
+            MarketDataUrlImageCache.decode(trimmedImage!!, DataUrlImageProfile.THEME_PREVIEW)
+        } else {
+            null
+        }
     }
     val hasPreviewImage = decodedBitmap != null ||
         (trimmedImage != null && !isDataUrl && trimmedImage.startsWith("https://", ignoreCase = true))
@@ -1300,6 +1318,13 @@ internal fun ThemeRemoveDialog(
     }
 }
 
+internal fun themeImportMaxBytes(fileName: String): Int =
+    if (fileName.endsWith(".json", ignoreCase = true)) {
+        KettuThemeConstants.MAX_BYTES
+    } else {
+        KettuThemeConstants.MAX_PACKAGE_BYTES
+    }
+
 /** Reusable file picker launcher supporting `.json` manifests and format 2 `.zip` theme packages. */
 @Composable
 internal fun rememberThemePackageImportLauncher(
@@ -1312,17 +1337,6 @@ internal fun rememberThemePackageImportLauncher(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    fun resolveDisplayName(uri: Uri): String {
-        val fromCursor = runCatching {
-            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-                if (c.moveToFirst()) c.getString(0) else null
-            }
-        }.getOrNull()
-        return fromCursor?.takeIf { it.isNotBlank() }
-            ?: uri.lastPathSegment?.substringAfterLast('/')
-            ?: "theme.zip"
-    }
-
     val launcher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
@@ -1330,10 +1344,28 @@ internal fun rememberThemePackageImportLauncher(
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
             runCatching {
-                val fileName = resolveDisplayName(uri)
-                val bytes = withContext(Dispatchers.IO) {
-                    context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                } ?: error(KettuStrings.t("Couldn't read this theme file."))
+                val readResult = withContext(Dispatchers.IO) {
+                    readPickedUriBounded(
+                        context = context,
+                        uri = uri,
+                        maxBytes = KettuThemeConstants.MAX_PACKAGE_BYTES,
+                        fallbackName = "theme.zip",
+                        maxBytesForName = ::themeImportMaxBytes,
+                    )
+                }
+                when (readResult) {
+                    is BoundedFileRead.TooLarge -> {
+                        onError(ThemeStore.describeThemeError(ThemeFileError("too-large", file = readResult.name, line = 1)))
+                        return@launch
+                    }
+                    is BoundedFileRead.Unreadable -> {
+                        onError(KettuStrings.t("Couldn't read this theme file."))
+                        return@launch
+                    }
+                    is BoundedFileRead.Ok -> Unit
+                }
+                val fileName = readResult.name
+                val bytes = readResult.bytes
                 val response = themeStore.installPackageBytes(
                     fileName = fileName,
                     bytes = bytes,

@@ -55,10 +55,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
@@ -138,6 +140,7 @@ import sh.kettu.android.theme.LocalLanguageVersion
 import sh.kettu.android.theme.Palette
 import sh.kettu.android.ui.common.AttentionCountBadge
 import sh.kettu.android.ui.common.ConnectionStatusDot
+import sh.kettu.android.ui.common.secretFieldKeyboardOptions
 import sh.kettu.android.ui.common.DotMatrix
 import sh.kettu.android.ui.common.HostLinkVisual
 import sh.kettu.android.ui.common.KettuButton
@@ -193,6 +196,7 @@ internal fun HostPageTopBar(
     subtitle: String? = null,
     titlePlatform: String? = null,
     subtitlePlatform: String? = null,
+    subtitleOnClick: (() -> Unit)? = null,
     onBack: () -> Unit,
     trailing: (@Composable () -> Unit)? = null,
 ) {
@@ -206,8 +210,8 @@ internal fun HostPageTopBar(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(52.dp)
-                .padding(horizontal = 12.dp),
+                .heightIn(min = 52.dp)
+                .padding(horizontal = 12.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(
@@ -243,20 +247,47 @@ internal fun HostPageTopBar(
                     )
                 }
                 if (!subtitle.isNullOrBlank()) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        if (!subtitlePlatform.isNullOrBlank()) {
-                            HostSystemIcon(system = subtitlePlatform, size = 12.dp, tint = colors.ink3)
+                    if (subtitleOnClick != null) {
+                        Spacer(Modifier.height(2.dp))
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(colors.card)
+                                .border(0.5.dp, colors.line, RoundedCornerShape(999.dp))
+                                .clickable(onClick = subtitleOnClick)
+                                .padding(horizontal = 8.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            if (!subtitlePlatform.isNullOrBlank()) {
+                                HostSystemIcon(system = subtitlePlatform, size = 12.dp, tint = colors.ink2)
+                            }
+                            Text(
+                                text = subtitle,
+                                style = KettuType.tag.copy(fontWeight = FontWeight.Medium),
+                                color = colors.ink2,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                            KettuIconView(icon = KettuIcon.ChevronDown, size = 11.dp, tint = colors.ink3)
                         }
-                        Text(
-                            text = subtitle,
-                            style = KettuType.tag,
-                            color = colors.ink3,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                    } else {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            if (!subtitlePlatform.isNullOrBlank()) {
+                                HostSystemIcon(system = subtitlePlatform, size = 12.dp, tint = colors.ink3)
+                            }
+                            Text(
+                                text = subtitle,
+                                style = KettuType.tag,
+                                color = colors.ink3,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                 }
             }
@@ -425,6 +456,7 @@ internal fun HostTextField(
             textStyle = textStyle,
             cursorBrush = SolidColor(colors.control),
             visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None,
+            keyboardOptions = secretFieldKeyboardOptions(secret),
             modifier = Modifier.fillMaxWidth(),
         )
     }
@@ -632,6 +664,7 @@ fun HostsListScreen(
     val ui by app.state.collectAsState()
     val accountStatus by app.account.status.collectAsState()
     val knownHosts by app.knownHostStore.hostsFlow.collectAsState()
+    val pairingsReadout by app.knownHostStore.readout.collectAsState()
     val regionSnapshot by app.regionSnapshot.collectAsState()
     val fleetState by app.fleetUpdates.state.collectAsState()
     val localUpdateState by app.updater.state.collectAsState()
@@ -788,6 +821,11 @@ fun HostsListScreen(
             contentPadding = PaddingValues(top = 12.dp, bottom = 32.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            if (!pairingsReadout.complete) {
+                item(key = "damaged_pairings") {
+                    DamagedPairingsCard(app.knownHostStore, Modifier.padding(horizontal = 16.dp))
+                }
+            }
             if (pairingState.dismissedCards.isNotEmpty()) {
                 item(key = "pending_pairing_banner") {
                     PendingPairingBanner(
@@ -1194,7 +1232,7 @@ fun HostsListScreen(
                                                     tint = colors.ink3,
                                                 )
                                                 Text(
-                                                    text = hiddenHost.name,
+                                                    text = hiddenHost.effectiveName,
                                                     style = KettuType.facts.copy(fontWeight = FontWeight.Medium),
                                                     color = colors.ink2,
                                                     maxLines = 1,
@@ -2813,6 +2851,7 @@ internal fun describeAccountPairFailure(
 ): String = when (failure) {
     AccountPairingFailure.REJECTED -> KettuStrings.tf("%@ declined this device.", name)
     AccountPairingFailure.VOID -> KettuStrings.tf("The request ended before %@ added this device.", name)
+    AccountPairingFailure.STORAGE -> pairingNotStoredWords()
     AccountPairingFailure.SIGNED_OUT -> KettuStrings.tf("Sign in to your Kettu account to pair with %@.", name)
     AccountPairingFailure.BUSY, AccountPairingFailure.COOLING_DOWN ->
         KettuStrings.tf("%@ is answering another request. Try again in a moment.", name)
@@ -2919,15 +2958,16 @@ internal fun describePairingError(error: Throwable): String = when (error) {
     is PairingException.CodeNotValid -> KettuStrings.t("This pairing code expired or was replaced. Show a new code on the computer.")
     is PairingException.Unreachable -> KettuStrings.t("Couldn't reach the computer. Check that both devices are on the same network or relay is on.")
     is PairingException.SignedOut -> KettuStrings.t("Sign in to your Kettu account to pair over the Kettu relay.")
+    is PairingException.Storage -> pairingNotStoredWords()
     is PairingException.WrongAccount -> KettuStrings.t("This computer belongs to a different Kettu account.")
     is PairingException.DeviceLimit -> if (error.devices != null && error.maxDevices != null) {
         KettuStrings.tf(
-            "Device limit reached (%@ of %@ devices used). Remove an unused device or upgrade your plan.",
+            "Device limit reached (%@ of %@ devices used). Remove an unused device first.",
             error.devices.toString(),
             error.maxDevices.toString(),
         )
     } else {
-        KettuStrings.t("Device limit reached for your Kettu account. Remove an unused device or upgrade your plan.")
+        KettuStrings.t("Device limit reached for your Kettu account. Remove an unused device first.")
     }
     is PairingException.Dropped -> KettuStrings.t("Connection dropped while waiting for confirmation.")
     is PairingException.Closing -> KettuStrings.tf("Computer declined pairing (%@).", localizedClosingReason(error.reason))
@@ -2951,6 +2991,17 @@ private fun localizedClosingReason(reason: ClosingReason): String = when (reason
 // 3. PairingScreen：CameraX + ZXing 离线二维码扫描器 + 粘贴配对链接双模式
 // ============================================================================
 
+/**
+ * Pure decision gate for [PairingScreen] auto-start: links opened from outside Kettu wait for
+ * explicit confirmation, whereas in-app QR scans and manual paste start immediately once unlocked.
+ */
+internal fun shouldAutoStartPairingLink(
+    initialLink: String?,
+    locked: Boolean,
+    confirmExternalLink: Boolean,
+    confirmed: Boolean,
+): Boolean = !initialLink.isNullOrBlank() && !locked && (!confirmExternalLink || confirmed)
+
 private enum class PairingTabMode { Scan, Paste }
 
 @Composable
@@ -2958,6 +3009,7 @@ fun PairingScreen(
     app: AppModel,
     activity: Activity,
     initialLink: String? = null,
+    confirmExternalLink: Boolean = false,
     onBack: () -> Unit,
     onNavigate: (AppRoute) -> Unit,
     onPaired: ((KnownHost) -> Unit)? = null,
@@ -3110,12 +3162,29 @@ fun PairingScreen(
         }
     }
 
-    // A code it opened with connects at once, once the app is unlocked.
-    var startedWithLink by remember(initialLink) { mutableStateOf(false) }
-    LaunchedEffect(initialLink, locked) {
-        if (startedWithLink || locked || initialLink.isNullOrBlank()) return@LaunchedEffect
+    var externalLinkConfirmed by remember(initialLink, confirmExternalLink) {
+        mutableStateOf(!confirmExternalLink || initialLink.isNullOrBlank())
+    }
+    var startedWithLink by remember(initialLink, confirmExternalLink) { mutableStateOf(false) }
+    LaunchedEffect(initialLink, locked, confirmExternalLink, externalLinkConfirmed) {
+        if (startedWithLink || !shouldAutoStartPairingLink(initialLink, locked, confirmExternalLink, externalLinkConfirmed)) {
+            return@LaunchedEffect
+        }
         startedWithLink = true
-        startPairing(initialLink)
+        startPairing(initialLink!!)
+    }
+
+    if (confirmExternalLink && !externalLinkConfirmed && !initialLink.isNullOrBlank()) {
+        ExternalPairingLinkConfirmScreen(
+            rawLink = initialLink,
+            relayMain = app.regions.main,
+            deviceName = deviceName,
+            onDeviceNameChange = { deviceName = it },
+            locked = locked,
+            onConfirm = { externalLinkConfirmed = true },
+            onCancel = onBack,
+        )
+        return
     }
 
     Column(
@@ -3668,6 +3737,176 @@ fun PairingScreen(
 }
 
 /**
+ * Confirmation page shown before connecting when a pairing link is opened from outside Kettu.
+ * Explains that continuing adds a new computer to this device and summarizes the link route.
+ */
+@Composable
+private fun ExternalPairingLinkConfirmScreen(
+    rawLink: String,
+    relayMain: String,
+    deviceName: String,
+    onDeviceNameChange: (String) -> Unit,
+    locked: Boolean,
+    onConfirm: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    val colors = Palette.colors
+    val trimmed = rawLink.trim()
+    val parsed = remember(trimmed) {
+        if (trimmed.isEmpty()) null else PairingCode.parseLink(trimmed) ?: PairingCode.parseFragment(trimmed)
+    }
+    val shortCode = remember(trimmed, parsed) {
+        if (parsed != null || trimmed.isEmpty()) null else ShortPairingCode.normalize(trimmed)
+    }
+    val isOwnRelayLink = remember(trimmed, parsed, shortCode) {
+        parsed == null && shortCode == null && trimmed.isNotEmpty() && OwnRelay.parse(trimmed)?.key != null
+    }
+    val canConfirm = (parsed != null || shortCode != null) && !locked
+    val addressLines = remember(parsed, relayMain) {
+        if (parsed == null) {
+            emptyList()
+        } else {
+            buildList {
+                parsed.addresses.forEach { addr -> add("${addr.host}:${addr.port}") }
+                parsed.relay?.ownEndpoints(relayMain)?.forEach { own -> add(own.url) }
+            }.distinct()
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(colors.desk)
+            .navigationBarsPadding(),
+    ) {
+        HostPageTopBar(
+            title = KettuStrings.t("Pair a computer"),
+            onBack = onCancel,
+        )
+
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            KettuCard(modifier = Modifier.fillMaxWidth()) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(colors.primaryBg),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        KettuIconView(icon = KettuIcon.Computer, size = 22.dp, tint = colors.primaryInk)
+                    }
+                    Text(
+                        text = KettuStrings.t("Add a new computer?"),
+                        style = KettuType.navTitle,
+                        color = colors.ink,
+                    )
+                    Text(
+                        text = KettuStrings.t(
+                            "This pairing link was opened from outside Kettu. Continuing adds a new computer to this device so it can connect and send requests. Only continue if you created this link on your own computer.",
+                        ),
+                        style = KettuType.facts,
+                        color = colors.ink2,
+                    )
+                }
+            }
+
+            if (parsed != null || shortCode != null) {
+                KettuCard(modifier = Modifier.fillMaxWidth()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = KettuStrings.t("Connection"),
+                                style = KettuType.facts,
+                                color = colors.ink3,
+                            )
+                            Text(
+                                text = if (parsed != null) {
+                                    describePairingCodeRoute(parsed, relayMain)
+                                } else {
+                                    KettuStrings.t("8-character pairing code")
+                                },
+                                style = KettuType.rowTitle,
+                                color = colors.ink,
+                            )
+                        }
+                        if (addressLines.isNotEmpty()) {
+                            HostCardDivider()
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = KettuStrings.t("Address"),
+                                    style = KettuType.facts,
+                                    color = colors.ink3,
+                                )
+                                SelectionContainer {
+                                    Text(
+                                        text = addressLines.joinToString("\n"),
+                                        style = KettuType.mono,
+                                        color = colors.ink2,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                KettuCard(modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        text = KettuStrings.t("Name for this device"),
+                        style = KettuType.rowTitle,
+                        color = colors.ink,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = KettuStrings.t("Shown on the computer when it asks you to confirm."),
+                        style = KettuType.facts,
+                        color = colors.ink3,
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    HostTextField(
+                        value = deviceName,
+                        onValueChange = onDeviceNameChange,
+                        placeholder = Build.MODEL ?: "Android",
+                    )
+                }
+            } else {
+                HostBanner(
+                    text = if (isOwnRelayLink) {
+                        ownRelayLinkInPairingHint()
+                    } else {
+                        KettuStrings.t("Not a valid Kettu pairing code")
+                    },
+                    tone = "danger",
+                )
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                KettuButton(
+                    text = KettuStrings.t("Continue pairing"),
+                    icon = KettuIcon.CheckCircle,
+                    enabled = canConfirm,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = onConfirm,
+                )
+                KettuButton(
+                    text = KettuStrings.t("Cancel"),
+                    style = KettuButtonStyle.Subtle,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = onCancel,
+                )
+            }
+        }
+    }
+}
+
+/**
  * Post-pairing success confirmation sheet displaying the newly paired computer, privacy-safe
  * route summary, and the D4 strictly pure one-way connection disclosure (no reverse-pair shortcut).
  */
@@ -3742,7 +3981,7 @@ internal fun PairedHostSuccessSheet(
             }
 
             Text(
-                text = KettuStrings.tf("%@ is added", host.name),
+                text = KettuStrings.tf("%@ is added", host.effectiveName),
                 style = KettuType.navTitle.copy(fontSize = 19.sp, fontWeight = FontWeight.SemiBold),
                 color = colors.ink,
                 textAlign = TextAlign.Center,
@@ -3772,7 +4011,7 @@ internal fun PairedHostSuccessSheet(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Text(
-                                text = host.name,
+                                text = host.effectiveName,
                                 style = KettuType.rowTitle.copy(fontWeight = FontWeight.SemiBold),
                                 color = colors.ink,
                                 maxLines = 1,
@@ -3804,8 +4043,8 @@ internal fun PairedHostSuccessSheet(
                     "%@ This %@ can access %@. %@ does not gain access to this %@.",
                     KettuStrings.t("One-way connection:"),
                     deviceWord,
-                    host.name,
-                    host.name,
+                    host.effectiveName,
+                    host.effectiveName,
                     deviceWord,
                 ),
                 icon = KettuIcon.ShieldCheck,
@@ -3828,7 +4067,7 @@ internal fun PairedHostSuccessSheet(
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
-                        text = KettuStrings.tf("How %@ sees this %@", host.name, deviceWord),
+                        text = KettuStrings.tf("How %@ sees this %@", host.effectiveName, deviceWord),
                         style = KettuType.facts.copy(fontWeight = FontWeight.Medium),
                         color = colors.ink2,
                     )
@@ -3852,6 +4091,7 @@ internal fun PairedHostSuccessSheet(
                         savingName = true
                         sheetScope.launch {
                             runCatching { hostModel.client.renameDevice(deviceId, trimmed) }
+                                .onSuccess { hostModel.adoptLocalDeviceNameIfUnset(trimmed) }
                             savingName = false
                             onDone()
                         }

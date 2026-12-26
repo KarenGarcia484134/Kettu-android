@@ -58,8 +58,10 @@ import java.util.Base64
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Local typography preference applied when the active theme does not override UI/prose fonts.
- * Defaults to [Default] (system sans-serif UI + Source Serif 4 editorial headings + JetBrains Mono code).
+ * Local typography preference on this device.
+ * [Default] follows the active theme (or built-in system sans-serif UI + Source Serif 4 editorial
+ * greetings + JetBrains Mono code), while explicit selections ([Serif] / [Monospace]) override UI,
+ * prose, and heading typography across the app.
  */
 enum class ThemeFontPreference(val key: String) {
     Default("default"),

@@ -30,6 +30,7 @@ import sh.kettu.kit.model.MediaRead
 import sh.kettu.kit.model.MediaReferences
 import sh.kettu.kit.model.ModelJson
 import sh.kettu.kit.model.NoProject
+import sh.kettu.kit.model.PinScope
 import sh.kettu.kit.model.Project
 import sh.kettu.kit.model.ProjectIcon
 import sh.kettu.kit.model.ProjectWorktreeSettings
@@ -99,6 +100,30 @@ suspend fun HostClient.moveProject(path: String, before: String?) {
 
 /** Fetches the No project group's sort orders and the Pinned group's sort orders. */
 suspend fun HostClient.noProject(): NoProject = call("projects.noProject")
+
+/**
+ * Pins or unpins a project (`path != null`) or No project (`path == null`) via `projects.pin`.
+ * Without [sidebarPins], `scope` is never sent.
+ */
+suspend fun HostClient.pinProject(
+    path: String?,
+    pinned: Boolean,
+    scope: PinScope? = null,
+    sidebarPins: Boolean = true,
+) {
+    if (pinned && scope == PinScope.PROJECT) {
+        throw HostRpcException("invalid_params", "Projects cannot be pinned in project scope")
+    }
+    if (pinned && scope == PinScope.SIDEBAR && !sidebarPins) {
+        throw HostRpcException("unsupported", "Host does not support global sidebar pins")
+    }
+    val wireScope = if (pinned && sidebarPins) scope else null
+    send("projects.pin", buildJsonObject {
+        put("path", path?.let { JsonPrimitive(it) } ?: JsonNull)
+        put("pinned", pinned)
+        if (wireScope != null) put("scope", wireScope.rawValue)
+    })
+}
 
 /** Sets how a project, No project, or Pinned group orders its sessions and tasks. */
 suspend fun HostClient.setSessionSort(

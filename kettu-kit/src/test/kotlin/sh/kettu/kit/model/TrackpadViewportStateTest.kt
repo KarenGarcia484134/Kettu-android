@@ -34,24 +34,18 @@ class TrackpadViewportStateTest {
             rawDyPx = -600f,
             surfaceWidthPx = 1000f,
             surfaceHeightPx = 1000f,
-            desktopWidth = 1920,
-            desktopHeight = 1080,
         )
-        assertEquals(1.0f, moveRightUp.state.cursorX, 1e-5f)
-        assertEquals(0.0f, moveRightUp.state.cursorY, 1e-5f)
-        assertTrue(moveRightUp.remoteDx > 0.0)
-        assertTrue(moveRightUp.remoteDy < 0.0)
+        assertEquals(1.0f, moveRightUp.cursorX, 1e-5f)
+        assertEquals(0.0f, moveRightUp.cursorY, 1e-5f)
 
-        val moveLeftDown = moveRightUp.state.applyTrackpadDelta(
+        val moveLeftDown = moveRightUp.applyTrackpadDelta(
             rawDxPx = -5000f,
             rawDyPx = 5000f,
             surfaceWidthPx = 1000f,
             surfaceHeightPx = 1000f,
-            desktopWidth = 1920,
-            desktopHeight = 1080,
         )
-        assertEquals(0.0f, moveLeftDown.state.cursorX, 1e-5f)
-        assertEquals(1.0f, moveLeftDown.state.cursorY, 1e-5f)
+        assertEquals(0.0f, moveLeftDown.cursorX, 1e-5f)
+        assertEquals(1.0f, moveLeftDown.cursorY, 1e-5f)
     }
 
     @Test

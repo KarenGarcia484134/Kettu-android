@@ -38,6 +38,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -56,6 +57,7 @@ import sh.kettu.android.app.AppRoute
 import sh.kettu.android.app.HostManagePage
 import sh.kettu.android.app.HostModel
 import sh.kettu.android.app.KettuStrings
+import sh.kettu.android.app.runCatchingActive
 import sh.kettu.android.theme.KettuIcon
 import sh.kettu.android.theme.KettuIconView
 import sh.kettu.android.theme.KettuType
@@ -70,6 +72,7 @@ import sh.kettu.android.ui.common.LazyListKeyUtils
 import sh.kettu.android.ui.common.KettuTag
 import sh.kettu.android.ui.common.SwipeRevealRow
 import sh.kettu.android.ui.common.SwipeRowAction
+import sh.kettu.android.ui.common.swipeRevealSemantics
 import sh.kettu.android.ui.hosts.MemoryDegradedLayerCard
 import sh.kettu.android.ui.hosts.MemoryEditorSheet
 import sh.kettu.android.ui.hosts.MemorySourcePill
@@ -250,9 +253,13 @@ fun BotMemoryView(
         if (searchQuery.isNotEmpty()) delay(280)
         loading = true
         loadError = null
-        runCatching { fetchEntries(overview, searchQuery) }
-            .onFailure { loadError = it.message ?: KettuStrings.t("Failed to load memory") }
-        loading = false
+        try {
+            runCatchingActive { fetchEntries(overview, searchQuery) }
+                .onFailure { loadError = it.message ?: KettuStrings.t("Failed to load memory") }
+        } finally {
+            // Going back to the query already shown starts no new load that would clear this.
+            loading = false
+        }
     }
 
     // Stay in sync when provider settings or plugins change on the host
@@ -288,9 +295,7 @@ fun BotMemoryView(
     val showSemanticBadge = botStatus.supportsSemanticSearch || queryMode == "semantic"
 
     LazyColumn(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(colors.app),
+        modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -539,7 +544,7 @@ fun BotMemoryView(
                         onOpenedKeyChange = { openedSwipeKey = it },
                         trailingActions = trailingActions,
                         contentBackground = colors.card,
-                        idleBackground = colors.app,
+                        idleBackground = Color.Transparent,
                         modifier = Modifier.clip(cardShape),
                     ) { isRevealed, close ->
                         Box {
@@ -549,6 +554,7 @@ fun BotMemoryView(
                                 border = BorderStroke(0.5.dp, colors.line),
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .swipeRevealSemantics()
                                     .combinedClickable(
                                         onClick = {
                                             if (isRevealed) {

@@ -395,17 +395,59 @@ class AccountTest {
     }
 
     @Test
-    fun `a callback of another sign-in is refused and ends the kept one`() = runBlocking {
+    fun `a callback with another state or address is ignored and keeps the pending sign-in`() = runBlocking {
         val server = FakeAccountServer()
         val secrets = MemorySecretStore()
-        val (left, _) = signInLeftInBrowser(account(server, secrets))
+        val (left, url) = signInLeftInBrowser(account(server, secrets))
         val relaunched = account(server, secrets)
-        assertEquals(
-            AccountStatus.SignedOut(reason = null, failure = SignInFailure.SERVICE),
-            relaunched.completeSignIn("${AccountService.DEFAULT_REDIRECT_URI}?code=abc&state=forged"),
-        )
+
+        // Mismatched state or wrong redirect URI must not consume or cancel the pending sign-in.
+        assertNull(relaunched.completeSignIn("${AccountService.DEFAULT_REDIRECT_URI}?code=abc&state=other"))
+        assertNull(relaunched.completeSignIn("kettu://x?code=abc&state=other"))
+        assertEquals(AccountStatus.PlainSignedOut, relaunched.status.value)
+        assertNotNull(secrets.read(AccountStore.PENDING_KEY))
+
+        // The real callback with the matching state still completes sign-in afterward.
+        val status = relaunched.completeSignIn(server.approve(url))
+        assertEquals("ada@example.com", status?.accountOrNull?.profile?.email)
         assertNull(secrets.read(AccountStore.PENDING_KEY))
         left.cancel()
+    }
+
+    @Test
+    fun `isCallbackAddress and matchesActiveSignIn require exact redirect URI and active state`() = runBlocking {
+        val server = FakeAccountServer()
+        val secrets = MemorySecretStore()
+        val acc = account(server, secrets)
+
+        assertTrue(KettuAccount.isCallbackAddress("${AccountService.DEFAULT_REDIRECT_URI}?code=1&state=s"))
+        assertFalse(KettuAccount.isCallbackAddress("kettu://callback?code=1&state=s"))
+        assertFalse(KettuAccount.isCallbackAddress("kettu://anything?code=1&state=s"))
+        assertFalse(KettuAccount.isCallbackAddress("sh.kettu.ios:/signin/callback?code=1&state=s"))
+        assertFalse(KettuAccount.isCallbackAddress("sh.kettu.android://other/signin/callback?code=1&state=s"))
+        assertFalse(KettuAccount.isCallbackAddress("sh.kettu.android:/other/callback?code=1&state=s"))
+
+        val opened = CompletableDeferred<String>()
+        val callback = CompletableDeferred<String>()
+        val job = launch(Dispatchers.Default) {
+            acc.signIn { url ->
+                opened.complete(url)
+                callback.await()
+            }
+        }
+        val authUrl = opened.await()
+        val state = KettuAccount.parseQueryParams(authUrl)["state"]!!
+
+        assertFalse(acc.matchesActiveSignIn("${AccountService.DEFAULT_REDIRECT_URI}?code=1&state=wrong"))
+        assertFalse(acc.matchesActiveSignIn("${AccountService.DEFAULT_REDIRECT_URI}?code=1"))
+        assertFalse(acc.matchesActiveSignIn("kettu://x?code=1&state=$state"))
+        assertTrue(acc.matchesActiveSignIn("${AccountService.DEFAULT_REDIRECT_URI}?code=1&state=$state"))
+        assertTrue(acc.matchesActiveSignIn("${AccountService.DEFAULT_REDIRECT_URI}?error=access_denied&state=$state"))
+
+        callback.complete(server.approve(authUrl))
+        job.join()
+        assertTrue(acc.status.value is AccountStatus.SignedIn)
+        assertFalse(acc.matchesActiveSignIn("${AccountService.DEFAULT_REDIRECT_URI}?code=1&state=$state"))
     }
 
     @Test

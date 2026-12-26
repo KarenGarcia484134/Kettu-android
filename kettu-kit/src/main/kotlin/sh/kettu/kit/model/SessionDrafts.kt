@@ -2,6 +2,7 @@ package sh.kettu.kit.model
 
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
+import sh.kettu.kit.client.PendingSend
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -55,6 +56,8 @@ data class UnsentMessage(
     val handoffContextSummary: String? = null,
     /** Why it was not sent; null while it waits for the computer to be back. */
     val failure: String? = null,
+    /** Its send, which the next try carries on unless the computer refused it. */
+    val send: PendingSend? = null,
 ) {
     fun resolveSwitchProviderArg(): SessionProviderArg? = when {
         switchProvider != null -> SessionProviderArg.Provider(switchProvider)
@@ -75,6 +78,28 @@ data class DraftPageRef(
         fun fromContentRef(ref: ContentRef.Page): DraftPageRef = DraftPageRef(tabId = ref.tabId, name = ref.name)
     }
 }
+
+/** How a message that a Bot chat did not take would have started the chat. */
+@Serializable
+data class BotUnsentStart(
+    /** Null when it was sent to the Bot's main chat. */
+    val chatId: String? = null,
+    val start: BotChatStart? = null,
+    /** Options set once the chat has its session. */
+    val options: Map<String, ConfigValue> = emptyMap(),
+)
+
+/** What was picked for a Bot chat that has not started. */
+@Serializable
+data class BotStartDraft(
+    val agentId: String? = null,
+    val options: Map<String, ConfigValue> = emptyMap(),
+    val provider: SessionProviderView? = null,
+    /** True when the agent's official account was picked. */
+    val providerOfficial: Boolean = false,
+    /** By the id of the message in [SessionDraft.unsent]. */
+    val unsent: Map<String, BotUnsentStart> = emptyMap(),
+)
 
 /** What a session's composer holds and has not sent, kept on the device across restarts. */
 @Serializable
@@ -100,11 +125,15 @@ data class SessionDraft(
     /** True when the pending switch explicitly targets the agent's official account (`provider: null`). */
     val switchProviderOfficial: Boolean = false,
     val summarize: Boolean = true,
+    /** Only for a Bot chat that has not started. */
+    val botStart: BotStartDraft? = null,
+    /** The draft's send that got no answer; it goes with the draft. */
+    val pending: PendingSend? = null,
 ) {
     val isEmpty: Boolean
         get() = text.isEmpty() && pasted.isEmpty() && annotations.isEmpty() &&
             attachments.isEmpty() && files.isEmpty() && pluginMentions.isEmpty() &&
-            pages.isEmpty() && unsent.isEmpty() && switchAgentId.isNullOrBlank()
+            pages.isEmpty() && unsent.isEmpty() && switchAgentId.isNullOrBlank() && botStart == null
 
     fun resolveSwitchProviderArg(): SessionProviderArg? = when {
         switchProvider != null -> SessionProviderArg.Provider(switchProvider)
@@ -197,6 +226,39 @@ class DraftStore(
             cache[file] = decoded
             return decoded
         }
+    }
+
+    /** Returns all file paths currently referenced by non-empty pending or persisted session drafts. */
+    fun referencedFilePaths(): Set<String> {
+        val result = LinkedHashSet<String>()
+        val seenFiles = HashSet<File>()
+        val needDiskScan = synchronized(lock) {
+            for ((file, draft) in pending) {
+                seenFiles.add(file)
+                if (!draft.isEmpty) {
+                    draft.files.forEach { if (it.isNotBlank()) result.add(it) }
+                }
+            }
+            for ((file, draft) in cache) {
+                if (seenFiles.add(file) && draft != null && !draft.isEmpty) {
+                    draft.files.forEach { if (it.isNotBlank()) result.add(it) }
+                }
+            }
+            !warmedUp
+        }
+        if (needDiskScan && folder.isDirectory) {
+            for (hostDir in folder.listFiles().orEmpty()) {
+                if (!hostDir.isDirectory) continue
+                for (file in hostDir.listFiles().orEmpty()) {
+                    if (!file.isFile || file.extension != "json" || file in seenFiles) continue
+                    val draft = readFromDisk(file) ?: continue
+                    if (!draft.isEmpty) {
+                        draft.files.forEach { if (it.isNotBlank()) result.add(it) }
+                    }
+                }
+            }
+        }
+        return result
     }
 
     fun save(hostId: String, sessionId: String, draft: SessionDraft) {

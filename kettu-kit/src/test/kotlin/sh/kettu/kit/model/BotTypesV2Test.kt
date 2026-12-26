@@ -785,4 +785,37 @@ class BotTypesV2Test {
         )
         assertFalse("registerProject" in (channel.lastRequest?.params ?: emptyMap()))
     }
+
+    @Test
+    fun `a delivery its session went back to work on asks for nothing`() {
+        val push = BotDeliveryStep(kind = BotDeliveryStepKind.PUSH, state = BotDeliveryStepState.TODO)
+        val waiting = listOf(
+            BotDelivery(summary = "Ready", reportedAt = 1.0),
+            BotDelivery(summary = "Checks only", rule = "Run the checks", reportedAt = 1.0),
+            BotDelivery(summary = "Stopped", rule = "Push", steps = listOf(push), stoppedAt = 2.0, reportedAt = 1.0),
+            BotDelivery(
+                summary = "Failed",
+                rule = "Push",
+                steps = listOf(push.copy(state = BotDeliveryStepState.FAILED)),
+                reportedAt = 1.0,
+            ),
+        )
+        fun asks(delivery: BotDelivery) = ThreadEntry.BotDelivery(
+            BotDeliveryEntry(id = "d", botId = "b", requestId = "r", delivery = delivery),
+        ).toPendingRequest() != null
+
+        for (delivery in waiting) {
+            assertTrue(delivery.waits && delivery.isPendingDecision && asks(delivery), delivery.summary)
+            val passed = delivery.copy(passedAt = 3.0)
+            assertTrue(passed.isPassed, delivery.summary)
+            assertFalse(passed.waits || passed.isPendingDecision || passed.canHold || asks(passed), delivery.summary)
+            // What the session reports next is a delivery of its own again.
+            assertTrue(delivery.copy(reportedAt = 4.0).waits, delivery.summary)
+        }
+        val held = BotDelivery(rule = "Merge", steps = listOf(push), held = true, reportedAt = 1.0)
+        assertTrue(held.isHeld && held.isPendingDecision)
+        assertFalse(held.copy(passedAt = 3.0).run { isHeld || isPendingDecision })
+        // Steps under way deliver it by themselves.
+        assertFalse(BotDelivery(steps = listOf(push), reportedAt = 1.0).waits)
+    }
 }

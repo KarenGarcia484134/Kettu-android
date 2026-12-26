@@ -737,7 +737,7 @@ private fun YouListingRow(
             add(if (hasPending) KettuStrings.tf("%@ live", v) else v)
         }
         if (listing.visibility == ListingVisibility.ONLY_ME) {
-            add(KettuStrings.t("only you"))
+            add(KettuStrings.t("only you (listing)"))
         } else {
             add(KettuStrings.tf("%@ installs", formatCompactInstalls(listing.installs.total)))
         }

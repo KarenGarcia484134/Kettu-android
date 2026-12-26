@@ -1,16 +1,22 @@
 package sh.kettu.android.ui.marketplace
 
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import sh.kettu.kit.model.CatalogSection
+import sh.kettu.kit.model.CatalogServer
 import sh.kettu.kit.model.CommunityItem
 import sh.kettu.kit.model.ListingVisibility
+import sh.kettu.kit.model.MarketCatalog
 import sh.kettu.kit.model.MarketLocales
 import sh.kettu.kit.model.MarketLocalizedText
 import sh.kettu.kit.model.MarketSettings
+import sh.kettu.kit.model.McpSpec
 
 class MarketDiscoverModelTest {
 
@@ -272,5 +278,53 @@ class MarketDiscoverModelTest {
         assertNotNull(cached)
         assertEquals("Private Cache Flow", cached!!.name)
         assertEquals(ListingVisibility.ONLY_ME, cached.visibility)
+    }
+
+    private fun server(id: String) =
+        CatalogServer(id = id, title = id, publisher = "Acme", spec = McpSpec(buildJsonObject { put("command", id) }))
+
+    private fun home(vararg groups: CatalogSection) = buildDiscoverHomeSections(
+        locale = "en",
+        catalog = MarketCatalog(sections = groups.toList()),
+        skillsCatalog = null,
+        communityItems = listOf(communityItem(id = "c1", kind = "skill", name = "Notes")),
+        communityInstalled = null,
+        settings = MarketSettings(),
+        installedPlugins = emptyList(),
+        workflows = emptyList(),
+        communityYours = listOf(communityItem(id = "y1", kind = "skill", name = "Mine")),
+    )
+
+    @Test
+    fun buildDiscoverHomeSections_putsGroupsItDoesNotKnowIntoMoreAtTheEnd() {
+        val sections = home(
+            CatalogSection("development", listOf(server("git"), server("both"))),
+            CatalogSection("cloud", listOf(server("vercel"), server("cloudflare"), server("both"))),
+            CatalogSection("search", listOf(server("web"), server("vercel"))),
+            CatalogSection("later", listOf(server("new"))),
+        )
+        assertEquals(
+            listOf(
+                DiscoverSectionId.Development,
+                DiscoverSectionId.FromTheCommunity,
+                DiscoverSectionId.Yours,
+                DiscoverSectionId.More,
+            ),
+            sections.map { it.id },
+        )
+        val more = sections.last()
+        assertEquals(listOf("vercel", "cloudflare", "web", "new"), more.allItems.map { it.itemId })
+        assertEquals(4, more.totalCount)
+        assertEquals(3, more.previewItems.size)
+        assertTrue(more.showSeeAll)
+    }
+
+    @Test
+    fun buildDiscoverHomeSections_hasNoMoreWhenEveryGroupIsKnown() {
+        val sections = home(
+            CatalogSection("featured", listOf(server("star"))),
+            CatalogSection("design", listOf(server("figma"))),
+        )
+        assertFalse(sections.any { it.id == DiscoverSectionId.More })
     }
 }

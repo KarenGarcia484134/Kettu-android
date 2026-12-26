@@ -34,6 +34,7 @@ import sh.kettu.android.theme.KettuType
 import sh.kettu.android.theme.LocalLanguageVersion
 import sh.kettu.android.theme.Palette
 import sh.kettu.android.ui.common.KettuSwitch
+import sh.kettu.android.ui.common.kettuSwitchRow
 import sh.kettu.kit.client.builtinSkills
 import sh.kettu.kit.client.marketSkills
 import sh.kettu.kit.client.marketplace
@@ -192,9 +193,26 @@ fun MarketBuiltinScreen(
                             skills.forEachIndexed { idx, sk ->
                                 if (idx > 0) MarketCardDivider()
                                 val isOn = sk.name !in offSet && sk.isEnabled
+                                val onToggleSkill: (Boolean) -> Unit = { on ->
+                                    scope.launch {
+                                        busy = true
+                                        error = null
+                                        runCatching {
+                                            val nextOff = if (on) offSet - sk.name else offSet + sk.name
+                                            settings = host.client.setBuiltInSkillsOff(nextOff.toList().sorted())
+                                            host.marketplaceState.markInstalledDirty()
+                                        }.onFailure { error = it.message }
+                                        busy = false
+                                    }
+                                }
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
+                                        .kettuSwitchRow(
+                                            checked = isOn,
+                                            enabled = !busy && sk.disabledByGroup != true,
+                                            onCheckedChange = onToggleSkill,
+                                        )
                                         .padding(horizontal = 14.dp, vertical = 13.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -230,18 +248,8 @@ fun MarketBuiltinScreen(
                                     KettuSwitch(
                                         checked = isOn,
                                         enabled = !busy && sk.disabledByGroup != true,
-                                        onCheckedChange = { on ->
-                                            scope.launch {
-                                                busy = true
-                                                error = null
-                                                runCatching {
-                                                    val nextOff = if (on) offSet - sk.name else offSet + sk.name
-                                                    settings = host.client.setBuiltInSkillsOff(nextOff.toList().sorted())
-                                                    host.marketplaceState.markInstalledDirty()
-                                                }.onFailure { error = it.message }
-                                                busy = false
-                                            }
-                                        },
+                                        onCheckedChange = onToggleSkill,
+                                        decorative = true,
                                     )
                                 }
                             }

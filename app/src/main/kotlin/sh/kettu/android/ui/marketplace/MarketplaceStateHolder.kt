@@ -3,12 +3,15 @@ package sh.kettu.android.ui.marketplace
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import sh.kettu.android.app.KettuStrings
 import sh.kettu.android.app.MarketTabKind
+import sh.kettu.android.app.runCatchingActive
 import sh.kettu.kit.model.AgentOwnPlugins
 import sh.kettu.kit.model.BuiltInSkill
 import sh.kettu.kit.model.CatalogServer
@@ -80,6 +83,22 @@ internal data class MarketplaceCommunityLoadMoreRequest(
         get() = query.kind
 }
 
+/** The end of the community list: more to ask for, a page on its way, or why one did not come. */
+internal sealed interface CommunityFooter {
+    data object More : CommunityFooter
+    data object Loading : CommunityFooter
+    data class Failed(val message: String) : CommunityFooter
+}
+
+/** Search covers every kind, so that the count on each chip is right. */
+private fun communityQueryFor(searchQuery: String, discoverFilter: DiscoverKindFilter): MarketplaceCommunityQuery {
+    val trimmed = searchQuery.trim()
+    return MarketplaceCommunityQuery(
+        query = trimmed,
+        kind = if (trimmed.isNotEmpty()) null else discoverKindQueryParam(discoverFilter),
+    )
+}
+
 /** Saved LazyColumn scroll offset for a Marketplace space. */
 internal data class MarketplaceScrollPosition(
     val index: Int = 0,
@@ -112,6 +131,10 @@ internal data class MarketplaceUiSnapshot(
     val communityYours: List<CommunityItem> = emptyList(),
     val communityNext: String? = null,
     val loadingMoreCommunity: Boolean = false,
+    /** Why the last page of the community list could not be read, for beside the button that asks for it. */
+    val communityError: String? = null,
+    /** Raised to read the first page again. */
+    val communityRetry: Int = 0,
     val communityQueryEpoch: Long = 0L,
     val communityInstalledState: CommunityInstalled? = null,
 
@@ -144,6 +167,24 @@ internal data class MarketplaceUiSnapshot(
     val catalogDirty: Boolean = false,
     val lastLoadedConnectionEpoch: Long = -1L,
 ) {
+    /** The community list the Discover controls ask for. */
+    val desiredCommunityQuery: MarketplaceCommunityQuery
+        get() = communityQueryFor(searchQuery, discoverFilter)
+
+    /** Whether the list still holds what an earlier category or search returned. */
+    val communityFirstPageMissing: Boolean
+        get() = hasLoadedOnce && lastFetchedCommunityQuery != desiredCommunityQuery
+
+    /** What stands below the community list; null when all of it is there. */
+    val communityFooter: CommunityFooter?
+        get() = when {
+            !communityFirstPageMissing && communityNext.isNullOrBlank() -> null
+            loadingMoreCommunity || refreshing -> CommunityFooter.Loading
+            communityError != null -> CommunityFooter.Failed(communityError)
+            communityFirstPageMissing -> CommunityFooter.Loading
+            else -> CommunityFooter.More
+        }
+
     fun scrollPositionFor(tab: MarketTabKind): MarketplaceScrollPosition = when (tab) {
         MarketTabKind.Discover -> discoverScroll
         MarketTabKind.Installed -> installedScroll
@@ -212,6 +253,7 @@ internal class MarketplaceStateHolder {
                 discoverScroll = MarketplaceScrollPosition(),
                 installedScroll = MarketplaceScrollPosition(),
                 loadingMoreCommunity = false,
+                communityError = null,
                 communityQueryEpoch = cur.communityQueryEpoch + 1L,
                 loading = !cur.hasLoadedOnce,
                 error = null,
@@ -224,13 +266,7 @@ internal class MarketplaceStateHolder {
     fun desiredCommunityQuery(
         searchQuery: String,
         discoverFilter: DiscoverKindFilter,
-    ): MarketplaceCommunityQuery {
-        val trimmed = searchQuery.trim()
-        return MarketplaceCommunityQuery(
-            query = trimmed,
-            kind = if (trimmed.isNotEmpty()) null else discoverKindQueryParam(discoverFilter),
-        )
-    }
+    ): MarketplaceCommunityQuery = communityQueryFor(searchQuery, discoverFilter)
 
     /**
      * Determines whether mounting or switching to this host requires a full load, an installed-only
@@ -273,6 +309,12 @@ internal class MarketplaceStateHolder {
         _state.update(transform)
     }
 
+    /** Shows why something the user started failed. Leaving the page while it runs is not a failure. */
+    fun showFailure(err: Throwable, fallback: String? = null) {
+        if (err is CancellationException && err !is TimeoutCancellationException) return
+        _state.update { it.copy(error = err.message ?: fallback) }
+    }
+
     fun setSelectedTab(tab: MarketTabKind) {
         _state.update { cur -> if (cur.selectedTab == tab) cur else cur.copy(selectedTab = tab) }
     }
@@ -288,6 +330,7 @@ internal class MarketplaceStateHolder {
                 cur.copy(
                     searchQuery = query,
                     loadingMoreCommunity = false,
+                    communityError = null,
                     communityQueryEpoch = cur.communityQueryEpoch + 1L,
                 )
             }
@@ -308,6 +351,7 @@ internal class MarketplaceStateHolder {
                 cur.copy(
                     discoverFilter = filter,
                     loadingMoreCommunity = false,
+                    communityError = null,
                     communityQueryEpoch = cur.communityQueryEpoch + 1L,
                 )
             }
@@ -364,6 +408,7 @@ internal class MarketplaceStateHolder {
                 communityYours = page.yours,
                 communityNext = page.next,
                 loadingMoreCommunity = false,
+                communityError = null,
                 communityQueryEpoch = cur.communityQueryEpoch + 1L,
                 lastFetchedCommunityQuery = query,
                 lastFetchedSearchQuery = searchQuery,
@@ -373,6 +418,36 @@ internal class MarketplaceStateHolder {
             cancelInFlightCommunityLoadMore()
         }
         return applied
+    }
+
+    /**
+     * Reads the first page for [query] and shows it, or why it could not be read. Returns the page
+     * once it is shown, null when it failed or the controls ask for something else by now.
+     */
+    suspend fun loadCommunityFirstPage(
+        query: MarketplaceCommunityQuery,
+        fetchPage: suspend (query: String?, kind: String?) -> CommunityDirectory,
+    ): CommunityDirectory? {
+        updateForQuery(query) { it.copy(communityError = null) }
+        val page = runCatchingActive { fetchPage(query.query.ifBlank { null }, query.kind) }.getOrElse { err ->
+            updateForQuery(query) { it.copy(communityError = communityFailureWords(err.message)) }
+            return null
+        }
+        return page.takeIf {
+            applyCommunityPrimaryPage(query = query, searchQuery = query.query.ifEmpty { null }, page = it)
+        }
+    }
+
+    private fun updateForQuery(
+        query: MarketplaceCommunityQuery,
+        change: (MarketplaceUiSnapshot) -> MarketplaceUiSnapshot,
+    ) = _state.update { cur -> if (cur.desiredCommunityQuery == query) change(cur) else cur }
+
+    /** Has the page read the first page again when it is missing. False when it is there. */
+    fun retryCommunityFirstPage(): Boolean {
+        if (!_state.value.communityFirstPageMissing) return false
+        _state.update { it.copy(communityRetry = it.communityRetry + 1, communityError = null) }
+        return true
     }
 
     /**
@@ -397,7 +472,7 @@ internal class MarketplaceStateHolder {
                 epoch = cur.communityQueryEpoch,
             )
             accepted = request
-            cur.copy(loadingMoreCommunity = true)
+            cur.copy(loadingMoreCommunity = true, communityError = null)
         }
         return accepted
     }
@@ -440,7 +515,7 @@ internal class MarketplaceStateHolder {
 
     /**
      * Records pagination failure for [request] only if it still belongs to the active host, query,
-     * and epoch so stale errors cannot overwrite a newer query's error banner or loading state.
+     * and epoch so stale errors cannot overwrite a newer query's error or loading state.
      */
     fun completeLoadMoreCommunityFailure(
         request: MarketplaceCommunityLoadMoreRequest,
@@ -457,10 +532,13 @@ internal class MarketplaceStateHolder {
             }
             cur.copy(
                 loadingMoreCommunity = false,
-                error = errorMessage,
+                communityError = communityFailureWords(errorMessage),
             )
         }
     }
+
+    private fun communityFailureWords(message: String?): String =
+        message?.takeIf { it.isNotBlank() } ?: KettuStrings.t("Could not load Marketplace")
 
     /** Clears [MarketplaceUiSnapshot.loadingMoreCommunity] if [request] still owns the active epoch. */
     fun cancelLoadMoreCommunity(request: MarketplaceCommunityLoadMoreRequest) {
@@ -489,6 +567,15 @@ internal class MarketplaceStateHolder {
         val job = scope.launch {
             try {
                 val more = fetchPage(request.queryParam, request.kindParam, request.cursor)
+                // A computer that could not reach the Marketplace answers with the reason and no page.
+                if (more.error != null) {
+                    completeLoadMoreCommunityFailure(
+                        request = request,
+                        activeHostId = activeHostId(),
+                        errorMessage = more.error,
+                    )
+                    return@launch
+                }
                 val applied = completeLoadMoreCommunitySuccess(
                     request = request,
                     activeHostId = activeHostId(),
@@ -497,10 +584,12 @@ internal class MarketplaceStateHolder {
                 if (applied) {
                     onPageApplied(more)
                 }
-            } catch (ce: CancellationException) {
-                cancelLoadMoreCommunity(request)
-                throw ce
             } catch (err: Throwable) {
+                // A timeout is a failure to show; leaving the page or the category is not.
+                if (err is CancellationException && err !is TimeoutCancellationException) {
+                    cancelLoadMoreCommunity(request)
+                    throw err
+                }
                 completeLoadMoreCommunityFailure(
                     request = request,
                     activeHostId = activeHostId(),

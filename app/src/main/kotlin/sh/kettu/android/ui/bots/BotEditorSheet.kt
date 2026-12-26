@@ -66,6 +66,8 @@ import sh.kettu.android.app.AppModel
 import sh.kettu.android.app.HostModel
 import sh.kettu.android.app.KettuStrings
 import sh.kettu.android.app.failureWords
+import sh.kettu.android.app.formatModelChoiceLabel
+import sh.kettu.android.app.selectableModels
 import sh.kettu.android.theme.AgentMark
 import sh.kettu.android.theme.HostSystemIcon
 import sh.kettu.android.theme.KettuIcon
@@ -84,6 +86,7 @@ import sh.kettu.android.ui.common.KettuButtonStyle
 import sh.kettu.android.ui.common.KettuCard
 import sh.kettu.android.ui.common.KettuSegmentedControl
 import sh.kettu.android.ui.common.KettuSwitch
+import sh.kettu.android.ui.common.kettuSwitchRow
 import sh.kettu.android.ui.common.ModalBottomSheet
 import sh.kettu.android.ui.common.collectKeyedHostStates
 import sh.kettu.kit.model.AgentOptions
@@ -847,7 +850,14 @@ internal fun BotEditorSheet(
                         }
 
                         // Web access toggle
-                        EditorKvRow(first = false, onClick = null) {
+                        EditorKvRow(
+                            first = false,
+                            onClick = null,
+                            rowModifier = Modifier.kettuSwitchRow(
+                                checked = webAllowed,
+                                onCheckedChange = { webAllowed = it },
+                            ),
+                        ) {
                             Column(
                                 modifier = Modifier.weight(1f),
                                 verticalArrangement = Arrangement.spacedBy(1.dp),
@@ -866,6 +876,7 @@ internal fun BotEditorSheet(
                             KettuSwitch(
                                 checked = webAllowed,
                                 onCheckedChange = { webAllowed = it },
+                                decorative = true,
                             )
                         }
                     }
@@ -1129,7 +1140,7 @@ private fun BotHarnessModelPickerSheet(
 
     val activeOfficialDisabled = hostState.isOfficialDisabled(activeAgentId)
     val modelChoices = remember(hostState.agentOptions, hostState.providers, hostState.agentProviders, activeAgentId) {
-        hostState.selectableModelChoices(activeAgentId)
+        hostState.selectableModels(activeAgentId)
     }
 
     ModalBottomSheet(
@@ -1215,7 +1226,7 @@ private fun BotHarnessModelPickerSheet(
                                     )
                                 }
                                 val isChosenAgent = activeAgentId == agent.id
-                                val hasModels = hostState.selectableModelChoices(agent.id).isNotEmpty() ||
+                                val hasModels = hostState.selectableModels(agent.id).isNotEmpty() ||
                                     hostState.isOfficialDisabled(agent.id)
                                 Row(
                                     modifier = Modifier
@@ -1300,7 +1311,7 @@ private fun BotHarnessModelPickerSheet(
                                     )
                                     ModelChoiceRow(
                                         label = choice.name,
-                                        subtitle = choice.description,
+                                        subtitle = choice.line,
                                         selected = activeAgentId == selectedAgentId && selectedModel == choice.value,
                                         onClick = { onSelect(activeAgentId, choice.value) },
                                     )
@@ -1539,6 +1550,7 @@ private fun EditorTextInput(
 private fun EditorKvRow(
     first: Boolean,
     onClick: (() -> Unit)?,
+    rowModifier: Modifier = Modifier,
     content: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit,
 ) {
     val colors = Palette.colors
@@ -1555,6 +1567,7 @@ private fun EditorKvRow(
                 .fillMaxWidth()
                 .heightIn(min = 46.dp)
                 .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+                .then(rowModifier)
                 .padding(horizontal = 14.dp, vertical = 11.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),

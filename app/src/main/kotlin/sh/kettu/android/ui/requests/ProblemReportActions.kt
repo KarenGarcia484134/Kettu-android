@@ -67,11 +67,13 @@ import sh.kettu.android.theme.KettuIcon
 import sh.kettu.android.theme.KettuIconView
 import sh.kettu.android.theme.KettuType
 import sh.kettu.android.theme.Palette
+import sh.kettu.android.ui.common.AnswerRow
 import sh.kettu.android.ui.common.KettuButton
 import sh.kettu.android.ui.common.KettuButtonStyle
 import sh.kettu.android.ui.common.KettuCard
 import sh.kettu.android.ui.common.KettuSegmentedControl
 import sh.kettu.android.ui.common.KettuSwitch
+import sh.kettu.android.ui.common.kettuSwitchRow
 import sh.kettu.android.ui.common.ModalBottomSheet
 import sh.kettu.android.ui.common.rememberKettuHaptics
 import sh.kettu.android.ui.hosts.HostBanner
@@ -829,10 +831,7 @@ fun EditProblemReportSheet(
                             modifier = Modifier.fillMaxWidth(),
                         )
                     }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
+                    AnswerRow {
                         KettuButton(
                             text = KettuStrings.t("Back"),
                             icon = KettuIcon.Back,
@@ -1021,7 +1020,10 @@ private fun ReportExtraToggleRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable { onCheckedChange(!checked) },
+            .kettuSwitchRow(
+                checked = checked,
+                onCheckedChange = onCheckedChange,
+            ),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
@@ -1034,6 +1036,7 @@ private fun ReportExtraToggleRow(
         KettuSwitch(
             checked = checked,
             onCheckedChange = onCheckedChange,
+            decorative = true,
         )
     }
 }

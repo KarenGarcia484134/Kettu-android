@@ -494,11 +494,9 @@ private fun SessionTitleLabel(
                 }
 
                 is SessionTitleSubtitle.SubSession -> {
-                    KettuIconView(
-                        icon = if (subtitle.isSubagent) KettuIcon.Subagent else KettuIcon.Subsession,
-                        size = 11.dp,
-                        tint = colors.ink3,
-                    )
+                    if (!subtitle.isSubagent) {
+                        KettuIconView(icon = KettuIcon.Subsession, size = 11.dp, tint = colors.ink3)
+                    }
                     Text(
                         text = subtitle.label,
                         style = KettuType.tag.copy(fontSize = 11.5.sp),

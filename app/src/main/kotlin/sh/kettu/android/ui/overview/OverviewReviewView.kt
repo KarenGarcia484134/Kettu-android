@@ -46,6 +46,7 @@ import sh.kettu.android.theme.KettuType
 import sh.kettu.android.theme.Palette
 import sh.kettu.android.theme.tabular
 import sh.kettu.android.ui.bots.BotAvatarView
+import sh.kettu.android.ui.common.AnswerRow
 import sh.kettu.android.ui.common.KettuButton
 import sh.kettu.android.ui.common.KettuButtonStyle
 import sh.kettu.android.ui.requests.NeedItemMark
@@ -480,7 +481,8 @@ private fun ReviewDecisionCard(
                         KettuType.rowTitle.copy(fontSize = 14.5.sp, fontWeight = FontWeight.Medium)
                     },
                     color = colors.ink,
-                    maxLines = 2,
+                    // A row that can be picked for allowing several at once shows all of its request.
+                    maxLines = if (row.batchEligible) Int.MAX_VALUE else 2,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
@@ -752,12 +754,10 @@ private fun OverviewBatchActionDock(
             .navigationBarsPadding(),
     ) {
         HorizontalDivider(thickness = 0.5.dp, color = colors.line)
-        Row(
+        AnswerRow(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             KettuButton(
                 text = KettuStrings.t("Deny all"),

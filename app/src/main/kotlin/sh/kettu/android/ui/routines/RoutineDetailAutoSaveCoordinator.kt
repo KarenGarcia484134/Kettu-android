@@ -168,7 +168,7 @@ internal class RoutineDetailAutoSaveCoordinator(
         commitChanges(listOf(RoutineChange.Enabled(enabled)))
     }
 
-    fun updateSchedule(schedule: Schedule, nowMs: Double) {
+    fun updateSchedule(schedule: Schedule, nowMs: Double, zoneId: java.time.ZoneId = java.time.ZoneId.systemDefault()) {
         if (disposed || deleted) return
         val prevState = _state.value
         val prevSaved = prevState.routine?.schedule
@@ -176,7 +176,7 @@ internal class RoutineDetailAutoSaveCoordinator(
         _state.update { it.copy(editSchedule = schedule) }
         val hasPendingSchedule = TrackedField.SCHEDULE in inFlightFieldTokens
         val changed = schedule != prevSaved || (hasPendingSchedule && schedule != prevEdit)
-        if (schedule.problem(nowMs) == null && changed) {
+        if (schedule.problem(nowMs, zoneId) == null && changed) {
             commitChanges(listOf(RoutineChange.ScheduleChange(schedule)))
         }
     }

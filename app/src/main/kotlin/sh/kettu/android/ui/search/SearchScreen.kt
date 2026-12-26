@@ -1,4 +1,5 @@
 package sh.kettu.android.ui.search
+import sh.kettu.android.ui.common.findCaseInsensitiveMatchSpans
 import sh.kettu.android.ui.common.topSafeInsetPadding
 
 import android.content.Context
@@ -88,6 +89,7 @@ import sh.kettu.android.ui.common.WorkflowSegmentedRing
 import sh.kettu.android.ui.home.displayTitle
 import sh.kettu.android.ui.home.formatRelativeClock
 import sh.kettu.android.ui.home.isWaitingUser
+import sh.kettu.android.ui.artifacts.artifactKindShortName
 import sh.kettu.android.ui.home.projectDisplayName
 import sh.kettu.android.ui.home.toSegmentStates
 import sh.kettu.kit.client.artifacts
@@ -1144,8 +1146,10 @@ private fun SearchArtifactRow(
         ArtifactKind.DOCUMENT -> KettuIcon.Doc
         ArtifactKind.SLIDES -> KettuIcon.Slides
         ArtifactKind.SHEET -> KettuIcon.Table
+        ArtifactKind.DIAGRAM -> KettuIcon.Flowchart
         ArtifactKind.CANVAS -> KettuIcon.Layers
-        ArtifactKind.WEB -> KettuIcon.Artifacts
+        ArtifactKind.WEB -> KettuIcon.Globe
+        ArtifactKind.UNKNOWN -> KettuIcon.Artifacts
     }
     Row(
         modifier = Modifier
@@ -1173,6 +1177,7 @@ private fun SearchArtifactRow(
                 overflow = TextOverflow.Ellipsis,
             )
             val sub = buildList {
+                add(artifactKindShortName(item.artifact.kind))
                 if (showHost) add(item.hostName)
                 add("v${item.artifact.version}")
                 if (item.artifact.project.isNotBlank()) add(item.artifact.project.substringAfterLast('/'))
@@ -1340,25 +1345,20 @@ internal fun buildHighlightedText(
 ): AnnotatedString {
     val tokens = query.trim().split(Regex("""\s+""")).filter { it.isNotEmpty() }
     if (tokens.isEmpty() || text.isEmpty()) return AnnotatedString(text)
-    val lower = text.lowercase()
+    val spans = findCaseInsensitiveMatchSpans(text, tokens, Locale.getDefault())
+    if (spans.isEmpty()) return AnnotatedString(text)
     return buildAnnotatedString {
         append(text)
-        for (token in tokens) {
-            val needle = token.lowercase()
-            var start = 0
-            while (start < lower.length) {
-                val idx = lower.indexOf(needle, start)
-                if (idx < 0) break
-                addStyle(
-                    style = SpanStyle(
-                        background = highlightColor,
-                        fontWeight = FontWeight.SemiBold,
-                    ),
-                    start = idx,
-                    end = idx + needle.length,
-                )
-                start = idx + needle.length
-            }
+        val style = SpanStyle(
+            background = highlightColor,
+            fontWeight = FontWeight.SemiBold,
+        )
+        for (span in spans) {
+            addStyle(
+                style = style,
+                start = span.start,
+                end = span.end,
+            )
         }
     }
 }

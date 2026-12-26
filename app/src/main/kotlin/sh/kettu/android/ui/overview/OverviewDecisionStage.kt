@@ -10,6 +10,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -57,6 +59,7 @@ import sh.kettu.android.app.RequestStore
 import sh.kettu.android.app.SessionAnswers
 import sh.kettu.android.app.SessionRef
 import sh.kettu.android.app.TaskRef
+import sh.kettu.android.app.work
 import sh.kettu.android.theme.HostSystemIcon
 import sh.kettu.android.theme.KettuIcon
 import sh.kettu.android.theme.KettuIconView
@@ -67,17 +70,24 @@ import sh.kettu.android.ui.bots.BotWorkApprovalRoute
 import sh.kettu.android.ui.bots.findBotWorkRequest
 import sh.kettu.android.ui.bots.resolveBotWorkApprovalRoute
 import sh.kettu.android.ui.bots.resolveBotWorkMainAnswerSession
+import sh.kettu.android.ui.common.AnnounceItemByItself
+import sh.kettu.android.ui.common.AnswerRow
 import sh.kettu.android.ui.common.HostLinkVisual
 import sh.kettu.android.ui.common.KettuButton
 import sh.kettu.android.ui.common.KettuButtonStyle
 import sh.kettu.android.ui.common.KettuGlassIconButton
 import sh.kettu.android.ui.common.KettuMarkdown
 import sh.kettu.android.ui.common.LinkConfirmationDialog
+import sh.kettu.android.ui.common.LocalAnswerPause
+import sh.kettu.android.ui.common.dropsPausedTaps
+import sh.kettu.android.ui.common.entersByItself
 import sh.kettu.android.ui.common.topSafeInsetPadding
 import sh.kettu.android.ui.hosts.HostBanner
 import sh.kettu.android.ui.requests.RequestInteractiveContent
+import sh.kettu.android.ui.requests.PermissionRequestDetails
 import sh.kettu.android.ui.requests.buildPermissionRequestPresentation
 import sh.kettu.android.ui.requests.formatCompactRelativeMs
+import sh.kettu.android.ui.requests.permissionKindLabelKey
 import sh.kettu.kit.client.retryStep
 import sh.kettu.kit.client.reviewRound
 import sh.kettu.kit.model.AgentInboxAnswer
@@ -105,6 +115,8 @@ import sh.kettu.kit.model.resolveAgentInboxSentFeedback
 import sh.kettu.kit.model.resolvePermissionRisk
 import java.net.URI
 import java.util.concurrent.atomic.AtomicBoolean
+import sh.kettu.android.ui.requests.AllowStep
+import sh.kettu.android.ui.requests.allowStep
 
 /**
  * Single-layer Decision Desk detail stage covering all review item types:
@@ -148,7 +160,9 @@ internal fun OverviewDecisionStage(
     }
 
     // Mark unread non-blocking inbox messages as read once opened in the stage.
-    LaunchedEffect(item.key) {
+    val itemOnline = (item as? OverviewReviewItem.Blocking)
+        ?.let { allHostStates[it.host.id]?.linkVisual == HostLinkVisual.Online }
+    LaunchedEffect(item.key, itemOnline) {
         if (item is OverviewReviewItem.InboxMessage && item.item.unread) {
             app.agentInbox.markRead(item.host, item.item.id, unread = false)
         }
@@ -256,12 +270,17 @@ internal fun OverviewDecisionStage(
         )
     }
 
-    val openSourceLabelAndAction: Pair<String, () -> Unit> = remember(item, allHostStates) {
+    val openSourceLabelAndAction: Pair<String, () -> Unit> = remember(item, allHostStates, requestSnapshot) {
         when (item) {
             is OverviewReviewItem.Blocking -> {
-                val route = item.entry.needItem.openRoute(allHostStates)
+                val taskKind = item.entry.needItem.kind as? NeedItem.Kind.Task
+                val taskView = taskKind?.let { requestSnapshot.taskViewFor(item.host.id, it.task.id) }
+                val route = item.entry.needItem.openRoute(allHostStates, taskView)
                 val label = when (item.entry.needItem.kind) {
-                    is NeedItem.Kind.Task -> KettuStrings.t("Open task")
+                    is NeedItem.Kind.Task -> {
+                        val isQuestionReply = route is AppRoute.Session
+                        if (isQuestionReply) KettuStrings.t("Open session to reply") else KettuStrings.t("Open task")
+                    }
                     is NeedItem.Kind.BotMain -> KettuStrings.t("Open Bot")
                     else -> if (item.entry.needItem.bot(allHostStates) != null) {
                         KettuStrings.t("Open Bot")
@@ -360,6 +379,7 @@ internal fun OverviewDecisionStage(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
+                .dropsPausedTaps()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 18.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -451,6 +471,7 @@ internal fun OverviewDecisionStage(
                 when (req) {
                     is ThreadRequest.Permission -> PermissionStickyDock(
                         request = req,
+                        onOpenSession = openSourceLabelAndAction.second,
                         connected = connected,
                         busy = busy,
                         note = draftNote,
@@ -581,15 +602,14 @@ internal fun OverviewDecisionStage(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .background(colors.card)
+                                .dropsPausedTaps()
                                 .navigationBarsPadding(),
                         ) {
                             HorizontalDivider(thickness = 0.5.dp, color = colors.line)
-                            Row(
+                            AnswerRow(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(horizontal = 16.dp, vertical = 10.dp),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 KettuButton(
                                     text = KettuStrings.t("Later (overview)"),
@@ -601,7 +621,6 @@ internal fun OverviewDecisionStage(
                                         if (totalCount > 1) onStep(1) else if (!embeddedInSplit) onBack()
                                     },
                                 )
-                                Spacer(Modifier.weight(1f))
                                 KettuButton(
                                     text = openSourceLabelAndAction.first,
                                     icon = KettuIcon.External,
@@ -623,17 +642,20 @@ internal fun OverviewDecisionStage(
                     busy = true
                     inlineError = null
                     scope.launch {
-                        val res = item.host.botDeliveryAction(item.request.id, action)
-                        busy = false
-                        res.onSuccess {
+                        val targetActive = itemActive
+                        val answered = {
                             recordBlockingResolved(
                                 title = row.title,
                                 answerLabel = label,
                                 declined = action == BotDeliveryAction.DISCARD,
                             )
                             onShowToast(KettuStrings.t("Delivery action submitted"), null, null)
-                            if (!embeddedInSplit && totalCount <= 1) onBack()
-                        }.onFailure { err ->
+                            if (targetActive.get() && !embeddedInSplit && totalCount <= 1) onBack()
+                        }
+                        val res = app.worktreeQuestions.answerDelivery(item.request.work(item.host), action, done = answered)
+                        busy = false
+                        // Null while it asks about what a discard loses.
+                        res.onSuccess { if (it != null) answered() }.onFailure { err ->
                             inlineError = err.message ?: KettuStrings.t("Delivery failed")
                         }
                     }
@@ -651,7 +673,7 @@ internal fun OverviewDecisionStage(
                     busy = true
                     inlineError = null
                     scope.launch {
-                        val res = app.agentInbox.later(item.host, item.item.id)
+                        val res = item.host.answers.givenHere(item.key) { app.agentInbox.later(item.host, item.item.id) }
                         busy = false
                         res.onSuccess {
                             onShowToast(KettuStrings.t("Moved to the end of the list"), null, null)
@@ -667,10 +689,11 @@ internal fun OverviewDecisionStage(
                     inlineError = null
                     val targetHost = item.host
                     val targetItemId = item.item.id
+                    val targetKey = item.key
                     val targetActive = itemActive
                     launchOverviewInboxDecision(
                         launchAction = app::launchPersistentAction,
-                        perform = { app.agentInbox.archive(targetHost, targetItemId) },
+                        perform = { targetHost.answers.givenHere(targetKey) { app.agentInbox.archive(targetHost, targetItemId) } },
                         reopen = { app.agentInbox.reopen(targetHost, targetItemId) },
                         successMessage = KettuStrings.t("Archived"),
                         shouldAutoBack = !embeddedInSplit && totalCount <= 1,
@@ -687,10 +710,15 @@ internal fun OverviewDecisionStage(
                     inlineError = null
                     val targetHost = item.host
                     val targetItemId = item.item.id
+                    val targetKey = item.key
                     val targetActive = itemActive
                     launchOverviewInboxDecision(
                         launchAction = app::launchPersistentAction,
-                        perform = { app.agentInbox.answer(targetHost, targetItemId, AgentInboxAnswer.Decline) },
+                        perform = {
+                            targetHost.answers.givenHere(targetKey) {
+                                app.agentInbox.answer(targetHost, targetItemId, AgentInboxAnswer.Decline)
+                            }
+                        },
                         reopen = { app.agentInbox.reopen(targetHost, targetItemId) },
                         successMessage = KettuStrings.t("Declined"),
                         shouldAutoBack = !embeddedInSplit && totalCount <= 1,
@@ -717,6 +745,7 @@ internal fun OverviewDecisionStage(
                     inlineError = null
                     val targetHost = item.host
                     val targetItem = item.item
+                    val targetKey = item.key
                     val targetActive = itemActive
                     val feedback = resolveAgentInboxSentFeedback(targetItem, answer)
                     val toastText = when (feedback) {
@@ -728,10 +757,12 @@ internal fun OverviewDecisionStage(
                     launchOverviewInboxDecision(
                         launchAction = app::launchPersistentAction,
                         perform = {
-                            if (answer is AgentInboxAnswer.Archive) {
-                                app.agentInbox.archive(targetHost, targetItem.id)
-                            } else {
-                                app.agentInbox.answer(targetHost, targetItem.id, answer)
+                            targetHost.answers.givenHere(targetKey) {
+                                if (answer is AgentInboxAnswer.Archive) {
+                                    app.agentInbox.archive(targetHost, targetItem.id)
+                                } else {
+                                    app.agentInbox.answer(targetHost, targetItem.id, answer)
+                                }
                             }
                         },
                         reopen = { app.agentInbox.reopen(targetHost, targetItem.id) },
@@ -877,6 +908,7 @@ private fun StepIconChip(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun StageItemHeader(
     item: OverviewReviewItem,
@@ -892,37 +924,55 @@ private fun StageItemHeader(
         InboxKindTone.Normal -> colors.ink2 to colors.subtle
     }
 
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+    LocalAnswerPause.current?.let { AnnounceItemByItself(it, row.title) }
+    Column(
+        modifier = Modifier.entersByItself(),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        // The computer goes on to a row of its own where large text leaves it no room.
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            ReviewItemLeadMark(item = item, allHostStates = allHostStates)
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(tagBg)
-                    .padding(horizontal = 7.dp, vertical = 3.dp),
+            Row(
+                modifier = Modifier.align(Alignment.CenterVertically),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                ReviewItemLeadMark(item = item, allHostStates = allHostStates)
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(tagBg)
+                        .padding(horizontal = 7.dp, vertical = 3.dp),
+                ) {
+                    Text(
+                        text = row.kindLabel,
+                        style = KettuType.tag.copy(fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold),
+                        color = tagFg,
+                    )
+                }
                 Text(
-                    text = row.kindLabel,
-                    style = KettuType.tag.copy(fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold),
-                    color = tagFg,
+                    text = formatCompactRelativeMs(row.timestampMs, nowMs),
+                    style = KettuType.tag.tabular,
+                    color = colors.ink3,
                 )
             }
-            Text(
-                text = formatCompactRelativeMs(row.timestampMs, nowMs),
-                style = KettuType.tag.tabular,
-                color = colors.ink3,
-            )
-            Spacer(Modifier.weight(1f))
             if (row.showHost) {
                 Row(
+                    modifier = Modifier.align(Alignment.CenterVertically),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
                     HostSystemIcon(system = row.hostPlatform, size = 11.dp, tint = colors.faint)
-                    Text(row.hostName, style = KettuType.tag, color = colors.ink3)
+                    Text(
+                        row.hostName,
+                        style = KettuType.tag,
+                        color = colors.ink3,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
         }
@@ -979,7 +1029,7 @@ private fun BlockingStageBody(
             val risk = remember(req.permission, req.tool.toolKind) {
                 resolvePermissionRisk(req.permission, req.tool.toolKind)
             }
-            val presentation = remember(req.tool) { buildPermissionRequestPresentation(req.tool) }
+            val presentation = remember(req) { buildPermissionRequestPresentation(req) }
             val lastAgentText = entry.sessionId?.let { sid ->
                 item.host.cachedLastAgentMessage(sid) ?: requestSnapshot.lastAgentTextFor(item.host.id, sid)
             }
@@ -1013,30 +1063,9 @@ private fun BlockingStageBody(
                 }
             }
 
-            // Command / target preview block
-            val rawDetail = req.tool.rawInput?.trim()?.takeIf { it.isNotEmpty() }
-                ?: presentation.targetText?.trim()?.takeIf { it.isNotEmpty() }
-            if (rawDetail != null) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(colors.codeBlock)
-                        .border(0.5.dp, colors.line, RoundedCornerShape(10.dp))
-                        .padding(12.dp),
-                ) {
-                    Text(
-                        text = rawDetail.take(1200),
-                        style = KettuType.code.copy(fontSize = 12.5.sp, lineHeight = 18.sp),
-                        color = colors.ink,
-                    )
-                }
-            }
+            PermissionRequestDetails(presentation = presentation, maxLines = 12)
 
             val facts = buildList {
-                if (presentation.headline.isNotBlank()) {
-                    add(AgentInboxFact(label = KettuStrings.t("Target"), value = presentation.headline))
-                }
                 needItem.folder?.takeIf { it.isNotBlank() }?.let { dir ->
                     add(AgentInboxFact(label = KettuStrings.t("Directory"), value = dir, mono = true))
                 }
@@ -1188,75 +1217,115 @@ private fun BlockingStageBody(
                     val kind = needItem.kind
                     val view = requestSnapshot.taskViewFor(item.host.id, kind.task.id)
                     val need = needItem.taskNeed(view)
+                    val askingQuestion = (need as? TaskNeed.Asking)?.question?.takeIf { it.isNotBlank() }
+                        ?: if (need == null) kind.task.askingQuestionStep?.question?.takeIf { it.isNotBlank() } else null
+                    val askingStepName = when {
+                        need is TaskNeed.Asking -> {
+                            val localeKey = if (KettuStrings.isChinese()) "zh-CN" else "en"
+                            view?.workflow?.stepName(need.stepId, localeKey)
+                                ?: kind.task.steps.firstOrNull { it.id == need.stepId }?.name
+                                ?: need.stepId
+                        }
+                        askingQuestion != null -> kind.task.askingQuestionStep?.name.orEmpty()
+                        else -> ""
+                    }
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text(
-                            text = view?.text?.takeIf { it.isNotBlank() } ?: kind.task.title,
-                            style = KettuType.body,
-                            color = colors.ink2,
-                        )
-                        when (need) {
-                            is TaskNeed.Review -> {
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (askingQuestion != null) {
+                            Text(
+                                text = if (askingStepName.isNotBlank()) {
+                                    KettuStrings.tf("Waiting for you · %@ (step)", askingStepName)
+                                } else {
+                                    KettuStrings.t("Waiting for you (step)")
+                                },
+                                style = KettuType.rowTitle.copy(fontSize = 14.5.sp),
+                                color = colors.ink,
+                            )
+                            KettuMarkdown(
+                                markdown = askingQuestion,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            KettuButton(
+                                text = KettuStrings.t("Open session to reply"),
+                                icon = KettuIcon.Chat,
+                                style = KettuButtonStyle.Primary,
+                                maxLines = Int.MAX_VALUE,
+                                onClick = onOpenSource,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        } else {
+                            Text(
+                                text = view?.text?.takeIf { it.isNotBlank() } ?: kind.task.title,
+                                style = KettuType.body,
+                                color = colors.ink2,
+                            )
+                            when (need) {
+                                is TaskNeed.Review -> {
+                                    AnswerRow {
+                                        KettuButton(
+                                            text = KettuStrings.t("Approve"),
+                                            style = KettuButtonStyle.Primary,
+                                            enabled = connected && !busy,
+                                            onClick = {
+                                                onBusyChange(true)
+                                                onError(null)
+                                                scope.launch {
+                                                    item.host.answers.givenHere(entry.id) {
+                                                        runCatching {
+                                                            item.host.client.reviewRound(kind.task.id, need.roundId, approve = true, note = null)
+                                                        }
+                                                    }.onSuccess {
+                                                        item.host.scheduleRefresh()
+                                                        onResolved(KettuStrings.t("Approved"), false, null)
+                                                    }.onFailure {
+                                                        onError(it.message)
+                                                    }
+                                                    onBusyChange(false)
+                                                }
+                                            },
+                                            modifier = Modifier.mainAnswer().weight(1f),
+                                        )
+                                        KettuButton(
+                                            text = KettuStrings.t("Open task"),
+                                            style = KettuButtonStyle.Subtle,
+                                            onClick = onOpenSource,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                    }
+                                }
+                                is TaskNeed.Stuck -> {
                                     KettuButton(
-                                        text = KettuStrings.t("Approve"),
+                                        text = KettuStrings.t("Retry step"),
                                         style = KettuButtonStyle.Primary,
                                         enabled = connected && !busy,
                                         onClick = {
                                             onBusyChange(true)
                                             onError(null)
                                             scope.launch {
-                                                runCatching {
-                                                    item.host.client.reviewRound(kind.task.id, need.roundId, approve = true, note = null)
+                                                item.host.answers.givenHere(entry.id) {
+                                                    runCatching {
+                                                        item.host.client.retryStep(kind.task.id, need.stepId, note = null)
+                                                    }
                                                 }.onSuccess {
                                                     item.host.scheduleRefresh()
-                                                    onResolved(KettuStrings.t("Approved"), false, null)
+                                                    onResolved(KettuStrings.t("Retry step"), false, null)
                                                 }.onFailure {
                                                     onError(it.message)
                                                 }
                                                 onBusyChange(false)
                                             }
                                         },
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    KettuButton(
-                                        text = KettuStrings.t("Open task"),
-                                        style = KettuButtonStyle.Subtle,
-                                        onClick = onOpenSource,
-                                        modifier = Modifier.weight(1f),
+                                        modifier = Modifier.fillMaxWidth(),
                                     )
                                 }
-                            }
-                            is TaskNeed.Stuck -> {
-                                KettuButton(
-                                    text = KettuStrings.t("Retry step"),
-                                    style = KettuButtonStyle.Primary,
-                                    enabled = connected && !busy,
-                                    onClick = {
-                                        onBusyChange(true)
-                                        onError(null)
-                                        scope.launch {
-                                            runCatching {
-                                                item.host.client.retryStep(kind.task.id, need.stepId, note = null)
-                                            }.onSuccess {
-                                                item.host.scheduleRefresh()
-                                                onResolved(KettuStrings.t("Retry step"), false, null)
-                                            }.onFailure {
-                                                onError(it.message)
-                                            }
-                                            onBusyChange(false)
-                                        }
-                                    },
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
-                            }
-                            else -> {
-                                KettuButton(
-                                    text = KettuStrings.t("Open task"),
-                                    icon = KettuIcon.External,
-                                    style = KettuButtonStyle.Primary,
-                                    onClick = onOpenSource,
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
+                                else -> {
+                                    KettuButton(
+                                        text = KettuStrings.t("Open task"),
+                                        icon = KettuIcon.External,
+                                        style = KettuButtonStyle.Primary,
+                                        onClick = onOpenSource,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
                             }
                         }
                     }
@@ -1644,6 +1713,7 @@ private fun StageNoteInput(
 @Composable
 private fun PermissionStickyDock(
     request: ThreadRequest.Permission,
+    onOpenSession: () -> Unit,
     connected: Boolean,
     busy: Boolean,
     note: String,
@@ -1654,13 +1724,17 @@ private fun PermissionStickyDock(
     val colors = Palette.colors
     val options = request.permission.options
     val allowOnceOpt = options.firstOrNull { it.kind == PermissionKind.ALLOW_ONCE } ?: options.firstOrNull { it.kind.allows }
-    val allowAlwaysOpt = options.firstOrNull { it.kind == PermissionKind.ALLOW_ALWAYS }
+    val opens = remember(request) {
+        allowStep(buildPermissionRequestPresentation(request), inOwnSession = false) == AllowStep.OPEN
+    }
+    val allowAlwaysOpt = options.firstOrNull { it.kind == PermissionKind.ALLOW_ALWAYS }.takeIf { !opens }
     val denyOpt = options.firstOrNull { it.kind == PermissionKind.REJECT_ONCE } ?: options.firstOrNull { !it.kind.allows }
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .background(colors.card)
+            .dropsPausedTaps()
             .navigationBarsPadding(),
     ) {
         HorizontalDivider(thickness = 0.5.dp, color = colors.line)
@@ -1675,11 +1749,7 @@ private fun PermissionStickyDock(
                 onValueChange = onNoteChange,
                 placeholder = KettuStrings.t("Optional note or revision feedback…"),
             )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
+            AnswerRow {
                 KettuButton(
                     text = KettuStrings.t("Later (overview)"),
                     style = KettuButtonStyle.Subtle,
@@ -1687,7 +1757,7 @@ private fun PermissionStickyDock(
                     onClick = onLater,
                 )
                 KettuButton(
-                    text = KettuStrings.t("Deny"),
+                    text = KettuStrings.t(permissionKindLabelKey(denyOpt?.kind ?: PermissionKind.REJECT_ONCE)),
                     style = KettuButtonStyle.Danger,
                     compact = true,
                     enabled = connected && !busy,
@@ -1713,13 +1783,16 @@ private fun PermissionStickyDock(
                         },
                     )
                 }
-                Spacer(Modifier.weight(1f))
                 KettuButton(
-                    text = KettuStrings.t("Allow once"),
+                    text = KettuStrings.t(if (opens) "Open session" else "Allow once"),
                     style = KettuButtonStyle.Primary,
                     compact = true,
-                    enabled = connected && !busy,
+                    enabled = opens || (connected && !busy),
                     onClick = {
+                        if (opens) {
+                            onOpenSession()
+                            return@KettuButton
+                        }
                         val decision = allowOnceOpt?.kind?.rawValue ?: "allow_once"
                         val payload = if (allowOnceOpt != null) mapOf<String, Any?>("optionId" to allowOnceOpt.id) else emptyMap()
                         onAnswerPermission(decision, payload, KettuStrings.t("Allow once"), false)
@@ -1745,6 +1818,7 @@ private fun PlanApprovalStickyDock(
         modifier = Modifier
             .fillMaxWidth()
             .background(colors.card)
+            .dropsPausedTaps()
             .navigationBarsPadding(),
     ) {
         HorizontalDivider(thickness = 0.5.dp, color = colors.line)
@@ -1759,11 +1833,7 @@ private fun PlanApprovalStickyDock(
                 onValueChange = onNoteChange,
                 placeholder = KettuStrings.t("Optional note or revision feedback…"),
             )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
+            AnswerRow {
                 KettuButton(
                     text = KettuStrings.t("Later (overview)"),
                     style = KettuButtonStyle.Subtle,
@@ -1777,7 +1847,6 @@ private fun PlanApprovalStickyDock(
                     enabled = connected && !busy,
                     onClick = onRequestChanges,
                 )
-                Spacer(Modifier.weight(1f))
                 KettuButton(
                     text = KettuStrings.t("Approve plan"),
                     style = KettuButtonStyle.Primary,
@@ -1808,15 +1877,14 @@ private fun BotWorktreeDeliveryStickyDock(
         modifier = Modifier
             .fillMaxWidth()
             .background(colors.card)
+            .dropsPausedTaps()
             .navigationBarsPadding(),
     ) {
         HorizontalDivider(thickness = 0.5.dp, color = colors.line)
-        Row(
+        AnswerRow(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 10.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
         ) {
             KettuButton(
                 text = KettuStrings.t("Discard worktree"),
@@ -1832,7 +1900,6 @@ private fun BotWorktreeDeliveryStickyDock(
                 enabled = connected && !busy,
                 onClick = { onAction(BotDeliveryAction.PUSH_PR, KettuStrings.t("Push & open PR")) },
             )
-            Spacer(Modifier.weight(1f))
             if (isHeld) {
                 KettuButton(
                     text = KettuStrings.t("Continue merge"),
@@ -1891,6 +1958,7 @@ private fun AgentInboxStickyDock(
         modifier = Modifier
             .fillMaxWidth()
             .background(colors.card)
+            .dropsPausedTaps()
             .navigationBarsPadding(),
     ) {
         HorizontalDivider(thickness = 0.5.dp, color = colors.line)
@@ -1905,11 +1973,7 @@ private fun AgentInboxStickyDock(
                 onValueChange = onDraftTextChange,
                 placeholder = placeholder,
             )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
+            AnswerRow {
                 KettuButton(
                     text = KettuStrings.t("Later (overview)"),
                     style = KettuButtonStyle.Subtle,
@@ -1934,7 +1998,6 @@ private fun AgentInboxStickyDock(
                         onClick = onArchive,
                     )
                 }
-                Spacer(Modifier.weight(1f))
                 KettuButton(
                     text = primaryLabel,
                     style = KettuButtonStyle.Primary,

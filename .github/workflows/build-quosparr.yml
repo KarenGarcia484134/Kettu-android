@@ -57,9 +57,9 @@ jobs:
           # Run Debug unit tests and Release assembly sequentially with a larger Kotlin daemon heap
           # so compileDebugKotlin and compileReleaseKotlin never compete for Kotlin daemon memory.
           if [ "${SKIP_TESTS:-false}" != "true" ]; then
-            ./gradlew :kettu-kit:test :app:testDebugUnitTest --no-daemon -Dkotlin.daemon.jvmargs=-Xmx6g
+            ./gradlew :kettu-kit:test :app:testDebugUnitTest --no-daemon -Pkotlin.daemon.jvmargs=-Xmx6g
           fi
-          ./gradlew :app:assembleRelease --no-daemon -Dkotlin.daemon.jvmargs=-Xmx6g
+          ./gradlew :app:assembleRelease --no-daemon -Pkotlin.daemon.jvmargs=-Xmx6g
 
       - name: Align and sign APK
         env:

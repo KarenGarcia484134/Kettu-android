@@ -93,6 +93,8 @@ internal fun RemoteDesktopFloatingToolbar(
     stickyModifiers: StickyModifierState,
     onStickyModifiersChange: (StickyModifierState) -> Unit,
     onSendKey: (code: String, extraModifiers: List<RemoteDesktopModifier>) -> Unit,
+    /** Pastes what was copied on this phone, if that is newer; false when there is no such text. */
+    onPasteFromPhone: () -> Boolean,
     onSendText: (String) -> Unit,
     onDisconnect: () -> Unit,
     modifier: Modifier = Modifier,
@@ -385,7 +387,7 @@ internal fun RemoteDesktopFloatingToolbar(
                         ToolbarPillAction(
                             icon = KettuIcon.FileEdit,
                             label = KettuStrings.t("Paste"),
-                            onClick = { onSendKey("KeyV", listOf(primaryMod)) },
+                            onClick = { if (!onPasteFromPhone()) onSendKey("KeyV", listOf(primaryMod)) },
                         )
                         ToolbarPillAction(
                             icon = KettuIcon.Undo,

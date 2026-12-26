@@ -57,6 +57,8 @@ import sh.kettu.android.app.AppRoute
 import sh.kettu.android.app.HostModel
 import sh.kettu.android.app.KettuStrings
 import sh.kettu.android.app.SessionRef
+import sh.kettu.android.app.formatModelChoiceLabel
+import sh.kettu.android.app.work
 import sh.kettu.android.theme.AgentMark
 import sh.kettu.android.theme.HostSystemIcon
 import sh.kettu.android.theme.KettuIcon
@@ -74,6 +76,7 @@ import sh.kettu.android.ui.common.LazyListKeyUtils
 import sh.kettu.android.ui.common.ModalBottomSheet
 import sh.kettu.android.ui.common.SwipeRevealRow
 import sh.kettu.android.ui.common.SwipeRowAction
+import sh.kettu.android.ui.common.swipeRevealSemantics
 import sh.kettu.android.ui.session.SessionBackButton
 import sh.kettu.kit.model.BotChannelReplyWait
 import sh.kettu.kit.model.BotGrantAsk
@@ -197,11 +200,7 @@ fun BotTasksView(
 
     val bottomDockPadding = if (sections.notDone.isNotEmpty()) 116.dp else 28.dp
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(colors.app),
-    ) {
+    Box(modifier = Modifier.fillMaxSize()) {
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(
@@ -422,7 +421,7 @@ fun BotTasksView(
                         onOpenedKeyChange = { openedSwipeKey = it },
                         trailingActions = actions,
                         contentBackground = colors.card,
-                        idleBackground = colors.app,
+                        idleBackground = Color.Transparent,
                         modifier = Modifier.clip(cardShape),
                     ) { isRevealed, close ->
                         BotTaskRequestRow(
@@ -798,6 +797,7 @@ private fun BotTaskRequestRow(
         modifier = Modifier
             .fillMaxWidth()
             .clip(shape)
+            .swipeRevealSemantics()
             .clickable(onClick = onClick),
     ) {
         Column(
@@ -1539,9 +1539,7 @@ fun BotTaskDetailScreen(
                         Box(modifier = Modifier.padding(14.dp)) {
                             BotDeliveryDetailBlock(
                                 delivery = delivery,
-                                requestId = req.id,
-                                branch = req.branch,
-                                host = host,
+                                work = req.work(host),
                             )
                         }
                     }
@@ -1570,7 +1568,7 @@ fun BotTaskDetailScreen(
                     HorizontalDivider(thickness = 0.5.dp, color = colors.lineSubtle)
                     BotDetailKeyValueRow(
                         KettuStrings.t("Agent"),
-                        listOfNotNull(req.agentId, req.model?.takeIf { it.isNotBlank() }).joinToString(" · "),
+                        listOfNotNull(req.agentId, hostState.formatModelChoiceLabel(req.agentId, req.model)).joinToString(" · "),
                     )
                     HorizontalDivider(thickness = 0.5.dp, color = colors.lineSubtle)
                     BotDetailKeyValueRow(

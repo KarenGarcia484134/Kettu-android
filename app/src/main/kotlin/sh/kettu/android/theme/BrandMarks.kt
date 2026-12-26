@@ -121,6 +121,10 @@ fun KettuAppIcon.previewDrawableRes(): Int = when (this) {
     KettuAppIcon.OrigamiSage -> R.drawable.app_icon_preview_origami_sage
     KettuAppIcon.OrigamiIndigo -> R.drawable.app_icon_preview_origami_indigo
     KettuAppIcon.OrigamiRose -> R.drawable.app_icon_preview_origami_rose
+    KettuAppIcon.CurledWarm -> R.drawable.app_icon_preview_curled_warm
+    KettuAppIcon.CurledNight -> R.drawable.app_icon_preview_curled_night
+    KettuAppIcon.CurledSnow -> R.drawable.app_icon_preview_curled_snow
+    KettuAppIcon.CurledInk -> R.drawable.app_icon_preview_curled_ink
 }
 
 /**

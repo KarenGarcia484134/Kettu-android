@@ -1179,6 +1179,43 @@ class AppUpdateForegroundDownloadTest {
         assertEquals(release, (controller.state.value as AppUpdateState.ReadyToInstall).release)
     }
 
+    @Test
+    fun `manual check fails cleanly instead of throwing when latest json has over-long version`(@TempDir tempDir: File) {
+        val ioDispatcher = StandardTestDispatcher()
+        val validSha = "c".repeat(64)
+        val overflowJson = """
+            {
+              "version": "99999999999999999999.0.0",
+              "tag": "v99999999999999999999.0.0",
+              "publishedAt": 1797000000000,
+              "url": "https://download.kettu.sh/android/Kettu-bad.apk",
+              "size": 1024,
+              "sha256": "$validSha"
+            }
+        """.trimIndent()
+        val controller = buildController(
+            updatesDir = tempDir,
+            callFactory = FakeCallFactory { req ->
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(overflowJson.toResponseBody("application/json".toMediaType()))
+                    .build()
+            },
+            prefs = InMemoryUpdatePrefs(),
+            foregroundHost = FakeUpdateForegroundHost(),
+            ioDispatcher = ioDispatcher,
+        )
+
+        controller.checkForUpdates(manual = true)
+        ioDispatcher.scheduler.advanceUntilIdle()
+
+        assertInstanceOf(AppUpdateState.Failed::class.java, controller.state.value)
+        assertNull(controller.availableRelease.value)
+    }
+
     // --- Test fixtures ---
 
     private fun sampleRelease(version: String, bytes: ByteArray): AndroidReleaseInfo =

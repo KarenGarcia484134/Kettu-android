@@ -3,6 +3,7 @@ package sh.kettu.android.ui.remotedesktop
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.os.SystemClock
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.activity.compose.BackHandler
@@ -39,6 +40,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -106,6 +108,9 @@ private val AmberBannerBorder = Color(0x80F59E0B)
 private val AmberBannerAccent = Color(0xFFFBBF24)
 private val BadgePillBg = Color(0x26FFFFFF)
 
+/** How long the computer may still say where the pointer was before the finger went up. */
+private const val CURSOR_ECHO_MS = 400L
+
 /**
  * Full-screen native Remote Desktop viewer backed by binary Data Lane (`rd/control` + `rd/video`),
  * WebRTC ICE/DataChannel P2P NAT traversal, strict official-relay hard-ban restriction UX,
@@ -147,19 +152,20 @@ fun RemoteDesktopScreen(
 
     var viewport by remember(host.id) { mutableStateOf(TrackpadViewportState()) }
     var isLocalDragging by remember(host.id) { mutableStateOf(false) }
+    var lastTouchEndMs by remember(host.id) { mutableLongStateOf(0L) }
     var stickyModifiers by remember(host.id) { mutableStateOf(StickyModifierState()) }
 
     val latestTouchMode = rememberUpdatedState(touchMode)
-    val latestViewport = rememberUpdatedState(viewport)
-    val latestIsLocalDragging = rememberUpdatedState(isLocalDragging)
 
     val controller = remember(host.id) {
         RemoteDesktopSessionController(
             host = host,
             scope = scope,
             onRemoteCursorUpdate = { cursor ->
-                if (!latestIsLocalDragging.value) {
-                    viewport = latestViewport.value.withRemoteCursor(
+                // What the computer says while a finger moves the pointer, and just after, is where it was.
+                val echo = SystemClock.uptimeMillis() - lastTouchEndMs < CURSOR_ECHO_MS
+                if (!isLocalDragging && !echo) {
+                    viewport = viewport.withRemoteCursor(
                         x = cursor.x.toFloat(),
                         y = cursor.y.toFloat(),
                         edgeFollow = latestTouchMode.value == RemoteDesktopTouchMode.TRACKPAD,
@@ -167,6 +173,7 @@ fun RemoteDesktopScreen(
                 }
             },
             onToast = { message -> app.showToast(message) },
+            phoneClipboard = AndroidPhoneClipboard(context.applicationContext),
         )
     }
     val session by controller.uiState.collectAsState()
@@ -178,7 +185,6 @@ fun RemoteDesktopScreen(
 
     val latestCanControl = rememberUpdatedState(canControl)
     val latestStickyModifiers = rememberUpdatedState(stickyModifiers)
-    val latestDesktopSize = rememberUpdatedState(session.videoWidth to session.videoHeight)
 
     LaunchedEffect(controller) {
         controller.start()
@@ -319,16 +325,18 @@ fun RemoteDesktopScreen(
                             coroutineScope = scope,
                             getTouchMode = { latestTouchMode.value },
                             getCanControl = { latestCanControl.value },
-                            getViewport = { latestViewport.value },
+                            getViewport = { viewport },
                             setViewport = { viewport = it },
                             getVideoRect = { latestVideoRect.value },
-                            getDesktopSize = { latestDesktopSize.value },
                             getActiveModifiers = { latestStickyModifiers.value.activeModifiers() },
                             onConsumeOneShotModifiers = {
                                 stickyModifiers = stickyModifiers.consumeOneShot()
                             },
                             onSendInput = { controller.sendInput(it) },
-                            onSetLocalDragging = { isLocalDragging = it },
+                            onSetLocalDragging = { dragging ->
+                                if (isLocalDragging && !dragging) lastTouchEndMs = SystemClock.uptimeMillis()
+                                isLocalDragging = dragging
+                            },
                             onHapticTick = { haptics.segmentTick() },
                             onReadOnlyTouchAttempt = {
                                 if (localTouchLocked) {
@@ -686,7 +694,8 @@ fun RemoteDesktopScreen(
                         text = session.noticeMessage.orEmpty(),
                         style = KettuType.facts,
                         color = HudInk,
-                        maxLines = 3,
+                        // Enough for the longest notice in English at the largest text size.
+                        maxLines = 6,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
@@ -807,6 +816,7 @@ fun RemoteDesktopScreen(
                 stickyModifiers = stickyModifiers,
                 onStickyModifiersChange = { stickyModifiers = it },
                 onSendKey = ::handleSendKey,
+                onPasteFromPhone = controller::pasteFromPhone,
                 onSendText = { text -> controller.sendInput(RemoteDesktopInputEvent.Text(text)) },
                 onDisconnect = ::closeSessionAndExit,
                 modifier = Modifier.align(Alignment.BottomCenter),
@@ -866,7 +876,7 @@ private fun OfficialRelayRestrictedCard(
             tint = AmberBannerAccent,
         )
         Text(
-            text = KettuStrings.t("Direct, Official Pro, or Self-Hosted Path Required"),
+            text = KettuStrings.t("Direct, Official, or Self-Hosted Path Required"),
             style = KettuType.navTitle,
             color = HudInk,
             textAlign = TextAlign.Center,
@@ -901,7 +911,7 @@ private fun OfficialRelayRestrictedCard(
                 color = HudInk,
             )
             GuidanceBullet(KettuStrings.t("Connect on the same LAN or over a VPN for direct access."))
-            GuidanceBullet(KettuStrings.t("Enable Official Relay (Pro) on this computer for cross-network Remote Desktop fallback."))
+            GuidanceBullet(KettuStrings.t("Enable Official Relay on this computer for cross-network Remote Desktop fallback."))
             GuidanceBullet(KettuStrings.t("Deploy a self-hosted kettu-relay for cross-network Remote Desktop streaming."))
         }
         Spacer(Modifier.height(4.dp))
@@ -1277,7 +1287,20 @@ private fun p2pDiagnosisText(reason: P2pFailureReason?): String? = when (reason)
     P2pFailureReason.CLOSED, null -> null
 }
 
-internal fun localizedNoticeMessage(code: String, rawMessage: String): String = when (code) {
+internal fun localizedNoticeMessage(code: String, hostName: String): String = when (code) {
+    "screen_saver_view_only" -> KettuStrings.tf(
+        "The screen saver on %@ is on. This phone only watches, so Kettu leaves it on. The picture appears by itself when it ends.",
+        hostName,
+    )
+    "screen_saver_protected" -> KettuStrings.tf(
+        "The screen saver on %@ is on and asks for a sign-in there, so Kettu can’t close it. The picture appears by itself once someone signs in.",
+        hostName,
+    )
+    "screen_saver_active" -> KettuStrings.tf(
+        "The screen saver on %@ is on and Kettu couldn’t close it. The picture appears by itself when it ends.",
+        hostName,
+    )
+    "screen_locked" -> KettuStrings.tf("%@ is locked. Unlock it at the computer itself.", hostName)
     "uipi_blocked" -> KettuStrings.t(
         "Windows blocked input to an elevated administrator window. Interact with it on the computer directly.",
     )
@@ -1287,7 +1310,10 @@ internal fun localizedNoticeMessage(code: String, rawMessage: String): String = 
     "encoder_fallback" -> KettuStrings.t(
         "Hardware video encoder is unavailable; switched to compatibility encoding.",
     )
-    else -> rawMessage.ifBlank { code }
+    "display_waiting" -> KettuStrings.t("Waiting for this display's picture…")
+    else -> KettuStrings.t(
+        "The computer sent a notice this version of the app doesn't know yet. Update the app to see it.",
+    )
 }
 
 private fun localizedClosedReason(reason: String, hostName: String): String = when (reason) {

@@ -49,6 +49,8 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import sh.kettu.android.app.AppModel
@@ -66,9 +68,11 @@ import sh.kettu.android.ui.common.KettuButtonStyle
 import sh.kettu.android.ui.common.KettuCard
 import sh.kettu.android.ui.common.KettuSectionHeader
 import sh.kettu.android.ui.common.KettuSwitch
+import sh.kettu.android.ui.common.kettuSwitchRow
 import sh.kettu.android.ui.common.KettuTag
 import sh.kettu.android.ui.settings.formatByteSize
 import sh.kettu.android.ui.settings.formatPlanStorage
+import sh.kettu.android.ui.common.writeExportFileSafely
 import sh.kettu.kit.client.RemoteDownloadCache
 import sh.kettu.kit.client.archiveFiles
 import sh.kettu.kit.client.downloadFileToDir
@@ -140,10 +144,16 @@ internal suspend fun shareArchiveBytes(
     filename: String,
     bytes: ByteArray,
 ) {
-    val safeName = filename.replace('/', '_').replace('\\', '_').ifBlank { "archive.zip" }
     val outFile = withContext(Dispatchers.IO) {
-        val dir = File(context.cacheDir, "kettu-zip-${UUID.randomUUID()}").apply { mkdirs() }
-        File(dir, safeName).apply { writeBytes(bytes) }
+        val dir = File(context.cacheDir, "kettu-zip-${UUID.randomUUID()}")
+        writeExportFileSafely(
+            dir = dir,
+            rawName = filename,
+            extension = "zip",
+            defaultStem = "archive",
+            bytes = bytes,
+            lastSegmentOnly = true,
+        )
     }
     shareOrOpenExportedFile(context, outFile, mimeType = "application/zip", preferOpen = false)
 }
@@ -579,9 +589,11 @@ fun HostCloudSyncScreen(
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboardManager.current
 
-    var sync by remember(host.id) { mutableStateOf<HostConfigSyncState?>(null) }
+    var syncState by remember(host.id) { mutableStateOf(OptimisticOverlayState<HostConfigSyncState?>(null)) }
+    val sync = syncState.effective
     var loading by remember(host.id) { mutableStateOf(true) }
-    var busy by remember(host.id) { mutableStateOf(false) }
+    var actionBusy by remember(host.id) { mutableStateOf(false) }
+    val syncMutex = remember(host.id) { Mutex() }
     var error by remember(host.id) { mutableStateOf<String?>(null) }
     var showPeerPicker by remember { mutableStateOf(false) }
 
@@ -589,7 +601,7 @@ fun HostCloudSyncScreen(
         loading = sync == null
         error = null
         runCatching {
-            sync = host.client.syncStatus()
+            syncState = syncState.reset(host.client.syncStatus())
         }.onFailure { error = it.message ?: KettuStrings.t("Cloud Sync is not supported by this host.") }
         loading = false
     }
@@ -601,18 +613,46 @@ fun HostCloudSyncScreen(
             val obj = raw.payload as? JsonObject ?: return@collect
             val ev = HostAdminEvent.fromJson(obj)
             if (ev is HostAdminEvent.SyncChanged) {
-                sync = ev.state
+                syncState = syncState.onServerSnapshot(ev.state)
             }
         }
     }
 
-    fun mutate(block: suspend () -> HostConfigSyncState) {
+    fun mutateAction(block: suspend () -> HostConfigSyncState) {
         scope.launch {
-            busy = true
+            actionBusy = true
             error = null
-            runCatching { sync = block() }
-                .onFailure { error = it.message }
-            busy = false
+            try {
+                syncMutex.withLock {
+                    runCatching {
+                        val updated = block()
+                        syncState = syncState.onServerSnapshot(updated)
+                    }.onFailure { error = it.message }
+                }
+            } finally {
+                actionBusy = false
+            }
+        }
+    }
+
+    fun mutateToggle(
+        key: String,
+        optimistic: (HostConfigSyncState) -> HostConfigSyncState,
+        block: suspend () -> HostConfigSyncState,
+    ) {
+        val (nextState, token) = syncState.begin(key) { current -> current?.let(optimistic) }
+        syncState = nextState
+        error = null
+        scope.launch {
+            syncMutex.withLock {
+                runCatching {
+                    val updated = block()
+                    syncState = syncState.commit(key, token, updated)
+                }.onFailure { err ->
+                    syncState = syncState.rollback(key, token)
+                    error = err.message
+                }
+            }
         }
     }
 
@@ -628,7 +668,7 @@ fun HostCloudSyncScreen(
             subtitlePlatform = hostUi.platform,
             onBack = onBack,
             trailing = {
-                if (busy || sync?.status == "syncing") {
+                if (actionBusy || sync?.status == "syncing") {
                     Box(modifier = Modifier.size(38.dp), contentAlignment = Alignment.Center) {
                         DotMatrix(size = 14.dp, color = colors.control)
                     }
@@ -636,8 +676,8 @@ fun HostCloudSyncScreen(
                     KettuButton(
                         text = KettuStrings.t("Sync now"),
                         compact = true,
-                        enabled = !busy && sync?.enabled == true && sync?.keyInitialized == true,
-                        onClick = { mutate { host.client.syncNow() } },
+                        enabled = !actionBusy && sync?.enabled == true && sync.keyInitialized,
+                        onClick = { mutateAction { host.client.syncNow() } },
                     )
                 }
             },
@@ -665,8 +705,16 @@ fun HostCloudSyncScreen(
                 item(key = "sync_status") {
                     KettuCard(modifier = Modifier.fillMaxWidth()) {
                         if (st.keyInitialized) {
+                            val onToggleSync: (Boolean) -> Unit = { on ->
+                                mutateToggle(
+                                    key = "syncEnabled",
+                                    optimistic = { cur -> cur.copy(enabled = on) },
+                                ) { host.client.setSyncEnabled(on) }
+                            }
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .kettuSwitchRow(checked = st.enabled, onCheckedChange = onToggleSync),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
@@ -684,8 +732,8 @@ fun HostCloudSyncScreen(
                                 }
                                 KettuSwitch(
                                     checked = st.enabled,
-                                    enabled = !busy,
-                                    onCheckedChange = { on -> mutate { host.client.setSyncEnabled(on) } },
+                                    onCheckedChange = onToggleSync,
+                                    decorative = true,
                                 )
                             }
                             if (!st.error.isNullOrBlank()) {
@@ -712,12 +760,12 @@ fun HostCloudSyncScreen(
                                         text = KettuStrings.t("Transfer key from paired computer"),
                                         icon = KettuIcon.Key,
                                         compact = true,
-                                        enabled = !busy,
+                                        enabled = !actionBusy,
                                         onClick = {
                                             if (st.onlinePeers.size > 1) {
                                                 showPeerPicker = true
                                             } else {
-                                                mutate {
+                                                mutateAction {
                                                     host.client.requestSyncKeyHandoff(st.onlinePeers.firstOrNull()?.hostId).also {
                                                         app.showToast(KettuStrings.t("Key transfer requested"))
                                                     }
@@ -880,7 +928,12 @@ fun HostCloudSyncScreen(
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .clickable(enabled = !busy) { mutate { host.client.setSyncBackend(opt.id) } }
+                                        .clickable {
+                                            mutateToggle(
+                                                key = "syncBackend",
+                                                optimistic = { cur -> cur.copy(backendId = opt.id) },
+                                            ) { host.client.setSyncBackend(opt.id) }
+                                        }
                                         .padding(horizontal = 14.dp, vertical = 12.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -909,8 +962,12 @@ fun HostCloudSyncScreen(
                             title = KettuStrings.t("Auto-trust paired key transfer"),
                             subtitle = KettuStrings.t("Allow already paired computers on your account to request the sync key seamlessly"),
                             checked = st.effectiveAutoTrustHandoff,
-                            enabled = !busy,
-                            onCheckedChange = { on -> mutate { host.client.setSyncAutoTrustHandoff(on) } },
+                            onCheckedChange = { on ->
+                                mutateToggle(
+                                    key = "autoTrustHandoff",
+                                    optimistic = { cur -> cur.copy(autoTrustPairedKeyHandoff = on) },
+                                ) { host.client.setSyncAutoTrustHandoff(on) }
+                            },
                         )
                         Spacer(Modifier.height(10.dp))
                         HostCardDivider(startIndent = 0.dp)
@@ -919,8 +976,12 @@ fun HostCloudSyncScreen(
                             title = KettuStrings.t("Require approval for executable configs"),
                             subtitle = KettuStrings.t("Pause newly synced MCP commands, native plugins, and workflows until reviewed"),
                             checked = st.effectiveRequireExecutableGate,
-                            enabled = !busy,
-                            onCheckedChange = { on -> mutate { host.client.setSyncRequireExecutableGate(on) } },
+                            onCheckedChange = { on ->
+                                mutateToggle(
+                                    key = "requireExecutableGate",
+                                    optimistic = { cur -> cur.copy(requireExecutableGate = on) },
+                                ) { host.client.setSyncRequireExecutableGate(on) }
+                            },
                         )
                     }
                 }
@@ -940,9 +1001,20 @@ fun HostCloudSyncScreen(
                             allCore.forEachIndexed { idx, (key, label) ->
                                 if (idx > 0) HostCardDivider()
                                 val checked = st.coreDomains[key] ?: false
+                                val onToggleDomain: (Boolean) -> Unit = { on ->
+                                    mutateToggle(
+                                        key = "coreDomain:$key",
+                                        optimistic = { cur -> cur.copy(coreDomains = cur.coreDomains + (key to on)) },
+                                    ) { host.client.setSyncDomain(key, on) }
+                                }
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
+                                        .kettuSwitchRow(
+                                            checked = checked,
+                                            enabled = st.enabled,
+                                            onCheckedChange = onToggleDomain,
+                                        )
                                         .padding(horizontal = 14.dp, vertical = 10.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -950,8 +1022,9 @@ fun HostCloudSyncScreen(
                                     Text(text = label, style = KettuType.rowTitle, color = colors.ink, modifier = Modifier.weight(1f))
                                     KettuSwitch(
                                         checked = checked,
-                                        enabled = !busy && st.enabled,
-                                        onCheckedChange = { on -> mutate { host.client.setSyncDomain(key, on) } },
+                                        enabled = st.enabled,
+                                        onCheckedChange = onToggleDomain,
+                                        decorative = true,
                                     )
                                 }
                             }
@@ -971,9 +1044,20 @@ fun HostCloudSyncScreen(
                             allOpt.forEachIndexed { idx, (key, label) ->
                                 if (idx > 0) HostCardDivider()
                                 val checked = st.optionalDomains[key] ?: false
+                                val onToggleOptDomain: (Boolean) -> Unit = { on ->
+                                    mutateToggle(
+                                        key = "optDomain:$key",
+                                        optimistic = { cur -> cur.copy(optionalDomains = cur.optionalDomains + (key to on)) },
+                                    ) { host.client.setSyncDomain(key, on) }
+                                }
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
+                                        .kettuSwitchRow(
+                                            checked = checked,
+                                            enabled = st.enabled,
+                                            onCheckedChange = onToggleOptDomain,
+                                        )
                                         .padding(horizontal = 14.dp, vertical = 10.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -981,8 +1065,9 @@ fun HostCloudSyncScreen(
                                     Text(text = label, style = KettuType.rowTitle, color = colors.ink, modifier = Modifier.weight(1f))
                                     KettuSwitch(
                                         checked = checked,
-                                        enabled = !busy && st.enabled,
-                                        onCheckedChange = { on -> mutate { host.client.setSyncDomain(key, on) } },
+                                        enabled = st.enabled,
+                                        onCheckedChange = onToggleOptDomain,
+                                        decorative = true,
                                     )
                                 }
                             }
@@ -1008,7 +1093,7 @@ fun HostCloudSyncScreen(
                             modifier = Modifier.fillMaxWidth(),
                             onClick = {
                                 showPeerPicker = false
-                                mutate {
+                                mutateAction {
                                     host.client.requestSyncKeyHandoff(peer.hostId).also {
                                         app.showToast(KettuStrings.t("Key transfer requested"))
                                     }

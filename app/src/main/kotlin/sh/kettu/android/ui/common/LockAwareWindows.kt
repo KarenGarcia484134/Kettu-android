@@ -3,10 +3,10 @@ package sh.kettu.android.ui.common
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.Orientation
-import androidx.compose.foundation.gestures.draggable
-import androidx.compose.foundation.gestures.rememberDraggableState
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
@@ -29,6 +29,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -39,13 +40,21 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.dismiss
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.PopupProperties
+import kotlinx.coroutines.launch
+import sh.kettu.android.app.KettuStrings
 import sh.kettu.android.theme.Palette
+import kotlin.math.abs
 
 // Sheets, dialogs and menus are windows of their own, above the lock cover drawn in the content,
 // so the app uses these instead of Material's: each closes once Kettu locks, as a tap outside would,
@@ -68,10 +77,12 @@ private fun DismissWhenLocked(onDismissRequest: () -> Unit) {
 @Composable
 fun KettuSheetDragHandle(modifier: Modifier = Modifier) {
     val colors = Palette.colors
+    val closeLabel = KettuStrings.t("Close")
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .padding(top = 8.dp, bottom = 6.dp),
+            .semantics { contentDescription = closeLabel }
+            .padding(top = 10.dp, bottom = 10.dp),
         contentAlignment = Alignment.Center,
     ) {
         Box(
@@ -84,18 +95,16 @@ fun KettuSheetDragHandle(modifier: Modifier = Modifier) {
 }
 
 /**
- * Computes the top breathing clearance (in dp) applied to every [ModalBottomSheet] so tall sheets
- * stop comfortably below the status bar and display cutout rather than colliding with system icons.
+ * Shared nested-scroll barrier placed inside [ModalBottomSheet] so downward scroll overscroll
+ * and residual downward fling velocity from any scrollable list (`LazyColumn`, `LazyVerticalGrid`,
+ * `verticalScroll`) never propagate up to Material 3's sheet drag-to-dismiss connection.
+ *
+ * - Upward scroll (`available.y < 0`) is left untouched so partially expanded sheets can expand.
+ * - Horizontal scroll/fling (`x`) is left untouched so pagers and horizontal strips work normally.
+ * - Direct vertical drags started on the top drag handle or a non-scrollable header/title row
+ *   still drag and dismiss the sheet via Material 3's sheet draggable.
  */
-internal fun computeSheetTopClearanceDp(statusAndCutoutTopDp: Float): Float =
-    statusAndCutoutTopDp.coerceAtLeast(24f) + 24f
-
-/**
- * Consumes leftover downward vertical nested scroll and fling from scrollable children so reaching
- * the top edge or flinging downward inside a [ModalBottomSheet] never drags or accidentally
- * dismisses the sheet, while letting upward pull at the bottom edge reach Android overscroll.
- */
-internal object BlockSheetDragNestedScrollConnection : NestedScrollConnection {
+internal object SheetScrollDismissBarrier : NestedScrollConnection {
     override fun onPostScroll(
         consumed: Offset,
         available: Offset,
@@ -108,22 +117,72 @@ internal object BlockSheetDragNestedScrollConnection : NestedScrollConnection {
     ): Velocity = if (available.y > 0f) Velocity(0f, available.y) else Velocity.Zero
 }
 
-/**
- * Keeps vertical drags and downward nested-scroll overscroll/flings inside this sheet from
- * dragging or accidentally closing an enclosing [ModalBottomSheet], while leaving child vertical
- * scrolling, bottom overscroll, horizontal scrolling, clicks, scrim tap, close buttons, and Back
- * navigation unaffected.
- */
-@Composable
-internal fun Modifier.blockBottomSheetDrag(): Modifier {
-    val noopDragState = rememberDraggableState { /* Absorb vertical drags on non-scrollable regions */ }
-    return this
-        .nestedScroll(BlockSheetDragNestedScrollConnection)
-        .draggable(
-            state = noopDragState,
-            orientation = Orientation.Vertical,
-        )
+internal enum class SheetBodyDragDecision {
+    UNDECIDED,
+    CONSUME_VERTICAL,
+    RELEASE_HORIZONTAL,
 }
+
+internal fun decideSheetBodyDrag(
+    totalDx: Float,
+    totalDy: Float,
+    touchSlop: Float,
+): SheetBodyDragDecision {
+    val absX = abs(totalDx)
+    val absY = abs(totalDy)
+    return when {
+        absY >= touchSlop && absY >= absX -> SheetBodyDragDecision.CONSUME_VERTICAL
+        absX >= touchSlop && absX > absY -> SheetBodyDragDecision.RELEASE_HORIZONTAL
+        else -> SheetBodyDragDecision.UNDECIDED
+    }
+}
+
+/**
+ * Protects a bottom sheet's list/body container so vertical drags or flings started inside it
+ * never drag or dismiss the enclosing [ModalBottomSheet] — even when the list is short, empty,
+ * or loading and exposes non-scrollable space below the items.
+ *
+ * Descendant scrollables (`LazyColumn`, `verticalScroll`, `horizontalScroll`) run first in
+ * [PointerEventPass.Main] and continue scrolling normally; taps, clicks, long-presses, and
+ * horizontal drags are never consumed. Only dragging from the sheet's top drag handle or header
+ * dismisses the sheet.
+ */
+fun Modifier.sheetProtectedBody(): Modifier = this
+    .nestedScroll(SheetScrollDismissBarrier)
+    .pointerInput(Unit) {
+        val touchSlop = viewConfiguration.touchSlop
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false)
+            var lockedVertical = false
+            while (true) {
+                val event = awaitPointerEvent(PointerEventPass.Main)
+                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                if (!change.pressed) break
+                if (change.isConsumed) {
+                    // A descendant (scrollable list, slider, text selection) already claimed it.
+                    break
+                }
+                if (!lockedVertical) {
+                    val total = change.position - down.position
+                    when (decideSheetBodyDrag(total.x, total.y, touchSlop)) {
+                        SheetBodyDragDecision.CONSUME_VERTICAL -> lockedVertical = true
+                        SheetBodyDragDecision.RELEASE_HORIZONTAL -> break
+                        SheetBodyDragDecision.UNDECIDED -> Unit
+                    }
+                }
+                if (lockedVertical) {
+                    change.consume()
+                }
+            }
+        }
+    }
+
+/**
+ * Computes the top breathing clearance (in dp) applied to every [ModalBottomSheet] so tall sheets
+ * stop comfortably below the status bar and display cutout rather than colliding with system icons.
+ */
+internal fun computeSheetTopClearanceDp(statusAndCutoutTopDp: Float): Float =
+    statusAndCutoutTopDp.coerceAtLeast(24f) + 24f
 
 /** Kettu-styled [androidx.compose.material3.ModalBottomSheet], closed while Kettu is locked. */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -147,6 +206,9 @@ fun ModalBottomSheet(
         DismissWhenLocked(onDismissRequest)
         return
     }
+    val scope = rememberCoroutineScope()
+    val latestDismiss by rememberUpdatedState(onDismissRequest)
+    val closeLabel = KettuStrings.t("Close")
     val statusAndCutoutTop = WindowInsets.statusBars
         .union(WindowInsets.displayCutout)
         .asPaddingValues()
@@ -165,8 +227,29 @@ fun ModalBottomSheet(
         dragHandle = dragHandle,
         contentWindowInsets = contentWindowInsets,
         properties = properties,
-        content = content,
-    )
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f, fill = false)
+                .nestedScroll(SheetScrollDismissBarrier)
+                .then(
+                    if (dragHandle == null) {
+                        Modifier.semantics {
+                            dismiss(label = closeLabel) {
+                                scope.launch { sheetState.hide() }.invokeOnCompletion {
+                                    if (!sheetState.isVisible) latestDismiss()
+                                }
+                                true
+                            }
+                        }
+                    } else {
+                        Modifier
+                    },
+                ),
+            content = content,
+        )
+    }
 }
 
 /** Kettu-styled [androidx.compose.material3.AlertDialog], closed while Kettu is locked. */

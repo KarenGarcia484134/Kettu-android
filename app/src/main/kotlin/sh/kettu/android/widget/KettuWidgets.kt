@@ -47,24 +47,38 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import sh.kettu.android.app.KettuStrings
 import sh.kettu.android.app.MainActivity
+import sh.kettu.android.system.AppLockController
 import sh.kettu.android.system.AppShortcutsController
+import sh.kettu.android.system.CachedPendingApproval
 import sh.kettu.android.system.KettuNotificationManager
+import sh.kettu.android.system.LivePendingApproval
 import sh.kettu.android.system.LiveUpdatesController
 import sh.kettu.android.system.NotificationActionReceiver
 import sh.kettu.android.system.NotificationReplySupport
 import sh.kettu.android.system.PendingWidgetApprovalCache
+import sh.kettu.android.system.loadedPermissions
+import sh.kettu.android.ui.requests.buildPermissionRequestPresentation
+import sh.kettu.android.ui.requests.requestHeadline
+import sh.kettu.android.ui.requests.visualTextUnits
 import sh.kettu.kit.model.AgentStatus
 import sh.kettu.kit.model.CardWindow
+import sh.kettu.kit.model.PermissionKind
+import sh.kettu.kit.model.PermissionRisk
 import sh.kettu.kit.model.PlanLimit
 import sh.kettu.kit.model.PlanLimitDisplayMode
 import sh.kettu.kit.model.PlanLimitLevel
+import sh.kettu.kit.model.ThreadRequest
 import sh.kettu.kit.model.WidgetWindowResolver
 import sh.kettu.kit.model.WidgetWindowSelection
+import sh.kettu.kit.model.planSummary
+import sh.kettu.kit.model.resolvePermissionRisk
 import sh.kettu.kit.model.widgetBriefLabel
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import kotlin.math.max
+import sh.kettu.android.ui.requests.saysRequestWhole
+import sh.kettu.android.ui.requests.visibleRequestLine
 
 /** Lightweight on-disk snapshot powering the Plan Limits and Overview Glance widgets. */
 @Serializable
@@ -113,6 +127,7 @@ data class WidgetSessionItem(
     val allowOptionId: String? = null,
     val isDestructive: Boolean = false,
     val requireBiometricForAllow: Boolean = false,
+    val redacted: Boolean = false,
 )
 
 /** Severity classification across an account's visible quota windows. */
@@ -148,6 +163,8 @@ data class WidgetLimitCardPresentation(
     val severity: WidgetLimitSeverity,
     val showsHighBadge: Boolean,
     val isReached: Boolean,
+    /** The fullest of the plan's independent pools, which the primary percentages are of; null otherwise. */
+    val leadPool: String? = null,
 )
 
 /** Resolved quick-action capabilities for a waiting row in [SessionsWidget] or [OverviewWidget]. */
@@ -157,12 +174,14 @@ internal data class WidgetSessionApproval(
     val summary: String,
     val isDestructive: Boolean,
     val requireBiometricForAllow: Boolean,
+    val redacted: Boolean = false,
 ) {
     val canQuickDeny: Boolean
         get() = !requestId.isNullOrBlank()
 
     val canQuickAllowOnce: Boolean
-        get() = !isDestructive && !requireBiometricForAllow && !requestId.isNullOrBlank() && !allowOptionId.isNullOrBlank()
+        get() = !isDestructive && !requireBiometricForAllow && !redacted &&
+            !requestId.isNullOrBlank() && !allowOptionId.isNullOrBlank()
 }
 
 /** Adaptive light/dark semantic color tokens for Home Screen Glance widgets (Kettu blue `#3C85E9` / `#4D8DFF`). */
@@ -209,6 +228,42 @@ internal fun resolveWidgetLimitCard(
     }
     val tier = account.plan.trim().takeIf { it.isNotEmpty() }
     val selection = account.selectedWindowId?.let { WidgetWindowSelection.fromId(it) }
+
+    val summary = if (selection == null) account.limits.planSummary(nowMs) else null
+    if (summary != null && summary.pools.size > 1) {
+        // Independent pools get a ring and a row each, by the same rule as the Overview.
+        val rows = summary.pools.map { pool ->
+            val used = if (pool.window.reached) 100 else pool.window.percent.coerceIn(0, 100)
+            WidgetWindowDetailRow(
+                label = pool.name.orEmpty(),
+                usedPercent = used,
+                shownPercent = mode.shownPercent(used),
+                level = pool.window.level,
+                resetText = pool.window.limit.resetsAt
+                    ?.let { formatWidgetResetShort(it.toLong(), nowMs.toLong()) }.orEmpty(),
+            )
+        }
+        val lead = rows.first()
+        return WidgetLimitCardPresentation(
+            title = shortTitle,
+            tier = tier,
+            scopedLabel = null,
+            hostId = account.hostId,
+            isDual = false,
+            rings = rows.map { WidgetRingSpec(it.usedPercent, it.shownPercent, it.level) },
+            detailRows = rows,
+            primaryShownPercent = lead.shownPercent,
+            primaryUsedPercent = lead.usedPercent,
+            severity = when (lead.level) {
+                PlanLimitLevel.BAD -> WidgetLimitSeverity.BAD
+                PlanLimitLevel.WARN -> WidgetLimitSeverity.WARN
+                PlanLimitLevel.OK -> WidgetLimitSeverity.NORMAL
+            },
+            showsHighBadge = lead.usedPercent >= WidgetWindowResolver.HIGH_USAGE_THRESHOLD_PERCENT,
+            isReached = summary.usedUp,
+            leadPool = lead.label,
+        )
+    }
 
     if (account.limits.isNotEmpty()) {
         val resolved = WidgetWindowResolver.resolve(account.limits, selection, nowMs)
@@ -306,7 +361,78 @@ internal fun resolveWidgetLimitCard(
     )
 }
 
-internal fun resolveWidgetSessionApproval(item: WidgetSessionItem): WidgetSessionApproval {
+/** The request a widget row stands for, with the text and the option of that same request. */
+internal data class WidgetRequest(
+    val requestId: String?,
+    val allowOptionId: String?,
+    val summary: String,
+    val isDestructive: Boolean,
+)
+
+/**
+ * Picks what a widget row shows and offers for a waiting session: the notice's request, else the
+ * first permission loaded, else the one kept from before. The loaded request decides over the
+ * notice, and Allow once is offered only where the line says all it allows.
+ */
+internal fun resolveWidgetRequest(
+    live: LivePendingApproval?,
+    waiting: List<ThreadRequest>,
+    cached: CachedPendingApproval?,
+    fallbackSummary: String,
+): WidgetRequest {
+    val permissions = loadedPermissions(waiting)
+    val liveId = live?.requestId
+    val loaded = if (liveId != null) {
+        permissions.firstOrNull { it.permission.requestId == liveId }
+    } else {
+        permissions.firstOrNull()
+    }
+    val destructive = live?.isDestructive == true ||
+        cached?.isDestructive == true ||
+        loaded?.let { resolvePermissionRisk(it.permission, it.tool.toolKind) } == PermissionRisk.DESTRUCTIVE
+    if (loaded != null) {
+        val presentation = buildPermissionRequestPresentation(loaded)
+        return WidgetRequest(
+            requestId = loaded.permission.requestId,
+            // For a Bot's work session only the computer's own offer counts.
+            allowOptionId = (
+                if (loaded in waiting) {
+                    loaded.permission.options.firstOrNull { it.kind == PermissionKind.ALLOW_ONCE }?.id
+                } else {
+                    live?.allowOnce?.optionId
+                }
+                )
+                ?.takeIf { !destructive && presentation.offersAllowOnce },
+            summary = presentation.headline,
+            isDestructive = destructive,
+        )
+    }
+    val kept = cached?.takeIf { liveId == null || it.requestId == liveId }
+    val liveSummary = live?.summary?.takeIf { it.isNotBlank() }
+    return WidgetRequest(
+        requestId = liveId ?: kept?.requestId,
+        allowOptionId = when {
+            destructive -> null
+            live != null -> live.allowOnce?.optionId.takeIf { liveSummary != null }
+            waiting.isEmpty() -> kept?.allowOptionId.takeIf { !kept?.summary.isNullOrBlank() }
+            else -> null
+        },
+        summary = liveSummary
+            ?: waiting.firstOrNull()?.let { requestHeadline(it) }?.takeIf { it.isNotBlank() }
+            ?: kept?.summary?.takeIf { it.isNotBlank() }
+            ?: fallbackSummary,
+        isDestructive = destructive,
+    )
+}
+
+/** About two lines of the narrowest widget, beside its button. */
+private const val WIDGET_SUMMARY_MAX_UNITS = 40
+
+internal fun resolveWidgetSessionApproval(
+    item: WidgetSessionItem,
+    externalAllowRequiresUnlock: Boolean = false,
+    showLockScreenDetails: Boolean = true,
+): WidgetSessionApproval {
     val cached = if (item.hostId.isNotBlank() && item.sessionId.isNotBlank() && !item.isTask) {
         PendingWidgetApprovalCache.get(item.hostId, item.sessionId)
     } else {
@@ -314,15 +440,32 @@ internal fun resolveWidgetSessionApproval(item: WidgetSessionItem): WidgetSessio
     }
     val reqId = item.requestId?.takeIf { it.isNotBlank() } ?: cached?.requestId
     val destructive = item.isDestructive || cached?.isDestructive == true
-    val biometric = item.requireBiometricForAllow || cached?.requireBiometricForAllow == true
-    val allowOpt = if (destructive) null else (item.allowOptionId?.takeIf { it.isNotBlank() } ?: cached?.allowOptionId)
-    val summary = item.summary.takeIf { it.isNotBlank() } ?: cached?.summary.orEmpty()
+    val biometric = item.requireBiometricForAllow || externalAllowRequiresUnlock || cached?.requireBiometricForAllow == true
+    val redacted = item.redacted || !showLockScreenDetails
+    if (redacted) {
+        return WidgetSessionApproval(
+            requestId = reqId,
+            allowOptionId = null,
+            summary = KettuStrings.t("Waiting for your answer"),
+            isDestructive = destructive,
+            requireBiometricForAllow = biometric,
+            redacted = true,
+        )
+    }
+    // The row's own request decides; the kept one stands in only for a row that has none.
+    val fromRow = !item.requestId.isNullOrBlank()
+    val summary = if (fromRow) item.summary else cached?.summary?.takeIf { it.isNotBlank() } ?: item.summary
+    val allowOpt = (if (fromRow) item.allowOptionId else cached?.allowOptionId)
+        ?.takeIf { it.isNotBlank() && !destructive && !biometric }
+        // A line the widget would cut is opened, not allowed.
+        ?.takeIf { saysRequestWhole(summary) && visualTextUnits(summary) <= WIDGET_SUMMARY_MAX_UNITS }
     return WidgetSessionApproval(
         requestId = reqId,
         allowOptionId = allowOpt,
-        summary = summary,
+        summary = visibleRequestLine(summary),
         isDestructive = destructive,
         requireBiometricForAllow = biometric,
+        redacted = false,
     )
 }
 
@@ -728,38 +871,50 @@ private suspend fun GlanceAppWidgetReceiver.updateInstances(context: Context) {
 }
 
 private fun usageIntent(context: Context, hostId: String?): Intent =
-    Intent(context, MainActivity::class.java).apply {
-        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        putExtra(MainActivity.EXTRA_OPEN_USAGE_HOST_ID, hostId.orEmpty())
-    }
+    sh.kettu.android.system.InternalIntentAuth.sign(
+        context,
+        Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(MainActivity.EXTRA_OPEN_USAGE_HOST_ID, hostId.orEmpty())
+        },
+    )
 
 private fun overviewIntent(context: Context): Intent =
-    Intent(context, MainActivity::class.java).apply {
-        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        putExtra(LiveUpdatesController.EXTRA_OPEN_OVERVIEW, true)
-    }
+    sh.kettu.android.system.InternalIntentAuth.sign(
+        context,
+        Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(LiveUpdatesController.EXTRA_OPEN_OVERVIEW, true)
+        },
+    )
 
 private fun newSessionIntent(context: Context, hostId: String? = null): Intent =
-    Intent(context, MainActivity::class.java).apply {
-        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        putExtra(MainActivity.EXTRA_OPEN_NEW_SESSION, true)
-        if (!hostId.isNullOrBlank()) {
-            putExtra(KettuNotificationManager.EXTRA_HOST_ID, hostId)
-        }
-    }
+    sh.kettu.android.system.InternalIntentAuth.sign(
+        context,
+        Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(MainActivity.EXTRA_OPEN_NEW_SESSION, true)
+            if (!hostId.isNullOrBlank()) {
+                putExtra(KettuNotificationManager.EXTRA_HOST_ID, hostId)
+            }
+        },
+    )
 
 private fun sessionOrTaskIntent(context: Context, item: WidgetSessionItem): Intent =
-    Intent(context, MainActivity::class.java).apply {
-        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        if (item.hostId.isNotBlank() && item.sessionId.isNotBlank()) {
-            putExtra(KettuNotificationManager.EXTRA_HOST_ID, item.hostId)
-            if (item.isTask) {
-                putExtra(MainActivity.EXTRA_TASK_ID, item.sessionId)
-            } else {
-                putExtra(KettuNotificationManager.EXTRA_SESSION_ID, item.sessionId)
+    sh.kettu.android.system.InternalIntentAuth.sign(
+        context,
+        Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            if (item.hostId.isNotBlank() && item.sessionId.isNotBlank()) {
+                putExtra(KettuNotificationManager.EXTRA_HOST_ID, item.hostId)
+                if (item.isTask) {
+                    putExtra(MainActivity.EXTRA_TASK_ID, item.sessionId)
+                } else {
+                    putExtra(KettuNotificationManager.EXTRA_SESSION_ID, item.sessionId)
+                }
             }
-        }
-    }
+        },
+    )
 
 private fun quickApprovalBroadcastIntent(
     context: Context,
@@ -994,7 +1149,8 @@ private fun PlanLimitsWidgetContent(snapshot: WidgetPlanSnapshot) {
                 ) {
                     Image(
                         provider = ImageProvider(ringBitmap),
-                        contentDescription = "${card.title} ${card.primaryShownPercent}%",
+                        contentDescription = listOfNotNull(card.title, card.leadPool, "${card.primaryShownPercent}%")
+                            .joinToString(" "),
                         modifier = GlanceModifier.size(38.dp),
                     )
                     Spacer(GlanceModifier.width(9.dp))
@@ -1043,21 +1199,29 @@ private fun PlanLimitsWidgetContent(snapshot: WidgetPlanSnapshot) {
                                 modifier = GlanceModifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Text(
-                                    text = detail.label,
-                                    style = TextStyle(fontSize = 11.sp, color = WidgetPalette.ink3),
-                                    maxLines = 1,
-                                )
+                                val label = @Composable {
+                                    Text(
+                                        text = detail.label,
+                                        style = TextStyle(fontSize = 11.sp, color = WidgetPalette.ink3),
+                                        maxLines = 1,
+                                    )
+                                }
+                                val percent = @Composable {
+                                    Text(
+                                        text = "${detail.shownPercent}%",
+                                        style = TextStyle(
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = levelColorProvider(detail.level),
+                                        ),
+                                        maxLines = 1,
+                                    )
+                                }
+                                // A pool's name can fill the small size, so its percentage comes first.
+                                val percentFirst = card.leadPool != null
+                                if (percentFirst) percent() else label()
                                 Spacer(GlanceModifier.width(5.dp))
-                                Text(
-                                    text = "${detail.shownPercent}%",
-                                    style = TextStyle(
-                                        fontSize = 11.5.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = levelColorProvider(detail.level),
-                                    ),
-                                    maxLines = 1,
-                                )
+                                if (percentFirst) label() else percent()
                                 if (detail.resetText.isNotBlank()) {
                                     Spacer(GlanceModifier.width(6.dp))
                                     Text(
@@ -1083,14 +1247,24 @@ class PlanLimitsWidgetReceiver : GlanceAppWidgetReceiver() {
 class SessionsWidget : GlanceAppWidget() {
     override suspend fun provideGlance(context: Context, id: GlanceId) {
         val snapshot = WidgetSnapshotStore.readSessions(context)
+        val externalAllowRequiresUnlock = AppLockController.requiresUnlockToAllowExternally(context)
+        val showLockScreenDetails = KettuNotificationManager.readsLockScreenDetails(context)
         provideContent {
-            SessionsWidgetContent(snapshot)
+            SessionsWidgetContent(
+                snapshot = snapshot,
+                externalAllowRequiresUnlock = externalAllowRequiresUnlock,
+                showLockScreenDetails = showLockScreenDetails,
+            )
         }
     }
 }
 
 @Composable
-private fun SessionsWidgetContent(snapshot: WidgetSessionsSnapshot) {
+private fun SessionsWidgetContent(
+    snapshot: WidgetSessionsSnapshot,
+    externalAllowRequiresUnlock: Boolean = false,
+    showLockScreenDetails: Boolean = true,
+) {
     val context = LocalContext.current
     Column(
         modifier = GlanceModifier
@@ -1134,7 +1308,12 @@ private fun SessionsWidgetContent(snapshot: WidgetSessionsSnapshot) {
         } else {
             val lead = snapshot.topSessions.first()
             if (lead.waiting) {
-                WaitingLeadCard(context = context, item = lead)
+                WaitingLeadCard(
+                    context = context,
+                    item = lead,
+                    externalAllowRequiresUnlock = externalAllowRequiresUnlock,
+                    showLockScreenDetails = showLockScreenDetails,
+                )
                 snapshot.topSessions.drop(1).take(1).forEach { secondary ->
                     Spacer(GlanceModifier.height(6.dp))
                     CompactSessionRow(context = context, item = secondary)
@@ -1153,8 +1332,14 @@ private fun SessionsWidgetContent(snapshot: WidgetSessionsSnapshot) {
 private fun WaitingLeadCard(
     context: Context,
     item: WidgetSessionItem,
+    externalAllowRequiresUnlock: Boolean = false,
+    showLockScreenDetails: Boolean = true,
 ) {
-    val approval = resolveWidgetSessionApproval(item)
+    val approval = resolveWidgetSessionApproval(
+        item = item,
+        externalAllowRequiresUnlock = externalAllowRequiresUnlock,
+        showLockScreenDetails = showLockScreenDetails,
+    )
     Column(
         modifier = GlanceModifier
             .fillMaxWidth()
@@ -1191,7 +1376,7 @@ private fun WaitingLeadCard(
             Text(
                 text = approval.summary,
                 style = TextStyle(fontSize = 11.sp, color = WidgetPalette.ink2),
-                maxLines = 1,
+                maxLines = if (approval.canQuickAllowOnce) 2 else 1,
             )
         }
         Spacer(GlanceModifier.height(7.dp))
@@ -1358,8 +1543,15 @@ class OverviewWidget : GlanceAppWidget() {
     override suspend fun provideGlance(context: Context, id: GlanceId) {
         val sessions = WidgetSnapshotStore.readSessions(context)
         val plan = WidgetSnapshotStore.readPlan(context)
+        val externalAllowRequiresUnlock = AppLockController.requiresUnlockToAllowExternally(context)
+        val showLockScreenDetails = KettuNotificationManager.readsLockScreenDetails(context)
         provideContent {
-            OverviewWidgetContent(sessions = sessions, plan = plan)
+            OverviewWidgetContent(
+                sessions = sessions,
+                plan = plan,
+                externalAllowRequiresUnlock = externalAllowRequiresUnlock,
+                showLockScreenDetails = showLockScreenDetails,
+            )
         }
     }
 }
@@ -1368,6 +1560,8 @@ class OverviewWidget : GlanceAppWidget() {
 private fun OverviewWidgetContent(
     sessions: WidgetSessionsSnapshot,
     plan: WidgetPlanSnapshot,
+    externalAllowRequiresUnlock: Boolean = false,
+    showLockScreenDetails: Boolean = true,
 ) {
     val context = LocalContext.current
     val isDark = context.isNightTheme()
@@ -1388,7 +1582,15 @@ private fun OverviewWidgetContent(
         Spacer(GlanceModifier.height(8.dp))
 
         if (lead != null) {
-            val approval = if (lead.waiting) resolveWidgetSessionApproval(lead) else null
+            val approval = if (lead.waiting) {
+                resolveWidgetSessionApproval(
+                    item = lead,
+                    externalAllowRequiresUnlock = externalAllowRequiresUnlock,
+                    showLockScreenDetails = showLockScreenDetails,
+                )
+            } else {
+                null
+            }
             Row(
                 modifier = GlanceModifier
                     .fillMaxWidth()
@@ -1413,7 +1615,7 @@ private fun OverviewWidgetContent(
                         Text(
                             text = detailLine,
                             style = TextStyle(fontSize = 10.5.sp, color = WidgetPalette.ink3),
-                            maxLines = 1,
+                            maxLines = if (approval?.canQuickAllowOnce == true) 2 else 1,
                         )
                     }
                 }
@@ -1511,7 +1713,7 @@ private fun OverviewWidgetContent(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
-                                text = card.title,
+                                text = card.leadPool ?: card.title,
                                 style = TextStyle(fontSize = 10.5.sp, color = WidgetPalette.ink2),
                                 maxLines = 1,
                                 modifier = GlanceModifier.defaultWeight(),
@@ -1529,7 +1731,8 @@ private fun OverviewWidgetContent(
                         Spacer(GlanceModifier.height(3.dp))
                         Image(
                             provider = ImageProvider(barBitmap),
-                            contentDescription = "${card.title} ${card.primaryShownPercent}%",
+                            contentDescription = listOfNotNull(card.title, card.leadPool, "${card.primaryShownPercent}%")
+                                .joinToString(" "),
                             modifier = GlanceModifier.fillMaxWidth().height(5.dp),
                         )
                     }

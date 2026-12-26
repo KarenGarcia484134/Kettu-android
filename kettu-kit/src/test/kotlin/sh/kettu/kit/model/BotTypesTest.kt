@@ -6,6 +6,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.encodeToJsonElement
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
@@ -101,6 +102,35 @@ class BotTypesTest {
             BotAvatar.Preset(BotAvatarPreset.Other("phoenix"), BotAvatarPalette.FOX),
             unknown,
         )
+    }
+
+    @Test
+    fun `a pack avatar names its still image and keeps every field`() {
+        val payload = """{"kind":"pack","packId":"linecraft","avatarId":"bot-head","mode":"tinted","palette":"sage",
+            "file":"idle-1a2b.svg","stateFiles":{"working":"working-3c4d.svg"},"rigFile":"rig.json","rigAssets":["eye.png"]}"""
+        val avatar = ModelJson.decodeFromString<BotAvatar>(payload)
+        assertEquals("idle-1a2b.svg", avatar.imageFile)
+        assertEquals(BotAvatarPalette.SAGE, (avatar as BotAvatar.Pack).tilePalette)
+        assertEquals(ModelJson.parseToJsonElement(payload), ModelJson.encodeToJsonElement<BotAvatar>(avatar))
+
+        val fullBleed = ModelJson.decodeFromString<BotAvatar>(
+            """{"kind":"pack","mode":"fullBleed","palette":"sage","file":"","stateFiles":{"idle":"still.png"}}""",
+        )
+        assertEquals("still.png", fullBleed.imageFile)
+        assertEquals(BotAvatarPalette.SLATE, (fullBleed as BotAvatar.Pack).tilePalette)
+        assertNull(ModelJson.decodeFromString<BotAvatar>("""{"kind":"pack"}""").imageFile)
+    }
+
+    @Test
+    fun `an avatar kind from a newer computer keeps the Bot and its fields`() {
+        val payload = """{"kind":"hologram","file":"beam.bin","depth":3}"""
+        val bot = ModelJson.decodeFromString<BotView>(
+            """{"id":"bot-1","name":"Scout","handle":"scout","avatar":$payload}""",
+        )
+        assertEquals("Scout", bot.name)
+        assertTrue(bot.avatar is BotAvatar.Unknown)
+        assertNull(bot.avatar.imageFile)
+        assertEquals(ModelJson.parseToJsonElement(payload), ModelJson.encodeToJsonElement(bot.avatar))
     }
 
     @Test

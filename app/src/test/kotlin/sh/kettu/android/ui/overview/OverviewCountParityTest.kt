@@ -34,6 +34,7 @@ import sh.kettu.kit.model.SessionOrigin
 import sh.kettu.kit.model.SessionOutputs
 import sh.kettu.kit.model.SessionStatus
 import sh.kettu.kit.model.SessionSummary
+import sh.kettu.kit.model.StillRunning
 import sh.kettu.kit.model.TaskStatus
 import sh.kettu.kit.model.TaskSummary
 import sh.kettu.kit.remote.KnownHost
@@ -144,6 +145,31 @@ class OverviewCountParityTest {
     // ------------------------------------------------------------------------
     // 1. Artifact-only deliverable parity between badge count and OverviewScreen
     // ------------------------------------------------------------------------
+
+    @Test
+    fun `a reply with background tasks left is neither running nor ready`() {
+        val host = testHost(name = "Work", keyByte = 1)
+        val replied = sessionSummary(id = "s", updatedAt = BASE_NOW_MS - 1_000.0)
+            .copy(stillRunning = StillRunning(commands = 1, subagents = 1))
+        val state = hostState(host, sessions = listOf(replied))
+        val subagent = sessionSummary(id = "sub", updatedAt = BASE_NOW_MS.toDouble(), status = SessionStatus.RUNNING)
+        val node = HomeNode(host = host, hostState = state, session = replied, subagents = listOf(subagent))
+        assertFalse(node.running)
+        assertTrue(node.waitsOnBackground)
+        assertEquals(0, state.runningCount)
+        assertEquals(OverviewBucket.Background, classifyOverviewBucket(node, null, BASE_NOW_MS))
+        val jobs = buildOverviewLiveJobs(listOf(host to state), emptyMap())
+        assertEquals(listOf(OverviewLiveJobState.Background), jobs.map { it.state })
+        assertEquals(0, runningLiveJobs(jobs).size)
+
+        val done = HomeNode(host = host, hostState = state, session = replied.copy(stillRunning = StillRunning()))
+        assertFalse(done.waitsOnBackground)
+        assertEquals(OverviewBucket.Ready, classifyOverviewBucket(done, null, BASE_NOW_MS))
+
+        // Nothing changes for a computer that does not tell.
+        val old = HomeNode(host = host, hostState = state, session = replied.copy(stillRunning = null))
+        assertEquals(OverviewBucket.Ready, classifyOverviewBucket(old, null, BASE_NOW_MS))
+    }
 
     @Test
     fun `old session with cached artifact counts as Ready in both badge and Overview bucket`() {

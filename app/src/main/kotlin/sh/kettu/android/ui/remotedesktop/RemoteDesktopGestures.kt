@@ -70,7 +70,7 @@ internal fun computeLetterboxRect(
  * Full-surface pointer gesture processor supporting both Trackpad and Direct Touch modes:
  *
  * - **Trackpad mode**:
- *   - 1-finger drag: nonlinear accelerated `mouseMoveRel` + edge-follow viewport pan when zoomed.
+ *   - 1-finger drag: accelerated `mouseMove` + edge-follow viewport pan when zoomed.
  *   - Single tap: left click (with active sticky modifiers).
  *   - Double tap: double click.
  *   - Double tap & hold drag: left-button press + drag + release.
@@ -91,7 +91,6 @@ internal suspend fun PointerInputScope.detectRemoteDesktopGestures(
     getViewport: () -> TrackpadViewportState,
     setViewport: (TrackpadViewportState) -> Unit,
     getVideoRect: () -> VideoCanvasRect,
-    getDesktopSize: () -> Pair<Int, Int>,
     getActiveModifiers: () -> List<RemoteDesktopModifier>,
     onConsumeOneShotModifiers: () -> Unit,
     onSendInput: (RemoteDesktopInputEvent) -> Unit,
@@ -103,6 +102,24 @@ internal suspend fun PointerInputScope.detectRemoteDesktopGestures(
     val doubleTapWindowMs = 240L
     val singleTapCommitDelayMs = 190L
     val longPressTimeoutMs = 420L
+
+    // On the trackpad a button goes where the phone shows the pointer, not to wherever it is there.
+    fun trackpadButton(
+        button: RemoteDesktopMouseButton,
+        action: RemoteDesktopMouseAction,
+        modifiers: List<RemoteDesktopModifier> = emptyList(),
+    ) {
+        val pointer = getViewport()
+        onSendInput(
+            RemoteDesktopInputEvent.MouseButton(
+                button = button,
+                action = action,
+                x = pointer.cursorX.toDouble(),
+                y = pointer.cursorY.toDouble(),
+                modifiers = modifiers,
+            ),
+        )
+    }
 
     var lastTapTimeMs = 0L
     var lastTapPosition = Offset.Zero
@@ -184,12 +201,7 @@ internal suspend fun PointerInputScope.detectRemoteDesktopGestures(
                                 ),
                             )
                         } else {
-                            onSendInput(
-                                RemoteDesktopInputEvent.MouseButton(
-                                    button = RemoteDesktopMouseButton.LEFT,
-                                    action = RemoteDesktopMouseAction.UP,
-                                ),
-                            )
+                            trackpadButton(RemoteDesktopMouseButton.LEFT, RemoteDesktopMouseAction.UP)
                         }
                         buttonHeldDown = false
                         onSetLocalDragging(false)
@@ -205,13 +217,7 @@ internal suspend fun PointerInputScope.detectRemoteDesktopGestures(
                             if (canControl) {
                                 onHapticTick()
                                 val mods = getActiveModifiers()
-                                onSendInput(
-                                    RemoteDesktopInputEvent.MouseButton(
-                                        button = RemoteDesktopMouseButton.RIGHT,
-                                        action = RemoteDesktopMouseAction.CLICK,
-                                        modifiers = mods,
-                                    ),
-                                )
+                                trackpadButton(RemoteDesktopMouseButton.RIGHT, RemoteDesktopMouseAction.CLICK, mods)
                                 if (mods.isNotEmpty()) onConsumeOneShotModifiers()
                             } else {
                                 onReadOnlyTouchAttempt()
@@ -247,13 +253,7 @@ internal suspend fun PointerInputScope.detectRemoteDesktopGestures(
                                     ),
                                 )
                             } else {
-                                onSendInput(
-                                    RemoteDesktopInputEvent.MouseButton(
-                                        button = RemoteDesktopMouseButton.LEFT,
-                                        action = RemoteDesktopMouseAction.DOUBLE_CLICK,
-                                        modifiers = mods,
-                                    ),
-                                )
+                                trackpadButton(RemoteDesktopMouseButton.LEFT, RemoteDesktopMouseAction.DOUBLE_CLICK, mods)
                             }
                             if (mods.isNotEmpty()) onConsumeOneShotModifiers()
                         } else {
@@ -287,13 +287,7 @@ internal suspend fun PointerInputScope.detectRemoteDesktopGestures(
                                         ),
                                     )
                                 } else {
-                                    onSendInput(
-                                        RemoteDesktopInputEvent.MouseButton(
-                                            button = RemoteDesktopMouseButton.LEFT,
-                                            action = RemoteDesktopMouseAction.CLICK,
-                                            modifiers = capturedMods,
-                                        ),
-                                    )
+                                    trackpadButton(RemoteDesktopMouseButton.LEFT, RemoteDesktopMouseAction.CLICK, capturedMods)
                                 }
                                 if (capturedMods.isNotEmpty()) onConsumeOneShotModifiers()
                             }
@@ -318,12 +312,7 @@ internal suspend fun PointerInputScope.detectRemoteDesktopGestures(
                         prevTwoCentroid = centroid
                         prevTwoSpan = span.coerceAtLeast(1f)
                         if (buttonHeldDown) {
-                            onSendInput(
-                                RemoteDesktopInputEvent.MouseButton(
-                                    button = RemoteDesktopMouseButton.LEFT,
-                                    action = RemoteDesktopMouseAction.UP,
-                                ),
-                            )
+                            trackpadButton(RemoteDesktopMouseButton.LEFT, RemoteDesktopMouseAction.UP)
                             buttonHeldDown = false
                         }
                         onSetLocalDragging(false)
@@ -359,6 +348,8 @@ internal suspend fun PointerInputScope.detectRemoteDesktopGestures(
                                     RemoteDesktopInputEvent.Wheel(
                                         deltaX = (panDelta.x * 0.75).toDouble(),
                                         deltaY = (panDelta.y * 0.95).toDouble(),
+                                        x = getViewport().cursorX.toDouble(),
+                                        y = getViewport().cursorY.toDouble(),
                                     ),
                                 )
                             } else if (getViewport().zoom > 1.02f) {
@@ -407,13 +398,7 @@ internal suspend fun PointerInputScope.detectRemoteDesktopGestures(
                             pendingSingleTapJob = null
                             lastTapTimeMs = 0L
                             val mods = getActiveModifiers()
-                            onSendInput(
-                                RemoteDesktopInputEvent.MouseButton(
-                                    button = RemoteDesktopMouseButton.LEFT,
-                                    action = RemoteDesktopMouseAction.DOWN,
-                                    modifiers = mods,
-                                ),
-                            )
+                            trackpadButton(RemoteDesktopMouseButton.LEFT, RemoteDesktopMouseAction.DOWN, mods)
                             if (mods.isNotEmpty()) onConsumeOneShotModifiers()
                             buttonHeldDown = true
                             onHapticTick()
@@ -461,24 +446,16 @@ internal suspend fun PointerInputScope.detectRemoteDesktopGestures(
                             )
                         }
                     } else if (mode == RemoteDesktopTouchMode.TRACKPAD) {
-                        val (desktopW, desktopH) = getDesktopSize()
-                        val moveResult = getViewport().applyTrackpadDelta(
+                        val moved = getViewport().applyTrackpadDelta(
                             rawDxPx = delta.x,
                             rawDyPx = delta.y,
                             surfaceWidthPx = rect.width.coerceAtLeast(size.width.toFloat()),
                             surfaceHeightPx = rect.height.coerceAtLeast(size.height.toFloat()),
-                            desktopWidth = desktopW,
-                            desktopHeight = desktopH,
                         )
-                        setViewport(moveResult.state)
-                        if (moveResult.remoteDx != 0.0 || moveResult.remoteDy != 0.0) {
-                            onSendInput(
-                                RemoteDesktopInputEvent.MouseMoveRel(
-                                    dx = moveResult.remoteDx,
-                                    dy = moveResult.remoteDy,
-                                ),
-                            )
-                        }
+                        setViewport(moved)
+                        onSendInput(
+                            RemoteDesktopInputEvent.MouseMove(moved.cursorX.toDouble(), moved.cursorY.toDouble()),
+                        )
                     } else {
                         val (nx, ny) = getViewport().screenToDesktopNormalized(
                             viewX = currentPos.x,

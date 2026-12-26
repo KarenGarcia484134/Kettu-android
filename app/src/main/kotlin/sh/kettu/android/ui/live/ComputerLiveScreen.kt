@@ -53,6 +53,7 @@ import sh.kettu.android.theme.KettuType
 import sh.kettu.android.theme.Palette
 import sh.kettu.android.ui.common.KettuCard
 import sh.kettu.android.ui.common.KettuSwitch
+import sh.kettu.android.ui.main.RegisterTabletWorkbenchHeader
 import sh.kettu.android.ui.main.SecondaryTopBar
 import sh.kettu.kit.client.handBackComputer
 import sh.kettu.kit.client.hostSettings
@@ -148,6 +149,11 @@ fun ComputerLiveScreen(
         liveComputer?.heldByYou == true || localTakenOver -> SurfaceControlState.YOU
         else -> SurfaceControlState.AGENT
     }
+
+    RegisterTabletWorkbenchHeader(
+        enabled = embedded,
+        subtitle = hostUi.name.takeIf { it.isNotBlank() },
+    )
 
     Column(
         modifier = Modifier
@@ -252,6 +258,7 @@ fun ComputerLiveScreen(
                             KettuSwitch(
                                 checked = computerUseEnabled == true,
                                 enabled = !togglingSetting,
+                                label = KettuStrings.tf("Computer use on %@", hostUi.name),
                                 onCheckedChange = { next ->
                                     togglingSetting = true
                                     scope.launch {

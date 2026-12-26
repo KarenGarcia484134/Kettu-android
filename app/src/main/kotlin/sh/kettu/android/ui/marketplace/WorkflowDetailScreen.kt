@@ -58,6 +58,8 @@ import sh.kettu.android.app.AppRoute
 import sh.kettu.android.app.HostModel
 import sh.kettu.android.app.KettuStrings
 import sh.kettu.android.app.NewSessionTarget
+import sh.kettu.android.app.formatModelChoiceLabel
+import sh.kettu.android.app.runCatchingActive
 import sh.kettu.android.theme.AgentMark
 import sh.kettu.android.theme.KettuIcon
 import sh.kettu.android.theme.KettuIconView
@@ -72,6 +74,7 @@ import sh.kettu.android.ui.common.KettuCard
 import sh.kettu.android.ui.common.KettuSectionHeader
 import sh.kettu.android.ui.common.KettuSegmentedControl
 import sh.kettu.android.ui.common.KettuSwitch
+import sh.kettu.android.ui.common.kettuSwitchRow
 import sh.kettu.android.ui.common.KettuTag
 import sh.kettu.android.ui.common.ModalBottomSheet
 import sh.kettu.kit.client.addCommunityWorkflow
@@ -96,6 +99,7 @@ import sh.kettu.kit.model.WorkflowFile
 import sh.kettu.kit.model.WorkflowOrigin
 import sh.kettu.kit.model.WorkflowSource
 import sh.kettu.kit.model.WorkflowStep
+import sh.kettu.kit.model.modelWords
 import java.text.DateFormat
 import java.util.Date
 import java.util.Locale
@@ -313,9 +317,23 @@ fun WorkflowDetailScreen(
 
                     // 1. 头部概要、启停开关与统计指标
                     item {
+                        val onToggleWorkflow: (Boolean) -> Unit = { on ->
+                            scope.launch {
+                                runCatching {
+                                    val updated = host.client.setWorkflowEnabled(workflowId, on)
+                                    host.marketplaceState.markInstalledDirty()
+                                    file = file?.copy(entry = updated)
+                                }.onFailure { error = it.message }
+                            }
+                        }
                         KettuCard(modifier = Modifier.fillMaxWidth()) {
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .kettuSwitchRow(
+                                        checked = entry.enabled,
+                                        onCheckedChange = onToggleWorkflow,
+                                    ),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
@@ -332,15 +350,8 @@ fun WorkflowDetailScreen(
                                 )
                                 KettuSwitch(
                                     checked = entry.enabled,
-                                    onCheckedChange = { on ->
-                                        scope.launch {
-                                            runCatching {
-                                                val updated = host.client.setWorkflowEnabled(workflowId, on)
-                                                host.marketplaceState.markInstalledDirty()
-                                                file = file?.copy(entry = updated)
-                                            }.onFailure { error = it.message }
-                                        }
-                                    },
+                                    onCheckedChange = onToggleWorkflow,
+                                    decorative = true,
                                 )
                             }
                             if (!entry.plugin.isNullOrBlank()) {
@@ -575,7 +586,7 @@ fun WorkflowDetailScreen(
                                         val pin = entry.pins[step.id]
                                         val pinnedName = pin?.let { p ->
                                             val agName = hostUi.agents.firstOrNull { it.id == p.agentId }?.name ?: p.agentId
-                                            if (!p.model.isNullOrBlank()) "$agName · ${p.model}" else agName
+                                            modelWords(agName, hostUi.formatModelChoiceLabel(p.agentId, p.model))
                                         } ?: KettuStrings.t("Auto pick")
                                         Row(
                                             modifier = Modifier
@@ -939,7 +950,7 @@ private fun WorkflowFileSheet(
         if (attempt == 0 && loaded != null) return@LaunchedEffect
         loading = true
         failure = null
-        runCatching { host.client.workflow(entry.id) }
+        runCatchingActive { host.client.workflow(entry.id) }
             .onSuccess { loaded = it }
             .onFailure { failure = it.message ?: KettuStrings.t("Couldn't read the file") }
         loading = false

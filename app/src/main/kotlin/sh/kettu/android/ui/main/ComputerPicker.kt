@@ -87,6 +87,7 @@ import sh.kettu.android.ui.common.HostLinkVisual
 import sh.kettu.android.ui.common.KettuCard
 import sh.kettu.android.ui.common.KettuGlassStyle
 import sh.kettu.android.ui.common.ModalBottomSheet
+import sh.kettu.android.ui.common.sheetProtectedBody
 import sh.kettu.android.ui.common.collectSliceAsState
 import sh.kettu.android.ui.common.kettuGlass
 import sh.kettu.android.ui.common.kettuPressScale
@@ -598,9 +599,7 @@ internal fun ComputerPickerSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .navigationBarsPadding()
-                .verticalScroll(scrollState, enabled = draggedHostId == null)
-                .padding(bottom = 12.dp),
+                .navigationBarsPadding(),
         ) {
             // 左右对称居中顶栏：视觉 30dp 圆钮与下方 16dp 卡片边线竖直对齐，同时保留 40dp 触控热区。
             Box(
@@ -641,7 +640,10 @@ internal fun ComputerPickerSheet(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 16.dp, end = 16.dp, top = 6.dp),
+                    .weight(1f, fill = false)
+                    .sheetProtectedBody()
+                    .verticalScroll(scrollState, enabled = draggedHostId == null)
+                    .padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 if (hosts.isNotEmpty()) {

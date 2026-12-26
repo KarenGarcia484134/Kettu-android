@@ -754,7 +754,7 @@ class ClientDataLane(
             retryAfterMs: Int? = null,
         ): HostRpcException = HostRpcException(
             code = "restricted",
-            message = "Remote Desktop is not available over the Community Sponsored Pool or main relay. Connect on the same network, via VPN, peer-to-peer, Official Relay (Pro), or a self-hosted relay.",
+            message = "Remote Desktop is not available over the Community Sponsored Pool or main relay. Connect on the same network, via VPN, peer-to-peer, Official Relay, or a self-hosted relay.",
             key = HostRpcException.OFFICIAL_RELAY_RESTRICTED_KEY,
             officialRelayRestricted = true,
             p2pReason = p2pReason,

@@ -50,6 +50,7 @@ import kotlinx.coroutines.launch
 import sh.kettu.android.app.HostModel
 import sh.kettu.android.app.HostUiState
 import sh.kettu.android.app.KettuStrings
+import sh.kettu.android.app.formatModelChoiceLabel
 import sh.kettu.android.theme.AgentMark
 import sh.kettu.android.theme.HostSystemIcon
 import sh.kettu.android.theme.KettuIcon
@@ -66,6 +67,7 @@ import sh.kettu.android.ui.common.KettuCard
 import sh.kettu.android.ui.common.KettuSegmentedControl
 import sh.kettu.android.ui.common.KettuTag
 import sh.kettu.android.ui.common.ModalBottomSheet
+import sh.kettu.android.ui.common.sheetProtectedBody
 import sh.kettu.android.ui.common.ProjectIconMark
 import sh.kettu.android.ui.composer.PluginMentionGroup
 import sh.kettu.android.ui.main.pickerConnection
@@ -143,11 +145,7 @@ internal fun NewSessionComputerSheet(
         ) {
             SheetHeaderRow(
                 title = KettuStrings.t("Computer"),
-                note = if (pairedHosts.size == 1) {
-                    KettuStrings.t("1 computer")
-                } else {
-                    KettuStrings.tf("%lld computers", pairedHosts.size)
-                },
+                note = KettuStrings.tf("%lld computers", pairedHosts.size),
                 onClose = onDismiss,
             )
 
@@ -170,7 +168,9 @@ internal fun NewSessionComputerSheet(
                 )
             } else {
                 KettuCard(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .sheetProtectedBody(),
                     cornerRadius = 16.dp,
                     padding = PaddingValues(0.dp),
                 ) {
@@ -290,7 +290,12 @@ internal fun NewSessionProjectSheet(
     val recentProjects = remember(hostState.projects) {
         hostState.projects
             .filterNot { it.missing || it.archivedAt != null }
-            .sortedByDescending { it.lastOpenedAt }
+            .sortedWith(
+                compareByDescending<Project> { it.isPinnedGlobally }
+                    .thenByDescending { it.isPinned }
+                    .thenBy { it.pinnedAt ?: Double.MAX_VALUE }
+                    .thenByDescending { it.lastOpenedAt },
+            )
     }
     val trimmed = query.trim()
     val matching = remember(recentProjects, trimmed) {
@@ -315,9 +320,7 @@ internal fun NewSessionProjectSheet(
                 .fillMaxWidth()
                 .imePadding()
                 .navigationBarsPadding()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp)
-                .padding(bottom = 20.dp),
+                .padding(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             SheetHeaderRow(
@@ -326,6 +329,15 @@ internal fun NewSessionProjectSheet(
                 onClose = onDismiss,
             )
 
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false)
+                    .sheetProtectedBody()
+                    .verticalScroll(rememberScrollState())
+                    .padding(bottom = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
             PickerSearchField(
                 query = query,
                 onQueryChange = { query = it },
@@ -543,6 +555,7 @@ internal fun NewSessionProjectSheet(
                     }
                 }
             }
+            }
         }
     }
 }
@@ -605,21 +618,24 @@ internal fun NewSessionAgentSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp)
-                .padding(bottom = 20.dp),
+                .padding(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             SheetHeaderRow(
                 title = KettuStrings.t("Agent"),
-                note = if (allListed.size == 1) {
-                    KettuStrings.tf("1 agent on %@", hostState.name)
-                } else {
-                    KettuStrings.tf("%lld agents on %@", allListed.size, hostState.name)
-                },
+                note = KettuStrings.tf("%lld agents on %@", allListed.size, hostState.name),
                 onClose = onDismiss,
             )
 
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false)
+                    .sheetProtectedBody()
+                    .verticalScroll(rememberScrollState())
+                    .padding(bottom = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
             Text(
                 text = KettuStrings.t("Agents"),
                 style = KettuType.section.copy(fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold),
@@ -837,7 +853,8 @@ internal fun NewSessionAgentSheet(
                             role.suggests.agent?.let { aid ->
                                 hostState.agents.firstOrNull { it.id == aid }?.name ?: aid
                             },
-                            role.suggests.model,
+                            role.suggests.agent?.let { hostState.formatModelChoiceLabel(it, role.suggests.model) }
+                                ?: role.suggests.model,
                             role.suggests.effort,
                         ).joinToString(" · ").takeIf { it.isNotEmpty() }
                         val originLabel = when (val orig = role.origin) {
@@ -925,6 +942,7 @@ internal fun NewSessionAgentSheet(
                     )
                     KettuIconView(icon = KettuIcon.ChevronRight, size = 15.dp, tint = colors.faint)
                 }
+            }
             }
         }
     }

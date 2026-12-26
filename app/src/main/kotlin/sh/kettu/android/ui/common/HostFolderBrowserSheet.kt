@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -46,6 +47,11 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -79,6 +85,15 @@ import sh.kettu.kit.model.PathCompletion
 // 通过主机 `paths.complete` 实时逐级浏览任意目录，支持 Git 仓库标识、手动路径直达、
 // 显示隐藏目录、返回上一级与一键打开/添加为项目。
 // ============================================================================
+
+/**
+ * Minimum height (in dp) for [HostFolderBrowserSheet]'s folder list container:
+ * keeps the pre-#702 `240dp` floor while the keyboard is closed so stepping between short and long
+ * directories does not jump sharply under the finger, and relaxes to `120dp` while the soft
+ * keyboard is open so the path field, list, and action button remain visible.
+ */
+internal fun hostFolderListMinHeightDp(imeVisible: Boolean): Float =
+    if (imeVisible) 120f else 240f
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -359,8 +374,9 @@ private fun HostFolderBrowserContent(
     LaunchedEffect(shownDir, atDrives) {
         listState.scrollToItem(0)
     }
-    val rowNormalStyle = remember { KettuType.body.copy(fontSize = 15.sp, fontWeight = FontWeight.Normal) }
-    val rowSelectedStyle = remember { KettuType.body.copy(fontSize = 15.sp, fontWeight = FontWeight.Medium) }
+    val baseBodyStyle = KettuType.body
+    val rowNormalStyle = remember(baseBodyStyle) { baseBodyStyle.copy(fontSize = 15.sp, fontWeight = FontWeight.Normal) }
+    val rowSelectedStyle = remember(baseBodyStyle) { baseBodyStyle.copy(fontSize = 15.sp, fontWeight = FontWeight.Medium) }
     val repoLabel = KettuStrings.t("Git repository")
     val onRowClick = remember(host.id) {
         { item: BrowserFolderEntry ->
@@ -397,7 +413,7 @@ private fun HostFolderBrowserContent(
         modifier = Modifier
             .fillMaxWidth()
             .bottomSafeWithImePadding(minBottomWhenNoNavBar = 14.dp)
-            .blockBottomSheetDrag(),
+            .sheetProtectedBody(),
     ) {
         // 顶部标题栏：关闭 + 目录名/路径 + 返回上一级 / 手动路径切换
         Row(
@@ -407,13 +423,18 @@ private fun HostFolderBrowserContent(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            val closeLabel = KettuStrings.t("Close")
             Box(
                 modifier = Modifier
                     .size(34.dp)
+                    .semantics {
+                        contentDescription = closeLabel
+                        role = Role.Button
+                    }
                     .clip(CircleShape)
                     .background(colors.card)
                     .border(0.5.dp, colors.line, CircleShape)
-                    .clickable(enabled = !opening, onClick = onDismiss),
+                    .clickable(enabled = !opening, onClickLabel = closeLabel, role = Role.Button, onClick = onDismiss),
                 contentAlignment = Alignment.Center,
             ) {
                 KettuIconView(icon = KettuIcon.Close, size = 15.dp, tint = colors.ink)
@@ -728,11 +749,15 @@ private fun HostFolderBrowserContent(
 
         Spacer(Modifier.height(6.dp))
 
+        val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+        val minListHeight = hostFolderListMinHeightDp(imeVisible).dp
+
         // 中部文件夹列表（对齐 iOS HostFolderPage）
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 240.dp, max = 380.dp)
+                .weight(1f, fill = false)
+                .heightIn(min = minListHeight, max = 380.dp)
                 .padding(horizontal = 16.dp)
                 .clip(RoundedCornerShape(15.dp))
                 .background(colors.subtle)
@@ -740,7 +765,12 @@ private fun HostFolderBrowserContent(
         ) {
             when {
                 loading && completion == null && listedDrives == null -> {
-                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(minListHeight),
+                        contentAlignment = Alignment.Center,
+                    ) {
                         DotMatrix(size = 18.dp, color = colors.control, animated = true)
                     }
                 }

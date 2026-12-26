@@ -60,6 +60,7 @@ class RequestAnswererTest {
         mayAllow: suspend () -> Boolean = { true },
         answered: MutableList<String> = mutableListOf(),
         changed: MutableList<SessionAnswers> = mutableListOf(),
+        gone: MutableList<String> = mutableListOf(),
     ) = RequestAnswerer(
         client = HostClient(channel),
         scope = scope,
@@ -67,6 +68,7 @@ class RequestAnswererTest {
         computerName = { "Studio" },
         answered = { answered += it },
         changed = { _, answers -> changed += answers },
+        gone = { gone += it },
     )
 
     @Test
@@ -149,14 +151,16 @@ class RequestAnswererTest {
     }
 
     @Test
-    fun `an answer another device gave first stays hidden without a word`() = runBlocking {
+    fun `a request another device answered first stays hidden, and is said to be gone`() = runBlocking {
         val channel = FixtureChannel().fail("permissions.respond", "not_found", "This request was answered already.")
         val failed = mutableListOf<String>()
         val answered = mutableListOf<String>()
-        val answers = answerer(channel, answered = answered)
+        val gone = mutableListOf<String>()
+        val answers = answerer(channel, answered = answered, gone = gone)
 
         answers.answer("s1", request, "allow_once", onFailed = { failed += it })
 
+        assertEquals(listOf("s1"), gone)
         assertTrue(answers.of("s1").hides(request))
         assertNull(answers.of("s1").failure(request))
         assertEquals(emptyList<String>(), failed)
@@ -483,7 +487,7 @@ class RequestAnswererTest {
     }
 
     @Test
-    fun `notification quick answers only dismiss after acceptance and notify on in-flight conflicts`() = runBlocking {
+    fun `notification quick answers only dismiss after acceptance and notify on in-flight conflicts`() = runBlocking<Unit> {
         val inFlight = CompletableDeferred<Unit>()
         val channel = FixtureChannel().handle("permissions.respond") {
             inFlight.await()
@@ -550,7 +554,7 @@ class RequestAnswererTest {
     }
 
     @Test
-    fun `notification acceptance runs before synchronous failure notice and handles Deny race after fetch`() = runBlocking {
+    fun `notification acceptance runs before synchronous failure notice and handles Deny race after fetch`() = runBlocking<Unit> {
         // 1. Synchronous offline failure must run onAccepted BEFORE onNotSent so dismissal cannot clobber the error notice.
         val offlineChannel = FixtureChannel().fail("permissions.respond", "offline", "Computer offline")
         val offlineHost = HostModel(
@@ -635,5 +639,32 @@ class RequestAnswererTest {
         } finally {
             racingHost.stop()
         }
+    }
+
+    @Test
+    fun `only an answer that went from here counts as given here`() = runBlocking {
+        var time = 0L
+        val answerer = RequestAnswerer(
+            client = HostClient(FixtureChannel().handle("permissions.respond") { JsonNull }),
+            scope = scope,
+            mayAllow = { true },
+            computerName = { "Studio" },
+            now = { time },
+        )
+        assertFalse(answerer.answeredHere("s", request))
+        answerer.answer("s", request, "allow_once", mapOf("optionId" to "allow-once"))
+        assertTrue(answerer.answeredHere("s", request))
+        assertFalse(answerer.answeredHere("other", request))
+
+        assertFalse(answerer.wasGivenHere("delivery"))
+        answerer.givenHere("delivery") {
+            assertTrue(answerer.wasGivenHere("delivery"))
+            Result.failure<Unit>(IllegalStateException("refused"))
+        }
+        assertFalse(answerer.wasGivenHere("delivery"))
+        answerer.givenHere("delivery") { Result.success(Unit) }
+        assertTrue(answerer.wasGivenHere("delivery"))
+        time += 60_000
+        assertFalse(answerer.wasGivenHere("delivery"))
     }
 }

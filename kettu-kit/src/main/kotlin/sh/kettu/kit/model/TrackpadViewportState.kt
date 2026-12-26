@@ -102,14 +102,6 @@ data class StickyModifierState(
     }
 }
 
-/** Result of applying a single trackpad drag delta. */
-data class TrackpadMoveResult(
-    val state: TrackpadViewportState,
-    /** Accelerated relative delta in remote desktop logical points for `mouseMoveRel`. */
-    val remoteDx: Double,
-    val remoteDy: Double,
-)
-
 /**
  * Pure Kotlin viewport and cursor math model for mobile remote desktop interaction.
  *
@@ -147,26 +139,26 @@ data class TrackpadViewportState(
         )
     }
 
-    /** Applies a trackpad touch delta with nonlinear acceleration, cursor clamping, and edge-follow pan. */
+    /**
+     * Applies a trackpad touch delta with nonlinear acceleration, cursor clamping, and edge-follow pan.
+     * The cursor it gives is where the computer's pointer is to be: sent as a position, the two
+     * cannot drift apart, whatever the display's scale and the size of the picture.
+     */
     fun applyTrackpadDelta(
         rawDxPx: Float,
         rawDyPx: Float,
         surfaceWidthPx: Float,
         surfaceHeightPx: Float,
-        desktopWidth: Int,
-        desktopHeight: Int,
         sensitivity: Float = 1.0f,
-    ): TrackpadMoveResult {
+    ): TrackpadViewportState {
         val clean = normalized()
         if (!rawDxPx.isFinite() || !rawDyPx.isFinite() || (rawDxPx == 0f && rawDyPx == 0f)) {
-            return TrackpadMoveResult(clean, 0.0, 0.0)
+            return clean
         }
         val (accelDxPx, accelDyPx) = accelerateDelta(rawDxPx, rawDyPx, sensitivity)
 
         val safeSurfaceW = surfaceWidthPx.takeIf { it.isFinite() && it > 1f } ?: 1080f
         val safeSurfaceH = surfaceHeightPx.takeIf { it.isFinite() && it > 1f } ?: 1920f
-        val safeDesktopW = desktopWidth.coerceAtLeast(1)
-        val safeDesktopH = desktopHeight.coerceAtLeast(1)
 
         // Dividing by zoom keeps cursor motion visually consistent when zoomed in for fine targets.
         val normDx = (accelDxPx / safeSurfaceW) / clean.zoom
@@ -175,16 +167,7 @@ data class TrackpadViewportState(
         val nextCursorX = (clean.cursorX + normDx).coerceIn(0f, 1f)
         val nextCursorY = (clean.cursorY + normDy).coerceIn(0f, 1f)
 
-        val remoteDx = normDx.toDouble() * safeDesktopW.toDouble()
-        val remoteDy = normDy.toDouble() * safeDesktopH.toDouble()
-
-        val moved = clean.copy(cursorX = nextCursorX, cursorY = nextCursorY)
-        val panned = moved.withEdgeFollowPan()
-        return TrackpadMoveResult(
-            state = panned,
-            remoteDx = remoteDx,
-            remoteDy = remoteDy,
-        )
+        return clean.copy(cursorX = nextCursorX, cursorY = nextCursorY).withEdgeFollowPan()
     }
 
     /** Updates cursor from an authoritative host cursor event and optionally edge-follows the viewport. */

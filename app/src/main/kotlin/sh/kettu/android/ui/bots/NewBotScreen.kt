@@ -1,4 +1,6 @@
 package sh.kettu.android.ui.bots
+import sh.kettu.android.ui.common.ModelMenuText
+import sh.kettu.android.ui.common.ModelWithOrigin
 import sh.kettu.android.ui.common.topSafeInsetPadding
 
 import androidx.compose.foundation.BorderStroke
@@ -45,6 +47,9 @@ import sh.kettu.android.app.AppModel
 import sh.kettu.android.app.AppRoute
 import sh.kettu.android.app.HostModel
 import sh.kettu.android.app.KettuStrings
+import sh.kettu.android.app.ModelLabel
+import sh.kettu.android.app.modelLabel
+import sh.kettu.android.app.selectableModels
 import sh.kettu.android.theme.AgentMark
 import sh.kettu.android.theme.HostSystemIcon
 import sh.kettu.android.theme.KettuIcon
@@ -172,7 +177,7 @@ fun NewBotScreen(
         hostState?.agentOptions?.firstOrNull { it.agentId == agentId }
     }
     val modelChoices = remember(hostState?.agentOptions, hostState?.providers, hostState?.agentProviders, agentId) {
-        hostState?.selectableModelChoices(agentId).orEmpty()
+        hostState?.selectableModels(agentId).orEmpty()
     }
 
     Column(
@@ -412,9 +417,8 @@ fun NewBotScreen(
 
                     // Model row
                     Box {
-                        val modelDisplay = hostState?.formatModelChoiceLabel(agentId, model)
-                            ?: model.takeIf { it.isNotBlank() }
-                            ?: KettuStrings.t("Agent default")
+                        val modelDisplay = hostState?.modelLabel(agentId, model)
+                            ?: ModelLabel(null, model.ifBlank { KettuStrings.t("Agent default") })
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -425,12 +429,12 @@ fun NewBotScreen(
                         ) {
                             Text(text = KettuStrings.t("Model"), style = KettuType.facts, color = colors.ink3)
                             Spacer(Modifier.weight(1f))
-                            Text(
-                                text = modelDisplay,
-                                style = KettuType.facts.copy(fontWeight = FontWeight.Medium),
-                                color = colors.ink,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                            ModelWithOrigin(
+                                origin = modelDisplay.origin,
+                                name = modelDisplay.name,
+                                nameStyle = KettuType.facts.copy(fontWeight = FontWeight.Medium),
+                                quietStyle = KettuType.facts,
+                                quietColor = colors.ink3,
                             )
                             if (modelChoices.isNotEmpty()) {
                                 KettuIconView(icon = KettuIcon.ChevronDown, size = 14.dp, tint = colors.ink3)
@@ -453,7 +457,7 @@ fun NewBotScreen(
                             )
                             modelChoices.forEach { ch ->
                                 DropdownMenuItem(
-                                    text = { Text(ch.name, style = KettuType.facts, color = colors.ink) },
+                                    text = { ModelMenuText(ch) },
                                     trailingIcon = if (ch.value == model) {
                                         { KettuIconView(icon = KettuIcon.Check, size = 14.dp, tint = colors.control) }
                                     } else null,

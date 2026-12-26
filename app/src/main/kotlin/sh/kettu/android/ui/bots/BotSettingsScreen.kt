@@ -1,4 +1,6 @@
 package sh.kettu.android.ui.bots
+import sh.kettu.android.ui.common.ModelMenuText
+import sh.kettu.android.ui.common.ModelWithOrigin
 import sh.kettu.android.ui.common.topSafeInsetPadding
 
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -65,7 +67,10 @@ import sh.kettu.android.app.HostModel
 import sh.kettu.android.app.HostUiState
 import sh.kettu.android.app.KettuStrings
 import sh.kettu.android.app.MarketTabKind
+import sh.kettu.android.app.ModelLabel
 import sh.kettu.android.app.SessionRef
+import sh.kettu.android.app.modelLabel
+import sh.kettu.android.app.selectableModels
 import sh.kettu.android.theme.AgentMark
 import sh.kettu.android.theme.HostSystemIcon
 import sh.kettu.android.theme.KettuIcon
@@ -84,6 +89,7 @@ import sh.kettu.android.ui.common.KettuButton
 import sh.kettu.android.ui.common.KettuButtonStyle
 import sh.kettu.android.ui.common.KettuSegmentedControl
 import sh.kettu.android.ui.common.KettuSwitch
+import sh.kettu.android.ui.common.kettuSwitchRow
 import sh.kettu.android.ui.common.ModalBottomSheet
 import sh.kettu.android.ui.session.SessionBackButton
 import sh.kettu.kit.client.routines
@@ -1302,7 +1308,7 @@ private fun BotModelSettingsCard(
         hostState.agentOptions.firstOrNull { it.agentId == bot.agentId }
     }
     val modelChoices = remember(hostState.agentOptions, hostState.providers, hostState.agentProviders, bot.agentId) {
-        hostState.selectableModelChoices(bot.agentId)
+        hostState.selectableModels(bot.agentId)
     }
     val effectiveModelId = bot.model?.takeIf { it.isNotBlank() }
         ?: (agentEntry?.config?.firstOrNull { it.category == ConfigOption.Category.MODEL }?.value as? sh.kettu.kit.model.ConfigValue.Text)?.value
@@ -1355,8 +1361,8 @@ private fun BotModelSettingsCard(
 
         // Model
         Box {
-            val modelLabel = hostState.formatModelChoiceLabel(bot.agentId, bot.model)
-                ?: KettuStrings.t("Agent default")
+            val modelLabel = hostState.modelLabel(bot.agentId, bot.model)
+                ?: ModelLabel(null, KettuStrings.t("Agent default"))
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1367,12 +1373,12 @@ private fun BotModelSettingsCard(
             ) {
                 Text(text = KettuStrings.t("Model"), style = KettuType.facts, color = colors.ink3)
                 Spacer(Modifier.weight(1f))
-                Text(
-                    text = modelLabel,
-                    style = KettuType.facts.copy(fontWeight = FontWeight.Medium),
-                    color = colors.ink,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                ModelWithOrigin(
+                    origin = modelLabel.origin,
+                    name = modelLabel.name,
+                    nameStyle = KettuType.facts.copy(fontWeight = FontWeight.Medium),
+                    quietStyle = KettuType.facts,
+                    quietColor = colors.ink3,
                 )
                 if (modelChoices.isNotEmpty()) {
                     KettuIconView(icon = KettuIcon.ChevronDown, size = 14.dp, tint = colors.ink3)
@@ -1395,7 +1401,7 @@ private fun BotModelSettingsCard(
                 )
                 modelChoices.forEach { ch ->
                     DropdownMenuItem(
-                        text = { Text(ch.name, style = KettuType.facts, color = colors.ink) },
+                        text = { ModelMenuText(ch) },
                         trailingIcon = if (ch.value == bot.model) {
                             { KettuIconView(icon = KettuIcon.Check, size = 14.dp, tint = colors.control) }
                         } else null,
@@ -2165,6 +2171,11 @@ private fun BotWhoCanCallSettingsBlock(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .kettuSwitchRow(
+                        checked = collab.isPrivate,
+                        enabled = isOnline,
+                        onCheckedChange = { priv -> onUpdateCollab(collab.copy(isPrivate = priv)) },
+                    )
                     .padding(horizontal = 14.dp, vertical = 11.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -2177,6 +2188,7 @@ private fun BotWhoCanCallSettingsBlock(
                     checked = collab.isPrivate,
                     enabled = isOnline,
                     onCheckedChange = { priv -> onUpdateCollab(collab.copy(isPrivate = priv)) },
+                    decorative = true,
                 )
             }
 
@@ -2185,6 +2197,11 @@ private fun BotWhoCanCallSettingsBlock(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .kettuSwitchRow(
+                            checked = collab.acceptHandoffs,
+                            enabled = isOnline,
+                            onCheckedChange = { onUpdateCollab(collab.copy(acceptHandoffs = it)) },
+                        )
                         .padding(horizontal = 14.dp, vertical = 11.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -2197,6 +2214,7 @@ private fun BotWhoCanCallSettingsBlock(
                         checked = collab.acceptHandoffs,
                         enabled = isOnline,
                         onCheckedChange = { onUpdateCollab(collab.copy(acceptHandoffs = it)) },
+                        decorative = true,
                     )
                 }
             }
@@ -2298,6 +2316,11 @@ private fun BotSwitchRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .kettuSwitchRow(
+                checked = checked,
+                enabled = enabled,
+                onCheckedChange = onCheckedChange,
+            )
             .padding(horizontal = 14.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -2308,7 +2331,7 @@ private fun BotSwitchRow(
             color = colors.ink,
             modifier = Modifier.weight(1f),
         )
-        KettuSwitch(checked = checked, enabled = enabled, onCheckedChange = onCheckedChange)
+        KettuSwitch(checked = checked, enabled = enabled, onCheckedChange = onCheckedChange, decorative = true)
     }
 }
 

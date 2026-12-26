@@ -32,7 +32,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -41,6 +40,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
@@ -61,12 +61,19 @@ import sh.kettu.android.theme.KettuIconView
 import sh.kettu.android.theme.KettuType
 import sh.kettu.android.theme.Palette
 import sh.kettu.android.theme.tabular
+import sh.kettu.android.ui.common.AnnounceItemByItself
+import sh.kettu.android.ui.common.AnswerPause
+import sh.kettu.android.ui.common.AnswerPauseScope
+import sh.kettu.android.ui.common.AnswerableItem
 import sh.kettu.android.ui.common.DotMatrix
 import sh.kettu.android.ui.common.DropdownMenu
 import sh.kettu.android.ui.common.KettuButton
 import sh.kettu.android.ui.common.KettuButtonStyle
 import sh.kettu.android.ui.common.KettuGlassStyle
+import sh.kettu.android.ui.common.KettuMarkdown
+import sh.kettu.android.ui.common.dropsPausedTaps
 import sh.kettu.android.ui.common.kettuGlass
+import sh.kettu.android.ui.common.view
 import sh.kettu.kit.client.artifactComments
 import sh.kettu.kit.client.comment
 import sh.kettu.kit.client.markSent
@@ -76,6 +83,7 @@ import sh.kettu.kit.model.AgentStatus
 import sh.kettu.kit.model.ArtifactComments
 import sh.kettu.kit.model.ArtifactTypeName
 import sh.kettu.kit.model.BlockedReason
+import sh.kettu.kit.model.CircuitBreakerKind
 import sh.kettu.kit.model.CommentAnchor
 import sh.kettu.kit.model.CommentThread
 import sh.kettu.kit.model.DiffLine
@@ -89,6 +97,7 @@ import sh.kettu.kit.model.TaskNeed
 import sh.kettu.kit.model.TaskStatus
 import sh.kettu.kit.model.TaskView
 import sh.kettu.kit.model.UserContent
+import sh.kettu.kit.model.WorkflowHostCapabilities
 import sh.kettu.kit.model.WorkflowOutcome
 import sh.kettu.kit.model.WorkflowStep
 import java.text.DateFormat
@@ -125,8 +134,19 @@ internal fun taskNeedKey(need: TaskNeed): String = when (need) {
     is TaskNeed.Blocked -> "blocked/${need.stepId}"
     is TaskNeed.Stuck -> "stuck/${need.stepId}/${need.roundId}"
     is TaskNeed.EndMerge -> "merge/${need.stepId}"
+    is TaskNeed.CircuitBreaker -> "circuit_breaker/${need.stepId}/${need.reason.rawValue}"
     TaskNeed.Unknown -> "unknown"
 }
+
+/**
+ * The need the dock shows: the one with [shownKey] while it still waits, otherwise the first one.
+ */
+internal fun shownTaskNeed(needs: List<TaskNeed>, shownKey: String?): TaskNeed? =
+    needs.firstOrNull { taskNeedKey(it) == shownKey } ?: needs.firstOrNull()
+
+/** True when the round under review handed in a document that can be opened. */
+internal fun taskReviewHasDocument(need: TaskNeed.Review, rounds: List<RoundView>): Boolean =
+    rounds.any { it.id == need.roundId && it.document != null }
 
 internal fun taskAgentName(
     round: RoundView?,
@@ -151,12 +171,17 @@ internal fun taskNeedTitle(
         view.workflow.stepName(need.stepId, localeKey),
     )
     is TaskNeed.Asking -> {
-        val round = view.rounds.firstOrNull { it.id == need.roundId }
-        KettuStrings.tf(
-            "%@ in %@ is asking you",
-            taskAgentName(round, agents),
-            view.workflow.stepName(need.stepId, localeKey),
-        )
+        val stepName = view.workflow.stepName(need.stepId, localeKey)
+        if (!need.question.isNullOrBlank()) {
+            KettuStrings.tf("Waiting for you · %@ (step)", stepName)
+        } else {
+            val round = view.rounds.firstOrNull { it.id == need.roundId }
+            KettuStrings.tf(
+                "%@ in %@ is asking you",
+                taskAgentName(round, agents),
+                stepName,
+            )
+        }
     }
     is TaskNeed.Blocked -> KettuStrings.tf(
         "%@ can't start",
@@ -167,6 +192,11 @@ internal fun taskNeedTitle(
         view.workflow.stepName(need.stepId, localeKey),
     )
     is TaskNeed.EndMerge -> KettuStrings.t("The task's branch didn't merge at the end")
+    is TaskNeed.CircuitBreaker -> when (need.reason) {
+        CircuitBreakerKind.MAX_ROUNDS -> KettuStrings.t("Paused by global round limit")
+        CircuitBreakerKind.MAX_DURATION -> KettuStrings.t("Paused by global duration limit")
+        CircuitBreakerKind.UNKNOWN -> KettuStrings.t("Task paused by circuit breaker")
+    }
     TaskNeed.Unknown -> ""
 }
 
@@ -178,6 +208,7 @@ internal fun taskNeedTitle(
 internal fun TaskWaitPill(
     title: String,
     onOpen: () -> Unit,
+    dotColor: Color? = null,
     modifier: Modifier = Modifier,
 ) {
     val colors = Palette.colors
@@ -196,7 +227,7 @@ internal fun TaskWaitPill(
             modifier = Modifier
                 .size(7.dp)
                 .clip(CircleShape)
-                .background(colors.att),
+                .background(dotColor ?: colors.att),
         )
         Text(
             text = title,
@@ -223,22 +254,38 @@ internal fun TaskReviewDock(
     agents: List<AgentStatus>,
     localeKey: String,
     busy: Boolean,
+    shownKey: String?,
+    onShownKeyChange: (String) -> Unit,
+    pause: AnswerPause = remember(view.id) { AnswerPause() },
     onFold: (() -> Unit)? = null,
     onOpenDocument: (roundId: String) -> Unit,
     onOpenSession: (sessionId: String) -> Unit,
+    onOpenRemoteSession: ((hostId: String?, sessionId: String) -> Unit)? = null,
     onPickStep: (stepId: String) -> Unit,
     onReviewRound: (roundId: String, approve: Boolean, note: String) -> Unit,
     onAnswerStep: (roundId: String, outcome: String, note: String) -> Unit,
     onRetryStep: (stepId: String, note: String) -> Unit,
+    canExtendCircuitBreaker: Boolean = false,
+    onExtendCircuitBreaker: ((addRounds: Int?, addDurationMinutes: Int?, unlimited: Boolean, note: String) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val needs = remember(view.status, view.needs) { activeTaskNeeds(view) }
-    if (needs.isEmpty()) return
-
-    var index by remember(view.id) { mutableIntStateOf(0) }
-    val safeIndex = index.coerceIn(0, needs.lastIndex)
-    val need = needs[safeIndex]
+    val need = shownTaskNeed(needs, shownKey) ?: return
+    val shownIndex = needs.indexOf(need)
     val needKey = remember(need) { taskNeedKey(need) }
+    val density = LocalDensity.current
+    val imeBottomPx = WindowInsets.ime.getBottom(density)
+    pause.show(
+        item = AnswerableItem(id = needKey, group = view.id, mayFollowAnswer = false),
+        waiting = needs.map(::taskNeedKey),
+        keyboardUp = imeBottomPx > 0,
+    )
+    pause.settle(moving = pause.whileWriting && imeBottomPx > 0, place = imeBottomPx)
+    val pauseView = pause.view()
+    AnnounceItemByItself(pauseView, taskNeedTitle(need, view, agents, localeKey))
+
+    // Keep the step on screen by its key, so a list that changes elsewhere never swaps it.
+    LaunchedEffect(needKey) { onShownKeyChange(needKey) }
 
     var note by remember(needKey) { mutableStateOf("") }
     var chosenOutcome by remember(needKey) { mutableStateOf<String?>(null) }
@@ -271,9 +318,8 @@ internal fun TaskReviewDock(
     }
 
     val shape = RoundedCornerShape(24.dp)
-    val density = LocalDensity.current
     val screenHeightDp = LocalConfiguration.current.screenHeightDp
-    val imeBottomDp = with(density) { WindowInsets.ime.getBottom(density).toDp().value }
+    val imeBottomDp = with(density) { imeBottomPx.toDp().value }
     val visibleBudgetDp = (screenHeightDp - imeBottomDp - 140f).coerceAtLeast(220f)
     val preferredMaxHeight = minOf(
         sh.kettu.android.ui.requests.resolveRequestDockMaxHeightDp(screenHeightDp),
@@ -338,6 +384,7 @@ internal fun TaskReviewDock(
                         is TaskNeed.Blocked -> KettuIconView(icon = KettuIcon.Clock, size = 17.dp, tint = colors.att)
                         is TaskNeed.Stuck -> KettuIconView(icon = KettuIcon.AlertCircle, size = 17.dp, tint = colors.dangerStrong)
                         is TaskNeed.EndMerge -> KettuIconView(icon = KettuIcon.Merge, size = 17.dp, tint = colors.dangerStrong)
+                        is TaskNeed.CircuitBreaker -> KettuIconView(icon = KettuIcon.AlertCircle, size = 17.dp, tint = colors.warning)
                         TaskNeed.Unknown -> Unit
                     }
 
@@ -359,13 +406,15 @@ internal fun TaskReviewDock(
                                 modifier = Modifier
                                     .size(28.dp)
                                     .clip(CircleShape)
-                                    .clickable { index = (safeIndex - 1 + needs.size) % needs.size },
+                                    .clickable {
+                                        onShownKeyChange(taskNeedKey(needs[(shownIndex - 1 + needs.size) % needs.size]))
+                                    },
                                 contentAlignment = Alignment.Center,
                             ) {
                                 KettuIconView(icon = KettuIcon.ChevronLeft, size = 13.dp, tint = colors.ink2)
                             }
                             Text(
-                                text = "${safeIndex + 1}/${needs.size}",
+                                text = "${shownIndex + 1}/${needs.size}",
                                 style = KettuType.tag.tabular,
                                 color = colors.ink3,
                             )
@@ -373,7 +422,9 @@ internal fun TaskReviewDock(
                                 modifier = Modifier
                                     .size(28.dp)
                                     .clip(CircleShape)
-                                    .clickable { index = (safeIndex + 1) % needs.size },
+                                    .clickable {
+                                        onShownKeyChange(taskNeedKey(needs[(shownIndex + 1) % needs.size]))
+                                    },
                                 contentAlignment = Alignment.Center,
                             ) {
                                 KettuIconView(icon = KettuIcon.ChevronRight, size = 13.dp, tint = colors.ink2)
@@ -544,11 +595,19 @@ internal fun TaskReviewDock(
                         }
 
                         is TaskNeed.Asking -> {
-                            Text(
-                                text = KettuStrings.t("Its session waits for a permission or an answer."),
-                                style = KettuType.facts.copy(fontSize = 14.sp),
-                                color = colors.ink2,
-                            )
+                            val question = need.question?.takeIf { it.isNotBlank() }
+                            if (question != null) {
+                                KettuMarkdown(
+                                    markdown = question,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            } else {
+                                Text(
+                                    text = KettuStrings.t("Its session waits for a permission or an answer."),
+                                    style = KettuType.facts.copy(fontSize = 14.sp),
+                                    color = colors.ink2,
+                                )
+                            }
                         }
 
                         is TaskNeed.Blocked -> {
@@ -590,6 +649,7 @@ internal fun TaskReviewDock(
                                 StuckReason.SESSION_GONE -> KettuStrings.t("The step's session is gone.")
                                 StuckReason.START_FAILED -> KettuStrings.t("Failed to start the step session.")
                                 StuckReason.MERGE_FAILED -> KettuStrings.t("Failed to merge branch changes.")
+                                StuckReason.PATHS_OUTSIDE -> KettuStrings.t("The step changed files outside its allowed paths.")
                                 StuckReason.UNKNOWN -> KettuStrings.t("Step is stuck.")
                             }
                             Text(
@@ -616,14 +676,10 @@ internal fun TaskReviewDock(
                         }
 
                         is TaskNeed.EndMerge -> {
-                            val msg = need.error?.takeIf { it.isNotBlank() } ?: if (need.conflicts.size == 1) {
-                                KettuStrings.t("1 file conflicts. Resolve it in the task's worktree, then retry.")
-                            } else {
-                                KettuStrings.tf(
-                                    "%lld files conflict. Resolve them in the task's worktree, then retry.",
-                                    need.conflicts.size,
-                                )
-                            }
+                            val msg = need.error?.takeIf { it.isNotBlank() } ?: KettuStrings.tf(
+                                "%lld files conflict. Resolve them in the task's worktree, then retry.",
+                                need.conflicts.size,
+                            )
                             Text(
                                 text = msg,
                                 style = KettuType.facts.copy(fontSize = 14.sp),
@@ -651,11 +707,33 @@ internal fun TaskReviewDock(
                             )
                         }
 
+                        is TaskNeed.CircuitBreaker -> {
+                            val stepName = need.stepId.takeIf { it.isNotBlank() }?.let {
+                                view.workflow.stepName(it, localeKey)
+                            }
+                            if (stepName != null) {
+                                Text(
+                                    text = KettuStrings.tf("Stopped at %@", stepName),
+                                    style = KettuType.facts.copy(fontSize = 14.sp),
+                                    color = colors.ink2,
+                                )
+                            }
+                            if (canExtendCircuitBreaker && onExtendCircuitBreaker != null) {
+                                TaskDockNoteInput(
+                                    value = note,
+                                    onValueChange = { note = it },
+                                    placeholder = KettuStrings.t("A note for the step's agent (optional)"),
+                                )
+                            }
+                        }
+
                         TaskNeed.Unknown -> Unit
                     }
                 }
 
                 // Pinned bottom action bar so Approve / Send back / Retry stay visible and tappable.
+                AnswerPauseScope(pauseView) {
+                Box(modifier = Modifier.fillMaxWidth().dropsPausedTaps(pause)) {
                 when (need) {
                     is TaskNeed.Review -> {
                         val r = round
@@ -722,12 +800,24 @@ internal fun TaskReviewDock(
                     }
 
                     is TaskNeed.Asking -> {
+                        val hasQuestion = !need.question.isNullOrBlank()
                         KettuButton(
-                            text = KettuStrings.t("Open session"),
-                            icon = KettuIcon.External,
+                            text = if (hasQuestion) {
+                                KettuStrings.t("Open session to reply")
+                            } else {
+                                KettuStrings.t("Open session")
+                            },
+                            icon = if (hasQuestion) KettuIcon.Chat else KettuIcon.External,
                             style = KettuButtonStyle.Primary,
                             enabled = !busy,
-                            onClick = { onOpenSession(need.sessionId) },
+                            maxLines = Int.MAX_VALUE,
+                            onClick = {
+                                if (onOpenRemoteSession != null) {
+                                    onOpenRemoteSession(need.hostId, need.sessionId)
+                                } else {
+                                    onOpenSession(need.sessionId)
+                                }
+                            },
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .heightIn(min = 44.dp),
@@ -830,7 +920,73 @@ internal fun TaskReviewDock(
                         )
                     }
 
+                    is TaskNeed.CircuitBreaker -> {
+                        if (canExtendCircuitBreaker && onExtendCircuitBreaker != null) {
+                            val extendLabel = if (need.reason == CircuitBreakerKind.MAX_DURATION) {
+                                KettuStrings.tf(
+                                    "Add %lld minutes and continue",
+                                    WorkflowHostCapabilities.DEFAULT_EXTEND_DURATION_MINUTES,
+                                )
+                            } else {
+                                KettuStrings.tf(
+                                    "Add %lld rounds and continue",
+                                    WorkflowHostCapabilities.DEFAULT_EXTEND_ROUNDS,
+                                )
+                            }
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                KettuButton(
+                                    text = extendLabel,
+                                    icon = KettuIcon.Refresh,
+                                    style = KettuButtonStyle.Primary,
+                                    enabled = !busy,
+                                    maxLines = Int.MAX_VALUE,
+                                    onClick = {
+                                        val sending = note
+                                        note = ""
+                                        if (need.reason == CircuitBreakerKind.MAX_DURATION) {
+                                            onExtendCircuitBreaker(
+                                                null,
+                                                WorkflowHostCapabilities.DEFAULT_EXTEND_DURATION_MINUTES,
+                                                false,
+                                                sending,
+                                            )
+                                        } else {
+                                            onExtendCircuitBreaker(
+                                                WorkflowHostCapabilities.DEFAULT_EXTEND_ROUNDS,
+                                                null,
+                                                false,
+                                                sending,
+                                            )
+                                        }
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 44.dp),
+                                )
+                                KettuButton(
+                                    text = KettuStrings.t("Remove limit"),
+                                    style = KettuButtonStyle.Subtle,
+                                    enabled = !busy,
+                                    maxLines = Int.MAX_VALUE,
+                                    onClick = {
+                                        val sending = note
+                                        note = ""
+                                        onExtendCircuitBreaker(null, null, true, sending)
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 44.dp),
+                                )
+                            }
+                        }
+                    }
+
                     TaskNeed.Unknown -> Unit
+                }
+                }
                 }
             }
         }
@@ -1371,11 +1527,7 @@ internal fun TaskCommentsModalSheet(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(
-                    text = if (pendingThreads.size == 1) {
-                        KettuStrings.t("Send 1 open comment to")
-                    } else {
-                        KettuStrings.tf("Send %lld open comments to", pendingThreads.size)
-                    },
+                    text = KettuStrings.tf("Send %lld open comments to", pendingThreads.size),
                     style = KettuType.tag,
                     color = colors.ink3,
                 )
@@ -1453,16 +1605,34 @@ internal fun TaskCommentsModalSheet(
                                         version = document.version,
                                         threads = pendingThreads,
                                     )
-                                    host.client.queue(targetSession.id, listOf(UserContent.Text(prompt)))
-                                    host.client.markSent(
-                                        document.artifactId,
-                                        pendingThreads.map { it.id },
-                                        targetSession.id,
-                                    )
-                                    refreshComments()
+                                    val sentThreadIds = pendingThreads.map { it.id }
+                                    suspend fun arrived() {
+                                        host.client.markSent(document.artifactId, sentThreadIds, targetSession.id)
+                                        refreshComments()
+                                    }
+                                    host.sendOnce.send(
+                                        place = "comments",
+                                        to = targetSession.id,
+                                        sent = listOf(
+                                            ArtifactComments.sent(
+                                                document.artifactId,
+                                                document.title,
+                                                document.version,
+                                                pendingThreads,
+                                            ),
+                                        ),
+                                        arrived = { runCatching { arrived() } },
+                                    ) { requestId ->
+                                        host.client.queue(
+                                            targetSession.id,
+                                            listOf(UserContent.Text(prompt)),
+                                            requestId = requestId,
+                                        )
+                                    }
+                                    arrived()
                                     onToast(KettuStrings.t("Sent to the agent"))
                                 }.onFailure { err ->
-                                    onToast(err.message ?: KettuStrings.t("Something went wrong"))
+                                    onToast(host.sendFailureWords(err) ?: KettuStrings.t("Something went wrong"))
                                 }
                                 busy = false
                             }

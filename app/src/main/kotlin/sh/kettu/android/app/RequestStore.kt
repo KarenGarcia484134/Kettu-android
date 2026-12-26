@@ -3,8 +3,6 @@ package sh.kettu.android.app
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -155,8 +153,11 @@ internal data class NeedItem(
     fun name(hostStatesById: Map<String, HostUiState>): String =
         bot(hostStatesById)?.name ?: title
 
-    /** Destination route for "Open session" / "Open <Bot>" / "Open run". */
-    fun openRoute(hostStatesById: Map<String, HostUiState>): AppRoute = when (kind) {
+    /** Destination route for "Open session" / "Open <Bot>" / "Open run" / "Open task" / step reply session. */
+    fun openRoute(
+        hostStatesById: Map<String, HostUiState>,
+        taskView: TaskView? = null,
+    ): AppRoute = when (kind) {
         is Kind.BotMain -> AppRoute.BotChat(
             hostId = host.id,
             botId = kind.bot.id,
@@ -175,7 +176,19 @@ internal data class NeedItem(
                 else -> AppRoute.Session(SessionRef(host.id, kind.summary.id))
             }
         }
-        is Kind.Task -> AppRoute.Task(TaskRef(host.id, kind.task.id))
+        is Kind.Task -> {
+            val replySession = resolveTaskQuestionSessionTarget(
+                hostId = host.id,
+                task = kind.task,
+                view = taskView,
+                knownHostIds = hostStatesById.keys,
+            )
+            if (replySession != null) {
+                AppRoute.Session(replySession)
+            } else {
+                AppRoute.Task(TaskRef(host.id, kind.task.id))
+            }
+        }
         is Kind.Run -> AppRoute.RoutineRun(
             RoutineRunRef(
                 hostId = host.id,
@@ -188,11 +201,42 @@ internal data class NeedItem(
         )
     }
 
-    /** Selects the actionable human-facing [TaskNeed] (review, person, stuck, blocked, end_merge). */
+    /** Selects the actionable human-facing [TaskNeed] (including a step's own `Asking` question). */
     fun taskNeed(view: TaskView?): TaskNeed? =
-        view?.needs?.lastOrNull { need ->
-            need !is TaskNeed.Asking && need !is TaskNeed.Unknown
+        view?.needs?.lastOrNull { need -> need.isOwnTaskNeed }
+}
+
+/**
+ * Resolves the step session to open when a workflow task's active need is a step waiting for the
+ * user's reply to its own question (from host 0.1.103+); returns null for other needs or when the
+ * step's remote host is not paired on this device.
+ */
+internal fun resolveTaskQuestionSessionTarget(
+    hostId: String,
+    task: TaskSummary,
+    view: TaskView?,
+    knownHostIds: Set<String>,
+): SessionRef? {
+    if (view != null) {
+        val primaryNeed = view.needs.lastOrNull { it.isOwnTaskNeed } as? TaskNeed.Asking ?: return null
+        if (primaryNeed.question.isNullOrBlank() || primaryNeed.sessionId.isBlank()) return null
+        val remoteHostId = primaryNeed.hostId?.takeIf { it.isNotBlank() }
+        val resolvedHostId = when {
+            remoteHostId == null -> hostId
+            remoteHostId in knownHostIds -> remoteHostId
+            else -> return null
         }
+        return SessionRef(resolvedHostId, primaryNeed.sessionId)
+    }
+    val step = task.askingQuestionStep ?: return null
+    val sid = step.sessionId?.takeIf { it.isNotBlank() } ?: return null
+    val remoteHostId = step.hostId?.takeIf { it.isNotBlank() }
+    val resolvedHostId = when {
+        remoteHostId == null -> hostId
+        remoteHostId in knownHostIds -> remoteHostId
+        else -> return null
+    }
+    return SessionRef(resolvedHostId, sid)
 }
 
 /**
@@ -209,7 +253,47 @@ internal data class WaitingRequestEntry(
     val host: HostModel get() = needItem.host
     val hostState: HostUiState get() = needItem.hostState
     val sessionId: String? get() = needItem.sessionId
+
+    /** Whether this only stands in for a request that has not been read yet. */
+    val isPlaceholder: Boolean get() = id.endsWith("::pending") || id.endsWith("::bot")
+
+    /** Whether this device gave the answer, now that the entry no longer waits. */
+    fun answeredHere(): Boolean {
+        val answers = host.answers
+        val sid = sessionId
+        return answers.wasGivenHere(id) || (sid != null && request != null && answers.answeredHere(sid, request))
+    }
 }
+
+/** Identifies a request within its session so a Bot's work and its chat can be matched. */
+internal fun passedOnBotWorkToken(hostId: String, sessionId: String, request: ThreadRequest): String =
+    "$hostId/$sessionId/${request.answerKey}"
+
+/**
+ * Tokens of requests that a Bot's work asked for and that the Bot passed on to one of its active
+ * waiting chats, where they are answered. [waitingRequests] must include requests answered on this
+ * device a moment ago so answering in the chat does not bring the work row back before refresh.
+ */
+internal fun collectPassedOnBotWorkTokens(
+    activeBotChats: Iterable<Pair<String, String>>,
+    waitingRequests: (hostId: String, sessionId: String) -> List<ThreadRequest>,
+): Set<String> = buildSet {
+    for ((hostId, sessionId) in activeBotChats) {
+        for (request in waitingRequests(hostId, sessionId)) {
+            if (request !is ThreadRequest.BotWorkRequest) continue
+            val work = request.entry
+            add(passedOnBotWorkToken(work.workHostId ?: hostId, work.workSessionId, request))
+        }
+    }
+}
+
+/** Returns requests of a Bot's work session not already passed on to one of its active chats. */
+internal fun unpassedBotWorkRequests(
+    hostId: String,
+    sessionId: String,
+    requests: List<ThreadRequest>,
+    passedOn: Set<String>,
+): List<ThreadRequest> = requests.filterNot { passedOnBotWorkToken(hostId, sessionId, it) in passedOn }
 
 /**
  * Expands session/task/run [NeedItem]s into one [WaitingRequestEntry] per individual waiting
@@ -219,6 +303,7 @@ internal fun expandWaitingRequestEntries(
     needItems: List<NeedItem>,
     answersByHost: Map<String, Map<String, SessionAnswers>>,
     snapshot: RequestStore.Snapshot,
+    passedOn: Set<String> = emptySet(),
 ): List<WaitingRequestEntry> {
     val out = mutableListOf<WaitingRequestEntry>()
     val seenIds = HashSet<String>()
@@ -265,7 +350,13 @@ internal fun expandWaitingRequestEntries(
         }
 
         val liveBotRequests = item.host.state.value.botRequests
-        val waiting = snapshot.waitingRequestsFor(item.host.id, sid, sessionAnswers, liveBotRequests)
+        val visibleWaiting = snapshot.waitingRequestsFor(item.host.id, sid, sessionAnswers, liveBotRequests)
+        val isBotWork = (item.kind as? NeedItem.Kind.Session)?.summary?.isBotWork == true
+        val waiting = if (isBotWork && passedOn.isNotEmpty()) {
+            unpassedBotWorkRequests(item.host.id, sid, visibleWaiting, passedOn)
+        } else {
+            visibleWaiting
+        }
         val waitingSuggestions = open.suggestions
             ?.filter {
                 it.purpose != WorkflowSuggestion.Purpose.UNKNOWN &&
@@ -337,12 +428,22 @@ internal fun expandWaitingRequestEntries(
 }
 
 /**
+ * Whether [requestId], shown outside the app's own pages, is not among the requests read as
+ * [waiting]. False while none were made out, as then the number of requests decides.
+ */
+internal fun isRequestGone(requestId: String?, waiting: List<ThreadRequest>): Boolean =
+    !requestId.isNullOrBlank() && waiting.isNotEmpty() &&
+        waiting.none { it.answerKey == requestId || it.id == requestId }
+
+/**
  * App-wide store of pending requests across ALL paired computers (regardless of active computer
  * filter), backing the floating [RequestBar], swipeable [RequestSheet], Overview Inbox, and Project
  * page waiting-row previews.
  */
 class RequestStore(
     private val scope: CoroutineScope,
+    /** Once what a session waits for was read, for what is shown outside the app's own pages. */
+    private val onAsksRead: (hostId: String, sessionId: String) -> Unit = { _, _ -> },
 ) {
     data class Snapshot(
         val asksByKey: Map<String, OpenRequests> = emptyMap(),
@@ -411,10 +512,11 @@ class RequestStore(
     private val _state = MutableStateFlow(Snapshot())
     val state: StateFlow<Snapshot> = _state.asStateFlow()
 
-    private val fetchedAskStamp = ConcurrentHashMap<String, Double>()
-    private val inFlightAsks = ConcurrentHashMap.newKeySet<String>()
-    private val fetchedTaskStamp = ConcurrentHashMap<String, Double>()
-    private val inFlightTasks = ConcurrentHashMap.newKeySet<String>()
+    private val askReads = WaitingReads()
+
+    /** How many requests each session was last said to wait on, by a `session.summary` event. */
+    private val waitingCounts = ConcurrentHashMap<String, Int>()
+    private val taskReads = WaitingReads()
     private val fetchedLastAgentStamp = ConcurrentHashMap<String, Double>()
     private val inFlightLastAgent = ConcurrentHashMap.newKeySet<String>()
     private val routineFollowJobs = HashMap<String, Job>()
@@ -488,7 +590,7 @@ class RequestStore(
     /** Clears cached request payload for one session so the next poll reloads fresh asks. */
     fun invalidateSession(hostId: String, sessionId: String) {
         val key = "$hostId/$sessionId"
-        fetchedAskStamp.remove(key)
+        askReads.forget(key)
     }
 
     /**
@@ -501,14 +603,14 @@ class RequestStore(
         if (!task.isActiveWorkflowTask || !task.needsYou) {
             evictTask(hostId, task.id)
         } else {
-            fetchedTaskStamp.remove(key)
+            taskReads.forget(key)
         }
     }
 
     /** Evicts a cached [TaskView] and its fetch stamp (e.g. when a task is archived, closed, or removed). */
     fun evictTask(hostId: String, taskId: String) {
         val key = "$hostId/$taskId"
-        fetchedTaskStamp.remove(key)
+        taskReads.forget(key)
         _state.update { cur ->
             if (!cur.taskViewsByKey.containsKey(key)) cur
             else cur.copy(taskViewsByKey = cur.taskViewsByKey - key)
@@ -527,13 +629,10 @@ class RequestStore(
                 staleKeys.add(key)
             }
         }
-        for (key in fetchedTaskStamp.keys.toList()) {
-            if (!key.startsWith(prefix)) continue
-            val taskId = key.removePrefix(prefix)
-            val live = liveTasks[taskId]
-            if (live == null || !live.isActiveWorkflowTask || !live.needsYou) {
-                fetchedTaskStamp.remove(key)
-            }
+        taskReads.forgetIf { key ->
+            if (!key.startsWith(prefix)) return@forgetIf false
+            val live = liveTasks[key.removePrefix(prefix)]
+            live == null || !live.isActiveWorkflowTask || !live.needsYou
         }
         if (staleKeys.isNotEmpty()) {
             _state.update { cur ->
@@ -542,57 +641,115 @@ class RequestStore(
         }
     }
 
-    /** Fetches `sessions.requests` for waiting sessions that haven't been loaded at [updatedAt]. */
-    fun refreshSessionAsks(targets: List<Triple<HostModel, String, Double>>) {
-        val online = targets.filter { it.first.isOnline }
-        if (online.isEmpty()) return
-        scope.launch {
-            coroutineScope {
-                for ((host, sessionId, stamp) in online) {
-                    val key = "${host.id}/$sessionId"
-                    if (fetchedAskStamp[key] == stamp && _state.value.asksByKey.containsKey(key)) continue
-                    if (!inFlightAsks.add(key)) continue
-                    async {
-                        try {
-                            val open = host.client.requests(sessionId)
-                            fetchedAskStamp[key] = stamp
-                            _state.update { cur -> cur.copy(asksByKey = cur.asksByKey + (key to open)) }
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (_: Throwable) {
-                            // Transient network failure; keep previous snapshot and allow retry next cycle.
-                        } finally {
-                            inFlightAsks.remove(key)
-                        }
-                    }
-                }
-            }
-        }
+    /**
+     * Fetches `sessions.requests` for waiting sessions not yet read at their `updatedAt` and number
+     * of requests over the computer's current connection. Computers that are not online are skipped
+     * and keep what they show.
+     */
+    internal fun refreshSessionAsks(targets: List<AskTarget>) {
+        readWaiting(
+            targets = targets,
+            reads = askReads,
+            hasValue = { it in _state.value.asksByKey },
+            read = { host, sessionId -> host.client.requests(sessionId) },
+            store = { host, sessionId, open ->
+                _state.update { cur -> cur.copy(asksByKey = cur.asksByKey + ("${host.id}/$sessionId" to open)) }
+                onAsksRead(host.id, sessionId)
+            },
+        )
     }
 
-    /** Fetches `tasks.get` for workflow tasks waiting on human review/input. */
+    /** Reads [targets] again even if nothing says they changed; what is shown stays until then. */
+    internal fun rereadSessionAsks(targets: List<AskTarget>) {
+        targets.forEach { askReads.redo("${it.host.id}/${it.sessionId}") }
+        refreshSessionAsks(targets)
+    }
+
+    /** [rereadSessionAsks] for one session, as after the computer said a request of it is gone. */
+    fun rereadSession(host: HostModel, sessionId: String) {
+        val summary = host.sessionSummary(sessionId)
+        rereadSessionAsks(
+            listOf(AskTarget(host, sessionId, summary?.updatedAt ?: 0.0, summary?.permissionCount ?: 0)),
+        )
+    }
+
+    /** Reads what one session waits for, for a page that needs it now and says when that fails. */
+    suspend fun readSession(host: HostModel, sessionId: String) {
+        val key = "${host.id}/$sessionId"
+        val before = _state.value.asksByKey[key]
+        val open = host.client.requests(sessionId)
+        // What another read stored meanwhile is newer than this one may be.
+        _state.update { cur ->
+            if (cur.asksByKey[key] !== before) cur else cur.copy(asksByKey = cur.asksByKey + (key to open))
+        }
+        onAsksRead(host.id, sessionId)
+    }
+
+    /**
+     * Follows each `session.summary` event, before events that come together become one state: a
+     * request replaced by another takes the count to none and back, and leaves `updatedAt` alone.
+     */
+    fun onSessionSummary(host: HostModel, summary: SessionSummary) {
+        val key = "${host.id}/${summary.id}"
+        val count = if (summary.archivedAt == null) summary.permissionCount else 0
+        val before = waitingCounts.put(key, count)
+        if (before == count) return
+        // A Bot's main chat can wait on what its own count leaves out.
+        if (count == 0 && summary.origin != SessionOrigin.BOT_MAIN) {
+            askReads.redo(key)
+            _state.update { cur -> if (key in cur.asksByKey) cur.copy(asksByKey = cur.asksByKey - key) else cur }
+            return
+        }
+        if (count == 0 && key !in _state.value.asksByKey) return
+        if (before != null) askReads.redo(key)
+        refreshSessionAsks(listOf(AskTarget(host, summary.id, summary.updatedAt, count)))
+    }
+
+    /** Fetches `tasks.get` for workflow tasks waiting on human review/input, by the rules of [refreshSessionAsks]. */
     fun refreshTaskViews(targets: List<Triple<HostModel, String, Double>>) {
-        val online = targets.filter { it.first.isOnline }
-        if (online.isEmpty()) return
-        scope.launch {
-            coroutineScope {
-                for ((host, taskId, stamp) in online) {
-                    val key = "${host.id}/$taskId"
-                    if (fetchedTaskStamp[key] == stamp && _state.value.taskViewsByKey.containsKey(key)) continue
-                    if (!inFlightTasks.add(key)) continue
-                    async {
-                        try {
-                            val view = host.client.task(taskId)
-                            fetchedTaskStamp[key] = stamp
-                            _state.update { cur -> cur.copy(taskViewsByKey = cur.taskViewsByKey + (key to view)) }
+        readWaiting(
+            targets = targets.map { (host, taskId, stamp) -> AskTarget(host, taskId, stamp) },
+            reads = taskReads,
+            hasValue = { it in _state.value.taskViewsByKey },
+            read = { host, taskId -> host.client.task(taskId) },
+            store = { host, taskId, view ->
+                _state.update { cur -> cur.copy(taskViewsByKey = cur.taskViewsByKey + ("${host.id}/$taskId" to view)) }
+            },
+        )
+    }
+
+    private fun <T> readWaiting(
+        targets: List<AskTarget>,
+        reads: WaitingReads,
+        hasValue: (key: String) -> Boolean,
+        read: suspend (host: HostModel, id: String) -> T,
+        store: (host: HostModel, id: String, value: T) -> Unit,
+    ) {
+        for ((host, id, stamp, count) in targets) {
+            if (!host.isOnline) continue
+            val key = "${host.id}/$id"
+            val mark = WaitingReads.Mark(stamp, host.state.value.connectionEpoch, count)
+            if (!reads.begin(key, mark, hasValue(key))) continue
+            scope.launch {
+                var next: WaitingReads.Mark? = mark
+                try {
+                    while (next != null) {
+                        val current: WaitingReads.Mark = next
+                        val ok = try {
+                            val value = read(host, id)
+                            // What came may be from before the change that asked for another read.
+                            if (!reads.isOutdated(key)) store(host, id, value)
+                            true
                         } catch (e: CancellationException) {
                             throw e
                         } catch (_: Throwable) {
-                            // Ignore transient error; next poll retries.
-                        } finally {
-                            inFlightTasks.remove(key)
+                            // Keep the previous snapshot; a later change or connection reads again.
+                            false
                         }
+                        next = reads.finish(key, current, ok)
                     }
+                } finally {
+                    if (next != null) reads.abandon(key)
                 }
             }
         }
@@ -663,8 +820,9 @@ class RequestStore(
     fun removeHost(hostId: String) {
         routineFollowJobs.remove(hostId)?.cancel()
         val prefix = "$hostId/"
-        fetchedAskStamp.keys.removeAll { it.startsWith(prefix) }
-        fetchedTaskStamp.keys.removeAll { it.startsWith(prefix) }
+        askReads.forgetIf { it.startsWith(prefix) }
+        waitingCounts.keys.removeAll { it.startsWith(prefix) }
+        taskReads.forgetIf { it.startsWith(prefix) }
         fetchedLastAgentStamp.keys.removeAll { it.startsWith(prefix) }
         _state.update { cur ->
             cur.copy(
@@ -683,11 +841,20 @@ class RequestStore(
         answersByHost: Map<String, Map<String, SessionAnswers>>,
         snapshot: Snapshot = _state.value,
     ): List<NeedItem> {
-        val raw = collectAllRawItems(hosts, hostStates, snapshot)
+        val passedOn = collectPassedOnTokens(hosts, hostStates, snapshot)
+        val raw = collectAllRawItems(hosts, hostStates, snapshot, passedOn = passedOn)
         return raw.filter { item ->
             val sid = item.sessionId ?: return@filter true
             val ans = answersByHost[item.host.id]?.get(sid) ?: SessionAnswers()
-            !snapshot.allAnsweredHere(item.host.id, sid, ans)
+            val liveBotReqs = hostStates[item.host.id]?.botRequests.orEmpty()
+            if (snapshot.allAnsweredHere(item.host.id, sid, ans, liveBotReqs)) return@filter false
+            val isBotWork = (item.kind as? NeedItem.Kind.Session)?.summary?.isBotWork == true
+            if (isBotWork && passedOn.isNotEmpty()) {
+                val all = snapshot.waitingRequestsFor(item.host.id, sid, botRequests = liveBotReqs)
+                val own = unpassedBotWorkRequests(item.host.id, sid, all, passedOn)
+                if (own.isNotEmpty() && ans.showing(own).isEmpty()) return@filter false
+            }
+            true
         }
     }
 
@@ -697,25 +864,34 @@ class RequestStore(
         hostStates: Map<String, HostUiState>,
         answersByHost: Map<String, Map<String, SessionAnswers>>,
         snapshot: Snapshot = _state.value,
-    ): List<WaitingRequestEntry> = expandWaitingRequestEntries(
-        needItems = collectItems(hosts, hostStates, answersByHost, snapshot),
-        answersByHost = answersByHost,
-        snapshot = snapshot,
-    )
+    ): List<WaitingRequestEntry> {
+        val passedOn = collectPassedOnTokens(hosts, hostStates, snapshot)
+        return expandWaitingRequestEntries(
+            needItems = collectItems(hosts, hostStates, answersByHost, snapshot),
+            answersByHost = answersByHost,
+            snapshot = snapshot,
+            passedOn = passedOn,
+        )
+    }
 
-    /** Returns every `(host, sessionId, updatedAt)` source whose open requests should be fetched. */
+    /** Returns every session whose open requests should be fetched. */
     internal fun collectAskTargets(
         hosts: List<HostModel>,
         hostStates: Map<String, HostUiState>,
         snapshot: Snapshot = _state.value,
-    ): List<Triple<HostModel, String, Double>> =
-        collectAllRawItems(hosts, hostStates, snapshot).mapNotNull { item ->
+    ): List<AskTarget> =
+        collectAllRawItems(hosts, hostStates, snapshot, passedOn = null).mapNotNull { item ->
             when (val kind = item.kind) {
-                is NeedItem.Kind.Session -> Triple(item.host, kind.summary.id, kind.summary.updatedAt)
+                is NeedItem.Kind.Session -> AskTarget(
+                    item.host,
+                    kind.summary.id,
+                    kind.summary.updatedAt,
+                    kind.summary.permissionCount,
+                )
                 is NeedItem.Kind.BotMain -> kind.sessionId?.let { sid ->
-                    Triple(item.host, sid, kind.bot.sortTimestamp)
+                    AskTarget(item.host, sid, kind.bot.sortTimestamp, kind.bot.needsYouCount)
                 }
-                is NeedItem.Kind.Run -> Triple(
+                is NeedItem.Kind.Run -> AskTarget(
                     item.host,
                     kind.sessionId,
                     kind.run.startedAt?.let { it + kind.run.workingMs } ?: kind.run.startedAt ?: 0.0,
@@ -741,10 +917,47 @@ class RequestStore(
         }
     }
 
+    private fun collectPassedOnTokens(
+        hosts: List<HostModel>,
+        hostStates: Map<String, HostUiState>,
+        snapshot: Snapshot,
+    ): Set<String> {
+        val activeBotChats = buildList {
+            for (host in hosts) {
+                val st = hostStates[host.id] ?: continue
+                for (botMainSession in st.waitingBotMainSessions) {
+                    val matchedBot = botMainSession.bot?.botId?.let { st.bot(it) }
+                        ?: st.bots.firstOrNull { b ->
+                            b.mainSessionId == botMainSession.id || b.chatForSessionId(botMainSession.id) != null
+                        }
+                    if (matchedBot?.chatForSessionId(botMainSession.id)?.archived == true) continue
+                    add(host.id to botMainSession.id)
+                }
+                for (bot in st.bots) {
+                    val isWaitingBot = bot.needsYouCount > 0 || bot.effectiveStatus == BotStatus.NEEDS_YOU
+                    if (!isWaitingBot) continue
+                    val mainChat = bot.defaultChat
+                    if (mainChat?.archived == true) continue
+                    val mainSid = mainChat?.sessionId ?: bot.mainSessionId ?: continue
+                    if (st.isSessionArchived(mainSid)) continue
+                    add(host.id to mainSid)
+                }
+            }
+        }
+        return collectPassedOnBotWorkTokens(activeBotChats) { hostId, sessionId ->
+            snapshot.waitingRequestsFor(
+                hostId = hostId,
+                sessionId = sessionId,
+                botRequests = hostStates[hostId]?.botRequests.orEmpty(),
+            )
+        }
+    }
+
     private fun collectAllRawItems(
         hosts: List<HostModel>,
         hostStates: Map<String, HostUiState>,
         snapshot: Snapshot,
+        passedOn: Set<String>? = collectPassedOnTokens(hosts, hostStates, snapshot),
     ): List<NeedItem> {
         val out = mutableListOf<NeedItem>()
         val seenIds = HashSet<String>()
@@ -808,6 +1021,12 @@ class RequestStore(
             // Active waiting bot_work sessions across every paired computer
             val waitingWorkCountByBot = HashMap<String, Int>()
             for (botSession in st.waitingBotWorkSessions) {
+                if (passedOn != null && passedOn.isNotEmpty()) {
+                    val asks = snapshot.waitingRequestsFor(host.id, botSession.id, botRequests = st.botRequests)
+                    if (asks.isNotEmpty() && unpassedBotWorkRequests(host.id, botSession.id, asks, passedOn).isEmpty()) {
+                        continue
+                    }
+                }
                 addSession(host, st, node = null, summary = botSession, parentTitle = null)
                 botSession.bot?.botId?.let { bid ->
                     waitingWorkCountByBot[bid] = (waitingWorkCountByBot[bid] ?: 0) + 1
@@ -881,5 +1100,83 @@ class RequestStore(
         }
 
         return out.sortedByDescending { it.askedAt }
+    }
+}
+
+/** A session to read the requests of, as it was when that was asked for. */
+internal data class AskTarget(
+    val host: HostModel,
+    val sessionId: String,
+    val updatedAt: Double,
+    /** How many requests it says it waits on. */
+    val waiting: Int = 0,
+)
+
+/**
+ * Which waiting items were read, so each is read once per change and once per connection.
+ *
+ * A change or a new connection that arrives while an item is being read makes [finish] return what
+ * to read next, instead of being dropped: a read that dies with its connection would otherwise
+ * swallow the one the new connection asked for.
+ */
+internal class WaitingReads {
+    /**
+     * What a read answers for: the item's `updatedAt`, the connection it went over, and how many
+     * requests waited, which can change while `updatedAt` does not.
+     */
+    data class Mark(val stamp: Double, val connectionEpoch: Long, val waiting: Int = 0)
+
+    private val done = HashMap<String, Mark>()
+    private val running = HashMap<String, Mark>()
+
+    /** Being read, but from before something that asks for another read. */
+    private val outdated = HashSet<String>()
+
+    /** True when the caller has to read [key] now; false when it was read or is being read. */
+    @Synchronized
+    fun begin(key: String, mark: Mark, hasValue: Boolean): Boolean {
+        if (key in running) {
+            running[key] = mark
+            return false
+        }
+        if (hasValue && done[key] == mark) return false
+        running[key] = mark
+        return true
+    }
+
+    /** Ends a read of [mark]. Returns what was asked for meanwhile and must be read next, if anything. */
+    @Synchronized
+    fun finish(key: String, mark: Mark, ok: Boolean): Mark? {
+        if (outdated.remove(key)) return running[key]
+        if (ok) done[key] = mark
+        val wanted = running[key]?.takeIf { it != mark }
+        if (wanted == null) running.remove(key)
+        return wanted
+    }
+
+    @Synchronized
+    fun abandon(key: String) {
+        running.remove(key)
+        outdated.remove(key)
+    }
+
+    /** Has the next [begin] read [key] whatever its mark, and a read on its way go again. */
+    @Synchronized
+    fun redo(key: String) {
+        done.remove(key)
+        if (key in running) outdated.add(key)
+    }
+
+    @Synchronized
+    fun isOutdated(key: String): Boolean = key in outdated
+
+    @Synchronized
+    fun forget(key: String) {
+        done.remove(key)
+    }
+
+    @Synchronized
+    fun forgetIf(matches: (key: String) -> Boolean) {
+        done.keys.removeAll { matches(it) }
     }
 }

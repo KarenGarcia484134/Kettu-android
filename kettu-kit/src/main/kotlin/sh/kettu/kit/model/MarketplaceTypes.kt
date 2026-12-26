@@ -1740,6 +1740,11 @@ data class PluginSetting(
 
     val id: String get() = key
     val isSecret: Boolean get() = type == "secret"
+    val isSelect: Boolean get() = type == "select"
+
+    /** Whether [value] can be set: a choice takes only what it lists. */
+    fun offers(value: String): Boolean = !isSelect || options.orEmpty().any { it.value == value }
+
     val defaultValue: PluginSettingValue? get() = PluginSettingValue.fromJson(default)
 
     fun shownTitle(locale: String): String =

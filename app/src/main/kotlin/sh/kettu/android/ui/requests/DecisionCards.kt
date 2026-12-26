@@ -1,9 +1,13 @@
 package sh.kettu.android.ui.requests
+import sh.kettu.android.ui.common.AnswerRow
 import sh.kettu.android.ui.common.topSafeInsetPadding
 
 import android.annotation.SuppressLint
 import android.util.Base64
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -80,7 +84,11 @@ import sh.kettu.android.theme.AgentMark
 import sh.kettu.android.theme.KettuIcon
 import sh.kettu.android.theme.KettuIconView
 import sh.kettu.android.theme.KettuType
+import sh.kettu.android.theme.LocalFontPreference
 import sh.kettu.android.theme.Palette
+import sh.kettu.android.theme.ThemeFontPreference
+import sh.kettu.android.theme.toCssFontFamily
+import sh.kettu.android.ui.artifacts.artifactKindPalette
 import sh.kettu.android.ui.common.AttentionDot
 import sh.kettu.android.ui.common.DotMatrix
 import sh.kettu.android.ui.common.DropdownMenu
@@ -90,6 +98,11 @@ import sh.kettu.android.ui.common.KettuButtonStyle
 import sh.kettu.android.ui.common.KettuCard
 import sh.kettu.android.ui.common.KettuSegmentedControl
 import sh.kettu.android.ui.common.KettuTag
+import sh.kettu.android.ui.common.applyKettuSandboxDefaults
+import sh.kettu.android.ui.common.injectSandboxedHtmlHead
+import sh.kettu.android.ui.common.isSafeInlinePreviewScheme
+import sh.kettu.android.ui.common.sandboxForbiddenResponse
+import sh.kettu.android.ui.common.sandboxHtmlResponse
 import sh.kettu.android.ui.hosts.HostBanner
 import sh.kettu.android.ui.session.imageBlobCacheKey
 import sh.kettu.android.ui.session.sessionBlobCache
@@ -105,6 +118,8 @@ import sh.kettu.kit.model.DecisionOption
 import sh.kettu.kit.model.DecisionOptionPreview
 import sh.kettu.kit.model.DecisionStatus
 import sh.kettu.kit.model.ThreadRequest
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
 
 // ============================================================================
@@ -196,15 +211,16 @@ internal fun DecisionPreviewView(
                 )
             }
             artifact != null -> {
+                val kindPal = artifactKindPalette(artifact!!.kind)
                 Column(
                     modifier = Modifier.padding(if (compact) 4.dp else 10.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(if (compact) 2.dp else 5.dp),
                 ) {
                     KettuIconView(
-                        icon = KettuIcon.Artifacts,
+                        icon = kindPal.symbolIcon,
                         size = if (compact) 13.dp else 20.dp,
-                        tint = colors.control,
+                        tint = kindPal.color,
                     )
                     if (!compact) {
                         Text(
@@ -263,34 +279,126 @@ internal fun DecisionPreviewView(
     }
 }
 
-@SuppressLint("SetJavaScriptEnabled")
+internal const val DECISION_PREVIEW_SANDBOX_HOST = "kettu-decision-preview.local"
+internal const val DECISION_PREVIEW_SANDBOX_URL = "https://$DECISION_PREVIEW_SANDBOX_HOST/preview.html"
+
+internal const val DECISION_PREVIEW_CSP =
+    "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; " +
+        "img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; " +
+        "object-src 'none'; form-action 'none'; base-uri 'none'"
+
+/** Interception decision for [DecisionHtmlPreview]. */
+internal enum class DecisionPreviewInterceptDecision {
+    SERVE_DOCUMENT,
+    PASS_THROUGH,
+    BLOCK,
+}
+
+/** Classifies a request from [DecisionHtmlPreview], allowing only the virtual document and inline schemes. */
+internal fun planDecisionPreviewIntercept(
+    scheme: String?,
+    host: String?,
+    port: Int,
+    encodedPath: String?,
+): DecisionPreviewInterceptDecision {
+    val lowerScheme = scheme?.lowercase(Locale.ROOT)
+    if (
+        lowerScheme == "https" &&
+        host.equals(DECISION_PREVIEW_SANDBOX_HOST, ignoreCase = true) &&
+        (port == -1 || port == 443) &&
+        encodedPath == "/preview.html"
+    ) {
+        return DecisionPreviewInterceptDecision.SERVE_DOCUMENT
+    }
+    return if (isSafeInlinePreviewScheme(lowerScheme)) {
+        DecisionPreviewInterceptDecision.PASS_THROUGH
+    } else {
+        DecisionPreviewInterceptDecision.BLOCK
+    }
+}
+
+/** Assembles a script-free, offline-CSP HTML document for a decision option preview. */
+internal fun buildSandboxedDecisionHtmlDocument(
+    rawHtml: String,
+    fontPreference: ThemeFontPreference = ThemeFontPreference.Default,
+): String {
+    val headInjection = """
+        <meta http-equiv="Content-Security-Policy" content="$DECISION_PREVIEW_CSP">
+        <meta http-equiv="x-dns-prefetch-control" content="off">
+        <meta name="viewport" content="width=device-width,initial-scale=1">
+        <style>html,body{margin:0;padding:8px;background:transparent;font-family:${fontPreference.toCssFontFamily()};overflow:hidden;display:flex;align-items:center;justify-content:center;min-height:100%;box-sizing:border-box;}</style>
+    """.trimIndent()
+    return injectSandboxedHtmlHead(
+        html = rawHtml,
+        headContent = headInjection,
+        fragmentHeadPrefix = """<meta charset="utf-8">""",
+    )
+}
+
+@SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
 @Composable
 private fun DecisionHtmlPreview(
     html: String,
     modifier: Modifier = Modifier,
 ) {
-    val doc = remember(html) {
-        """
-        <!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
-        <style>html,body{margin:0;padding:8px;background:transparent;font-family:sans-serif;overflow:hidden;display:flex;align-items:center;justify-content:center;min-height:100%;box-sizing:border-box;}</style>
-        </head><body>$html</body></html>
-        """.trimIndent()
+    val fontPreference = LocalFontPreference.current
+    val doc = remember(html, fontPreference) {
+        buildSandboxedDecisionHtmlDocument(rawHtml = html, fontPreference = fontPreference)
     }
+    val docBytesRef = remember { AtomicReference(doc.toByteArray(Charsets.UTF_8)) }
+    docBytesRef.set(doc.toByteArray(Charsets.UTF_8))
+    var lastLoadedDoc by remember { mutableStateOf<String?>(null) }
+
     AndroidView(
         factory = { ctx ->
             WebView(ctx).apply {
-                settings.javaScriptEnabled = false
-                settings.allowFileAccess = false
-                settings.allowContentAccess = false
+                settings.applyKettuSandboxDefaults(
+                    javaScriptEnabled = false,
+                    domStorageEnabled = false,
+                    blockNetworkLoads = true,
+                    allowFileAccess = false,
+                    allowFileAccessFromFileURLs = false,
+                )
                 setBackgroundColor(android.graphics.Color.TRANSPARENT)
                 isVerticalScrollBarEnabled = false
                 isHorizontalScrollBarEnabled = false
                 setOnTouchListener { _, _ -> true }
-                loadDataWithBaseURL(null, doc, "text/html", "utf-8", null)
+                webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean = true
+
+                    override fun shouldInterceptRequest(
+                        view: WebView?,
+                        request: WebResourceRequest?,
+                    ): WebResourceResponse? {
+                        val uri = request?.url ?: return sandboxForbiddenResponse()
+                        return when (
+                            planDecisionPreviewIntercept(
+                                scheme = uri.scheme,
+                                host = uri.host,
+                                port = uri.port,
+                                encodedPath = uri.encodedPath,
+                            )
+                        ) {
+                            DecisionPreviewInterceptDecision.SERVE_DOCUMENT ->
+                                sandboxHtmlResponse(docBytesRef.get(), DECISION_PREVIEW_CSP)
+                            DecisionPreviewInterceptDecision.PASS_THROUGH -> null
+                            DecisionPreviewInterceptDecision.BLOCK -> sandboxForbiddenResponse()
+                        }
+                    }
+                }
+                lastLoadedDoc = doc
+                loadUrl(DECISION_PREVIEW_SANDBOX_URL)
             }
         },
         update = { webView ->
-            webView.loadDataWithBaseURL(null, doc, "text/html", "utf-8", null)
+            if (lastLoadedDoc != doc) {
+                lastLoadedDoc = doc
+                webView.loadUrl(DECISION_PREVIEW_SANDBOX_URL)
+            }
+        },
+        onRelease = { webView ->
+            webView.stopLoading()
+            webView.destroy()
         },
         modifier = modifier,
     )
@@ -509,7 +617,7 @@ internal fun DecisionDoneLine(
     val connected = hostState.linkVisual == HostLinkVisual.Online
 
     var nowMs by remember(entry.id) { mutableLongStateOf(System.currentTimeMillis()) }
-    val undoUntilMs = entry.answer?.undoUntil
+    val undoUntilMs = entry.answer?.undoUntil?.let(hostState::phoneTime)
     LaunchedEffect(entry.id, undoUntilMs) {
         val until = undoUntilMs ?: return@LaunchedEffect
         while (isActive && System.currentTimeMillis().toDouble() < until) {
@@ -559,7 +667,7 @@ internal fun DecisionDoneLine(
         else -> null
     }
     val deviceName = entry.answer?.device?.name?.takeIf { it.isNotBlank() && it != hostState.deviceName }
-    val canUndo = entry.canUndo(nowMs = nowMs.toDouble())
+    val canUndo = entry.canUndo(nowMs = hostState.hostNow(nowMs))
 
     KettuCard(
         modifier = modifier
@@ -754,10 +862,7 @@ internal fun DecisionDockBody(
             modifier = Modifier.fillMaxWidth(),
         )
 
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
+        AnswerRow {
             KettuButton(
                 text = KettuStrings.t("None of these"),
                 icon = KettuIcon.Close,

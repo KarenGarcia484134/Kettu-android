@@ -67,14 +67,20 @@ import sh.kettu.android.theme.KettuIconView
 import sh.kettu.android.theme.KettuType
 import sh.kettu.android.theme.LocalLanguageVersion
 import sh.kettu.android.theme.Palette
+import sh.kettu.android.ui.common.AnswerPause
+import sh.kettu.android.ui.common.AnswerPauseScope
+import sh.kettu.android.ui.common.AnswerableItem
 import sh.kettu.android.ui.common.DropdownMenu
 import sh.kettu.android.ui.common.HostLinkVisual
 import sh.kettu.android.ui.common.KettuGlassIconButton
 import sh.kettu.android.ui.common.KettuSegmentedControl
+import sh.kettu.android.ui.common.dropsPausedTaps
 import sh.kettu.android.ui.common.topSafeInsetPadding
+import sh.kettu.android.ui.common.view
 import sh.kettu.android.ui.main.LocalTabletSidebarOpen
 import sh.kettu.android.ui.main.LocalTabletSidebarToggle
 import sh.kettu.android.ui.main.TabletSidebarToggleButton
+import sh.kettu.android.ui.requests.answerable
 import sh.kettu.android.ui.requests.rememberGlobalWaitingEntries
 import sh.kettu.kit.model.OverviewTab
 import sh.kettu.kit.model.ThreadRequest
@@ -211,6 +217,7 @@ fun OverviewScreen(
     val liveJobs = remember(scopedHostPairs, requestSnapshot.routinesByHost) {
         buildOverviewLiveJobs(scopedHostPairs, requestSnapshot.routinesByHost)
     }
+    val runningJobsCount = remember(liveJobs) { runningLiveJobs(liveJobs).size }
     val resolvedEntries = remember(scopedHostPairs, inboxState, recentDoneBlocking, effectiveHostFilter) {
         buildOverviewResolvedEntries(scopedHostPairs, inboxState, recentDoneBlocking, effectiveHostFilter)
     }
@@ -379,17 +386,17 @@ fun OverviewScreen(
     // Dynamic subtitle status summary for the left-aligned App Bar
     val subtitleText = remember(
         allReviewGroups.counts.total,
-        liveJobs.size,
+        runningJobsCount,
         effectiveHostFilter,
         scopedHostPairs,
     ) {
         val status = when {
-            allReviewGroups.counts.total > 0 && liveJobs.isNotEmpty() ->
-                KettuStrings.tf("%lld to review · %lld running", allReviewGroups.counts.total.toLong(), liveJobs.size.toLong())
+            allReviewGroups.counts.total > 0 && runningJobsCount > 0 ->
+                KettuStrings.tf("%lld to review · %lld running", allReviewGroups.counts.total.toLong(), runningJobsCount.toLong())
             allReviewGroups.counts.total > 0 ->
                 KettuStrings.tf("%lld to review", allReviewGroups.counts.total.toLong())
-            liveJobs.isNotEmpty() ->
-                KettuStrings.tf("%lld running (overview)", liveJobs.size.toLong())
+            runningJobsCount > 0 ->
+                KettuStrings.tf("%lld running (overview)", runningJobsCount.toLong())
             else -> KettuStrings.t("All clear and quiet")
         }
         val scopedHostName = if (effectiveHostFilter != null) scopedHostPairs.firstOrNull()?.second?.name else null
@@ -414,24 +421,39 @@ fun OverviewScreen(
             }
         }
 
+        // Another filter is the user's own move, so it starts afresh.
+        val stagePause = remember(reviewFilter, effectiveHostFilter) { AnswerPause() }
+        val stageShown = tab == OverviewTab.REVIEW && (isWide || phoneStageOpen)
+        val reviewAnswerables = orderedVisibleReview.map { it.answerable(requestSnapshot) }
+        stagePause.show(
+            item = selectedItem?.takeIf { stageShown }?.answerable(requestSnapshot),
+            waiting = reviewAnswerables.map { it.id },
+        )
+        val pauseView = stagePause.view()
+        // While rows are being picked, one that comes on top or goes moves the rest under the finger.
+        val rowsPause = remember(reviewFilter, effectiveHostFilter) { AnswerPause() }
+        rowsPause.watch(reviewAnswerables)
+
         // Full-screen pushed Decision Stage on phones when an item is tapped
         if (!isWide && tab == OverviewTab.REVIEW && phoneStageOpen && selectedItem != null) {
-            OverviewDecisionStage(
-                app = app,
-                item = selectedItem,
-                currentIndex = selectedIndex,
-                totalCount = orderedVisibleReview.size,
-                embeddedInSplit = false,
-                allHostStates = allHostStates,
-                outputsByHost = outputsByHost,
-                answersByHost = answersByHost,
-                requestSnapshot = requestSnapshot,
-                nowMs = nowMs,
-                onBack = { phoneStageOpen = false },
-                onStep = stepSelectedItem,
-                onNavigate = onNavigate,
-                onShowToast = { msg, undoLabel, onUndo -> showOverviewSnackbar(msg, undoLabel, onUndo) },
-            )
+            AnswerPauseScope(pauseView) {
+                OverviewDecisionStage(
+                    app = app,
+                    item = selectedItem,
+                    currentIndex = selectedIndex,
+                    totalCount = orderedVisibleReview.size,
+                    embeddedInSplit = false,
+                    allHostStates = allHostStates,
+                    outputsByHost = outputsByHost,
+                    answersByHost = answersByHost,
+                    requestSnapshot = requestSnapshot,
+                    nowMs = nowMs,
+                    onBack = { phoneStageOpen = false },
+                    onStep = stepSelectedItem,
+                    onNavigate = onNavigate,
+                    onShowToast = { msg, undoLabel, onUndo -> showOverviewSnackbar(msg, undoLabel, onUndo) },
+                )
+            }
         } else {
             Column(modifier = Modifier.fillMaxSize()) {
                 // 1. Left-aligned native App Bar + subtitle summary + ⋮ More menu
@@ -581,7 +603,7 @@ fun OverviewScreen(
                                         requestSnapshot = requestSnapshot,
                                         showHostInRows = showHostInRows,
                                         nowMs = nowMs,
-                                        runningJobsCount = liveJobs.size,
+                                        runningJobsCount = runningJobsCount,
                                         showFloatingPanoramaFooter = false,
                                         onGoToPanorama = {
                                             tab = OverviewTab.PANORAMA
@@ -589,7 +611,8 @@ fun OverviewScreen(
                                         },
                                         modifier = Modifier
                                             .width(356.dp)
-                                            .fillMaxHeight(),
+                                            .fillMaxHeight()
+                                            .dropsPausedTaps(rowsPause.takeIf { selecting }),
                                     )
                                     VerticalDivider(thickness = 0.5.dp, color = colors.line)
                                     Box(
@@ -598,22 +621,24 @@ fun OverviewScreen(
                                             .fillMaxHeight(),
                                     ) {
                                         if (selectedItem != null) {
-                                            OverviewDecisionStage(
-                                                app = app,
-                                                item = selectedItem,
-                                                currentIndex = selectedIndex,
-                                                totalCount = orderedVisibleReview.size,
-                                                embeddedInSplit = true,
-                                                allHostStates = allHostStates,
-                                                outputsByHost = outputsByHost,
-                                                answersByHost = answersByHost,
-                                                requestSnapshot = requestSnapshot,
-                                                nowMs = nowMs,
-                                                onBack = {},
-                                                onStep = stepSelectedItem,
-                                                onNavigate = onNavigate,
-                                                onShowToast = { msg, undoLabel, onUndo -> showOverviewSnackbar(msg, undoLabel, onUndo) },
-                                            )
+                                            AnswerPauseScope(pauseView) {
+                                                OverviewDecisionStage(
+                                                    app = app,
+                                                    item = selectedItem,
+                                                    currentIndex = selectedIndex,
+                                                    totalCount = orderedVisibleReview.size,
+                                                    embeddedInSplit = true,
+                                                    allHostStates = allHostStates,
+                                                    outputsByHost = outputsByHost,
+                                                    answersByHost = answersByHost,
+                                                    requestSnapshot = requestSnapshot,
+                                                    nowMs = nowMs,
+                                                    onBack = {},
+                                                    onStep = stepSelectedItem,
+                                                    onNavigate = onNavigate,
+                                                    onShowToast = { msg, undoLabel, onUndo -> showOverviewSnackbar(msg, undoLabel, onUndo) },
+                                                )
+                                            }
                                         } else {
                                             Box(
                                                 modifier = Modifier
@@ -660,12 +685,13 @@ fun OverviewScreen(
                                     requestSnapshot = requestSnapshot,
                                     showHostInRows = showHostInRows,
                                     nowMs = nowMs,
-                                    runningJobsCount = liveJobs.size,
+                                    runningJobsCount = runningJobsCount,
                                     showFloatingPanoramaFooter = true,
                                     onGoToPanorama = {
                                         tab = OverviewTab.PANORAMA
                                         tabLocked = true
                                     },
+                                    modifier = Modifier.dropsPausedTaps(rowsPause.takeIf { selecting }),
                                 )
                             }
                         }
@@ -754,6 +780,13 @@ fun OverviewScreen(
             )
         }
     }
+}
+
+/** The item as a page that can answer it sees it. */
+private fun OverviewReviewItem.answerable(snapshot: sh.kettu.android.app.RequestStore.Snapshot): AnswerableItem = when (this) {
+    is OverviewReviewItem.Blocking -> entry.answerable(id = key, snapshot = snapshot)
+    is OverviewReviewItem.BotWorktreeDelivery -> AnswerableItem(key) { host.answers.wasGivenHere(request.id) }
+    is OverviewReviewItem.InboxMessage -> AnswerableItem(key) { host.answers.wasGivenHere(key) }
 }
 
 /**

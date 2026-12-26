@@ -208,7 +208,7 @@ private fun MultiRelayChainRow(
     }
 
     val statusText = when {
-        entry.locked -> KettuStrings.t("Available on Pro · dedicated low-latency nodes with Remote Desktop support")
+        entry.locked -> KettuStrings.t("Unlock with points · dedicated low-latency nodes with Remote Desktop support")
         !entry.enabled -> when (entry.kind) {
             RelayUiModel.ChainSlotKind.OFFICIAL -> KettuStrings.t("Off · Dedicated Kettu nodes with Remote Desktop support")
             RelayUiModel.ChainSlotKind.COMMUNITY -> KettuStrings.t("Off · Free community pool (no Remote Desktop video)")
@@ -267,13 +267,7 @@ private fun MultiRelayChainRow(
                     modifier = Modifier.weight(1f, fill = false),
                 )
                 when (entry.kind) {
-                    RelayUiModel.ChainSlotKind.OFFICIAL -> {
-                        KettuTag(
-                            text = "Pro",
-                            color = colors.primaryInk,
-                            background = colors.primaryBg,
-                        )
-                    }
+                    RelayUiModel.ChainSlotKind.OFFICIAL -> Unit
                     RelayUiModel.ChainSlotKind.COMMUNITY -> {
                         KettuTag(
                             text = KettuStrings.t("Free · Unlimited"),
@@ -315,7 +309,7 @@ private fun MultiRelayChainRow(
 
         if (entry.locked) {
             KettuTag(
-                text = KettuStrings.t("Pro only"),
+                text = KettuStrings.t("Locked"),
                 color = colors.ink3,
                 background = colors.subtle,
             )
@@ -339,7 +333,7 @@ internal fun multiRelayEntryTitle(entry: RelayUiModel.RelayChainEntry): String =
 }
 
 internal fun multiRelayEntryShortName(entry: RelayUiModel.RelayChainEntry): String = when (entry.kind) {
-    RelayUiModel.ChainSlotKind.OFFICIAL -> KettuStrings.t("Official (Pro)")
+    RelayUiModel.ChainSlotKind.OFFICIAL -> KettuStrings.t("Official")
     RelayUiModel.ChainSlotKind.COMMUNITY -> KettuStrings.t("Community")
     RelayUiModel.ChainSlotKind.OWN -> multiRelayEntryTitle(entry)
 }

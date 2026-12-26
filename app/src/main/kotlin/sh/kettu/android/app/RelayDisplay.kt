@@ -956,7 +956,7 @@ object RelayDisplay {
         }.joinToString(" → ")
         val rdStatusText = when {
             isDirect -> KettuStrings.t("Available via direct local network")
-            rdRelays.isNotEmpty() && activeIsRdAllowed -> KettuStrings.t("P2P first, then allowed relays (own / Official Pro)")
+            rdRelays.isNotEmpty() && activeIsRdAllowed -> KettuStrings.t("P2P first, then allowed relays (own / official)")
             rdRelays.isNotEmpty() -> KettuStrings.t("Community pool excluded · uses P2P or allowed relays")
             else -> KettuStrings.t("Direct LAN / P2P only · Community pool does not carry video")
         }

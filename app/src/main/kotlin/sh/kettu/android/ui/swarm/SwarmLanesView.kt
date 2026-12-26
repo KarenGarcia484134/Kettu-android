@@ -65,6 +65,18 @@ import sh.kettu.android.app.KettuStrings
 import sh.kettu.android.theme.KettuType
 import sh.kettu.android.theme.Palette
 import sh.kettu.android.theme.tabular
+import sh.kettu.android.ui.common.AnnounceItemByItself
+import sh.kettu.android.ui.common.AnswerPause
+import sh.kettu.android.ui.common.AnswerPauseScope
+import sh.kettu.android.ui.common.AnswerableItem
+import sh.kettu.android.ui.common.ModelWithOrigin
+import sh.kettu.android.ui.common.answerPauseAlpha
+import sh.kettu.android.ui.common.answersPaused
+import sh.kettu.android.ui.common.dropsPausedTaps
+import sh.kettu.android.ui.common.view
+import sh.kettu.android.ui.requests.PermissionRequestDetails
+import sh.kettu.android.ui.requests.buildPermissionRequestPresentation
+import sh.kettu.kit.model.SubagentNames
 import sh.kettu.kit.model.SwarmLaneAgent
 import sh.kettu.kit.model.SwarmLaneTask
 import sh.kettu.kit.model.SwarmLaneTaskStatus
@@ -88,7 +100,7 @@ private const val MINUTE_MS: Long = 60_000L
 private enum class LanesWidthTier {
     /** `< 520 dp`: 48 dp mark-only left column. */
     Compact,
-    /** `520 ..< 700 dp`: 180 dp name + model column, no state tag. */
+    /** `520 ..< 700 dp`: 200 dp name + model column, no state tag. */
     Medium,
     /** `>= 700 dp`: 200 dp name + model + state tag column. */
     Wide,
@@ -109,6 +121,7 @@ private enum class AgentLaneStatus {
 internal fun SwarmLanesCard(
     title: String,
     lanes: SwarmLanesResult,
+    modelByMember: Map<String, SubagentNames>,
     spanMs: Long,
     focusedAgentId: String?,
     activeTaskId: String?,
@@ -188,8 +201,7 @@ internal fun SwarmLanesCard(
         }
         val nameColWidth = when (tier) {
             LanesWidthTier.Compact -> 48.dp
-            LanesWidthTier.Medium -> 180.dp
-            LanesWidthTier.Wide -> 200.dp
+            LanesWidthTier.Medium, LanesWidthTier.Wide -> 200.dp
         }
         val compactHeader = tier == LanesWidthTier.Compact
 
@@ -399,6 +411,7 @@ internal fun SwarmLanesCard(
                                 // Left member identity column
                                 SwarmLaneAgentCell(
                                     agent = agent,
+                                    model = modelByMember[swarmMemberKey(agent.name)],
                                     tier = tier,
                                     status = laneStatus,
                                     width = nameColWidth,
@@ -646,6 +659,7 @@ private fun SwarmLanesHeader(
 @Composable
 private fun SwarmLaneAgentCell(
     agent: SwarmLaneAgent,
+    model: SubagentNames?,
     tier: LanesWidthTier,
     status: AgentLaneStatus,
     width: Dp,
@@ -653,8 +667,6 @@ private fun SwarmLaneAgentCell(
     onClick: () -> Unit,
 ) {
     val colors = Palette.colors
-    val shortModel = agent.model?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
-
     if (tier == LanesWidthTier.Compact) {
         Box(
             modifier = Modifier
@@ -722,14 +734,21 @@ private fun SwarmLaneAgentCell(
                         }
                     }
                 }
-                if (shortModel != null) {
-                    Text(
-                        text = shortModel,
-                        style = KettuType.tag.copy(fontSize = 10.5.sp),
-                        color = colors.ink3,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                val modelName = model?.model
+                val modelStyle = KettuType.tag.copy(fontSize = 10.5.sp, fontWeight = FontWeight.Normal)
+                if (modelName != null) {
+                    ModelWithOrigin(
+                        origin = model.origin,
+                        name = modelName,
+                        nameStyle = modelStyle.copy(fontWeight = FontWeight.Medium),
+                        quietStyle = modelStyle,
+                        quietColor = colors.ink3,
+                        nameColor = colors.ink2,
+                        effort = model.effort,
                     )
+                } else if (!agent.model.isNullOrBlank()) {
+                    // Keeps the line's place until the Coordinator's menus are read.
+                    Text(text = "", style = modelStyle)
                 }
             }
         }
@@ -968,6 +987,13 @@ private fun SwarmTaskTooltipDialog(
     }
 }
 
+/**
+ * What the dialog of [task] shows, by the request it waits on: a block keeps its id while the entry
+ * behind it moves on to another request, and the dialog then stays open.
+ */
+internal fun swarmAnswerable(task: SwarmLaneTask, approval: SwarmPendingApproval): AnswerableItem =
+    AnswerableItem(id = approval.requestId ?: approval.entryId, group = task.id)
+
 @Composable
 private fun SwarmApprovalPopoverDialog(
     agent: SwarmLaneAgent,
@@ -979,11 +1005,21 @@ private fun SwarmApprovalPopoverDialog(
     onReject: () -> Unit,
 ) {
     val colors = Palette.colors
+    val presentation = remember(approval.permission) {
+        approval.permission?.let(::buildPermissionRequestPresentation)
+    }
+    val title = presentation?.let { KettuStrings.t(it.actionTagKey) } ?: approval.title.ifBlank { task.title }
+
+    val pause = remember(task.id) { AnswerPause() }
+    val shown = swarmAnswerable(task, approval)
+    pause.show(item = shown, waiting = listOf(shown.id))
+    val pauseView = pause.view()
 
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
+        AnnounceItemByItself(pauseView, title)
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -998,6 +1034,7 @@ private fun SwarmApprovalPopoverDialog(
                     .background(colors.raised)
                     .border(1.dp, colors.line, RoundedCornerShape(14.dp))
                     .clickable(enabled = false) {}
+                    .verticalScroll(rememberScrollState())
                     .padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
@@ -1034,13 +1071,15 @@ private fun SwarmApprovalPopoverDialog(
                 }
 
                 Text(
-                    text = approval.title.ifBlank { task.title },
+                    text = title,
                     style = KettuType.rowTitle.copy(fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold),
                     color = colors.ink,
                 )
 
                 val detail = approval.ask?.takeIf { it.isNotBlank() } ?: task.ask?.takeIf { it.isNotBlank() }
-                if (detail != null) {
+                if (presentation != null) {
+                    PermissionRequestDetails(presentation = presentation)
+                } else if (detail != null) {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1058,42 +1097,50 @@ private fun SwarmApprovalPopoverDialog(
                     }
                 }
 
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-                ) {
-                    Box(
+                AnswerPauseScope(pauseView) {
+                    Row(
                         modifier = Modifier
-                            .height(34.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(colors.subtle)
-                            .border(0.5.dp, colors.line, RoundedCornerShape(8.dp))
-                            .clickable(onClick = onReject)
-                            .padding(horizontal = 14.dp),
-                        contentAlignment = Alignment.Center,
+                            .fillMaxWidth()
+                            .padding(top = 4.dp)
+                            .dropsPausedTaps(pause),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                     ) {
-                        Text(
-                            text = KettuStrings.t("Reject"),
-                            style = KettuType.buttonSmall,
-                            color = colors.ink,
-                        )
-                    }
-                    Box(
-                        modifier = Modifier
-                            .height(34.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(colors.control)
-                            .clickable(onClick = onApprove)
-                            .padding(horizontal = 14.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = KettuStrings.t("Approve"),
-                            style = KettuType.buttonSmall,
-                            color = Color.White,
-                        )
+                        if (approval.rejectOptionId != null) {
+                            Box(
+                                modifier = Modifier
+                                    .alpha(answerPauseAlpha())
+                                    .heightIn(min = 34.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(colors.subtle)
+                                    .border(0.5.dp, colors.line, RoundedCornerShape(8.dp))
+                                    .clickable(enabled = !answersPaused(), onClick = onReject)
+                                    .padding(horizontal = 14.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = KettuStrings.t("Reject"),
+                                    style = KettuType.buttonSmall,
+                                    color = colors.ink,
+                                )
+                            }
+                        }
+                        Box(
+                            modifier = Modifier
+                                .alpha(answerPauseAlpha())
+                                .heightIn(min = 34.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(colors.control)
+                                .clickable(enabled = !answersPaused(), onClick = onApprove)
+                                .padding(horizontal = 14.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                // Without the request itself there is nothing to approve here: the session has it.
+                                text = KettuStrings.t(if (approval.approveOptionId != null) "Approve" else "Open session"),
+                                style = KettuType.buttonSmall,
+                                color = Color.White,
+                            )
+                        }
                     }
                 }
             }

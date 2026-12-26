@@ -27,7 +27,9 @@ import sh.kettu.kit.core.obj
 import sh.kettu.kit.core.str
 import java.time.Instant
 import java.time.ZoneOffset
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 class P2PAndStatsTest {
@@ -190,24 +192,12 @@ class P2PAndStatsTest {
         val accepted = CopyOnWriteArrayList<Pair<P2pChannelLabel, DataChannelTransport>>()
         val secondChannelReady = CompletableDeferred<DataChannelTransport>()
 
-        lateinit var answers: PeerAnswers
-        lateinit var offer: PeerOffer
-
-        answers = PeerAnswers(
-            system = bus.hostSystem,
-            sendMessage = { msg -> offer.signal(msg) },
-            acceptChannel = { transport, label ->
-                accepted.add(label to transport)
-                if (label == P2pChannelLabel.CONTROL) {
-                    secondChannelReady.complete(transport)
-                }
-            },
-        )
-        offer = PeerOffer(
-            system = bus.clientSystem,
-            label = P2pChannelLabel.DATA,
-            sendMessage = { msg -> answers.signal(msg) },
-        )
+        val (answers, offer) = loopbackPeers(bus) { transport, label ->
+            accepted.add(label to transport)
+            if (label == P2pChannelLabel.CONTROL) {
+                secondChannelReady.complete(transport)
+            }
+        }
 
         val clientData = withTimeout(5_000L) { offer.waitForOpen() }
         assertTrue(offer.isReusable)
@@ -385,22 +375,11 @@ class P2PAndStatsTest {
         )
         val secondHostReady = CompletableDeferred<DataChannelTransport>()
 
-        lateinit var answers: PeerAnswers
-        lateinit var offer: PeerOffer
-        answers = PeerAnswers(
-            system = bus.hostSystem,
-            sendMessage = { msg -> offer.signal(msg) },
-            acceptChannel = { transport, label ->
-                if (label == P2pChannelLabel.CONTROL) {
-                    secondHostReady.complete(transport)
-                }
-            },
-        )
-        offer = PeerOffer(
-            system = bus.clientSystem,
-            label = P2pChannelLabel.DATA,
-            sendMessage = { msg -> answers.signal(msg) },
-        )
+        val (answers, offer) = loopbackPeers(bus) { transport, label ->
+            if (label == P2pChannelLabel.CONTROL) {
+                secondHostReady.complete(transport)
+            }
+        }
 
         val clientInitial = withTimeout(5_000L) { offer.waitForOpen() }
         assertEquals(1, offer.activeTransportCount)
@@ -514,22 +493,11 @@ class P2PAndStatsTest {
         )
         val secondHostReady = CompletableDeferred<DataChannelTransport>()
 
-        lateinit var answers: PeerAnswers
-        lateinit var offer: PeerOffer
-        answers = PeerAnswers(
-            system = bus.hostSystem,
-            sendMessage = { msg -> offer.signal(msg) },
-            acceptChannel = { transport, label ->
-                if (label == P2pChannelLabel.CONTROL) {
-                    secondHostReady.complete(transport)
-                }
-            },
-        )
-        offer = PeerOffer(
-            system = bus.clientSystem,
-            label = P2pChannelLabel.DATA,
-            sendMessage = { msg -> answers.signal(msg) },
-        )
+        val (answers, offer) = loopbackPeers(bus) { transport, label ->
+            if (label == P2pChannelLabel.CONTROL) {
+                secondHostReady.complete(transport)
+            }
+        }
 
         val clientInitial = withTimeout(5_000L) { offer.waitForOpen() }
         val clientSecondary = withTimeout(5_000L) { offer.openChannel(P2pChannelLabel.CONTROL) }
@@ -561,18 +529,7 @@ class P2PAndStatsTest {
             onSecondaryChannelCreated = { clientCh, _ -> createdChannels.add(clientCh) },
         )
 
-        lateinit var answers: PeerAnswers
-        lateinit var offer: PeerOffer
-        answers = PeerAnswers(
-            system = bus.hostSystem,
-            sendMessage = { msg -> offer.signal(msg) },
-            acceptChannel = { _, _ -> },
-        )
-        offer = PeerOffer(
-            system = bus.clientSystem,
-            label = P2pChannelLabel.DATA,
-            sendMessage = { msg -> answers.signal(msg) },
-        )
+        val (answers, offer) = loopbackPeers(bus) { _, _ -> }
 
         val clientInitial = withTimeout(5_000L) { offer.waitForOpen() }
         assertEquals(1, offer.activeTransportCount)
@@ -581,6 +538,7 @@ class P2PAndStatsTest {
         val cancelledJob = async {
             offer.openChannel(P2pChannelLabel.CONTROL, timeoutMs = 5_000L)
         }
+        withTimeout(5_000L) { while (createdChannels.isEmpty()) delay(5L) }
         delay(30L)
         assertEquals(1, createdChannels.size)
         val ch1 = createdChannels[0]
@@ -635,18 +593,7 @@ class P2PAndStatsTest {
                         }
                     },
                 )
-                lateinit var ans2: PeerAnswers
-                lateinit var off2: PeerOffer
-                ans2 = PeerAnswers(
-                    system = closedBeforeCallbacksBus.hostSystem,
-                    sendMessage = { msg -> off2.signal(msg) },
-                    acceptChannel = { _, _ -> },
-                )
-                off2 = PeerOffer(
-                    system = closedBeforeCallbacksBus.clientSystem,
-                    label = P2pChannelLabel.DATA,
-                    sendMessage = { msg -> ans2.signal(msg) },
-                )
+                val (ans2, off2) = loopbackPeers(closedBeforeCallbacksBus) { _, _ -> }
                 val init2 = withTimeout(5_000L) { off2.waitForOpen() }
                 try {
                     withTimeout(1_000L) { off2.openChannel(P2pChannelLabel.CONTROL, timeoutMs = 5_000L) }
@@ -784,7 +731,8 @@ class P2PAndStatsTest {
     fun `PeerOffer start closes initialChannel if offer was already settled concurrently`() = runBlocking {
         val channelClosed = CompletableDeferred<Unit>()
         val callbacksClearedCount = AtomicInteger(0)
-        lateinit var offer: PeerOffer
+        // The offer starts in the background as it is made, so what it runs waits until it is assigned.
+        val made = CompletableFuture<PeerOffer>()
 
         val system = object : P2PPeerSystem {
             override suspend fun stunServers(): List<String> = emptyList()
@@ -801,7 +749,7 @@ class P2PAndStatsTest {
                 ) = Unit
                 override fun createDataChannel(label: String, ordered: Boolean): PeerDataChannel {
                     // Simulate concurrent PeerOffer.close() racing with createDataChannel().
-                    offer.close()
+                    made.get(10, TimeUnit.SECONDS).close()
                     return object : PeerDataChannel {
                         @Volatile
                         private var closed = false
@@ -838,7 +786,8 @@ class P2PAndStatsTest {
             }
         }
 
-        offer = PeerOffer(system = system, label = P2pChannelLabel.DATA, sendMessage = {})
+        val offer = PeerOffer(system = system, label = P2pChannelLabel.DATA, sendMessage = {})
+        made.complete(offer)
         val err = assertThrows(P2pPunchException::class.java) {
             runBlocking { offer.waitForOpen() }
         }
@@ -846,6 +795,29 @@ class P2PAndStatsTest {
         withTimeout(2_000L) { channelClosed.await() }
         assertTrue(callbacksClearedCount.get() >= 1)
     }
+}
+
+/**
+ * Both ends of a punch over [bus]. An offer starts in the background as it is made, so an answer can
+ * come before the caller holds the offer; the answer waits for it here instead of finding nothing.
+ */
+private fun loopbackPeers(
+    bus: LoopbackPeerBus,
+    acceptChannel: (DataChannelTransport, P2pChannelLabel) -> Unit,
+): Pair<PeerAnswers, PeerOffer> {
+    val made = CompletableFuture<PeerOffer>()
+    val answers = PeerAnswers(
+        system = bus.hostSystem,
+        sendMessage = { msg -> made.get(10, TimeUnit.SECONDS).signal(msg) },
+        acceptChannel = acceptChannel,
+    )
+    val offer = PeerOffer(
+        system = bus.clientSystem,
+        label = P2pChannelLabel.DATA,
+        sendMessage = { msg -> answers.signal(msg) },
+    )
+    made.complete(offer)
+    return answers to offer
 }
 
 /**

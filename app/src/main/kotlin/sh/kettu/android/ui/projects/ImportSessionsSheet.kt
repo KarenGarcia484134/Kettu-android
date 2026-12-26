@@ -37,6 +37,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -57,6 +61,7 @@ import sh.kettu.android.ui.common.KettuButtonStyle
 import sh.kettu.android.ui.common.KettuTag
 import sh.kettu.android.ui.common.LazyListKeyUtils
 import sh.kettu.android.ui.common.ModalBottomSheet
+import sh.kettu.android.ui.common.sheetProtectedBody
 import sh.kettu.android.ui.home.formatRelativeClock
 import sh.kettu.kit.client.importSession
 import sh.kettu.kit.client.importableSessions
@@ -168,12 +173,17 @@ fun ImportSessionsSheet(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
+                val closeLabel = KettuStrings.t("Close")
                 Box(
                     modifier = Modifier
                         .size(34.dp)
+                        .semantics {
+                            contentDescription = closeLabel
+                            role = Role.Button
+                        }
                         .clip(CircleShape)
                         .background(colors.subtle)
-                        .clickable(enabled = !running, onClick = onDismiss),
+                        .clickable(enabled = !running, onClickLabel = closeLabel, role = Role.Button, onClick = onDismiss),
                     contentAlignment = Alignment.Center,
                 ) {
                     KettuIconView(icon = KettuIcon.Close, size = 15.dp, tint = colors.ink2)
@@ -198,7 +208,8 @@ fun ImportSessionsSheet(
             LazyColumn(
                 modifier = Modifier
                     .weight(1f)
-                    .fillMaxWidth(),
+                    .fillMaxWidth()
+                    .sheetProtectedBody(),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 item(key = "intro") {
@@ -241,7 +252,7 @@ fun ImportSessionsSheet(
                                         }
                                         val statusLabel = when {
                                             st == null || (st.loading && st.sessions.isEmpty()) -> KettuStrings.t("Reading…")
-                                            openSessions.isEmpty() -> KettuStrings.t("None")
+                                            openSessions.isEmpty() -> KettuStrings.t("None (value)")
                                             pickedCount > 0 -> KettuStrings.tf("%d / %d selected", pickedCount, openSessions.size)
                                             else -> KettuStrings.tf("%d to import", openSessions.size)
                                         }

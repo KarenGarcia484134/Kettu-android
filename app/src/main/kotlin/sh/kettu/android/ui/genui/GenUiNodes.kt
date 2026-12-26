@@ -66,7 +66,6 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -87,6 +86,7 @@ import sh.kettu.android.ui.common.DropdownMenu
 import sh.kettu.android.ui.common.KettuButton
 import sh.kettu.android.ui.common.KettuButtonStyle
 import sh.kettu.android.ui.common.KettuSwitch
+import sh.kettu.android.ui.common.kettuSwitchRow
 import sh.kettu.android.ui.common.KettuTag
 import sh.kettu.android.ui.requests.SelectableOptionCard
 import sh.kettu.android.ui.requests.resolveOptionCardColumns
@@ -485,7 +485,7 @@ private fun TextNodeView(node: GenUiNode.Text, ctx: GenUiRenderContext) {
         GenUiNode.TextSize.MD -> KettuType.body.copy(fontSize = 14.sp, lineHeight = 20.sp)
         GenUiNode.TextSize.LG -> KettuType.rowTitle.copy(fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
     }
-    val style = if (node.mono) base.copy(fontFamily = KettuMonoFont) else base
+    val style = if (node.mono) base.copy(fontFamily = KettuType.code.fontFamily ?: KettuMonoFont) else base
     val textColor = if (node.tone != null) toneForeground(node.tone, colors) else colors.ink
     Text(
         text = interpolateGenUiText(node.content, ctx.state),
@@ -1109,9 +1109,9 @@ private fun BarChartCanvas(
 ) {
     val textMeasurer = rememberTextMeasurer()
     val maxVal = remember(data) { max(1.0, data.maxOf { abs(it.value) }) }
-    val valueStyle = TextStyle(fontSize = 10.sp, color = colors.ink2)
-    val labelStyle = TextStyle(fontSize = 10.sp, color = colors.ink3)
-    val selectedLabelStyle = TextStyle(fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = colors.ink)
+    val valueStyle = KettuType.tag.copy(fontSize = 10.sp, fontWeight = FontWeight.Normal, color = colors.ink2)
+    val labelStyle = KettuType.tag.copy(fontSize = 10.sp, fontWeight = FontWeight.Normal, color = colors.ink3)
+    val selectedLabelStyle = KettuType.tag.copy(fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = colors.ink)
 
     Canvas(
         modifier = Modifier
@@ -1192,9 +1192,9 @@ private fun LineChartCanvas(
 ) {
     val textMeasurer = rememberTextMeasurer()
     val maxVal = remember(data) { max(1.0, data.maxOf { abs(it.value) }) }
-    val valueStyle = TextStyle(fontSize = 10.sp, color = colors.ink2)
-    val labelStyle = TextStyle(fontSize = 10.sp, color = colors.ink3)
-    val selectedLabelStyle = TextStyle(fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = colors.ink)
+    val valueStyle = KettuType.tag.copy(fontSize = 10.sp, fontWeight = FontWeight.Normal, color = colors.ink2)
+    val labelStyle = KettuType.tag.copy(fontSize = 10.sp, fontWeight = FontWeight.Normal, color = colors.ink3)
+    val selectedLabelStyle = KettuType.tag.copy(fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = colors.ink)
 
     Canvas(
         modifier = Modifier
@@ -1624,9 +1624,11 @@ private fun SwitchNodeView(node: GenUiNode.Switch, ctx: GenUiRenderContext) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(enabled = ctx.interactive) {
-                ctx.onChange(node.bind, GenUiValue.Bool(!checked))
-            }
+            .kettuSwitchRow(
+                checked = checked,
+                enabled = ctx.interactive,
+                onCheckedChange = { ctx.onChange(node.bind, GenUiValue.Bool(it)) },
+            )
             .padding(vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -1653,6 +1655,7 @@ private fun SwitchNodeView(node: GenUiNode.Switch, ctx: GenUiRenderContext) {
             checked = checked,
             onCheckedChange = { ctx.onChange(node.bind, GenUiValue.Bool(it)) },
             enabled = ctx.interactive,
+            decorative = true,
         )
     }
 }

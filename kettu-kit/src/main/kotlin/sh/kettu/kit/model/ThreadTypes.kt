@@ -129,7 +129,7 @@ abstract class ThreadEntry {
         is BotWorkRequest -> if (entry.waits) ThreadRequest.BotWorkRequest(entry) else null
         is BotDelivery -> {
             val resolved = liveDelivery?.invoke(entry.requestId) ?: entry.delivery
-            if (resolved.awaitsChoice || resolved.isUnfinished) {
+            if (resolved.waits) {
                 ThreadRequest.BotDelivery(if (resolved === entry.delivery) entry else entry.copy(delivery = resolved))
             } else {
                 null
@@ -811,6 +811,9 @@ data class ToolEntry(
     val description: String? = null,
     val label: String? = null,
     val question: String? = null,
+    /** Why the question ended with no answer; null when it was answered or no reason is known. */
+    @Serializable(with = NullableQuestionEndSerializer::class)
+    val questionEnd: QuestionEnd? = null,
     val planVersion: Int? = null,
     val structured: JsonElement? = null,
     val elicitation: AskedElicitation? = null,
@@ -854,6 +857,14 @@ data class ToolEntry(
         val line: Int? = null,
     )
 
+    /** Why its question is over without an answer; null while it is open and once the user answered. */
+    val unansweredEnd: QuestionEnd?
+        get() = questionEnd.takeIf { permission == null && permissionResult !is PermissionResult.Answered }
+
+    /** The first line of what it asked. */
+    val questionLine: String
+        get() = question?.lineSequence()?.map { it.trim() }?.firstOrNull { it.isNotEmpty() } ?: title
+
     /** 主机是否省略了该条目的超长输入或输出（需通过 `sessions.entry` 读取完整内容）。 */
     val isDigested: Boolean
         get() = (rawInput == null && rawInputDigest != null) || content.any { it is ToolContent.Digest }
@@ -869,6 +880,37 @@ private object ToolStatusSerializer : KSerializer<ToolEntry.Status> {
     override val descriptor = PrimitiveSerialDescriptor("ToolEntryStatus", PrimitiveKind.STRING)
     override fun serialize(encoder: Encoder, value: ToolEntry.Status) = encoder.encodeString(value.rawValue)
     override fun deserialize(decoder: Decoder): ToolEntry.Status = ToolEntry.Status.fromRaw(decoder.decodeString())
+}
+
+/** Why an agent's question ended before the user answered it. */
+enum class QuestionEnd(val rawValue: String) {
+    /** The user stopped it. */
+    CANCELLED("cancelled"),
+
+    /** The agent or Kettu stopped or restarted. */
+    INTERRUPTED("interrupted"),
+
+    /** A new message took its place. */
+    REPLACED("replaced"),
+    ;
+
+    companion object {
+        fun fromRaw(raw: String?): QuestionEnd? = entries.firstOrNull { it.rawValue == raw }
+    }
+}
+
+/** A reason a newer host adds reads as none, so the entry still opens. */
+@OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+private object NullableQuestionEndSerializer : KSerializer<QuestionEnd?> {
+    override val descriptor = PrimitiveSerialDescriptor("NullableQuestionEnd", PrimitiveKind.STRING)
+    override fun serialize(encoder: Encoder, value: QuestionEnd?) {
+        if (value != null) encoder.encodeString(value.rawValue) else encoder.encodeNull()
+    }
+
+    override fun deserialize(decoder: Decoder): QuestionEnd? =
+        ((decoder as? JsonDecoder)?.decodeJsonElement() as? JsonPrimitive)
+            ?.takeIf { it.isString }
+            ?.let { QuestionEnd.fromRaw(it.content) }
 }
 
 /** Three-tier permission risk level reported by the host. */
