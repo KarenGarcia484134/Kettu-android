@@ -232,7 +232,7 @@ object KettuStrings {
     }
 
     private val zh: Map<String, String> by lazy {
-        HashMap<String, String>(27036).apply {
+        HashMap<String, String>(27038).apply {
             fillChunk0(this)
             fillChunk1(this)
             fillChunk2(this)
@@ -8495,6 +8495,7 @@ object KettuStrings {
         m["Open on GitHub"] = "在 GitHub 上打开"
         m["Open on this device"] = "在本设备打开"
         m["Open on your computer to inspect this file."] = "请在电脑上打开以查看此文件。"
+        m["Open on your computer to use this."] = "在电脑上打开才能操作。"
         m["Open one from a session, or from Kettu on another computer."] = "在会话中打开，或从另一台电脑上的 Kettu 打开。"
         m["Open one into %@ on GitHub."] = "在 GitHub 上向 %@ 开一个。"
         m["Open one into %@ to get checks and a review."] = "向 %@ 开一个，就能看到检查和审查。"
@@ -8637,10 +8638,10 @@ object KettuStrings {
         m["Operating"] = "正在操作"
         m["operation"] = "操作"
         m["Operation failed"] = "操作失败"
-        m["Option"] = "选项"
     }
 
     private fun fillChunk33(m: MutableMap<String, String>) {
+        m["Option"] = "选项"
         m["Optional"] = "可选"
         m["Optional domains"] = "可选同步域"
         m["Optional extensions"] = "可选扩展域"
@@ -8890,10 +8891,10 @@ object KettuStrings {
         m["People usually start with"] = "大家通常先装"
         m["Per active day"] = "每个活跃日"
         m["Per active hour"] = "每个活跃小时"
-        m["Per session"] = "按会话独立"
     }
 
     private fun fillChunk34(m: MutableMap<String, String>) {
+        m["Per session"] = "按会话独立"
         m["Per-layer provider"] = "按层指定提供方"
         m["Per-server terminal sync requires a newer version of Kettu on %@. Update Kettu or manage terminal apps directly."] = "单服务终端同步需要 %@ 上更新版本的 Kettu。请升级电脑端 Kettu，或直接管理终端应用。"
         m["percent"] = "百分比"
@@ -9143,10 +9144,10 @@ object KettuStrings {
         m["Priority order"] = "按优先级排序"
         m["Priority: Project › %@ › Global"] = "优先级：项目 › %@ › 全局"
         m["Priority: Project › %@ › Global. Higher-priority memory wins when layers disagree."] = "生效优先级：项目 › %@ › 全局。不同层级冲突时，优先级更高的记忆生效。"
-        m["Priority: Project › %@ › Global. Shared across every chat with %@."] = "优先级：项目 › %1\$@ › 全局。与 %2\$@ 的所有对话都会共享。"
     }
 
     private fun fillChunk35(m: MutableMap<String, String>) {
+        m["Priority: Project › %@ › Global. Shared across every chat with %@."] = "优先级：项目 › %1\$@ › 全局。与 %2\$@ 的所有对话都会共享。"
         m["Privacy"] = "隐私"
         m["Privacy & Bot collaboration"] = "私密模式与 Bot 间协作"
         m["private"] = "私有"
@@ -9396,10 +9397,10 @@ object KettuStrings {
         m["Quoted excerpt"] = "引用片段"
         m["R %@ · W %@"] = "读 %1\$@ · 写 %2\$@"
         m["R%lld"] = "第 %lld 轮"
-        m["Rabbit"] = "兔子"
     }
 
     private fun fillChunk36(m: MutableMap<String, String>) {
+        m["Rabbit"] = "兔子"
         m["Ran"] = "运行了"
         m["Ran %@ in a terminal"] = "在终端运行了 %@"
         m["ran ^[%lld command](inflect: true)"] = "运行了 %lld 条命令"
@@ -9649,10 +9650,10 @@ object KettuStrings {
         m["Release idle sessions' agents"] = "释放空闲会话的智能体"
         m["Release notes · you can edit them"] = "更新说明 · 可以修改"
         m["Release notes (optional)"] = "更新说明（选填）"
-        m["released %@ after leaving view or after %@ idle in view."] = "离开视图 %1\$@ 后，或在视图中空闲 %2\$@ 后释放。"
     }
 
     private fun fillChunk37(m: MutableMap<String, String>) {
+        m["released %@ after leaving view or after %@ idle in view."] = "离开视图 %1\$@ 后，或在视图中空闲 %2\$@ 后释放。"
         m["Released to save memory"] = "已释放以节省内存"
         m["Reload"] = "重新加载"
         m["Reload environment"] = "重新读取环境"
@@ -9902,10 +9903,10 @@ object KettuStrings {
         m["Repositories & folders"] = "代码仓库与文件夹"
         m["Repository"] = "仓库"
         m["Repository conventions, pitfalls, and architecture notes."] = "每个仓库专属的规范、踩坑与架构记录。"
-        m["Repository name"] = "仓库名"
     }
 
     private fun fillChunk38(m: MutableMap<String, String>) {
+        m["Repository name"] = "仓库名"
         m["Repository published"] = "仓库已发布"
         m["Request"] = "请求"
         m["Request %lld of %lld"] = "第 %1\$lld 个请求，共 %2\$lld 个"
@@ -10155,10 +10156,10 @@ object KettuStrings {
         m["Routine · %@"] = "定时任务 · %@"
         m["Routine change request"] = "定时任务变更请求"
         m["Routine enabled"] = "定时任务已启用"
-        m["Routine finished"] = "定时任务完成"
     }
 
     private fun fillChunk39(m: MutableMap<String, String>) {
+        m["Routine finished"] = "定时任务完成"
         m["Routine runs"] = "定时任务运行"
         m["Routines"] = "定时任务"
         m["Routines (%lld)"] = "定时任务（%lld）"
@@ -10408,10 +10409,10 @@ object KettuStrings {
         m["Scan this code from Kettu on the new device, or enter the 8-character code."] = "在新设备的 Kettu 中扫描此二维码，或输入 8 位短配对码。"
         m["Scan this with Kettu on the new device, or type the code there."] = "用新设备上的 Kettu 扫描，或在那里输入配对码。"
         m["Scan this with Kettu on the new device."] = "用新设备上的 Kettu 扫描。"
-        m["Scan to pair"] = "扫码配对"
     }
 
     private fun fillChunk40(m: MutableMap<String, String>) {
+        m["Scan to pair"] = "扫码配对"
         m["Scan with the new device"] = "用新设备扫描"
         m["Scan your agents' configs on %@"] = "扫描 %@ 上智能体的配置"
         m["Scanning %lld/%lld…"] = "正在扫描 %1\$lld/%2\$lld…"
@@ -10661,10 +10662,10 @@ object KettuStrings {
         m["Sent from %@"] = "从 %@ 发送"
         m["Sent history"] = "发送历史"
         m["sent its plan for review"] = "交来计划等审阅"
-        m["Sent reply to %@"] = "已发送回复至 %@"
     }
 
     private fun fillChunk41(m: MutableMap<String, String>) {
+        m["Sent reply to %@"] = "已发送回复至 %@"
         m["Sent this time"] = "这次发出"
         m["Sent to %@"] = "发给 %@"
         m["Sent to %@ over the encrypted channel and kept in its keychain. Leave a field empty to keep what is there."] = "经加密通道发到 %@，存在它的钥匙串里。留空的项保持原样。"
@@ -10914,10 +10915,10 @@ object KettuStrings {
         m["Show menu"] = "显示菜单"
         m["Show message previews"] = "显示消息预览"
         m["Show messages"] = "查看消息"
-        m["Show more"] = "显示更多"
     }
 
     private fun fillChunk42(m: MutableMap<String, String>) {
+        m["Show more"] = "显示更多"
         m["Show older sessions"] = "显示更早的会话"
         m["Show on Dynamic Island"] = "灵动岛展示范围"
         m["Show only %@"] = "仅显示 %@"
@@ -11167,10 +11168,10 @@ object KettuStrings {
         m["Some items could not be imported. Try again or customize names."] = "有几项没能导入。请重试，或改一下名字。"
         m["some projects"] = "部分项目"
         m["some sessions"] = "部分会话"
-        m["Some skills were skipped"] = "部分 Skill 已跳过"
     }
 
     private fun fillChunk43(m: MutableMap<String, String>) {
+        m["Some skills were skipped"] = "部分 Skill 已跳过"
         m["some tasks"] = "部分任务"
         m["Some tool definitions changed since you last approved them."] = "上次批准之后，有些工具的定义变了。"
         m["Some updates failed"] = "部分更新失败"
@@ -11420,10 +11421,10 @@ object KettuStrings {
         m["Stop using"] = "停止操控"
         m["Stop using a relay?"] = "不再用中继？"
         m["Stop using it"] = "停止使用"
-        m["Stop using Kettu’s servers in %@?"] = "%@ 不再用 Kettu 的服务器？"
     }
 
     private fun fillChunk44(m: MutableMap<String, String>) {
+        m["Stop using Kettu’s servers in %@?"] = "%@ 不再用 Kettu 的服务器？"
         m["Stop using Kettu’s servers in %@’s terminal?"] = "终端里的 %@ 不再用 Kettu 的服务器？"
         m["Stop using the relay?"] = "停止使用中继？"
         m["Stop when idle for"] = "空闲多久停"
@@ -11673,10 +11674,10 @@ object KettuStrings {
         m["Tap a step to choose who does it on %@. A task can still choose for itself."] = "点一个步骤，选择在 %@ 上由谁来做。每个需求仍可以自己另选。"
         m["Tap a step to inspect"] = "点击步骤查看详情"
         m["Tap a tab to reference it in your message."] = "轻点标签页即可在消息中引用。"
-        m["Tap a tab to show it. Touch and hold one to reference it in the conversation, copy its link or close it."] = "轻点标签页即可查看；长按可引用到对话、复制链接或关闭。"
     }
 
     private fun fillChunk45(m: MutableMap<String, String>) {
+        m["Tap a tab to show it. Touch and hold one to reference it in the conversation, copy its link or close it."] = "轻点标签页即可查看；长按可引用到对话、复制链接或关闭。"
         m["Tap a thumbnail to preview before sending. Compressed screenshots are uploaded alongside logs."] = "发送前可轻点缩略图预览检查。上传时会将压缩后的截图随日志一并发送。"
         m["Tap a version to show it on the page above."] = "轻点一个版本，在上方页面里查看。"
         m["Tap any channel row to edit reply mode, pairing codes, summon handles, and allowed scopes. Approvals always stay inside Kettu."] = "点击任意渠道行可编辑回复模式、配对码、唤起标识与允许范围。审批操作始终保留在 Kettu 内。"
@@ -11926,10 +11927,10 @@ object KettuStrings {
         m["The Marketplace's community listings, and publishing your own"] = "市场里的社区内容，以及发布你自己的"
         m["The MCP Registry couldn't be reached, so the catalog may be out of date."] = "无法连接 MCP Registry，目录可能不是最新的。"
         m["The memory changed after this write, so it stays as it is."] = "这次写入之后记忆又被改过，所以保持原样。"
-        m["The merge is committed"] = "合并已提交"
     }
 
     private fun fillChunk46(m: MutableMap<String, String>) {
+        m["The merge is committed"] = "合并已提交"
         m["The message is over 20 MB with its attachments. Remove some to send."] = "这条消息连同附件超过 20 MB，请移除一些再发送。"
         m["The model and effort are the ones you used last."] = "模型和推理强度沿用你上次用的。"
         m["The name is empty."] = "名字不能为空。"
@@ -12179,10 +12180,10 @@ object KettuStrings {
         m["This %@'s name"] = "这台 %@ 的名字"
         m["This %@'s name on %@"] = "这台 %1\$@ 在 %2\$@ 上的名字"
         m["This %@'s performance reports"] = "这台 %@ 的性能报告"
-        m["This account is disabled. Contact hello@kettu.sh."] = "这个账号已停用，请联系 hello@kettu.sh。"
     }
 
     private fun fillChunk47(m: MutableMap<String, String>) {
+        m["This account is disabled. Contact hello@kettu.sh."] = "这个账号已停用，请联系 hello@kettu.sh。"
         m["This account no longer reports plan limits on %@."] = "这个账号在 %@ 上不再报告套餐限额。"
         m["This action cannot be undone and cannot be batch-allowed. Review the command and target carefully before approving."] = "此操作不可撤回，不能批量允许，请逐项核对命令与目标后再决定。"
         m["This address isn't a Kettu relay."] = "这个地址不是 Kettu 中继。"
@@ -12432,10 +12433,10 @@ object KettuStrings {
         m["This step can't start yet."] = "此步骤暂无法开始。"
         m["This step is blocked"] = "此步骤受阻"
         m["This step is stuck"] = "此步骤已卡住"
-        m["This step's session is waiting for your answer."] = "此步骤的会话正在等待你的回复。"
     }
 
     private fun fillChunk48(m: MutableMap<String, String>) {
+        m["This step's session is waiting for your answer."] = "此步骤的会话正在等待你的回复。"
         m["This stops %@’s run here and copies the full conversation into a new session you control."] = "这将停止 %@ 在此处的运行，并将完整对话复制为由你直接控制的新会话。"
         m["This switch controls only the official Kettu relay. Computers on your own relay stay connected."] = "该开关仅控制是否走官方中继；自建中继连接不受影响。"
         m["This switch only controls the Kettu relay. Computers on your own relay stay connected."] = "此开关只控制 Kettu 中继。使用自己中继的电脑不受影响。"
@@ -12685,10 +12686,10 @@ object KettuStrings {
         m["Turn off your own relay?"] = "关闭自建中继？"
         m["Turn on"] = "打开"
         m["Turn on %@"] = "开启 %@"
-        m["Turn on a relay on %@ to let devices find it."] = "请在 %@ 上开启任一中继以允许设备发现它。"
     }
 
     private fun fillChunk49(m: MutableMap<String, String>) {
+        m["Turn on a relay on %@ to let devices find it."] = "请在 %@ 上开启任一中继以允许设备发现它。"
         m["Turn on a relay to let devices find %@."] = "请先开启中继，让设备能够发现 %@。"
         m["Turn on Cloud sync on %@ first."] = "请先在 %@ 上开启云同步。"
         m["Turn on computer use"] = "打开 Computer use"
@@ -12938,10 +12939,10 @@ object KettuStrings {
         m["Update Kettu on %@ to use this."] = "更新 %@ 上的 Kettu 后才能使用。"
         m["Update Kettu on %@ to view its Computer use status, permissions and allowed apps here."] = "更新 %@ 上的 Kettu 后，就可以在这里查看它的 Computer use 状态、权限和始终允许的应用。"
         m["Update Kettu on the host to download this file."] = "更新那台电脑上的 Kettu 才能下载这个文件。"
-        m["Update Kettu on this %@ to pair with %@."] = "更新这台 %1\$@ 上的 Kettu 后，才能和 %2\$@ 配对。"
     }
 
     private fun fillChunk50(m: MutableMap<String, String>) {
+        m["Update Kettu on this %@ to pair with %@."] = "更新这台 %1\$@ 上的 Kettu 后，才能和 %2\$@ 配对。"
         m["Update Kettu on this computer to connect"] = "在此电脑上更新 Kettu 以连接"
         m["Update Kettu on this device"] = "请更新此设备上的 Kettu"
         m["Update Kettu on this device to connect"] = "请更新这台设备上的 Kettu 以连接"
@@ -13191,10 +13192,10 @@ object KettuStrings {
         m["Version %@ is waiting for Kettu review. Usually reviewed within a day."] = "版本 %@ 正等待 Kettu 审核，通常在一天内完成。"
         m["version %lld"] = "版本 %lld"
         m["Version %lld"] = "版本 %lld"
-        m["Version %lld · %@ · %@"] = "版本 %lld · %@ · %@"
     }
 
     private fun fillChunk51(m: MutableMap<String, String>) {
+        m["Version %lld · %@ · %@"] = "版本 %lld · %@ · %@"
         m["Version %lld · waiting for your review"] = "第 %lld 版 · 等你审阅"
         m["Version %lld against %lld"] = "第 %1\$lld 版对比第 %2\$lld 版"
         m["Version %lld, published %@ · Follows the latest version automatically."] = "第 %1\$lld 版，%2\$@发布 · 自动跟随最新版本。"
@@ -13444,10 +13445,10 @@ object KettuStrings {
         m["What happened"] = "发生了什么"
         m["What happened, and what you expected"] = "发生了什么，你期望的是什么"
         m["What happened?"] = "发生了什么？"
-        m["What has no switch here is changed at %@ itself, in Settings, Remote access. So is resetting it."] = "这里没有开关的项目，以及重置远程控制，都要在 %@ 的“设置 › 远程访问”中操作。"
     }
 
     private fun fillChunk52(m: MutableMap<String, String>) {
+        m["What has no switch here is changed at %@ itself, in Settings, Remote access. So is resetting it."] = "这里没有开关的项目，以及重置远程控制，都要在 %@ 的“设置 › 远程访问”中操作。"
         m["What it adds"] = "会添加什么"
         m["What it can do"] = "它能做什么"
         m["What it can touch"] = "它能动什么"
@@ -13697,10 +13698,10 @@ object KettuStrings {
         m["Workspace is empty"] = "工作区为空"
         m["Workspace size"] = "工作区大小"
         m["Worktree"] = "工作树"
-        m["Worktree · %@"] = "工作树 · %@"
     }
 
     private fun fillChunk53(m: MutableMap<String, String>) {
+        m["Worktree · %@"] = "工作树 · %@"
         m["Worktree · %lld files changed"] = "工作树 · %lld 个文件有改动"
         m["Worktree · no changes"] = "工作树 · 没有改动"
         m["Worktree cleaned up."] = "已清理 Worktree。"
@@ -13950,10 +13951,10 @@ object KettuStrings {
         m["your saved relays"] = "已保存的自建中继"
         m["Your servers"] = "你的服务器"
         m["Your sessions come back"] = "你的会话会回来"
-        m["your shell"] = "你的 shell"
     }
 
     private fun fillChunk54(m: MutableMap<String, String>) {
+        m["your shell"] = "你的 shell"
         m["Your sign-in ended. Sign in again."] = "登录已失效，请重新登录。"
         m["Your skills"] = "我的 Skill"
         m["Your step"] = "你来做"

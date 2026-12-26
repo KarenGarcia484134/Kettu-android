@@ -134,6 +134,7 @@ import sh.kettu.android.theme.KettuType
 import sh.kettu.android.theme.Palette
 import sh.kettu.android.ui.files.highlightCodeBlock
 import sh.kettu.kit.highlight.CodeLanguage
+import sh.kettu.kit.model.ReplyCard
 import sh.kettu.kit.model.ThreadRefMark
 import sh.kettu.kit.model.isBareThreadRefLabel
 import sh.kettu.kit.terminal.ShellBlock
@@ -176,6 +177,19 @@ sealed interface MdBlock {
         val alignments: List<TableAlign?> = emptyList(),
     ) : MdBlock
     data object Rule : MdBlock
+
+    /** What a card of a reply adds under its table, in small text. */
+    data class CardNote(val text: String) : MdBlock
+
+    /** Stands for the page of an `app` card, which only the computer can open. */
+    data object CardOnComputer : MdBlock
+}
+
+/** A card of a reply as its title over its table. */
+private fun replyCardBlocks(card: ReplyCard): List<MdBlock> = buildList {
+    addAll(parseMarkdownBlocks(card.markdown(withNote = false)))
+    if (card.type == "app") add(MdBlock.CardOnComputer)
+    card.note?.let { add(MdBlock.CardNote(it)) }
 }
 
 /** Splits Markdown text into structured blocks, keeping streaming output stable without flicker. */
@@ -341,14 +355,20 @@ private fun parseMarkdownTail(text: String, startOffset: Int, streaming: Boolean
             val closed = i < lines.size
             val closingSpan = if (closed) spans[i] else null
             if (closed) i++
-            out.add(
-                MdBlock.CodeBlock(
-                    language = fenceInfo.language,
-                    code = buf.toString(),
-                    closed = closed,
-                    title = fenceInfo.title,
-                ),
-            )
+            if (fenceInfo.card != null) {
+                out.addAll(
+                    replyCardBlocks(ReplyCard.parse(fenceInfo.card, buf.toString(), done = closed || !streaming)),
+                )
+            } else {
+                out.add(
+                    MdBlock.CodeBlock(
+                        language = fenceInfo.language,
+                        code = buf.toString(),
+                        closed = closed,
+                        title = fenceInfo.title,
+                    ),
+                )
+            }
             if (closed && closingSpan != null && closingSpan.hasNewline) {
                 commitUpTo(closingSpan.nextLineStart)
             } else {
@@ -781,6 +801,16 @@ fun KettuMarkdown(
                     }
                     is MdBlock.MathBlock -> {
                         RichRenderCard(kind = "math", source = block.latex)
+                    }
+                    is MdBlock.CardNote -> {
+                        Text(text = block.text, style = KettuType.facts, color = colors.ink3)
+                    }
+                    is MdBlock.CardOnComputer -> {
+                        Text(
+                            text = KettuStrings.t("Open on your computer to use this."),
+                            style = KettuType.facts,
+                            color = colors.ink3,
+                        )
                     }
                     is MdBlock.CodeBlock -> {
                         val langLower = block.language.lowercase()

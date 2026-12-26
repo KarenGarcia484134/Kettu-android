@@ -38,6 +38,7 @@ import sh.kettu.kit.model.OverviewDecisionGroup
 import sh.kettu.kit.model.OverviewDecisionGroups
 import sh.kettu.kit.model.OverviewDecisionSource
 import sh.kettu.kit.model.PermissionRisk
+import sh.kettu.kit.model.ReplyCard
 import sh.kettu.kit.model.Routine
 import sh.kettu.kit.model.SessionOutputs
 import sh.kettu.kit.model.SessionStatus
@@ -1473,7 +1474,7 @@ internal fun extractOverviewRecentMessages(state: ThreadState?): List<OverviewRe
         if (out.size >= MAX_CONTEXT_THREAD_MESSAGES) break
         when (val entry = entries[i]) {
             is ThreadEntry.Agent -> {
-                val text = entry.entry.markdown.trim()
+                val text = ReplyCard.plain(entry.entry.markdown).trim()
                 if (text.isNotEmpty()) {
                     out.add(
                         OverviewRecentMessage(

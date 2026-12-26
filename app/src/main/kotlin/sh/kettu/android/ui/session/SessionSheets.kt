@@ -105,6 +105,7 @@ import sh.kettu.kit.model.ForkWorktreeMode
 import sh.kettu.kit.model.NewWorktree
 import sh.kettu.kit.model.OutlineEntry
 import sh.kettu.kit.model.RemoteDelegationRecord
+import sh.kettu.kit.model.ReplyCard
 import sh.kettu.kit.model.SessionBranchNode
 import sh.kettu.kit.model.SessionBranchesResult
 import sh.kettu.kit.model.SessionSummary
@@ -555,7 +556,7 @@ internal fun buildSessionExportMarkdown(
                 }
             }
             is ThreadEntry.Agent -> {
-                val text = entry.entry.markdown.trim()
+                val text = ReplyCard.plain(entry.entry.markdown).trim()
                 if (text.isNotEmpty()) {
                     append("## ").append(agentName).append("\n\n").append(text).append("\n\n")
                 }

@@ -142,6 +142,7 @@ import sh.kettu.kit.model.PinMenuSpec
 import sh.kettu.kit.model.PinPlace
 import sh.kettu.kit.model.PinPlaceOption
 import sh.kettu.kit.model.PinTargetKind
+import sh.kettu.kit.model.ReplyCard
 import sh.kettu.kit.model.buildPinMenuSpec
 import sh.kettu.android.ui.bots.BotChangeTimelineCard
 import sh.kettu.android.ui.bots.BotDispatchCard
@@ -4347,7 +4348,7 @@ private fun SideChatTurnCard(
 private fun entryMatchesQuery(entry: ThreadEntry, query: String): Boolean {
     return when (entry) {
         is ThreadEntry.User -> visibleUserText(entry.entry.content.plainText().trim()).contains(query, ignoreCase = true)
-        is ThreadEntry.Agent -> entry.entry.markdown.contains(query, ignoreCase = true)
+        is ThreadEntry.Agent -> ReplyCard.plain(entry.entry.markdown).contains(query, ignoreCase = true)
         is ThreadEntry.Thought -> entry.entry.markdown.contains(query, ignoreCase = true)
         is ThreadEntry.Tool -> entry.entry.title.contains(query, ignoreCase = true) ||
             (entry.entry.rawInput?.contains(query, ignoreCase = true) == true)

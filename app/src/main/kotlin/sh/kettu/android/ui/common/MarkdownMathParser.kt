@@ -1,5 +1,6 @@
 package sh.kettu.android.ui.common
 
+import sh.kettu.kit.model.ReplyCard
 import sh.kettu.kit.model.parseThreadRefLink
 import kotlin.math.abs
 
@@ -47,6 +48,8 @@ data class MdListItem(
 internal data class CodeFenceInfo(
     val language: String,
     val title: String? = null,
+    /** The card a `ui` fence holds, as `ui chart` does; null for every other fence. */
+    val card: String? = null,
 ) {
     val header: String get() = title?.takeIf { it.isNotBlank() } ?: language
 }
@@ -170,7 +173,11 @@ internal fun parseCodeFenceInfo(rawInfo: String): CodeFenceInfo {
     }
 
     val metaTitle = parseCodeFenceMetaTitle(meta)
-    return CodeFenceInfo(language = language, title = metaTitle ?: colonTitle)
+    return CodeFenceInfo(
+        language = language,
+        title = metaTitle ?: colonTitle,
+        card = if (firstWord.equals(ReplyCard.LANGUAGE, ignoreCase = true)) ReplyCard.nameOf(tail) else null,
+    )
 }
 
 private fun isFenceAttrName(text: String): Boolean {
