@@ -575,7 +575,7 @@ fun ModelPickerSheet(
                     fullName = displayName,
                     rawModelId = model.id,
                     origin = origin,
-                    line = origin.line(severalSources, model.ends(provider.trouble())),
+                    line = origin.line(severalSources, model.ends(agentId, provider.trouble())),
                     moreDetail = modelWords(
                         origin.upstream,
                         KettuStrings.t("No longer offered").takeIf { model.missingUpstream == true },

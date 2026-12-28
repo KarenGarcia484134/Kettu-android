@@ -27,10 +27,10 @@ fun HostModelProvider.trouble(): String? = when (status.state) {
     else -> null
 }
 
-/** What a model's line ends with: why it cannot be used, or its context length. */
-fun ProviderModel.ends(trouble: String?): String? = trouble
+/** What a model's line ends with in an agent's menu: why it cannot be used, or its context length. */
+fun ProviderModel.ends(agentId: String, trouble: String?): String? = trouble
     ?: KettuStrings.t("No longer offered").takeIf { missingUpstream == true }
-    ?: contextWindow?.let(ProviderFormat::contextTokens)
+    ?: contextWindow(agentId)?.let(ProviderFormat::contextTokens)
 
 /** The models an agent offers itself: those in [options] when a session tells its own, else the host's list. */
 fun HostUiState.ownModels(agentId: String, options: List<ConfigOption>? = null): OwnModels = OwnModels(
@@ -94,16 +94,16 @@ fun HostUiState.formatModelChoiceLabel(agentId: String, rawValue: String?): Stri
 data class ListedModel(val value: String, val name: String, val line: String)
 
 /** The agent's own models for a plain list, for a place that takes none of a model provider. */
-fun HostUiState.ownListedModels(agentId: String): List<ListedModel> = listed(ownModels(agentId), emptyList())
+fun HostUiState.ownListedModels(agentId: String): List<ListedModel> = listed(agentId, ownModels(agentId), emptyList())
 
 /**
  * The models a Bot's settings offer for an agent: its own unless they are switched off, then those of the model
  * providers it uses, under `kettu-provider:` values.
  */
 fun HostUiState.selectableModels(agentId: String): List<ListedModel> =
-    listed(ownModels(agentId).takeUnless { isOfficialDisabled(agentId) }, boundProviders(agentId))
+    listed(agentId, ownModels(agentId).takeUnless { isOfficialDisabled(agentId) }, boundProviders(agentId))
 
-private fun listed(own: OwnModels?, bound: List<HostModel.BoundProvider>): List<ListedModel> {
+private fun listed(agentId: String, own: OwnModels?, bound: List<HostModel.BoundProvider>): List<ListedModel> {
     val served = bound.map { bound ->
         bound.provider to bound.provider.offeredModels()
             .ifEmpty { listOf(bound.mainModel).filter { it.isNotBlank() }.map { ProviderModel(id = it) } }
@@ -115,7 +115,8 @@ private fun listed(own: OwnModels?, bound: List<HostModel.BoundProvider>): List<
         ListedModel(choice.value, choice.modelName.short, own!!.line(choice, origins.getValue(choice.value), several))
     } + served.flatMap { (provider, models) ->
         provider.originItems(models).zip(models) { item, model ->
-            ListedModel(item.key, item.name, origins.getValue(item.key).line(several, model.ends(provider.trouble())))
+            val ends = model.ends(agentId, provider.trouble())
+            ListedModel(item.key, item.name, origins.getValue(item.key).line(several, ends))
         }
     }
 }

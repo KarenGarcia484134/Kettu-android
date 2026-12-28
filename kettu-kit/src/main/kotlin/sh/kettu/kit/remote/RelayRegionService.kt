@@ -2029,6 +2029,8 @@ class RelayRegionService(
         if (!hasRelayTokenLocked()) return null
         val currentList = list ?: return null
         val signed = saved.signed ?: return null
+        // Wait for the refreshed list when a peer already advanced the serial floor past our cached copy.
+        if (currentList.serial < saved.serial) return null
         val normalizedMain = RelayRegions.normalizeOrigin(main) ?: main
         val regionalOnly = currentList.copy(
             regions = currentList.regions.filter { r ->
@@ -2361,7 +2363,12 @@ class RelayRegionService(
         } catch (_: Throwable) {
             return false
         }
-        if (saveEtag && resp.statusCode == 304) return true
+        if (saveEtag && resp.statusCode == 304) {
+            return mutex.withLock {
+                val cur = list
+                cur != null && cur.serial >= saved.serial
+            }
+        }
         if (resp.statusCode != 200) return false
         val json = try {
             strictJson.parseToJsonElement(resp.body.toString(Charsets.UTF_8))

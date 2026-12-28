@@ -238,6 +238,16 @@ data class KnownHost(
         return result
     }
 
+    /**
+     * Whether this host belongs to a different Kettu account than [signedInAccountId], so it
+     * should be folded away while that account is signed in. A signed-out device
+     * (`signedInAccountId == null`) lists and may dial every paired host over direct or
+     * self-hosted relay routes, matching desktop (`foldedHost`), iOS (`belongsElsewhere`), and
+     * host-side acceptance of unsigned devices.
+     */
+    fun belongsToOtherAccount(signedInAccountId: String?): Boolean =
+        signedInAccountId != null && accountId != null && accountId != signedInAccountId
+
     companion object {
         /** 派生密钥对应的主机/设备 ID（SHA-256 前 16 字节小写 hex）。 */
         fun deviceId(publicKey: ByteArray): String =
@@ -387,9 +397,9 @@ class KnownHostStore(val file: File) {
         }
     }
 
-    /** 返回属于指定账号（或无账号绑定）的可见主机列表。 */
+    /** 返回对指定账号可见的主机列表（未登录时返回全部已配对主机，已登录时排除属于其他账号的主机）。 */
     fun hostsForAccount(accountId: String?): List<KnownHost> = hosts.filter { host ->
-        host.accountId == null || (accountId != null && host.accountId == accountId)
+        !host.belongsToOtherAccount(accountId)
     }
 
     /** 将全部主机按 `accountId` 分组（`null` 键表示本地/无账号绑定主机）。 */
@@ -397,17 +407,18 @@ class KnownHostStore(val file: File) {
 
     /**
      * 按当前登录账号生成折叠隔离分组：
-     * - [AccountHostGroups.current]：当前账号主机 + 本地直连/自建中继主机（`accountId == null`）
-     * - [AccountHostGroups.otherAccounts]：其他非当前账号的主机，按账号 ID 折叠隔离
+     * - 未登录（`currentAccountId == null`）时，所有已配对主机均保留在 [AccountHostGroups.current]
+     *   （主机侧允许未登录设备通过局域网直连或自建中继接入，避免桌面端登录账号后手机端被误隐藏断连）；
+     * - 已登录时，仅将绑定了其他账号的主机折叠进 [AccountHostGroups.otherAccounts]。
      */
     fun accountGroups(currentAccountId: String?): AccountHostGroups {
         val current = ArrayList<KnownHost>()
         val others = LinkedHashMap<String, MutableList<KnownHost>>()
         for (host in hosts) {
             val owner = host.accountId
-            if (owner == null || owner == currentAccountId) {
+            if (!host.belongsToOtherAccount(currentAccountId)) {
                 current.add(host)
-            } else {
+            } else if (owner != null) {
                 others.getOrPut(owner) { ArrayList() }.add(host)
             }
         }

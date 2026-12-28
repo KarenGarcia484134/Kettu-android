@@ -394,7 +394,8 @@ class AccountSignInStatePreservationTest {
             assertEquals(listOf("Own Relay Linux", "Work Mac A"), groupsA.current.map { it.effectiveName })
             assertEquals(setOf("acct_B"), groupsA.otherAccounts.keys)
 
-            // Sign out Account A -> SignedOut: Account A host is isolated, local/own host remains visible.
+            // Sign out Account A -> SignedOut: unsigned phone keeps all paired hosts visible so
+            // hosts reachable over LAN or self-hosted relay do not disappear when desktop signs in.
             val signOutAction = PreSignInLocalState.evaluateAccountTransition(
                 status = AccountStatus.PlainSignedOut,
                 lastSettledAccountId = "acct_A",
@@ -404,8 +405,11 @@ class AccountSignInStatePreservationTest {
             assertNull(signOutAction.nextSettledAccountId)
 
             val groupsSignedOut = hostStore.accountGroups(null)
-            assertEquals(listOf("Own Relay Linux"), groupsSignedOut.current.map { it.effectiveName })
-            assertEquals(setOf("acct_A", "acct_B"), groupsSignedOut.otherAccounts.keys)
+            assertEquals(
+                listOf("Own Relay Linux", "Work Mac A", "Personal Mac B"),
+                groupsSignedOut.current.map { it.effectiveName },
+            )
+            assertTrue(groupsSignedOut.otherAccounts.isEmpty())
 
             // Sign in as Account B: Account A remains strictly isolated in otherAccounts.
             val accountBStatus = AccountStatus.SignedIn(

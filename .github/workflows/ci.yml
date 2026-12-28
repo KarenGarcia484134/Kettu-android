@@ -12,7 +12,7 @@ jobs:
   ci:
     name: CI
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 35
     steps:
       # 拉取 merge commit 及其基准父提交，用于判断本次 PR 是否需要执行 Gradle 校验。
       - uses: actions/checkout@v5
@@ -75,6 +75,10 @@ jobs:
           echo "Runner CPU: $(nproc), Memory:"
           free -m
           ./gradlew :app:assembleDebug :app:lintDebug -Pkotlin.daemon.jvmargs=-Xmx6g
+      # Run :app unit tests serially after debug compilation so they reuse compiled classes without competing for CPU.
+      - if: steps.changes.outputs.gradle == 'true'
+        name: App unit tests
+        run: ./gradlew :app:testDebugUnitTest --no-parallel -Pkotlin.daemon.jvmargs=-Xmx6g
       # 代码调用的每个 KettuStrings 键都必须有中文文案，漏译时失败。
       - if: steps.changes.outputs.gradle == 'true'
         name: 中文漏译检查

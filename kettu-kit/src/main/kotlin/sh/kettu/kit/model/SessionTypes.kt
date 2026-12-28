@@ -1348,6 +1348,8 @@ data class AgentStatus(
     val canLogout: Boolean? = null,
     val binaryOverride: String? = null,
     val binaryCommand: String? = null,
+    val binaryPath: String? = null,
+    val reason: Reason? = null,
     val update: Update? = null,
     val task: AgentTask? = null,
     val installMethods: List<InstallMethod>? = null,
@@ -1459,6 +1461,11 @@ data class AgentStatus(
     )
 
     @Serializable
+    data class Reason(
+        val kind: String,
+    )
+
+    @Serializable
     data class Program(
         val command: String,
         val onPath: Boolean,
@@ -1507,11 +1514,58 @@ data class AgentStatus(
     private val isMissing: Boolean
         get() = state in setOf("not-installed", "node-missing", "node-outdated")
 
+    private val awaitsPackage: Boolean
+        get() {
+            val p = pkg ?: return false
+            return !p.installed && state == "available" && !(p.isSdk == true && cli?.installed != null)
+        }
+
+    private fun resolvedReasonKind(): String? {
+        if (uninstalled == true) return "not-installed"
+        if (isMissing) {
+            reason?.kind?.takeIf { it.isNotEmpty() }?.let { return it }
+            return if (state == "not-installed") "not-installed" else "needs-node"
+        }
+        return if (awaitsPackage) "not-installed" else null
+    }
+
+    /** Harness identifier for this agent, falling back to the prefix before `~`. */
+    val harnessKey: String get() = harnessId ?: id.substringBefore('~')
+
+    /**
+     * Unified harness install-state check matching desktop's `isHarnessInstalled` / `programHere`:
+     * true only when an installed package, CLI, release, resolved binary, or custom binaryOverride
+     * is present on disk and the harness is not marked uninstalled.
+     */
+    val isInstalledHarness: Boolean
+        get() {
+            if (uninstalled == true) return false
+            if (!binaryOverride.isNullOrBlank()) return true
+            if (awaitsPackage) return false
+            if (cli?.installed != null) return true
+
+            val kind = resolvedReasonKind()
+            val p = pkg
+            if (p != null) {
+                if (!p.installed) {
+                    return release != null && kind != "not-installed" && kind != "no-version"
+                }
+                if (!isMissing) return true
+                return kind != null && kind != "not-installed" && kind != "no-version"
+            }
+
+            if (!isMissing) {
+                if (!binaryCommand.isNullOrEmpty() && binaryPath == null && release == null) return false
+                return true
+            }
+            return release != null && kind != null && kind != "not-installed" && kind != "no-version"
+        }
+
     /** 是否已安装可直接运行。 */
-    val listedInstalled: Boolean get() = !isMissing && pkg?.installed != false
+    val listedInstalled: Boolean get() = uninstalled != true && !isMissing && pkg?.installed != false
 
     /** 新建会话时是否可启动该 Agent。 */
-    val canStart: Boolean get() = !isMissing && (pkg?.installed != false || cli != null)
+    val canStart: Boolean get() = uninstalled != true && !isMissing && (pkg?.installed != false || cli != null)
 
     /** 是否应当在主界面与菜单中列出。 */
     val isListed: Boolean get() = registered != false && disabled != true

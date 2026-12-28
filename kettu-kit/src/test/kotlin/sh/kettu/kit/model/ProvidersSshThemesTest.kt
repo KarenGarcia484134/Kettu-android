@@ -422,6 +422,60 @@ class ProvidersSshThemesTest {
     }
 
     @Test
+    fun `keeps Codex's modes above the levels a provider lists`() {
+        val listed = listOf("low", "medium", "high", "xhigh", "max")
+        val own = listed + listOf("ultra", "persistent")
+        fun levels(marks: String = "", list: List<String> = listed, known: List<String> = own): List<String>? {
+            val levels = list.joinToString { "\"$it\"" }
+            val model = ModelJson.decodeFromJsonElement<ProviderModel>(
+                KettuJson.parseToJsonElement(
+                    """{"id":"gpt","enabled":true,"source":"synced","reasoning":true,"reasoningLevels":[$levels]$marks}""",
+                ),
+            )
+            val option = ConfigOption(
+                id = "reasoning_effort",
+                name = "Reasoning effort",
+                category = ConfigOption.Category.THOUGHT_LEVEL,
+                type = "select",
+                value = ConfigValue.Text("medium"),
+                choices = known.map { ConfigOption.Choice(it, it) },
+            )
+            return AgentProviderRouting.resolveEffortOption(
+                agentId = "codex",
+                providerView = SessionProviderView("relay", "gpt", ProviderProtocol.RESPONSES),
+                providerRecord = HostModelProvider(
+                    id = "relay",
+                    name = "Relay",
+                    endpoints = ProviderEndpoints(responses = "https://relay.example.com/v1"),
+                    models = listOf(model),
+                ),
+                knownLevels = if (known.isEmpty()) emptyMap() else mapOf("gpt" to option),
+            )?.choices?.map { it.value }
+        }
+
+        assertEquals(own, levels())
+        assertEquals(own, levels(""","userModified":true,"onlyTicked":true"""))
+        assertEquals(own, levels(""","userModified":true,"edits":{"name":true}"""))
+        // Levels the user set, a list that ends below them, and a model Codex does not know.
+        assertEquals(listed, levels(""","userModified":true,"edits":{"reasoning":true}"""))
+        assertEquals(listed, levels(""","userModified":true,"edits":{"reasoning":"maybe"}"""))
+        assertEquals(listed, levels(""","userModified":true"""))
+        assertEquals(listOf("low", "high"), levels(list = listOf("low", "high")))
+        assertEquals(listed, levels(known = emptyList()))
+    }
+
+    @Test
+    fun `leaves out a length Codex does not go by`() {
+        fun length(agentId: String, marks: String = ""): Int? = ModelJson.decodeFromJsonElement<ProviderModel>(
+            KettuJson.parseToJsonElement("""{"id":"gpt","source":"synced","contextWindow":1050000$marks}"""),
+        ).contextWindow(agentId)
+
+        assertEquals(null, length("codex~work", ""","codexKeepsWindow":true"""))
+        assertEquals(1_050_000, length("claude-code", ""","codexKeepsWindow":true"""))
+        assertEquals(1_050_000, length("codex"))
+    }
+
+    @Test
     fun `AgentProviderRouting ignores degenerate cached knownLevels and fallbackOption choices`() {
         val piProvider = HostModelProvider(
             id = "prov_relay",

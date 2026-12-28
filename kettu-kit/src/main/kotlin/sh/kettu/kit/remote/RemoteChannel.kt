@@ -1114,8 +1114,8 @@ class RemoteChannel private constructor(
     /**
      * Handles Kettu account sign-in, sign-out, or account switch:
      * - Drops official Kettu relay sessions/standbys whenever signed out or switched to another account;
-     * - Leaves direct LAN and self-hosted own-relay sessions undisturbed when the host is compatible
-     *   with the active account (`accountId == null` or matches the signed-in account);
+     * - Leaves direct LAN and self-hosted own-relay sessions undisturbed when signed out or when the
+     *   host is compatible with the active account (`accountId == null` or matches the signed-in account);
      * - Closes sessions belonging to another account immediately;
      * - Wakes disconnected or recoverable `OTHER_ACCOUNT`-ended channels so they reconnect immediately
      *   with the updated `hello.account`.
@@ -1130,7 +1130,7 @@ class RemoteChannel private constructor(
             standbyJoinEpoch += 1L
             val signedIn = clientProvider().account
             val signedInNow = relay?.isSignedIn() ?: (signedIn != null)
-            val hostBelongsElsewhere = _host.accountId != null && _host.accountId != signedIn
+            val hostBelongsElsewhere = _host.belongsToOtherAccount(signedIn)
             val activeAccount = session?.sentAccount ?: sentAccount
             val mustDropOfficial = !signedInNow || signedIn != activeAccount
             var closedOfficialStandby = false

@@ -130,13 +130,18 @@ object AgentProviderRouting {
     private val claudeVersion =
         Regex("""(?:^|[^a-z0-9])(fable|opus|sonnet|haiku)[\s_-]+(\d{1,2})(?:[.-](\d{1,2})(?![0-9]))?(?![0-9])""")
 
-    private val codexEffortLevels = listOf("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+    private val codexEffortLevels =
+        listOf("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent")
+
+    /** Modes of Codex itself: it sends the model another level for them, so no provider lists them. */
+    private val codexModes = listOf("ultra", "persistent")
     private val codexDefaultEffortLevels = listOf("low", "medium", "high", "xhigh")
     private val claudeEffortLevels = listOf("low", "medium", "high", "xhigh", "max")
     private val claudeDefaultEffortLevels = listOf("low", "medium", "high", "max")
     private val piEffortLevels = listOf("off", "minimal", "low", "medium", "high", "xhigh", "max")
     private val piDefaultEffortLevels = listOf("off", "minimal", "low", "medium", "high")
-    private val effortOrder = listOf("off", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+    private val effortOrder =
+        listOf("off", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent")
     private val nonTunableEffortValues = setOf("", "none", "off", "default")
 
     fun harnessId(agentId: String): String = agentId.substringBefore('~')
@@ -384,6 +389,16 @@ object AgentProviderRouting {
         }
     }
 
+    /**
+     * The levels a provider lists for its model, with the modes Codex offers for it ([own]) above
+     * `max`. Levels the user set stay as they are.
+     */
+    private fun withCodexModes(levels: List<String>, model: ProviderModel?, own: ConfigOption?): List<String> {
+        if (model == null || model.reasoningLevels.isNullOrEmpty() || model.levelsEdited || "max" !in levels) return levels
+        val offered = own?.choices.orEmpty().map { it.value }
+        return levels + codexModes.filter { it in offered && it !in levels }
+    }
+
     fun carriedEffort(levels: List<String>, current: String?): String? {
         if (current.isNullOrEmpty() || levels.isEmpty()) return null
         if (current in levels) return current
@@ -447,7 +462,12 @@ object AgentProviderRouting {
 
         val harness = harnessId(agentId)
         val optionId = effortOptionId(harness) ?: return fallbackOption
-        val levels = effortLevels(harness, modelMeta)
+        val listed = effortLevels(harness, modelMeta)
+        val levels = if (harness == "codex") {
+            withCodexModes(listed, modelMeta, knownLevels?.get(providerView.model))
+        } else {
+            listed
+        }
         if (levels.isEmpty()) return null
         val carried = carriedEffort(levels, currentVal)
         val chosen = carried ?: if ("medium" in levels) "medium" else levels.first()
