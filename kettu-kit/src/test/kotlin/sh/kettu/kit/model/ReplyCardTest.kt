@@ -163,4 +163,38 @@ class ReplyCardTest {
             partial.galleryItems(),
         )
     }
+
+    @Test
+    fun `gallery preserves numbered image filenames without stripping leading digits`() {
+        val card = ReplyCard.parse(
+            name = "gallery",
+            source = """
+                | File | Caption |
+                |---|---|
+                | 1.png | First |
+                | 2.png | Second |
+            """.trimIndent(),
+            done = true,
+        )
+        assertEquals(
+            listOf(
+                ReplyCard.GalleryItem("1.png", "First", ""),
+                ReplyCard.GalleryItem("2.png", "Second", ""),
+            ),
+            card.galleryItems(),
+        )
+        assertEquals(
+            "| File | Caption |\n|---|---|\n| 1.png | First |\n| 2.png | Second |",
+            card.markdown(),
+        )
+        assertEquals(
+            listOf(
+                ReplyCard.GalleryItem("1. Cover.png", "Cover", ""),
+                ReplyCard.GalleryItem("2. Detail.png", "Detail", ""),
+            ),
+            ReplyCard.galleryItemsInMarkdown(
+                "```ui gallery\n| File | Caption |\n|---|---|\n| 1. Cover.png | Cover |\n| 2. Detail.png | Detail |\n```",
+            ),
+        )
+    }
 }

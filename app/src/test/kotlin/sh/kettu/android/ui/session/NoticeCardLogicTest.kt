@@ -445,4 +445,31 @@ class NoticeCardLogicTest {
             ).isEmpty(),
         )
     }
+
+    @Test
+    fun `groupSessionTimeline hides legacy backgroundEnded notices while keeping ordinary notices and work separation`() {
+        val entries = listOf(
+            user("u1", "run check"),
+            tool("t1", "pnpm test"),
+            agent("a1", "Waiting on tests."),
+            turnEnd("e1"),
+            ThreadEntry.Notice(
+                NoticeEntry(
+                    id = "n-bg",
+                    severity = NoticeEntry.Severity.INFO,
+                    title = "Background task ended",
+                    backgroundEnded = true,
+                ),
+            ),
+            tool("t2", "pnpm lint"),
+            notice(id = "n-warn", severity = NoticeEntry.Severity.WARNING, title = "Keep visible"),
+            agent("a2", "All green."),
+            turnEnd("e2"),
+        )
+        val items = groupSessionTimeline(entries, suggestions = emptyList())
+        assertFalse(items.any { it is SessionTimelineItem.Entry && it.entry.id == "n-bg" })
+        assertTrue(items.any { it is SessionTimelineItem.Entry && it.entry.id == "n-warn" })
+        val workGroups = items.filterIsInstance<SessionTimelineItem.WorkGroup>()
+        assertEquals(listOf(listOf("t1"), listOf("t2")), workGroups.map { g -> g.steps.map { it.id } })
+    }
 }

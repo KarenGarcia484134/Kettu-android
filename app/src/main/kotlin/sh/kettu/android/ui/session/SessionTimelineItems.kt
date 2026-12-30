@@ -528,6 +528,11 @@ private fun groupTimelineRange(
                 }
                 into.add(SessionTimelineItem.Entry(entry))
             }
+            is ThreadEntry.Notice -> {
+                if (entry.entry.backgroundEnded != true) {
+                    into.add(SessionTimelineItem.Entry(entry))
+                }
+            }
             is ThreadEntry.TurnEnd -> {
                 // Defer closing items until TurnSettlement.allowsClosingItems is true,
                 // merging duration across any multiple TurnEnds in the same user turn.

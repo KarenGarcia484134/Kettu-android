@@ -421,10 +421,10 @@ class ReplyCard private constructor(
 
             /** Brings the usual ways to say one thing to one. */
             private fun settle() {
-                val numbered = rows.withIndex().all { (index, row) ->
+                val numbered = type != "gallery" && rows.size > 1 && rows.withIndex().all { (index, row) ->
                     NUMBER.find(row[0])?.groupValues?.get(1) == "${index + 1}"
                 }
-                if (rows.size > 1 && numbered) rows.forEach { it[0] = NUMBER_MARK.replace(it[0], "") }
+                if (numbered) rows.forEach { it[0] = NUMBER_MARK.replace(it[0], "") }
                 if (type == "choice") {
                     if ("title" !in set) set["question"]?.let { set["title"] = it }
                     if (set["title"]?.isEmpty() == true) set.remove("title")

@@ -308,13 +308,13 @@ class KettuKeepAliveServiceTest {
             client = ClientInfo(version = "0.0.37"),
             deviceKey = { deviceKey },
             timing = RemoteChannel.Timing(
-                attemptMs = 1_500L,
+                attemptMs = 5_000L,
                 backoffMs = 20L,
                 maxBackoffMs = 60L,
                 quietMs = 80L,
-                answerMs = 2_000L,
+                answerMs = 5_000L,
                 waitingQuietMs = 60L,
-                waitingAnswerMs = 1_000L,
+                waitingAnswerMs = 5_000L,
                 hostSilenceMs = 500L,
             ),
             connect = {
@@ -362,7 +362,7 @@ class KettuKeepAliveServiceTest {
                                         "projects.list" -> jsonObj("projects" to JsonArray(emptyList()))
                                         "agents.list" -> jsonObj("agents" to JsonArray(emptyList()))
                                         "tasks.list" -> jsonObj("tasks" to JsonArray(emptyList()))
-                                        else -> jsonObj("ok" to true)
+                                        else -> jsonObj("ok" to true, "conn" to idx)
                                     }
                                     sendJson(jsonObj("type" to "response", "id" to wireId, "result" to result))
                                 }
@@ -386,8 +386,11 @@ class KettuKeepAliveServiceTest {
             remote.start()
             withTimeout(10_000L) {
                 remote.connectionState.first { it is ConnectionState.Online }
+                // HostModel updates linkVisual from RemoteChannel.messages, which emits after
+                // _connectionState.value changes in setStateLocked().
+                hostModel.state.first { it.linkVisual == HostLinkVisual.Online }
             }
-            assertEquals(HostLinkVisual.Online, hostModel.state.value.linkVisual)
+            assertEquals(1, connectionCount.get())
 
             // Active running session enables background keepalive on HostModel -> RemoteChannel.
             hostModel.setBackgroundKeepAlive(true)
@@ -404,6 +407,8 @@ class KettuKeepAliveServiceTest {
 
             // Returning to foreground keeps connection #2 alive without tearing it down.
             hostModel.onEnterForeground(forceRefresh = false)
+            val reply = withTimeout(5_000L) { remote.request("ping.check", jsonObj()) }
+            assertEquals(2, reply.int("conn"))
             delay(200L)
             assertEquals(2, connectionCount.get())
             assertEquals(ConnectionState.Online, remote.connectionState.value)

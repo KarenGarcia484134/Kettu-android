@@ -4406,8 +4406,9 @@ private fun entryMatchesQuery(entry: ThreadEntry, query: String): Boolean {
         is ThreadEntry.Thought -> entry.entry.markdown.contains(query, ignoreCase = true)
         is ThreadEntry.Tool -> entry.entry.title.contains(query, ignoreCase = true) ||
             (entry.entry.rawInput?.contains(query, ignoreCase = true) == true)
-        is ThreadEntry.Notice -> entry.entry.title.contains(query, ignoreCase = true) ||
-            (entry.entry.description?.contains(query, ignoreCase = true) == true)
+        is ThreadEntry.Notice -> entry.entry.backgroundEnded != true &&
+            (entry.entry.title.contains(query, ignoreCase = true) ||
+                (entry.entry.description?.contains(query, ignoreCase = true) == true))
         is ThreadEntry.BotDispatch -> entry.entry.title.contains(query, ignoreCase = true) ||
             entry.entry.projectName.contains(query, ignoreCase = true) ||
             (entry.entry.summary?.contains(query, ignoreCase = true) == true)
