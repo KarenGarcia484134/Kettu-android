@@ -268,8 +268,8 @@ fun SessionWorkbenchContent(
             } ?: 0
             val subs = if (sid != null) hostUi.sessions.count { it.parentId == sid } else 0
             val usage = sessionUi?.thread?.session?.usage
-            val ctxFrac = if (usage != null && usage.size > 0) {
-                (usage.used.toFloat() / usage.size.toFloat()).coerceIn(0f, 1f)
+            val ctxFrac = if (usage != null && usage.effectiveSize > 0) {
+                usage.share.toFloat()
             } else {
                 0f
             }

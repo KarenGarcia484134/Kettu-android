@@ -367,17 +367,16 @@ class PanoramaWorkflowCancelTest {
     }
 
     @Test
-    fun `workflow cancel confirmation strings have bilingual English and Simplified Chinese translations`() {
+    fun `workflow stop confirmation strings have bilingual English and Simplified Chinese translations`() {
         val keys = listOf(
-            "Cancel",
-            "Cancel %@",
-            "Cancel “%@”?",
-            "Cancelling permanently ends this workflow task and can't be resumed.",
-            "The steps at work stop. Their sessions stay, so you can read what was done.",
-            "The steps at work stop. Their sessions, the task's worktree and its branch stay.",
-            "Cancel task",
+            "Stop workflow",
+            "Stop %@",
+            "Stop workflow “%@”?",
+            "“%@” stops, and the steps after it are not done. The changed files and every step’s session stay.",
+            "Active steps stop, and the steps after them are not done. The changed files and every step’s session stay.",
             "Keep running",
-            "Cancelled \"%@\"",
+            "Workflow stopped",
+            "Stopped “%@”",
             "Failed to cancel",
         )
 
@@ -393,8 +392,8 @@ class PanoramaWorkflowCancelTest {
             assertTrue(zh.isNotBlank(), "Simplified Chinese string missing for key=$key")
             assertFalse(zh == enValues[key], "Simplified Chinese translation missing (fell back to English) for key=$key")
         }
-        assertEquals("取消 Ship release", KettuStrings.tf("Cancel %@", "Ship release"))
-        assertEquals("取消“Ship release”？", KettuStrings.tf("Cancel “%@”?", "Ship release"))
-        assertEquals("已取消「Ship release」", KettuStrings.tf("Cancelled \"%@\"", "Ship release"))
+        assertEquals("停止 Ship release", KettuStrings.tf("Stop %@", "Ship release"))
+        assertEquals("停止工作流「Ship release」？", KettuStrings.tf("Stop workflow “%@”?", "Ship release"))
+        assertEquals("已停止「Ship release」", KettuStrings.tf("Stopped “%@”", "Ship release"))
     }
 }

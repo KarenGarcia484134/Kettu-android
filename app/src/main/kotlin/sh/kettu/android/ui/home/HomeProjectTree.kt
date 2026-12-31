@@ -156,6 +156,7 @@ internal fun LazyListScope.homeTreeProjectItems(
     onPinTask: (HomeProject, TaskSummary, PinPlace?) -> Unit,
     onOpenPinTaskSheet: (HomeProject, TaskSummary) -> Unit,
     onArchiveTask: (HomeProject, TaskSummary) -> Unit,
+    onStopTask: ((HomeProject, TaskSummary) -> Unit)? = null,
     onDeleteTask: (HomeProject, TaskSummary) -> Unit,
 ) {
     val pinnedGroupKey = "${dragScopePrefix}:pin"
@@ -278,6 +279,7 @@ internal fun LazyListScope.homeTreeProjectItems(
                     onPinTask = { t, place -> onPinTask(item, t, place) },
                     onOpenPinTaskSheet = { t -> onOpenPinTaskSheet(item, t) },
                     onArchiveTask = { t -> onArchiveTask(item, t) },
+                    onStopTask = onStopTask?.let { stop -> { t -> stop(item, t) } },
                     onDeleteTask = { t -> onDeleteTask(item, t) },
                     modifier = if (animationsEnabled) Modifier.animateItem() else Modifier,
                 )
@@ -736,6 +738,7 @@ internal fun HomeTreeSessionRow(
     onPinTask: (TaskSummary, PinPlace?) -> Unit,
     onOpenPinTaskSheet: (TaskSummary) -> Unit,
     onArchiveTask: (TaskSummary) -> Unit,
+    onStopTask: ((TaskSummary) -> Unit)? = null,
     onDeleteTask: (TaskSummary) -> Unit,
     leadingPadding: Dp = 50.dp,
     subtitle: String? = null,
@@ -1063,6 +1066,26 @@ internal fun HomeTreeSessionRow(
                                 onArchiveTask(task)
                             },
                         )
+                        if (task.status == sh.kettu.kit.model.TaskStatus.RUNNING && onStopTask != null) {
+                            HorizontalDivider(thickness = 0.5.dp, color = colors.line)
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = KettuStrings.t("Stop workflow…"),
+                                        style = KettuType.rowTitle.copy(fontSize = 14.5.sp),
+                                        color = colors.dangerStrong,
+                                    )
+                                },
+                                leadingIcon = {
+                                    KettuIconView(icon = KettuIcon.StopCircle, size = 16.dp, tint = colors.dangerStrong)
+                                },
+                                enabled = online,
+                                onClick = {
+                                    menuOpen = false
+                                    onStopTask(task)
+                                },
+                            )
+                        }
                         HorizontalDivider(thickness = 0.5.dp, color = colors.line)
                         DropdownMenuItem(
                             text = {
@@ -1228,6 +1251,16 @@ internal fun HomeTreeSessionTrailingStatus(
                     softWrap = false,
                 )
             }
+        }
+
+        node.task?.status == sh.kettu.kit.model.TaskStatus.CANCELLED -> {
+            Text(
+                text = KettuStrings.t("Stopped"),
+                style = KettuType.facts.copy(fontSize = 12.5.sp),
+                color = colors.ink3,
+                maxLines = 1,
+                softWrap = false,
+            )
         }
 
         node.isInterrupted -> {

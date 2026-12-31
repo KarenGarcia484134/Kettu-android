@@ -454,6 +454,7 @@ internal fun HomePinnedNodeRow(
     onPinTask: (TaskSummary, PinPlace?) -> Unit,
     onOpenPinTaskSheet: (TaskSummary) -> Unit,
     onArchiveTask: (TaskSummary) -> Unit,
+    onStopTask: ((TaskSummary) -> Unit)? = null,
     onDeleteTask: (TaskSummary) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -713,6 +714,26 @@ internal fun HomePinnedNodeRow(
                                     onArchiveTask(task)
                                 },
                             )
+                            if (task.status == sh.kettu.kit.model.TaskStatus.RUNNING && onStopTask != null) {
+                                HorizontalDivider(thickness = 0.5.dp, color = colors.line)
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = KettuStrings.t("Stop workflow…"),
+                                            style = KettuType.rowTitle.copy(fontSize = 14.5.sp),
+                                            color = colors.dangerStrong,
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        KettuIconView(icon = KettuIcon.StopCircle, size = 16.dp, tint = colors.dangerStrong)
+                                    },
+                                    enabled = online,
+                                    onClick = {
+                                        menuOpen = false
+                                        onStopTask(task)
+                                    },
+                                )
+                            }
                             HorizontalDivider(thickness = 0.5.dp, color = colors.line)
                             DropdownMenuItem(
                                 text = {
@@ -1077,6 +1098,8 @@ private fun HomePinnedDrilldownNodeContent(
                         Triple(KettuStrings.t("Limit"), colors.danger, false)
                     node.stoppedReason == LastTurn.Reason.FAILED ->
                         Triple(KettuStrings.t("Failed"), colors.danger, false)
+                    task?.status == sh.kettu.kit.model.TaskStatus.CANCELLED ->
+                        Triple(KettuStrings.t("Stopped"), colors.ink3, false)
                     node.isInterrupted ->
                         Triple(KettuStrings.t("Interrupted"), colors.warning, true)
                     else -> Triple(projectLabel, colors.ink3, false)

@@ -158,8 +158,12 @@ import sh.kettu.android.ui.projects.ProjectRpcActions
 import sh.kettu.android.ui.requests.rememberGlobalNeedItems
 import sh.kettu.android.ui.requests.requestHeadline
 import sh.kettu.android.ui.requests.taskNeedSummaryLine
+import sh.kettu.android.ui.session.StopWorkflowConfirmDialog
 import sh.kettu.kit.account.AccountStatus
+import sh.kettu.kit.client.cancelTask
 import sh.kettu.kit.model.BotStatus
+import sh.kettu.kit.model.activeWorkflowNeeds
+import sh.kettu.kit.model.resolveActiveWorkflowStepName
 import sh.kettu.kit.model.HOME_BOTS_FOLD_KEY
 import sh.kettu.kit.model.HOME_PINNED_FOLD_KEY
 import sh.kettu.kit.model.HomeProjectLayout
@@ -397,7 +401,7 @@ fun HomeScreen(
             },
             taskSummaryResolver = { hostId, task ->
                 val view = requestSnapshot.taskViewFor(hostId, task.id)
-                val need = view?.needs?.lastOrNull { it.isOwnTaskNeed }
+                val need = view?.let(::activeWorkflowNeeds)?.lastOrNull { it.isOwnTaskNeed }
                 val connected = allHostStates[hostId]?.effectiveLinkVisual(nowMs) == HostLinkVisual.Online
                 taskNeedSummaryLine(need, view, task, connected)
             },
@@ -447,6 +451,7 @@ fun HomeScreen(
     var renameText by remember { mutableStateOf("") }
     var pendingDeleteSession by remember { mutableStateOf<Pair<HostModel, SessionSummary>?>(null) }
     var pendingDeleteTask by remember { mutableStateOf<Pair<HostModel, TaskSummary>?>(null) }
+    var pendingStopTask by remember { mutableStateOf<Pair<HostModel, TaskSummary>?>(null) }
 
     LaunchedEffect(appState.hostFilter, appState.homeProjectLayout, appState.homeProjectStyle) {
         openedSwipeKey = null
@@ -1087,6 +1092,7 @@ fun HomeScreen(
                             onPinTask = { item, t, place -> onPinTask(item.host, t, place) },
                             onOpenPinTaskSheet = { item, t -> openPinTaskSheet(item.host, t) },
                             onArchiveTask = { item, t -> item.host.archiveTask(t.id, true) },
+                            onStopTask = { item, t -> pendingStopTask = item.host to t },
                             onDeleteTask = { item, t -> pendingDeleteTask = item.host to t },
                         )
                     } else {
@@ -1166,6 +1172,7 @@ fun HomeScreen(
                         onPinTask = { t, place -> onPinTask(node.host, t, place) },
                         onOpenPinTaskSheet = { t -> openPinTaskSheet(node.host, t) },
                         onArchiveTask = { t -> node.host.archiveTask(t.id, true) },
+                        onStopTask = { t -> pendingStopTask = node.host to t },
                         onDeleteTask = { t -> pendingDeleteTask = node.host to t },
                         modifier = if (animationsEnabled) Modifier.animateItem() else Modifier,
                     )
@@ -1286,6 +1293,7 @@ fun HomeScreen(
                             onPinTask = { t, place -> onPinTask(projectItem.host, t, place) },
                             onOpenPinTaskSheet = { t -> openPinTaskSheet(projectItem.host, t) },
                             onArchiveTask = { t -> projectItem.host.archiveTask(t.id, true) },
+                            onStopTask = { t -> pendingStopTask = projectItem.host to t },
                             onDeleteTask = { t -> pendingDeleteTask = projectItem.host to t },
                             leadingPadding = 20.dp,
                             subtitle = subtitle,
@@ -1454,6 +1462,7 @@ fun HomeScreen(
                                     onPinTask = { item, t, place -> onPinTask(item.host, t, place) },
                                     onOpenPinTaskSheet = { item, t -> openPinTaskSheet(item.host, t) },
                                     onArchiveTask = { item, t -> item.host.archiveTask(t.id, true) },
+                                    onStopTask = { item, t -> pendingStopTask = item.host to t },
                                     onDeleteTask = { item, t -> pendingDeleteTask = item.host to t },
                                 )
                             } else {
@@ -1538,6 +1547,7 @@ fun HomeScreen(
                                 onPinTask = { t, place -> onPinTask(node.host, t, place) },
                                 onOpenPinTaskSheet = { t -> openPinTaskSheet(node.host, t) },
                                 onArchiveTask = { t -> node.host.archiveTask(t.id, true) },
+                                onStopTask = { t -> pendingStopTask = node.host to t },
                                 onDeleteTask = { t -> pendingDeleteTask = node.host to t },
                                 modifier = if (animationsEnabled) Modifier.animateItem() else Modifier,
                             )
@@ -1630,6 +1640,7 @@ fun HomeScreen(
                                 onPinTask = { item, t, place -> onPinTask(item.host, t, place) },
                                 onOpenPinTaskSheet = { item, t -> openPinTaskSheet(item.host, t) },
                                 onArchiveTask = { item, t -> item.host.archiveTask(t.id, true) },
+                                onStopTask = { item, t -> pendingStopTask = item.host to t },
                                 onDeleteTask = { item, t -> pendingDeleteTask = item.host to t },
                             )
                         } else if (group.items.isNotEmpty()) {
@@ -1754,6 +1765,7 @@ fun HomeScreen(
                         onPinTask = { item, t, place -> onPinTask(item.host, t, place) },
                         onOpenPinTaskSheet = { item, t -> openPinTaskSheet(item.host, t) },
                         onArchiveTask = { item, t -> item.host.archiveTask(t.id, true) },
+                        onStopTask = { item, t -> pendingStopTask = item.host to t },
                         onDeleteTask = { item, t -> pendingDeleteTask = item.host to t },
                     )
                 } else {
@@ -2065,6 +2077,32 @@ fun HomeScreen(
                     },
                 ) {
                     Text(KettuStrings.t("Delete"), color = colors.danger)
+                }
+            },
+        )
+    }
+
+    pendingStopTask?.let { (host, target) ->
+        val localeKey = if (KettuStrings.isChinese()) "zh-CN" else "en"
+        val activeStepName = remember(target, localeKey) {
+            resolveActiveWorkflowStepName(target, localeKey = localeKey)
+        }
+        StopWorkflowConfirmDialog(
+            taskTitle = target.title.ifBlank { target.workflowName },
+            activeStepName = activeStepName,
+            onDismiss = { pendingStopTask = null },
+            onConfirm = {
+                val tid = target.id
+                pendingStopTask = null
+                scope.launch {
+                    runCatching { host.client.cancelTask(tid) }
+                        .onSuccess {
+                            host.scheduleRefresh()
+                            app.showToast(KettuStrings.t("Workflow stopped"))
+                        }
+                        .onFailure { err ->
+                            app.showToast(err.message ?: KettuStrings.t("Something went wrong"))
+                        }
                 }
             },
         )

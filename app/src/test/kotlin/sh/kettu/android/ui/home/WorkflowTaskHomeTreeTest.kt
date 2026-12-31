@@ -10,6 +10,7 @@ import sh.kettu.android.app.HostModel
 import sh.kettu.android.app.HostUiState
 import sh.kettu.android.ui.common.HostLinkVisual
 import sh.kettu.kit.client.FixtureChannel
+import sh.kettu.kit.model.HeldByUser
 import sh.kettu.kit.model.Project
 import sh.kettu.kit.model.SessionAttention
 import sh.kettu.kit.model.SessionOrigin
@@ -114,7 +115,7 @@ class WorkflowTaskHomeTreeTest {
                 title = "Ship feature",
                 workflowId = "wf-1",
                 workflowName = "Feature flow",
-                status = TaskStatus.CANCELLED,
+                status = TaskStatus.RUNNING,
                 error = true,
                 from = TaskFrom(sessionId = "sess-origin"),
                 steps = listOf(
@@ -152,7 +153,7 @@ class WorkflowTaskHomeTreeTest {
             assertEquals(1, nodes.size, "Origin session is folded under its workflow task")
             val node = nodes.single()
             assertTrue(node.isTask)
-            assertTrue(node.isInterrupted)
+            assertFalse(node.isInterrupted)
             assertEquals(3, node.children.size)
 
             val startedHere = node.children[0]
@@ -174,6 +175,27 @@ class WorkflowTaskHomeTreeTest {
             assertEquals(r2Session, round2.session)
             assertTrue(round2.isUnread)
             assertFalse(round2.showsUnreadDot, "Failed indicator takes priority over unread dot")
+
+            // Stopped (CANCELLED) workflow is calm: not interrupted, not needsYou, no failed step error.
+            val stoppedState = state.copy(tasks = listOf(task.copy(status = TaskStatus.CANCELLED)))
+            val stoppedNode = buildHostHomeTree(host, stoppedState).single()
+            assertFalse(stoppedNode.isInterrupted)
+            assertFalse(stoppedNode.needsYou)
+            assertNull(stoppedNode.stoppedReason)
+            assertFalse(stoppedNode.children.last().failed)
+
+            // Held step never shows as waiting or failed in the Home tree.
+            val heldTask = task.copy(
+                status = TaskStatus.RUNNING,
+                error = true,
+                needsYou = false,
+                steps = listOf(task.steps.single().copy(heldByUser = HeldByUser.STOPPED)),
+            )
+            val heldNode = buildHostHomeTree(host, state.copy(tasks = listOf(heldTask))).single()
+            assertFalse(heldNode.needsYou)
+            assertNull(heldNode.stoppedReason)
+            assertFalse(heldNode.children.last().failed)
+            assertFalse(heldNode.children.last().waits)
 
             // Expand/collapse toggle respects defaultOpen and foldedParents
             assertFalse(isHomeNodeExpanded(node, emptySet()))

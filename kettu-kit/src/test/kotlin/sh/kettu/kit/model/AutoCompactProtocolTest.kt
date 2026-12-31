@@ -250,4 +250,39 @@ class AutoCompactProtocolTest {
             assertEquals(expected, (decoded as ThreadEntry.Compaction).entry)
         }
     }
+
+    @Test
+    fun `SessionUsage and ContextBreakdown decode autoCompactWindow and compute effectiveSize and share`() {
+        val capped = ModelJson.decodeFromJsonElement<SessionUsage>(
+            KettuJson.parseToJsonElement("""{"used":467000,"size":1000000,"autoCompactWindow":500000}"""),
+        )
+        assertEquals(500_000, capped.autoCompactWindow)
+        assertEquals(500_000, capped.effectiveSize)
+        assertEquals(1_000_000, capped.modelSize)
+        assertEquals(0.934, capped.share, 0.0001)
+
+        val uncapped = ModelJson.decodeFromJsonElement<SessionUsage>(
+            KettuJson.parseToJsonElement("""{"used":467000,"size":1000000}"""),
+        )
+        assertNull(uncapped.autoCompactWindow)
+        assertEquals(1_000_000, uncapped.effectiveSize)
+        assertNull(uncapped.modelSize)
+        assertEquals(0.467, uncapped.share, 0.0001)
+
+        val wider = SessionUsage(used = 100_000, size = 200_000, autoCompactWindow = 500_000)
+        assertEquals(200_000, wider.effectiveSize)
+        assertNull(wider.modelSize)
+        assertEquals(0.5, wider.share, 0.0001)
+
+        val overCap = SessionUsage(used = 550_000, size = 1_000_000, autoCompactWindow = 500_000)
+        assertEquals(1.0, overCap.share, 0.0001)
+
+        val breakdown = ModelJson.decodeFromJsonElement<ContextBreakdown>(
+            KettuJson.parseToJsonElement(
+                """{"used":467000,"size":1000000,"autoCompactWindow":500000,"categories":[],"lists":[],"observedAt":1}""",
+            ),
+        )
+        assertEquals(500_000, breakdown.autoCompactWindow)
+        assertEquals(500_000, breakdown.effectiveSize)
+    }
 }

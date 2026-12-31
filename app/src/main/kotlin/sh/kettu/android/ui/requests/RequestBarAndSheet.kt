@@ -110,16 +110,20 @@ import sh.kettu.android.ui.common.kettuGlass
 import sh.kettu.android.ui.common.kettuPressScale
 import sh.kettu.android.ui.common.view
 import sh.kettu.android.ui.hosts.HostBanner
+import sh.kettu.android.ui.session.StopWorkflowConfirmDialog
 import sh.kettu.android.ui.tasks.taskNeedKey
+import sh.kettu.kit.client.cancelTask
 import sh.kettu.kit.client.retryStep
 import sh.kettu.kit.client.reviewRound
 import sh.kettu.kit.model.SessionOrigin
 import sh.kettu.kit.model.StepState
 import sh.kettu.kit.model.TaskNeed
+import sh.kettu.kit.model.TaskStatus
 import sh.kettu.kit.model.TaskSummary
 import sh.kettu.kit.model.TaskView
 import sh.kettu.kit.model.ThreadRequest
 import sh.kettu.kit.model.formatWorkflowQuestionPreview
+import sh.kettu.kit.model.resolveActiveWorkflowStepName
 import kotlin.math.max
 
 /**
@@ -1040,13 +1044,15 @@ private fun RequestSheetPage(
                         val kind = item.kind
                         val view = snapshot.taskViewFor(item.host.id, kind.task.id)
                         val need = item.taskNeed(view)
+                        val localeKey = if (KettuStrings.isChinese()) "zh-CN" else "en"
                         var busy by remember(kind.task.id) { mutableStateOf(false) }
                         var taskError by remember(kind.task.id) { mutableStateOf<String?>(null) }
+                        var showStopWorkflowConfirm by remember(kind.task.id) { mutableStateOf(false) }
+                        val canStopTask = kind.task.status == TaskStatus.RUNNING
                         val askingQuestion = (need as? TaskNeed.Asking)?.question?.takeIf { it.isNotBlank() }
                             ?: if (need == null) kind.task.askingQuestionStep?.question?.takeIf { it.isNotBlank() } else null
                         val askingStepName = when {
                             need is TaskNeed.Asking -> {
-                                val localeKey = if (KettuStrings.isChinese()) "zh-CN" else "en"
                                 view?.workflow?.stepName(need.stepId, localeKey)
                                     ?: kind.task.steps.firstOrNull { it.id == need.stepId }?.name
                                     ?: need.stepId
@@ -1081,8 +1087,23 @@ private fun RequestSheetPage(
                                 style = KettuButtonStyle.Primary,
                                 maxLines = Int.MAX_VALUE,
                                 onClick = onOpen,
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp),
                             )
+                            if (canStopTask) {
+                                KettuButton(
+                                    text = KettuStrings.t("Stop workflow"),
+                                    icon = KettuIcon.StopCircle,
+                                    style = KettuButtonStyle.Subtle,
+                                    enabled = connected && !busy,
+                                    maxLines = Int.MAX_VALUE,
+                                    onClick = { showStopWorkflowConfirm = true },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp),
+                                )
+                            }
                         } else {
                             Row(
                                 verticalAlignment = Alignment.Top,
@@ -1136,40 +1157,59 @@ private fun RequestSheetPage(
                                     }
                                 }
                                 is TaskNeed.Stuck -> {
+                                    KettuButton(
+                                        text = KettuStrings.t("Retry step"),
+                                        icon = KettuIcon.Refresh,
+                                        style = KettuButtonStyle.Primary,
+                                        enabled = connected && !busy,
+                                        onClick = {
+                                            busy = true
+                                            taskError = null
+                                            scope.launch {
+                                                item.host.answers.givenHere(entry.id) {
+                                                    runCatching {
+                                                        item.host.client.retryStep(
+                                                            taskId = kind.task.id,
+                                                            stepId = need.stepId,
+                                                            note = null,
+                                                        )
+                                                    }
+                                                }.onSuccess {
+                                                    item.host.scheduleRefresh()
+                                                    onAnswered()
+                                                }.onFailure {
+                                                    taskError = it.message ?: KettuStrings.t("Could not retry step")
+                                                }
+                                                busy = false
+                                            }
+                                        },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 48.dp),
+                                    )
                                     AnswerRow {
                                         KettuButton(
-                                            text = KettuStrings.t("Retry step"),
-                                            style = KettuButtonStyle.Primary,
-                                            enabled = connected && !busy,
-                                            onClick = {
-                                                busy = true
-                                                taskError = null
-                                                scope.launch {
-                                                    item.host.answers.givenHere(entry.id) {
-                                                        runCatching {
-                                                            item.host.client.retryStep(
-                                                                taskId = kind.task.id,
-                                                                stepId = need.stepId,
-                                                                note = null,
-                                                            )
-                                                        }
-                                                    }.onSuccess {
-                                                        item.host.scheduleRefresh()
-                                                        onAnswered()
-                                                    }.onFailure {
-                                                        taskError = it.message ?: KettuStrings.t("Could not retry step")
-                                                    }
-                                                    busy = false
-                                                }
-                                            },
-                                            modifier = Modifier.mainAnswer().weight(1f),
-                                        )
-                                        KettuButton(
                                             text = KettuStrings.t("Open task"),
+                                            icon = KettuIcon.External,
                                             style = KettuButtonStyle.Subtle,
                                             onClick = onOpen,
-                                            modifier = Modifier.weight(1f),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .heightIn(min = 48.dp),
                                         )
+                                        if (canStopTask) {
+                                            KettuButton(
+                                                text = KettuStrings.t("Stop workflow"),
+                                                icon = KettuIcon.StopCircle,
+                                                style = KettuButtonStyle.Subtle,
+                                                enabled = connected && !busy,
+                                                maxLines = Int.MAX_VALUE,
+                                                onClick = { showStopWorkflowConfirm = true },
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .heightIn(min = 48.dp),
+                                            )
+                                        }
                                     }
                                 }
                                 else -> {
@@ -1178,10 +1218,59 @@ private fun RequestSheetPage(
                                         icon = KettuIcon.External,
                                         style = KettuButtonStyle.Primary,
                                         onClick = onOpen,
-                                        modifier = Modifier.fillMaxWidth(),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 48.dp),
                                     )
+                                    val showStopExit = canStopTask && (
+                                        need is TaskNeed.Blocked ||
+                                            need is TaskNeed.EndMerge ||
+                                            need is TaskNeed.CircuitBreaker ||
+                                            need is TaskNeed.Asking ||
+                                            need == null
+                                        )
+                                    if (showStopExit) {
+                                        KettuButton(
+                                            text = KettuStrings.t("Stop workflow"),
+                                            icon = KettuIcon.StopCircle,
+                                            style = KettuButtonStyle.Subtle,
+                                            enabled = connected && !busy,
+                                            maxLines = Int.MAX_VALUE,
+                                            onClick = { showStopWorkflowConfirm = true },
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .heightIn(min = 48.dp),
+                                        )
+                                    }
                                 }
                             }
+                        }
+
+                        if (showStopWorkflowConfirm) {
+                            val activeStepName = remember(kind.task, view, localeKey) {
+                                resolveActiveWorkflowStepName(kind.task, view, localeKey)
+                            }
+                            StopWorkflowConfirmDialog(
+                                taskTitle = kind.task.title.ifBlank { kind.task.workflowName },
+                                activeStepName = activeStepName,
+                                onDismiss = { showStopWorkflowConfirm = false },
+                                onConfirm = {
+                                    showStopWorkflowConfirm = false
+                                    busy = true
+                                    taskError = null
+                                    scope.launch {
+                                        item.host.answers.givenHere(entry.id) {
+                                            runCatching { item.host.client.cancelTask(kind.task.id) }
+                                        }.onSuccess {
+                                            item.host.scheduleRefresh()
+                                            onAnswered()
+                                        }.onFailure {
+                                            taskError = it.message ?: KettuStrings.t("Something went wrong")
+                                        }
+                                        busy = false
+                                    }
+                                },
+                            )
                         }
 
                         if (taskError != null) {

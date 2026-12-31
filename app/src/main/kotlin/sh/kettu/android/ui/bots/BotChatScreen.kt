@@ -1004,7 +1004,12 @@ fun BotChatScreen(
     val expandedTools = remember(host.id, mainSessionId) { mutableStateMapOf<String, ToolEntry>() }
     var loadingToolIds by remember(host.id, mainSessionId) { mutableStateOf<Set<String>>(emptySet()) }
 
-    val timelineItems = remember(sessionState?.entries, sessionState?.suggestions, sessionState?.turnRunState) {
+    val timelineItems = remember(
+        sessionState?.entries,
+        sessionState?.suggestions,
+        sessionState?.turnRunState,
+        hostState.tasks,
+    ) {
         if (sessionState == null) {
             emptyList()
         } else {
@@ -1012,6 +1017,7 @@ fun BotChatScreen(
                 entries = sessionState.entries,
                 suggestions = sessionState.suggestions,
                 lastTurnRunState = sessionState.turnRunState,
+                tasks = hostState.tasks,
             )
         }
     }

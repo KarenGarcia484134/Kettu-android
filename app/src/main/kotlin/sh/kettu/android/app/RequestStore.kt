@@ -34,6 +34,7 @@ import sh.kettu.kit.model.TaskView
 import sh.kettu.kit.model.ThreadEntry
 import sh.kettu.kit.model.ThreadRequest
 import sh.kettu.kit.model.WorkflowSuggestion
+import sh.kettu.kit.model.activeWorkflowNeeds
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 
@@ -203,7 +204,7 @@ internal data class NeedItem(
 
     /** Selects the actionable human-facing [TaskNeed] (including a step's own `Asking` question). */
     fun taskNeed(view: TaskView?): TaskNeed? =
-        view?.needs?.lastOrNull { need -> need.isOwnTaskNeed }
+        view?.let(::activeWorkflowNeeds)?.lastOrNull { need -> need.isOwnTaskNeed }
 }
 
 /**
@@ -218,7 +219,7 @@ internal fun resolveTaskQuestionSessionTarget(
     knownHostIds: Set<String>,
 ): SessionRef? {
     if (view != null) {
-        val primaryNeed = view.needs.lastOrNull { it.isOwnTaskNeed } as? TaskNeed.Asking ?: return null
+        val primaryNeed = activeWorkflowNeeds(view).lastOrNull { it.isOwnTaskNeed } as? TaskNeed.Asking ?: return null
         if (primaryNeed.question.isNullOrBlank() || primaryNeed.sessionId.isBlank()) return null
         val remoteHostId = primaryNeed.hostId?.takeIf { it.isNotBlank() }
         val resolvedHostId = when {

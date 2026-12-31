@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -88,6 +89,8 @@ import sh.kettu.android.ui.requests.PermissionRequestDetails
 import sh.kettu.android.ui.requests.buildPermissionRequestPresentation
 import sh.kettu.android.ui.requests.formatCompactRelativeMs
 import sh.kettu.android.ui.requests.permissionKindLabelKey
+import sh.kettu.android.ui.session.StopWorkflowConfirmDialog
+import sh.kettu.kit.client.cancelTask
 import sh.kettu.kit.client.retryStep
 import sh.kettu.kit.client.reviewRound
 import sh.kettu.kit.model.AgentInboxAnswer
@@ -105,11 +108,13 @@ import sh.kettu.kit.model.PermissionKind
 import sh.kettu.kit.model.PermissionRisk
 import sh.kettu.kit.model.SessionOutputs
 import sh.kettu.kit.model.TaskNeed
+import sh.kettu.kit.model.TaskStatus
 import sh.kettu.kit.model.TaskView
 import sh.kettu.kit.model.ThreadRequest
 import sh.kettu.kit.model.ToolContent
 import sh.kettu.kit.model.agentInboxViewModeOf
 import sh.kettu.kit.model.isSafeAgentInboxUrl
+import sh.kettu.kit.model.resolveActiveWorkflowStepName
 import sh.kettu.kit.model.resolveAgentInboxPrimary
 import sh.kettu.kit.model.resolveAgentInboxSentFeedback
 import sh.kettu.kit.model.resolvePermissionRisk
@@ -1217,11 +1222,13 @@ private fun BlockingStageBody(
                     val kind = needItem.kind
                     val view = requestSnapshot.taskViewFor(item.host.id, kind.task.id)
                     val need = needItem.taskNeed(view)
+                    val localeKey = if (KettuStrings.isChinese()) "zh-CN" else "en"
+                    var showStopWorkflowConfirm by remember(kind.task.id) { mutableStateOf(false) }
+                    val canStopTask = kind.task.status == TaskStatus.RUNNING
                     val askingQuestion = (need as? TaskNeed.Asking)?.question?.takeIf { it.isNotBlank() }
                         ?: if (need == null) kind.task.askingQuestionStep?.question?.takeIf { it.isNotBlank() } else null
                     val askingStepName = when {
                         need is TaskNeed.Asking -> {
-                            val localeKey = if (KettuStrings.isChinese()) "zh-CN" else "en"
                             view?.workflow?.stepName(need.stepId, localeKey)
                                 ?: kind.task.steps.firstOrNull { it.id == need.stepId }?.name
                                 ?: need.stepId
@@ -1250,8 +1257,23 @@ private fun BlockingStageBody(
                                 style = KettuButtonStyle.Primary,
                                 maxLines = Int.MAX_VALUE,
                                 onClick = onOpenSource,
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp),
                             )
+                            if (canStopTask) {
+                                KettuButton(
+                                    text = KettuStrings.t("Stop workflow"),
+                                    icon = KettuIcon.StopCircle,
+                                    style = KettuButtonStyle.Subtle,
+                                    enabled = connected && !busy,
+                                    maxLines = Int.MAX_VALUE,
+                                    onClick = { showStopWorkflowConfirm = true },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp),
+                                )
+                            }
                         } else {
                             Text(
                                 text = view?.text?.takeIf { it.isNotBlank() } ?: kind.task.title,
@@ -1295,6 +1317,7 @@ private fun BlockingStageBody(
                                 is TaskNeed.Stuck -> {
                                     KettuButton(
                                         text = KettuStrings.t("Retry step"),
+                                        icon = KettuIcon.Refresh,
                                         style = KettuButtonStyle.Primary,
                                         enabled = connected && !busy,
                                         onClick = {
@@ -1314,8 +1337,23 @@ private fun BlockingStageBody(
                                                 onBusyChange(false)
                                             }
                                         },
-                                        modifier = Modifier.fillMaxWidth(),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 48.dp),
                                     )
+                                    if (canStopTask) {
+                                        KettuButton(
+                                            text = KettuStrings.t("Stop workflow"),
+                                            icon = KettuIcon.StopCircle,
+                                            style = KettuButtonStyle.Subtle,
+                                            enabled = connected && !busy,
+                                            maxLines = Int.MAX_VALUE,
+                                            onClick = { showStopWorkflowConfirm = true },
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .heightIn(min = 48.dp),
+                                        )
+                                    }
                                 }
                                 else -> {
                                     KettuButton(
@@ -1323,11 +1361,59 @@ private fun BlockingStageBody(
                                         icon = KettuIcon.External,
                                         style = KettuButtonStyle.Primary,
                                         onClick = onOpenSource,
-                                        modifier = Modifier.fillMaxWidth(),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 48.dp),
                                     )
+                                    val showStopExit = canStopTask && (
+                                        need is TaskNeed.Blocked ||
+                                            need is TaskNeed.EndMerge ||
+                                            need is TaskNeed.CircuitBreaker ||
+                                            need is TaskNeed.Asking ||
+                                            need == null
+                                        )
+                                    if (showStopExit) {
+                                        KettuButton(
+                                            text = KettuStrings.t("Stop workflow"),
+                                            icon = KettuIcon.StopCircle,
+                                            style = KettuButtonStyle.Subtle,
+                                            enabled = connected && !busy,
+                                            maxLines = Int.MAX_VALUE,
+                                            onClick = { showStopWorkflowConfirm = true },
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .heightIn(min = 48.dp),
+                                        )
+                                    }
                                 }
                             }
                         }
+                    }
+                    if (showStopWorkflowConfirm) {
+                        val activeStepName = remember(kind.task, view, localeKey) {
+                            resolveActiveWorkflowStepName(kind.task, view, localeKey)
+                        }
+                        StopWorkflowConfirmDialog(
+                            taskTitle = kind.task.title.ifBlank { kind.task.workflowName },
+                            activeStepName = activeStepName,
+                            onDismiss = { showStopWorkflowConfirm = false },
+                            onConfirm = {
+                                showStopWorkflowConfirm = false
+                                onBusyChange(true)
+                                onError(null)
+                                scope.launch {
+                                    item.host.answers.givenHere(entry.id) {
+                                        runCatching { item.host.client.cancelTask(kind.task.id) }
+                                    }.onSuccess {
+                                        item.host.scheduleRefresh()
+                                        onResolved(KettuStrings.t("Workflow stopped"), true, null)
+                                    }.onFailure {
+                                        onError(it.message)
+                                    }
+                                    onBusyChange(false)
+                                }
+                            },
+                        )
                     }
                 }
                 else -> {

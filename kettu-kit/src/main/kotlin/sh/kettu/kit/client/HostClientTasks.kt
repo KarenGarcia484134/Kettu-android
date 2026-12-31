@@ -1,6 +1,5 @@
 package sh.kettu.kit.client
 
-import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -148,10 +147,10 @@ sealed interface WorkflowContinueOutcome {
 }
 
 /**
- * Safely continues an interrupted/stopped workflow task:
- * - For `REOPEN_ROUND` and `RETRIGGER_STEP` (which are not conflict-guarded on the host and would
- *   stop running downstream work if triggered on a stale card), re-reads `tasks.get` first and
- *   sends the RPC only when the interruption kind, step, and round are unchanged.
+ * Safely continues an interrupted running workflow task:
+ * - For `REOPEN_ROUND` (which is not conflict-guarded on the host and would stop running
+ *   downstream work if triggered on a stale card), re-reads `tasks.get` first and sends the RPC
+ *   only when the interruption kind, step, and round are unchanged.
  * - For `RETRY_STEP`, treats a host `conflict` error as [WorkflowContinueOutcome.AlreadyContinued]
  *   instead of an error.
  */
@@ -162,12 +161,11 @@ suspend fun HostClient.continueInterruptedWorkflow(
     unsupportedMethods: Set<String> = emptySet(),
     note: String? = null,
     unlimited: Boolean = false,
-    requestIdProvider: () -> String = { UUID.randomUUID().toString() },
 ): WorkflowContinueOutcome {
     val action = interruption.continueAction ?: return WorkflowContinueOutcome.MethodUnsupported("")
     val cleanNote = note?.trim()?.ifEmpty { null }
 
-    if (action == WorkflowContinueAction.REOPEN_ROUND || action == WorkflowContinueAction.RETRIGGER_STEP) {
+    if (action == WorkflowContinueAction.REOPEN_ROUND) {
         val freshView = try {
             task(interruption.taskId)
         } catch (e: CancellationException) {
@@ -205,19 +203,6 @@ suspend fun HostClient.continueInterruptedWorkflow(
                     taskId = interruption.taskId,
                     roundId = roundId,
                     note = cleanNote,
-                )
-            }
-            WorkflowContinueAction.RETRIGGER_STEP -> {
-                val requestId = if (WorkflowHostCapabilities.supportsRetriggerRequestId(hostVersion)) {
-                    requestIdProvider()
-                } else {
-                    null
-                }
-                retriggerStep(
-                    taskId = interruption.taskId,
-                    stepId = interruption.stepId,
-                    text = cleanNote,
-                    requestId = requestId,
                 )
             }
             WorkflowContinueAction.EXTEND_CIRCUIT_BREAKER -> {

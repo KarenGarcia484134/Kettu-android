@@ -216,12 +216,15 @@ import sh.kettu.android.ui.requests.requestHeadline
 import sh.kettu.android.ui.routines.RoutineChangeTimelineCard
 import sh.kettu.kit.client.branches
 import sh.kettu.kit.client.cancelContinue
+import sh.kettu.kit.client.cancelTask
 import sh.kettu.kit.client.dismissFileAccessFallback
 import sh.kettu.kit.client.dismissInterrupted
 import sh.kettu.kit.client.downloadMediaToDir
 import sh.kettu.kit.client.find
 import sh.kettu.kit.client.outline
 import sh.kettu.kit.client.resumeInterrupted
+import sh.kettu.kit.client.retriggerStep
+import sh.kettu.kit.client.retryStep
 import sh.kettu.kit.client.retryWorktreeSetup
 import sh.kettu.kit.client.sessionContinuesAt
 import sh.kettu.kit.client.sideAgents
@@ -252,15 +255,21 @@ import sh.kettu.kit.model.SideChatEntry
 import sh.kettu.kit.model.SideChatView
 import sh.kettu.kit.model.SshAccessOutcome
 import sh.kettu.kit.model.SshExecPhase
+import sh.kettu.kit.model.StepState
 import sh.kettu.kit.model.TaskStatus
+import sh.kettu.kit.model.TaskSummary
 import sh.kettu.kit.model.TaskView
 import sh.kettu.kit.model.ThreadEntry
 import sh.kettu.kit.model.ThreadRequest
 import sh.kettu.kit.model.ToolEntry
 import sh.kettu.kit.model.WorkflowHostCapabilities
-import sh.kettu.kit.model.WorkflowInterruptionKind
+import sh.kettu.kit.model.WorkflowStepTrayState
+import sh.kettu.kit.model.WorkflowSuggestion
+import sh.kettu.kit.model.allTaskStepSessionIds
 import sh.kettu.kit.model.findOwningWorkflowTask
+import sh.kettu.kit.model.resolveActiveWorkflowStepName
 import sh.kettu.kit.model.resolveSessionInterruptedBanner
+import sh.kettu.kit.model.resolveWorkflowStepTrayState
 import sh.kettu.kit.model.resolveWorkflowTaskInterruption
 import sh.kettu.kit.model.shouldFetchOwningWorkflowTaskView
 import sh.kettu.kit.model.computeEditFromFacts
@@ -392,7 +401,7 @@ fun SessionScreen(
     val sessionOrigin = view?.origin ?: summary?.origin
     val localeKey = if (KettuStrings.isChinese()) "zh-CN" else "en"
 
-    // Workflow task interruption tracking (for both "Started here" origin sessions and step sessions).
+    // Workflow task tracking (for both "Started here" origin sessions and step sessions).
     val owningWorkflowTask = remember(hostState.tasks, sessionRef.sessionId, summary?.task) {
         findOwningWorkflowTask(
             tasks = hostState.tasks,
@@ -400,13 +409,23 @@ fun SessionScreen(
             sessionTaskRef = summary?.task,
         )
     }
-    val dismissedStoppedWorkflows by app.stoppedWorkflowBanners.dismissedKeys.collectAsState()
+    val isWorkflowStepSession = remember(owningWorkflowTask, sessionRef.sessionId, summary?.task) {
+        val task = owningWorkflowTask ?: return@remember false
+        summary?.task?.taskId == task.id || sessionRef.sessionId in allTaskStepSessionIds(task)
+    }
+    val isWorkflowOriginSession = remember(owningWorkflowTask, sessionRef.sessionId, isWorkflowStepSession) {
+        val task = owningWorkflowTask ?: return@remember false
+        !isWorkflowStepSession && task.from?.sessionId == sessionRef.sessionId
+    }
+    val returnToOriginSession = LocalReturnToOriginSession.current
     val owningTaskTracker = remember(host.id, owningWorkflowTask?.id) {
         OwningWorkflowTaskViewTracker(fetchTask = { id -> host.client.task(id) })
     }
     var owningTaskView by remember(host.id, owningWorkflowTask?.id) { mutableStateOf<TaskView?>(null) }
     var workflowContinueBusy by remember(host.id, owningWorkflowTask?.id) { mutableStateOf(false) }
     var workflowContinueError by remember(host.id, owningWorkflowTask?.id) { mutableStateOf<String?>(null) }
+    var workflowActionBusy by remember(host.id, owningWorkflowTask?.id) { mutableStateOf(false) }
+    var pendingStopWorkflowTask by remember(host.id, sessionRef.sessionId) { mutableStateOf<TaskSummary?>(null) }
     val shouldLoadOwningTaskView = shouldFetchOwningWorkflowTaskView(
         task = owningWorkflowTask,
         isOnline = isOnline,
@@ -435,6 +454,55 @@ fun SessionScreen(
         owningTaskView = synced
         if (synced != null) workflowContinueError = null
     }
+    val workflowStepTrayWhenIdle = remember(
+        owningWorkflowTask,
+        owningTaskView,
+        sessionRef.sessionId,
+        summary?.task,
+        localeKey,
+        isArchived,
+    ) {
+        val taskSummary = owningWorkflowTask
+        if (taskSummary == null || isArchived) {
+            null
+        } else {
+            val freshView = owningTaskView?.takeIf { it.id == taskSummary.id }
+            resolveWorkflowStepTrayState(
+                summary = taskSummary,
+                sessionId = sessionRef.sessionId,
+                sessionTaskRef = summary?.task,
+                view = freshView,
+                localeKey = localeKey,
+                isTurnRunning = false,
+            )
+        }
+    }
+    val isCurrentStepHeld = workflowStepTrayWhenIdle?.kind == sh.kettu.kit.model.WorkflowStepTrayKind.HELD_STOPPED ||
+        workflowStepTrayWhenIdle?.kind == sh.kettu.kit.model.WorkflowStepTrayKind.HELD_TALKING
+    val workflowStepTray = remember(
+        owningWorkflowTask,
+        owningTaskView,
+        sessionRef.sessionId,
+        summary?.task,
+        localeKey,
+        isArchived,
+        sessionState.isRunning,
+    ) {
+        val taskSummary = owningWorkflowTask
+        if (taskSummary == null || isArchived) {
+            null
+        } else {
+            val freshView = owningTaskView?.takeIf { it.id == taskSummary.id }
+            resolveWorkflowStepTrayState(
+                summary = taskSummary,
+                sessionId = sessionRef.sessionId,
+                sessionTaskRef = summary?.task,
+                view = freshView,
+                localeKey = localeKey,
+                isTurnRunning = sessionState.isRunning,
+            )
+        }
+    }
     val workflowInterruption = remember(
         owningWorkflowTask,
         owningTaskView,
@@ -456,6 +524,87 @@ fun SessionScreen(
                 localeKey = localeKey,
                 unsupportedMethods = hostState.unsupportedTaskMethods,
             )
+        }
+    }
+
+    fun navigateToOriginConversation(originSid: String) {
+        val originRef = SessionRef(host.id, originSid)
+        if (returnToOriginSession != null) {
+            returnToOriginSession(originRef)
+        } else {
+            onNavigate(AppRoute.Session(originRef))
+        }
+    }
+
+    fun openWorkflowActiveStepOrTask(task: TaskSummary) {
+        val activeStep = task.heldStep
+            ?: task.steps.firstOrNull { it.state == StepState.RUNNING || it.state == StepState.NEEDS_YOU || it.state == StepState.ERROR }
+            ?: task.steps.lastOrNull { it.rounds > 0 && !it.sessionId.isNullOrBlank() }
+        val targetSid = activeStep?.sessionId?.takeIf { it.isNotBlank() }
+        val remoteHostId = activeStep?.hostId?.takeIf { it.isNotBlank() }
+        val canOpenStep = targetSid != null && (remoteHostId == null || app.hostById(remoteHostId) != null)
+        if (canOpenStep && task.status == TaskStatus.RUNNING) {
+            onNavigate(AppRoute.Session(SessionRef(remoteHostId ?: host.id, targetSid!!)))
+        } else {
+            onNavigate(AppRoute.Task(TaskRef(host.id, task.id)))
+        }
+    }
+
+    fun stopWorkflowTask(task: TaskSummary, returnToOriginIfStep: Boolean) {
+        if (workflowActionBusy) return
+        workflowActionBusy = true
+        scope.launch {
+            runCatchingActive {
+                val updated = host.client.cancelTask(task.id)
+                owningTaskTracker.clear()
+                owningTaskView = null
+                host.refreshAll()
+                app.showToast(KettuStrings.t("Workflow stopped"))
+                if (returnToOriginIfStep && isWorkflowStepSession) {
+                    val originSid = (updated.from ?: task.from)?.sessionId
+                        ?.takeIf { it.isNotBlank() && it != sessionRef.sessionId }
+                    if (originSid != null) {
+                        navigateToOriginConversation(originSid)
+                    }
+                }
+            }.onFailure { err ->
+                app.showToast(err.message ?: KettuStrings.t("Failed to stop workflow"))
+            }
+            workflowActionBusy = false
+        }
+    }
+
+    fun keepGoingHeldStep(tray: WorkflowStepTrayState) {
+        if (workflowActionBusy) return
+        workflowActionBusy = true
+        scope.launch {
+            runCatchingActive {
+                host.client.retryStep(tray.taskId, tray.stepId, note = null)
+                host.refreshAll()
+            }.onFailure { err ->
+                app.showToast(err.message ?: KettuStrings.t("Something went wrong"))
+            }
+            workflowActionBusy = false
+        }
+    }
+
+    fun restartStoppedStep(task: TaskSummary, stepId: String) {
+        if (workflowActionBusy) return
+        workflowActionBusy = true
+        scope.launch {
+            runCatchingActive {
+                val requestId = if (WorkflowHostCapabilities.supportsRetriggerRequestId(hostState.effectiveVersion)) {
+                    java.util.UUID.randomUUID().toString()
+                } else {
+                    null
+                }
+                host.client.retriggerStep(taskId = task.id, stepId = stepId, requestId = requestId)
+                host.refreshAll()
+                app.showToast(KettuStrings.t("Restarting step"))
+            }.onFailure { err ->
+                app.showToast(err.message ?: KettuStrings.t("Something went wrong"))
+            }
+            workflowActionBusy = false
         }
     }
 
@@ -650,12 +799,18 @@ fun SessionScreen(
 
     // 分组后的对话时间线与本地兜底大纲（按用户轮次增量复用，避免流式期间全表重建）
     val timelineGrouper = remember(sessionRef) { IncrementalTimelineGrouper() }
-    val timelineGroupResult = remember(sessionState.entries, sessionState.suggestions, sessionState.turnRunState) {
+    val timelineGroupResult = remember(
+        sessionState.entries,
+        sessionState.suggestions,
+        sessionState.turnRunState,
+        hostState.tasks,
+    ) {
         Traces.section(Traces.BUILD_ROWS) {
             timelineGrouper.group(
                 entries = sessionState.entries,
                 suggestions = sessionState.suggestions,
                 lastTurnRunState = sessionState.turnRunState,
+                tasks = hostState.tasks,
             )
         }
     }
@@ -1250,9 +1405,27 @@ fun SessionScreen(
             )
         }
 
-        // 2. Top banners (PlanStrip now floats inside the conversation viewport below)
+        // 2. Top banners (PlanStrip and workflow progress capsule float inside the conversation viewport below)
         val plan = sessionState.plan
         val showFloatingPlanStrip = plan != null && !sessionState.findOpen
+        val showFloatingWorkflowCrumb = owningWorkflowTask != null &&
+            owningWorkflowTask.archivedAt == null &&
+            !sessionState.findOpen &&
+            !isSubagent &&
+            (isWorkflowStepSession || (isWorkflowOriginSession && owningWorkflowTask.status == TaskStatus.RUNNING))
+        val floatingTopPillCount = (if (showFloatingWorkflowCrumb) 1 else 0) + (if (showFloatingPlanStrip) 1 else 0)
+        val hasInlineOriginWorkflowRow = remember(timelineItems, owningWorkflowTask?.id) {
+            val tid = owningWorkflowTask?.id ?: return@remember false
+            timelineItems.any { item ->
+                when (item) {
+                    is SessionTimelineItem.WorkflowCard ->
+                        (item.suggestion.answer as? WorkflowSuggestion.Answer.Started)?.taskId == tid
+                    is SessionTimelineItem.Entry ->
+                        (item.entry as? ThreadEntry.TaskDelivery)?.entry?.taskId == tid
+                    else -> false
+                }
+            }
+        }
 
         AnimatedVisibility(
             visible = sessionState.findOpen,
@@ -1494,7 +1667,11 @@ fun SessionScreen(
                         state = listState,
                         modifier = Modifier.fillMaxSize().nestedScroll(readerScroll).testTag("thread"),
                         contentPadding = PaddingValues(
-                            top = if (showFloatingPlanStrip) 50.dp else 8.dp,
+                            top = when (floatingTopPillCount) {
+                                0 -> 8.dp
+                                1 -> 50.dp
+                                else -> 92.dp
+                            },
                             bottom = threadBottomPadding,
                         ),
                     ) {
@@ -1608,6 +1785,11 @@ fun SessionScreen(
                                         }
                                     },
                                     onNavigate = onNavigate,
+                                    onOpenWorkflow = ::openWorkflowActiveStepOrTask,
+                                    onStopWorkflow = { targetTask -> pendingStopWorkflowTask = targetTask },
+                                    onViewChanges = {
+                                        onNavigate(AppRoute.SessionPanel(sessionRef, SessionPanelKind.Changes))
+                                    },
                                 )
                             }
 
@@ -1822,6 +2004,9 @@ fun SessionScreen(
                                         onOpenUrl = { url -> pendingExternalUrl = url },
                                         onToast = { app.showToast(it) },
                                         projectRoots = sessionProjectRoots,
+                                        onViewChanges = {
+                                            onNavigate(AppRoute.SessionPanel(sessionRef, SessionPanelKind.Changes))
+                                        },
                                     )
 
                                     is ThreadEntry.PluginDenial -> PluginDenialCard(entry.entry)
@@ -2207,6 +2392,30 @@ fun SessionScreen(
                         }
                     }
 
+                    // Fallback origin workflow status line when a workflow started from this
+                    // conversation without a suggestion or delivery card in the thread.
+                    if (isWorkflowOriginSession &&
+                        owningWorkflowTask != null &&
+                        owningWorkflowTask.archivedAt == null &&
+                        (owningWorkflowTask.status == TaskStatus.RUNNING || owningWorkflowTask.status == TaskStatus.CANCELLED) &&
+                        !hasInlineOriginWorkflowRow
+                    ) {
+                        item(
+                            key = "origin_workflow_row_${owningWorkflowTask.id}",
+                            contentType = "origin_workflow_row",
+                        ) {
+                            OriginWorkflowStatusRow(
+                                task = owningWorkflowTask,
+                                isOnline = isOnline,
+                                onOpenWorkflow = { openWorkflowActiveStepOrTask(owningWorkflowTask) },
+                                onStopWorkflow = { pendingStopWorkflowTask = owningWorkflowTask },
+                                onViewChanges = {
+                                    onNavigate(AppRoute.SessionPanel(sessionRef, SessionPanelKind.Changes))
+                                },
+                            )
+                        }
+                    }
+
                     // Fallback running footer shown only when no tail transcript item owns the turn spinner
                     if (turnSpinnerOwner.showsWorkingFooter()) {
                         item(key = "working_footer", contentType = "working_footer") {
@@ -2238,15 +2447,53 @@ fun SessionScreen(
                 )
             }
 
-            // Floating centered glass PlanStrip overlaid over the top of the conversation viewport
-            if (showFloatingPlanStrip) {
-                FloatingPlanStrip(
-                    plan = plan.plan,
-                    isRunning = plan.running,
+            // Floating centered workflow progress capsule & PlanStrip overlaid over the top of the conversation viewport
+            val showCrumbNow = showFloatingWorkflowCrumb && !isBotWorkSession && owningWorkflowTask != null
+            if (showCrumbNow || showFloatingPlanStrip) {
+                Column(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
                         .padding(top = 8.dp, start = 16.dp, end = 16.dp),
-                )
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (showCrumbNow && owningWorkflowTask != null) {
+                        val currentStepSummary = if (isWorkflowStepSession) {
+                            summary?.task?.stepId?.let { sid ->
+                                owningWorkflowTask.steps.firstOrNull { it.id == sid }
+                            } ?: owningWorkflowTask.steps.firstOrNull {
+                                it.sessionId == sessionRef.sessionId ||
+                                    it.roundSessions?.any { r -> r.sessionId == sessionRef.sessionId } == true
+                            }
+                        } else {
+                            null
+                        }
+                        val stepName = currentStepSummary?.let { st ->
+                            owningTaskView?.workflow?.stepName(st.id, localeKey)
+                                ?: st.name.takeIf { it.isNotBlank() }
+                                ?: st.id
+                        }
+                        FloatingWorkflowCrumbPill(
+                            task = owningWorkflowTask,
+                            isStepSession = isWorkflowStepSession,
+                            stepName = stepName,
+                            stepAgentId = currentStepSummary?.agentId ?: agentId,
+                            onClick = {
+                                if (isWorkflowStepSession) {
+                                    onNavigate(AppRoute.Task(TaskRef(host.id, owningWorkflowTask.id)))
+                                } else {
+                                    openWorkflowActiveStepOrTask(owningWorkflowTask)
+                                }
+                            },
+                        )
+                    }
+                    if (showFloatingPlanStrip && plan != null) {
+                        FloatingPlanStrip(
+                            plan = plan.plan,
+                            isRunning = plan.running,
+                        )
+                    }
+                }
             }
 
             // Sibling 2: floating bottom chrome overlay (centered JumpButton / WaitingBelowChip + glass tray)
@@ -2390,13 +2637,32 @@ fun SessionScreen(
                         .onSizeChanged { bottomTrayHeightPx = it.height },
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    // Workflow interruption / stopped recovery card (states stopped step + Continue + Open step session)
+                    // Step session held/stopped quiet row above the composer (and above RequestDock
+                    // or QueuedPromptsStrip without overlapping; measured inside bottomTrayHeightPx).
+                    val stepTray = workflowStepTray
                     val wfInterruption = workflowInterruption
-                    val isStoppedBannerDismissed = wfInterruption != null &&
-                        wfInterruption.kind == WorkflowInterruptionKind.CANCELLED &&
-                        sh.kettu.android.app.StoppedWorkflowBannerStore.key(host.id, wfInterruption.taskId) in dismissedStoppedWorkflows
-                    if (wfInterruption != null &&
-                        !isStoppedBannerDismissed &&
+                    if (stepTray != null &&
+                        openFailure == null &&
+                        !isArchived &&
+                        !isSubagent &&
+                        !isBotWorkSession
+                    ) {
+                        WorkflowStepHeldBar(
+                            tray = stepTray,
+                            isOnline = isOnline,
+                            busy = workflowActionBusy,
+                            onKeepGoing = { keepGoingHeldStep(stepTray) },
+                            onStopWorkflow = {
+                                owningWorkflowTask?.let { task ->
+                                    stopWorkflowTask(task, returnToOriginIfStep = true)
+                                }
+                            },
+                            onBackToOrigin = {
+                                stepTray.originSessionId?.let(::navigateToOriginConversation)
+                            },
+                        )
+                    } else if (wfInterruption != null &&
+                        !isCurrentStepHeld &&
                         openFailure == null &&
                         !isArchived &&
                         !isSubagent &&
@@ -2436,16 +2702,12 @@ fun SessionScreen(
                                         is WorkflowContinueResult.Updated -> {
                                             owningTaskTracker.applyFreshView(res.view)
                                             owningTaskView = res.view
-                                            app.stoppedWorkflowBanners.onTaskChanged(host.id, res.view.summary)
                                             app.showToast(KettuStrings.t("Continuing workflow"))
                                         }
                                         is WorkflowContinueResult.AlreadyContinued -> {
                                             owningTaskTracker.applyFreshView(res.view)
                                             owningTaskView = res.view
                                             workflowContinueError = null
-                                            if (res.view != null) {
-                                                app.stoppedWorkflowBanners.onTaskChanged(host.id, res.view.summary)
-                                            }
                                             app.showToast(KettuStrings.t("Already continued"))
                                         }
                                         is WorkflowContinueResult.Failed -> {
@@ -2462,11 +2724,9 @@ fun SessionScreen(
                             onOpenTask = {
                                 onNavigate(AppRoute.Task(TaskRef(host.id, wfInterruption.taskId)))
                             },
-                            onDismiss = if (wfInterruption.kind == WorkflowInterruptionKind.CANCELLED) {
-                                { app.stoppedWorkflowBanners.dismiss(host.id, wfInterruption.taskId) }
-                            } else {
-                                null
-                            },
+                            onStopWorkflow = owningWorkflowTask
+                                ?.takeIf { it.status == TaskStatus.RUNNING }
+                                ?.let { task -> { pendingStopWorkflowTask = task } },
                         )
                     }
 
@@ -2984,11 +3244,70 @@ fun SessionScreen(
             } else {
                 null
             },
+            onOpenWorkflow = owningWorkflowTask
+                ?.takeIf { it.archivedAt == null }
+                ?.let { task ->
+                    {
+                        showTitleMenu = false
+                        onNavigate(AppRoute.Task(TaskRef(host.id, task.id)))
+                    }
+                },
+            onStopWorkflow = owningWorkflowTask
+                ?.takeIf {
+                    it.archivedAt == null &&
+                        it.status == TaskStatus.RUNNING &&
+                        (isWorkflowStepSession || isWorkflowOriginSession)
+                }
+                ?.let { task ->
+                    {
+                        showTitleMenu = false
+                        pendingStopWorkflowTask = task
+                    }
+                },
+            onRestartWorkflowStep = owningWorkflowTask
+                ?.takeIf {
+                    isWorkflowStepSession &&
+                        it.archivedAt == null &&
+                        it.status == TaskStatus.CANCELLED &&
+                        WorkflowHostCapabilities.supportsRetriggerStep(
+                            hostVersion = hostState.effectiveVersion,
+                            unsupportedMethods = hostState.unsupportedTaskMethods,
+                        )
+                }
+                ?.let { task ->
+                    val stepId = summary?.task?.stepId?.takeIf { it.isNotBlank() }
+                        ?: task.steps.firstOrNull {
+                            it.sessionId == sessionRef.sessionId ||
+                                it.roundSessions?.any { r -> r.sessionId == sessionRef.sessionId } == true
+                        }?.id
+                    stepId?.let { sid ->
+                        {
+                            showTitleMenu = false
+                            restartStoppedStep(task, sid)
+                        }
+                    }
+                },
             onDelete = {
                 showTitleMenu = false
                 showDeleteConfirm = true
             },
             onDismiss = { showTitleMenu = false },
+        )
+    }
+
+    pendingStopWorkflowTask?.let { stopTask ->
+        StopWorkflowConfirmDialog(
+            taskTitle = stopTask.title.ifBlank { stopTask.workflowName },
+            activeStepName = resolveActiveWorkflowStepName(
+                summary = stopTask,
+                view = owningTaskView?.takeIf { it.id == stopTask.id },
+                localeKey = localeKey,
+            ),
+            onDismiss = { pendingStopWorkflowTask = null },
+            onConfirm = {
+                pendingStopWorkflowTask = null
+                stopWorkflowTask(stopTask, returnToOriginIfStep = true)
+            },
         )
     }
 
@@ -3737,6 +4056,9 @@ private fun SessionTitleMenuSheet(
     onPinDirect: (PinPlace?) -> Unit,
     onToggleArchive: () -> Unit,
     onDetachFromBot: (() -> Unit)? = null,
+    onOpenWorkflow: (() -> Unit)? = null,
+    onStopWorkflow: (() -> Unit)? = null,
+    onRestartWorkflowStep: (() -> Unit)? = null,
     onDelete: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -3772,6 +4094,9 @@ private fun SessionTitleMenuSheet(
             HorizontalDivider(color = colors.lineSubtle, thickness = 0.5.dp, modifier = Modifier.padding(vertical = 4.dp))
 
             // Group 1: Navigation & reading
+            if (onOpenWorkflow != null) {
+                MenuSheetRow(KettuIcon.Flowchart, KettuStrings.t("Open workflow"), onClick = onOpenWorkflow)
+            }
             if (hasOutline) {
                 MenuSheetRow(KettuIcon.Outline, KettuStrings.t("Outline"), onClick = onOutline)
             }
@@ -3874,6 +4199,23 @@ private fun SessionTitleMenuSheet(
                     label = if (archived) KettuStrings.t("Unarchive session") else KettuStrings.t("Archive session"),
                     enabled = isOnline,
                     onClick = onToggleArchive,
+                )
+            }
+            if (onRestartWorkflowStep != null) {
+                MenuSheetRow(
+                    icon = KettuIcon.Refresh,
+                    label = KettuStrings.t("Restart this step"),
+                    enabled = isOnline,
+                    onClick = onRestartWorkflowStep,
+                )
+            }
+            if (onStopWorkflow != null) {
+                MenuSheetRow(
+                    icon = KettuIcon.StopCircle,
+                    label = KettuStrings.t("Stop workflow…"),
+                    tint = colors.dangerStrong,
+                    enabled = isOnline,
+                    onClick = onStopWorkflow,
                 )
             }
             MenuSheetRow(

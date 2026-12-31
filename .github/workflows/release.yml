@@ -11,7 +11,7 @@ jobs:
   release:
     name: Release
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-java@v5
@@ -27,9 +27,11 @@ jobs:
             exit 1
           fi
       - name: 运行核心单元测试
-        run: ./gradlew :kettu-kit:test
+        run: ./gradlew :kettu-kit:test --no-parallel
+      # Pass -Xmx6g to the Kotlin compiler daemon in CI only (separate from org.gradle.jvmargs=-Xmx4096m
+      # in gradle.properties) to avoid :app Compose compilation OOM without increasing local build memory.
       - name: 构建发布包
-        run: ./gradlew :app:assembleRelease :app:bundleRelease
+        run: ./gradlew :app:assembleRelease :app:bundleRelease -Pkotlin.daemon.jvmargs=-Xmx6g
       - name: 签名
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}

@@ -34,6 +34,7 @@ import sh.kettu.kit.model.SessionAttention
 import sh.kettu.kit.model.SessionSort
 import sh.kettu.kit.model.SessionSummary
 import sh.kettu.kit.model.StepState
+import sh.kettu.kit.model.TaskStatus
 import sh.kettu.kit.model.TaskSummary
 import sh.kettu.kit.model.limitHomeTreeRows
 import java.time.Instant
@@ -617,12 +618,13 @@ internal fun TaskSummary.toSegmentStates(): List<SegmentStepState> =
         listOf(SegmentStepState.Pending)
     } else {
         steps.map { step ->
-            when (step.state) {
-                StepState.DONE -> SegmentStepState.Done
-                StepState.RUNNING -> SegmentStepState.Running
-                StepState.NEEDS_YOU -> SegmentStepState.Waiting
-                StepState.ERROR -> SegmentStepState.Failed
-                StepState.WAITING, StepState.NOT_REACHED, StepState.UNKNOWN -> SegmentStepState.Pending
+            when {
+                step.state == StepState.DONE -> SegmentStepState.Done
+                step.heldByUser != null || status == TaskStatus.CANCELLED -> SegmentStepState.Pending
+                step.state == StepState.RUNNING -> SegmentStepState.Running
+                step.state == StepState.NEEDS_YOU -> SegmentStepState.Waiting
+                step.state == StepState.ERROR -> SegmentStepState.Failed
+                else -> SegmentStepState.Pending
             }
         }
     }

@@ -2606,7 +2606,8 @@ fun SessionInfoSheet(
                 }
 
                 // 1. Context 分区
-                if (usage != null && usage.size > 0) {
+                if (usage != null && usage.effectiveSize > 0) {
+                    val cap = usage.effectiveSize
                     val fraction = usage.share.toFloat()
                     val sources = remember(breakdown) {
                         breakdown?.sources?.filter { it.tokens > 0 }.orEmpty()
@@ -2615,7 +2616,7 @@ fun SessionInfoSheet(
 
                     InfoSectionBlock(
                         title = KettuStrings.t("Context"),
-                        detail = "${formatCompactTokenCount(usage.used)} / ${formatCompactTokenCount(usage.size)} · ${(fraction * 100f).roundToInt()}%",
+                        detail = "${formatCompactTokenCount(usage.used)} / ${formatCompactTokenCount(cap)} · ${(fraction * 100f).roundToInt()}%",
                         leading = { ContextPie(fraction = fraction, size = 15.dp) },
                     ) {
                         // 堆叠色条
@@ -2623,7 +2624,7 @@ fun SessionInfoSheet(
                             sources = sources,
                             bufferTokens = bufferTokens,
                             used = usage.used,
-                            size = usage.size,
+                            size = cap,
                         )
 
                         if (sources.isNotEmpty()) {
@@ -2661,7 +2662,7 @@ fun SessionInfoSheet(
                                             color = colors.ink,
                                         )
                                         Text(
-                                            text = "${((cat.tokens.toDouble() / usage.size) * 100).roundToInt()}%",
+                                            text = "${((cat.tokens.toDouble() / cap) * 100).roundToInt().coerceIn(0, 100)}%",
                                             style = KettuType.facts,
                                             color = colors.ink3,
                                             modifier = Modifier.width(34.dp),
@@ -2716,6 +2717,7 @@ fun SessionInfoSheet(
                             threshold?.let {
                                 when (ac.unit) {
                                     "percent" -> KettuStrings.tf("Auto-compacts at %lld%% full", it)
+                                    "reserve" -> KettuStrings.tf("Auto-compacts with %@ left", formatCompactTokenCount(it))
                                     else -> KettuStrings.tf("Auto-compacts at %@", formatCompactTokenCount(it))
                                 }
                             }

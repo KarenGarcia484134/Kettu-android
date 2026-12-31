@@ -43,8 +43,9 @@ internal data class PanoramaWorkflowCancelCandidate(
     val state: OverviewLiveJobState,
     val canStop: Boolean,
     val hasBranch: Boolean = false,
+    val activeStepName: String? = null,
 ) {
-    /** True only for a running workflow task that can currently be cancelled from Panorama. */
+    /** True only for a running workflow task that can currently be stopped from Panorama. */
     val isCancellableWorkflow: Boolean
         get() = kind == OverviewLiveJobKind.Workflow &&
             state == OverviewLiveJobState.Running &&
@@ -62,6 +63,7 @@ internal fun OverviewLiveJob.toWorkflowCancelCandidate(): PanoramaWorkflowCancel
         state = state,
         canStop = canStop,
         hasBranch = !taskBranch.isNullOrBlank(),
+        activeStepName = activeStepName,
     )
 
 /** Running workflow task awaiting explicit confirmation before `tasks.cancel` is invoked. */
@@ -71,6 +73,7 @@ internal data class PendingWorkflowCancel(
     val taskId: String,
     val title: String,
     val hasBranch: Boolean = false,
+    val activeStepName: String? = null,
 ) {
     fun matches(candidate: PanoramaWorkflowCancelCandidate): Boolean =
         candidate.jobId == jobId &&
@@ -116,6 +119,7 @@ internal data class PanoramaWorkflowCancelState(
                 taskId = candidate.taskId,
                 title = candidate.title,
                 hasBranch = candidate.hasBranch,
+                activeStepName = candidate.activeStepName,
             ),
         )
     }
@@ -127,8 +131,8 @@ internal data class PanoramaWorkflowCancelState(
     /**
      * Reconciles [pending] against the latest [liveJobs] snapshot.
      * Clears [pending] if the task finished, disappeared, or stopped being a cancellable running
-     * workflow; refreshes [PendingWorkflowCancel.title] and [PendingWorkflowCancel.hasBranch]
-     * if it is still running.
+     * workflow; refreshes [PendingWorkflowCancel.title], [PendingWorkflowCancel.hasBranch], and
+     * [PendingWorkflowCancel.activeStepName] if it is still running.
      */
     fun reconcile(liveJobs: List<PanoramaWorkflowCancelCandidate>): PanoramaWorkflowCancelState {
         val current = pending ?: return this
@@ -137,6 +141,7 @@ internal data class PanoramaWorkflowCancelState(
         val refreshed = current.copy(
             title = matched.title,
             hasBranch = matched.hasBranch,
+            activeStepName = matched.activeStepName,
         )
         return if (refreshed == current) this else copy(pending = refreshed)
     }

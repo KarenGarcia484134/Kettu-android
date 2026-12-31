@@ -100,6 +100,7 @@ import sh.kettu.kit.model.UserContent
 import sh.kettu.kit.model.WorkflowHostCapabilities
 import sh.kettu.kit.model.WorkflowOutcome
 import sh.kettu.kit.model.WorkflowStep
+import sh.kettu.kit.model.activeWorkflowNeeds
 import java.text.DateFormat
 import java.util.Date
 
@@ -109,11 +110,7 @@ import java.util.Date
 // ============================================================================
 
 internal fun activeTaskNeeds(view: TaskView): List<TaskNeed> =
-    if (view.status == TaskStatus.RUNNING) {
-        view.needs.filterNot { it is TaskNeed.Unknown }
-    } else {
-        emptyList()
-    }
+    activeWorkflowNeeds(view)
 
 internal fun taskNextStepAfter(
     view: TaskView,
@@ -267,9 +264,10 @@ internal fun TaskReviewDock(
     onRetryStep: (stepId: String, note: String) -> Unit,
     canExtendCircuitBreaker: Boolean = false,
     onExtendCircuitBreaker: ((addRounds: Int?, addDurationMinutes: Int?, unlimited: Boolean, note: String) -> Unit)? = null,
+    onStopWorkflow: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
-    val needs = remember(view.status, view.needs) { activeTaskNeeds(view) }
+    val needs = remember(view.status, view.needs, view.summary.steps, view.rounds) { activeTaskNeeds(view) }
     val need = shownTaskNeed(needs, shownKey) ?: return
     val shownIndex = needs.indexOf(need)
     val needKey = remember(need) { taskNeedKey(need) }
@@ -801,33 +799,51 @@ internal fun TaskReviewDock(
 
                     is TaskNeed.Asking -> {
                         val hasQuestion = !need.question.isNullOrBlank()
-                        KettuButton(
-                            text = if (hasQuestion) {
-                                KettuStrings.t("Open session to reply")
-                            } else {
-                                KettuStrings.t("Open session")
-                            },
-                            icon = if (hasQuestion) KettuIcon.Chat else KettuIcon.External,
-                            style = KettuButtonStyle.Primary,
-                            enabled = !busy,
-                            maxLines = Int.MAX_VALUE,
-                            onClick = {
-                                if (onOpenRemoteSession != null) {
-                                    onOpenRemoteSession(need.hostId, need.sessionId)
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            KettuButton(
+                                text = if (hasQuestion) {
+                                    KettuStrings.t("Open session to reply")
                                 } else {
-                                    onOpenSession(need.sessionId)
-                                }
-                            },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 44.dp),
-                        )
+                                    KettuStrings.t("Open session")
+                                },
+                                icon = if (hasQuestion) KettuIcon.Chat else KettuIcon.External,
+                                style = KettuButtonStyle.Primary,
+                                enabled = !busy,
+                                maxLines = Int.MAX_VALUE,
+                                onClick = {
+                                    if (onOpenRemoteSession != null) {
+                                        onOpenRemoteSession(need.hostId, need.sessionId)
+                                    } else {
+                                        onOpenSession(need.sessionId)
+                                    }
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp),
+                            )
+                            if (onStopWorkflow != null) {
+                                KettuButton(
+                                    text = KettuStrings.t("Stop workflow"),
+                                    icon = KettuIcon.StopCircle,
+                                    style = KettuButtonStyle.Subtle,
+                                    enabled = !busy,
+                                    maxLines = Int.MAX_VALUE,
+                                    onClick = onStopWorkflow,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp),
+                                )
+                            }
+                        }
                     }
 
                     is TaskNeed.Blocked -> {
                         val retries = need.reason is BlockedReason.Unusable || need.reason is BlockedReason.NoAgent
                         val pinnable = step?.by == StepBy.AGENT && need.reason !is BlockedReason.Picking
-                        if (retries || pinnable) {
+                        if (retries || pinnable || onStopWorkflow != null) {
                             Column(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -845,7 +861,7 @@ internal fun TaskReviewDock(
                                         },
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .heightIn(min = 44.dp),
+                                            .heightIn(min = 48.dp),
                                     )
                                 }
                                 if (pinnable) {
@@ -861,7 +877,20 @@ internal fun TaskReviewDock(
                                         onClick = { onPickStep(need.stepId) },
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .heightIn(min = 44.dp),
+                                            .heightIn(min = 48.dp),
+                                    )
+                                }
+                                if (onStopWorkflow != null) {
+                                    KettuButton(
+                                        text = KettuStrings.t("Stop workflow"),
+                                        icon = KettuIcon.StopCircle,
+                                        style = KettuButtonStyle.Subtle,
+                                        enabled = !busy,
+                                        maxLines = Int.MAX_VALUE,
+                                        onClick = onStopWorkflow,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 48.dp),
                                     )
                                 }
                             }
@@ -869,6 +898,8 @@ internal fun TaskReviewDock(
                     }
 
                     is TaskNeed.Stuck -> {
+                        val sessionId = round?.sessionId?.takeIf { it.isNotBlank() }
+                        val stackSecondary = density.fontScale >= 1.5f
                         Column(
                             modifier = Modifier.fillMaxWidth(),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -885,101 +916,182 @@ internal fun TaskReviewDock(
                                 },
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .heightIn(min = 44.dp),
+                                    .heightIn(min = 48.dp),
                             )
-                            val sessionId = round?.sessionId
-                            if (!sessionId.isNullOrBlank()) {
-                                KettuButton(
-                                    text = KettuStrings.t("Open session"),
-                                    icon = KettuIcon.External,
-                                    style = KettuButtonStyle.Subtle,
-                                    enabled = !busy,
-                                    onClick = { onOpenSession(sessionId) },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(min = 44.dp),
-                                )
+                            when {
+                                sessionId != null && onStopWorkflow != null && !stackSecondary -> {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        KettuButton(
+                                            text = KettuStrings.t("Open session"),
+                                            icon = KettuIcon.External,
+                                            style = KettuButtonStyle.Subtle,
+                                            enabled = !busy,
+                                            maxLines = Int.MAX_VALUE,
+                                            onClick = { onOpenSession(sessionId) },
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .heightIn(min = 48.dp),
+                                        )
+                                        KettuButton(
+                                            text = KettuStrings.t("Stop workflow"),
+                                            icon = KettuIcon.StopCircle,
+                                            style = KettuButtonStyle.Subtle,
+                                            enabled = !busy,
+                                            maxLines = Int.MAX_VALUE,
+                                            onClick = onStopWorkflow,
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .heightIn(min = 48.dp),
+                                        )
+                                    }
+                                }
+                                else -> {
+                                    if (sessionId != null) {
+                                        KettuButton(
+                                            text = KettuStrings.t("Open session"),
+                                            icon = KettuIcon.External,
+                                            style = KettuButtonStyle.Subtle,
+                                            enabled = !busy,
+                                            maxLines = Int.MAX_VALUE,
+                                            onClick = { onOpenSession(sessionId) },
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .heightIn(min = 48.dp),
+                                        )
+                                    }
+                                    if (onStopWorkflow != null) {
+                                        KettuButton(
+                                            text = KettuStrings.t("Stop workflow"),
+                                            icon = KettuIcon.StopCircle,
+                                            style = KettuButtonStyle.Subtle,
+                                            enabled = !busy,
+                                            maxLines = Int.MAX_VALUE,
+                                            onClick = onStopWorkflow,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .heightIn(min = 48.dp),
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
 
                     is TaskNeed.EndMerge -> {
-                        KettuButton(
-                            text = KettuStrings.t("Retry"),
-                            icon = KettuIcon.Refresh,
-                            style = KettuButtonStyle.Primary,
-                            enabled = !busy,
-                            onClick = {
-                                val sending = note
-                                note = ""
-                                onRetryStep(need.stepId, sending)
-                            },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 44.dp),
-                        )
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            KettuButton(
+                                text = KettuStrings.t("Retry"),
+                                icon = KettuIcon.Refresh,
+                                style = KettuButtonStyle.Primary,
+                                enabled = !busy,
+                                onClick = {
+                                    val sending = note
+                                    note = ""
+                                    onRetryStep(need.stepId, sending)
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp),
+                            )
+                            if (onStopWorkflow != null) {
+                                KettuButton(
+                                    text = KettuStrings.t("Stop workflow"),
+                                    icon = KettuIcon.StopCircle,
+                                    style = KettuButtonStyle.Subtle,
+                                    enabled = !busy,
+                                    maxLines = Int.MAX_VALUE,
+                                    onClick = onStopWorkflow,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp),
+                                )
+                            }
+                        }
                     }
 
                     is TaskNeed.CircuitBreaker -> {
-                        if (canExtendCircuitBreaker && onExtendCircuitBreaker != null) {
-                            val extendLabel = if (need.reason == CircuitBreakerKind.MAX_DURATION) {
-                                KettuStrings.tf(
-                                    "Add %lld minutes and continue",
-                                    WorkflowHostCapabilities.DEFAULT_EXTEND_DURATION_MINUTES,
-                                )
-                            } else {
-                                KettuStrings.tf(
-                                    "Add %lld rounds and continue",
-                                    WorkflowHostCapabilities.DEFAULT_EXTEND_ROUNDS,
-                                )
-                            }
+                        val extendCallback = onExtendCircuitBreaker
+                        val canExtend = canExtendCircuitBreaker && extendCallback != null
+                        if (canExtend || onStopWorkflow != null) {
                             Column(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                KettuButton(
-                                    text = extendLabel,
-                                    icon = KettuIcon.Refresh,
-                                    style = KettuButtonStyle.Primary,
-                                    enabled = !busy,
-                                    maxLines = Int.MAX_VALUE,
-                                    onClick = {
-                                        val sending = note
-                                        note = ""
-                                        if (need.reason == CircuitBreakerKind.MAX_DURATION) {
-                                            onExtendCircuitBreaker(
-                                                null,
-                                                WorkflowHostCapabilities.DEFAULT_EXTEND_DURATION_MINUTES,
-                                                false,
-                                                sending,
-                                            )
-                                        } else {
-                                            onExtendCircuitBreaker(
-                                                WorkflowHostCapabilities.DEFAULT_EXTEND_ROUNDS,
-                                                null,
-                                                false,
-                                                sending,
-                                            )
-                                        }
-                                    },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(min = 44.dp),
-                                )
-                                KettuButton(
-                                    text = KettuStrings.t("Remove limit"),
-                                    style = KettuButtonStyle.Subtle,
-                                    enabled = !busy,
-                                    maxLines = Int.MAX_VALUE,
-                                    onClick = {
-                                        val sending = note
-                                        note = ""
-                                        onExtendCircuitBreaker(null, null, true, sending)
-                                    },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(min = 44.dp),
-                                )
+                                if (canExtend && extendCallback != null) {
+                                    val extendLabel = if (need.reason == CircuitBreakerKind.MAX_DURATION) {
+                                        KettuStrings.tf(
+                                            "Add %lld minutes and continue",
+                                            WorkflowHostCapabilities.DEFAULT_EXTEND_DURATION_MINUTES,
+                                        )
+                                    } else {
+                                        KettuStrings.tf(
+                                            "Add %lld rounds and continue",
+                                            WorkflowHostCapabilities.DEFAULT_EXTEND_ROUNDS,
+                                        )
+                                    }
+                                    KettuButton(
+                                        text = extendLabel,
+                                        icon = KettuIcon.Refresh,
+                                        style = KettuButtonStyle.Primary,
+                                        enabled = !busy,
+                                        maxLines = Int.MAX_VALUE,
+                                        onClick = {
+                                            val sending = note
+                                            note = ""
+                                            if (need.reason == CircuitBreakerKind.MAX_DURATION) {
+                                                extendCallback(
+                                                    null,
+                                                    WorkflowHostCapabilities.DEFAULT_EXTEND_DURATION_MINUTES,
+                                                    false,
+                                                    sending,
+                                                )
+                                            } else {
+                                                extendCallback(
+                                                    WorkflowHostCapabilities.DEFAULT_EXTEND_ROUNDS,
+                                                    null,
+                                                    false,
+                                                    sending,
+                                                )
+                                            }
+                                        },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 48.dp),
+                                    )
+                                    KettuButton(
+                                        text = KettuStrings.t("Remove limit"),
+                                        style = KettuButtonStyle.Subtle,
+                                        enabled = !busy,
+                                        maxLines = Int.MAX_VALUE,
+                                        onClick = {
+                                            val sending = note
+                                            note = ""
+                                            extendCallback(null, null, true, sending)
+                                        },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 48.dp),
+                                    )
+                                }
+                                if (onStopWorkflow != null) {
+                                    KettuButton(
+                                        text = KettuStrings.t("Stop workflow"),
+                                        icon = KettuIcon.StopCircle,
+                                        style = KettuButtonStyle.Subtle,
+                                        enabled = !busy,
+                                        maxLines = Int.MAX_VALUE,
+                                        onClick = onStopWorkflow,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 48.dp),
+                                    )
+                                }
                             }
                         }
                     }
@@ -1116,7 +1228,7 @@ internal fun TaskEndedBar(
     val done = view.status == TaskStatus.DONE
     val title = when (view.status) {
         TaskStatus.DONE -> KettuStrings.t("Task done")
-        TaskStatus.CANCELLED -> KettuStrings.t("Task cancelled")
+        TaskStatus.CANCELLED -> KettuStrings.t("Workflow stopped")
         TaskStatus.DROPPED -> KettuStrings.t("Task ended as not worth doing")
         else -> KettuStrings.t("Task ended")
     }
