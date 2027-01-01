@@ -1235,4 +1235,33 @@ class BotTypesTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun `ApprovalTimeout is terminal across task sections and session ranking`() {
+        listOf(
+            BotRequestStatus.Delivered, BotRequestStatus.Failed, BotRequestStatus.Cancelled,
+            BotRequestStatus.Expired, BotRequestStatus.ApprovalTimeout,
+        ).forEach { assertTrue(it.isTerminal, it.rawValue) }
+        listOf(
+            BotRequestStatus.Received, BotRequestStatus.Queued, BotRequestStatus.WaitingHost,
+            BotRequestStatus.Running, BotRequestStatus.WaitingUser, BotRequestStatus.Other("custom"),
+        ).forEach { assertFalse(it.isTerminal, it.rawValue) }
+        assertFalse(BotRequestStatus.ApprovalTimeout.isWorking)
+        assertFalse(BotRequestStatus.ApprovalTimeout.holdsSlot)
+
+        val timedOut = BotRequest(
+            id = "req-timeout", botId = "b1", sessionId = "s1",
+            status = BotRequestStatus.ApprovalTimeout, updatedAt = 2_000.0, endedAt = 2_000.0,
+        )
+        val sections = BotTaskSections.build(listOf(timedOut), nowMs = 3_000.0, zoneId = java.time.ZoneOffset.UTC)
+        assertEquals(listOf(timedOut), sections.notDone)
+        assertEquals(1, sections.weekCount)
+        assertTrue((sections.needsYou + sections.running + sections.queued + sections.waitingHost + sections.todayDone).isEmpty())
+        assertTrue(timedOut.canArchive)
+
+        val running = timedOut.copy(id = "req-run", status = BotRequestStatus.Running, updatedAt = 1_000.0)
+        assertEquals(running, ThreadRefHost("h1", emptyList(), listOf(timedOut, running)).requestOfSession("s1"))
+        val openCard = timedOut.copy(id = "req-card", escalatedEntryId = "entry-1", updatedAt = 500.0)
+        assertEquals(openCard, ThreadRefHost("h1", emptyList(), listOf(openCard, running)).requestOfSession("s1"))
+    }
 }

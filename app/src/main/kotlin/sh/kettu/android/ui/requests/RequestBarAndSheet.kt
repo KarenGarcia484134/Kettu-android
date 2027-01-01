@@ -102,13 +102,13 @@ import sh.kettu.android.ui.common.KettuGlassStyle
 import sh.kettu.android.ui.common.KettuMarkdown
 import sh.kettu.android.ui.common.ModalBottomSheet
 import sh.kettu.android.ui.common.ProjectIconMark
-import sh.kettu.android.ui.common.SegmentStepState
 import sh.kettu.android.ui.common.WorkflowSegmentedRing
 import sh.kettu.android.ui.common.dropsPausedTaps
 import sh.kettu.android.ui.common.entersByItself
 import sh.kettu.android.ui.common.kettuGlass
 import sh.kettu.android.ui.common.kettuPressScale
 import sh.kettu.android.ui.common.view
+import sh.kettu.android.ui.home.toSegmentStates
 import sh.kettu.android.ui.hosts.HostBanner
 import sh.kettu.android.ui.session.StopWorkflowConfirmDialog
 import sh.kettu.android.ui.tasks.taskNeedKey
@@ -116,12 +116,12 @@ import sh.kettu.kit.client.cancelTask
 import sh.kettu.kit.client.retryStep
 import sh.kettu.kit.client.reviewRound
 import sh.kettu.kit.model.SessionOrigin
-import sh.kettu.kit.model.StepState
 import sh.kettu.kit.model.TaskNeed
 import sh.kettu.kit.model.TaskStatus
 import sh.kettu.kit.model.TaskSummary
 import sh.kettu.kit.model.TaskView
 import sh.kettu.kit.model.ThreadRequest
+import sh.kettu.kit.model.stepPlace
 import sh.kettu.kit.model.formatWorkflowQuestionPreview
 import sh.kettu.kit.model.resolveActiveWorkflowStepName
 import kotlin.math.max
@@ -1504,15 +1504,7 @@ internal fun NeedItemMark(
             }
             is NeedItem.Kind.Task -> {
                 WorkflowSegmentedRing(
-                    steps = kind.task.steps.map { step ->
-                        when (step.state) {
-                            StepState.DONE -> SegmentStepState.Done
-                            StepState.RUNNING -> SegmentStepState.Running
-                            StepState.NEEDS_YOU -> SegmentStepState.Waiting
-                            StepState.ERROR -> SegmentStepState.Failed
-                            else -> SegmentStepState.Pending
-                        }
-                    },
+                    steps = kind.task.toSegmentStates(),
                     size = size,
                 )
             }
@@ -1629,12 +1621,8 @@ internal fun taskNeedSummaryLine(
 private fun formatRequestMeta(entry: WaitingRequestEntry, nowMs: Long): String {
     val ago = formatCompactRelativeMs(entry.askedAt.toLong(), nowMs)
     val item = entry.needItem
-    if (item.kind is NeedItem.Kind.Task) {
-        val total = item.kind.task.steps.size
-        val done = item.kind.task.steps.count { it.state == StepState.DONE }
-        if (total > 0) return "$done/$total · $ago"
-    }
-    return ago
+    val place = (item.kind as? NeedItem.Kind.Task)?.task?.stepPlace ?: return ago
+    return "${place.at}/${place.total} · $ago"
 }
 
 internal fun formatCompactRelativeMs(epochMs: Long, nowMs: Long = System.currentTimeMillis()): String {

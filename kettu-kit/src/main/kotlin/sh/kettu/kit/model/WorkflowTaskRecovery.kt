@@ -101,6 +101,8 @@ object WorkflowHostCapabilities {
     const val METHOD_REOPEN_ROUND = "tasks.reopenRound"
     const val METHOD_EXTEND_CIRCUIT_BREAKER = "tasks.extendCircuitBreaker"
     const val METHOD_RETRIGGER_STEP = "tasks.retriggerStep"
+    const val METHOD_SKIP_STEP = "tasks.skipStep"
+    const val METHOD_FINISH_EARLY = "tasks.finishEarly"
     const val METHOD_RESUME_INTERRUPTED = "sessions.resumeInterrupted"
     const val METHOD_DISMISS_INTERRUPTED = "sessions.dismissInterrupted"
 
@@ -115,6 +117,9 @@ object WorkflowHostCapabilities {
 
     /** Earliest desktop host version accepting `requestId` idempotency on `tasks.retriggerStep`. */
     const val MIN_RETRIGGER_REQUEST_ID_VERSION = "0.1.102"
+
+    /** Earliest desktop host version implementing `tasks.skipStep` and `tasks.finishEarly`. */
+    const val MIN_SKIP_STEP_VERSION = "0.2.4"
 
     /** Default extension increments matching desktop `DEFAULT_EXTEND_ROUNDS` / `DEFAULT_EXTEND_DURATION_MINUTES`. */
     const val DEFAULT_EXTEND_ROUNDS = 10
@@ -151,6 +156,19 @@ object WorkflowHostCapabilities {
         unsupportedMethods: Set<String> = emptySet(),
     ): Boolean = METHOD_RETRIGGER_STEP !in unsupportedMethods &&
         versionAtLeast(hostVersion, MIN_RETRIGGER_STEP_VERSION)
+
+    /** Whether steps can be left out, of a running workflow and of one about to start. */
+    fun supportsSkipStep(
+        hostVersion: String?,
+        unsupportedMethods: Set<String> = emptySet(),
+    ): Boolean = METHOD_SKIP_STEP !in unsupportedMethods &&
+        versionAtLeast(hostVersion, MIN_SKIP_STEP_VERSION)
+
+    fun supportsFinishEarly(
+        hostVersion: String?,
+        unsupportedMethods: Set<String> = emptySet(),
+    ): Boolean = METHOD_FINISH_EARLY !in unsupportedMethods &&
+        versionAtLeast(hostVersion, MIN_SKIP_STEP_VERSION)
 
     fun supportsRetriggerRequestId(hostVersion: String?): Boolean =
         versionAtLeast(hostVersion, MIN_RETRIGGER_REQUEST_ID_VERSION)

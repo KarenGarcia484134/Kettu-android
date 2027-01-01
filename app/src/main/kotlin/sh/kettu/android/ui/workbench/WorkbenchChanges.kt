@@ -35,7 +35,12 @@ internal fun rememberChangedFilesCount(host: HostModel, projectPath: String): In
         if (!online) return@LaunchedEffect
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             count = try {
-                if (watch.loadStatus().repo == null) null else host.client.gitChanges(projectPath).size
+                if (watch.loadStatus().repo == null) {
+                    null
+                } else {
+                    val askedAt = host.state.value.hostNow()
+                    host.client.gitChanges(projectPath).also { host.rememberChanges(projectPath, it, askedAt) }.size
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Throwable) {

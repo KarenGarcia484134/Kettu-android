@@ -143,6 +143,9 @@ import sh.kettu.kit.model.PinPlace
 import sh.kettu.kit.model.PinPlaceOption
 import sh.kettu.kit.model.PinTargetKind
 import sh.kettu.kit.model.ReplyCard
+import sh.kettu.kit.model.TaskStepSummary
+import sh.kettu.kit.model.WorkflowInterruptionKind
+import sh.kettu.kit.model.WorkflowPlace
 import sh.kettu.kit.model.buildPinMenuSpec
 import sh.kettu.android.ui.bots.BotChangeTimelineCard
 import sh.kettu.android.ui.bots.BotDispatchCard
@@ -255,6 +258,9 @@ import sh.kettu.kit.model.SideChatEntry
 import sh.kettu.kit.model.SideChatView
 import sh.kettu.kit.model.SshAccessOutcome
 import sh.kettu.kit.model.SshExecPhase
+import sh.kettu.kit.model.isOver
+import sh.kettu.kit.model.StepLook
+import sh.kettu.kit.model.StepPress
 import sh.kettu.kit.model.StepState
 import sh.kettu.kit.model.TaskStatus
 import sh.kettu.kit.model.TaskSummary
@@ -266,6 +272,7 @@ import sh.kettu.kit.model.WorkflowHostCapabilities
 import sh.kettu.kit.model.WorkflowStepTrayState
 import sh.kettu.kit.model.WorkflowSuggestion
 import sh.kettu.kit.model.allTaskStepSessionIds
+import sh.kettu.kit.model.canSkipTaskStep
 import sh.kettu.kit.model.findOwningWorkflowTask
 import sh.kettu.kit.model.resolveActiveWorkflowStepName
 import sh.kettu.kit.model.resolveSessionInterruptedBanner
@@ -278,9 +285,14 @@ import sh.kettu.kit.model.knownPromptCacheExpiry
 import sh.kettu.kit.model.lastUserEntryId
 import sh.kettu.kit.model.plainText
 import sh.kettu.kit.model.sessionTitle
+import sh.kettu.kit.model.stepLook
+import sh.kettu.kit.model.stepPress
+import sh.kettu.kit.model.stepToSkip
+import sh.kettu.kit.model.stepsSinceSkip
 import sh.kettu.kit.model.visibleUserText
 import java.io.File
 import kotlin.math.roundToInt
+import sh.kettu.kit.model.workflowOfTask
 
 // ============================================================================
 // Kettu 原生会话主屏幕（1:1 复刻 iOS SessionScreen / SessionBar / PlanStrip / SideChatSheet）
@@ -536,6 +548,12 @@ fun SessionScreen(
         }
     }
 
+    /** Whether [step] waits on something its session does not show, so it is dealt with on the task's page. */
+    fun waitsOnTaskPage(task: TaskSummary, step: TaskStepSummary): Boolean {
+        val view = owningTaskView?.takeIf { it.id == task.id } ?: return false
+        return stepLook(step, over = task.status.isOver) == StepLook.ASK && stepPress(step, view) == StepPress.PAGE
+    }
+
     fun openWorkflowActiveStepOrTask(task: TaskSummary) {
         val activeStep = task.heldStep
             ?: task.steps.firstOrNull { it.state == StepState.RUNNING || it.state == StepState.NEEDS_YOU || it.state == StepState.ERROR }
@@ -543,7 +561,9 @@ fun SessionScreen(
         val targetSid = activeStep?.sessionId?.takeIf { it.isNotBlank() }
         val remoteHostId = activeStep?.hostId?.takeIf { it.isNotBlank() }
         val canOpenStep = targetSid != null && (remoteHostId == null || app.hostById(remoteHostId) != null)
-        if (canOpenStep && task.status == TaskStatus.RUNNING) {
+        if (activeStep != null && waitsOnTaskPage(task, activeStep)) {
+            onNavigate(AppRoute.Task(TaskRef(host.id, task.id), activeStep.id))
+        } else if (canOpenStep && task.status == TaskStatus.RUNNING) {
             onNavigate(AppRoute.Session(SessionRef(remoteHostId ?: host.id, targetSid!!)))
         } else {
             onNavigate(AppRoute.Task(TaskRef(host.id, task.id)))
@@ -585,6 +605,45 @@ fun SessionScreen(
                 app.showToast(err.message ?: KettuStrings.t("Something went wrong"))
             }
             workflowActionBusy = false
+        }
+    }
+
+    // The step of this session was left out from here: the row above the composer says so until the
+    // user sends another message or leaves.
+    var skippedHere by remember(host.id, sessionRef.sessionId) { mutableStateOf<SkippedHere?>(null) }
+    fun lastOwnEntryId(): String? = sessionState.entries.lastOrNull { it is ThreadEntry.User }?.id
+
+    fun changeWorkflow(change: suspend () -> Unit) {
+        if (workflowActionBusy) return
+        workflowActionBusy = true
+        scope.launch {
+            runCatchingActive {
+                change()
+                owningTaskTracker.clear()
+                host.refreshAll()
+            }.onFailure { err ->
+                app.showToast(err.message ?: KettuStrings.t("Something went wrong"))
+            }
+            workflowActionBusy = false
+        }
+    }
+
+    fun skipWorkflowStep(taskId: String, stepId: String) = changeWorkflow {
+        val after = lastOwnEntryId()
+        host.skipWorkflowStep(taskId, stepId, skip = true)
+        if (isWorkflowStepSession && owningWorkflowTask?.steps?.any { it.id == stepId && it.sessionId == sessionRef.sessionId } == true) {
+            skippedHere = SkippedHere(taskId, stepId, after)
+        }
+    }
+
+    fun openWorkflowStep(task: TaskSummary, step: TaskStepSummary?) {
+        val sid = step?.sessionId?.takeIf { it.isNotBlank() }
+        val remote = step?.hostId?.takeIf { it.isNotBlank() && it != host.id }
+        val onPage = step != null && waitsOnTaskPage(task, step)
+        if (!onPage && sid != null && (remote == null || app.hostById(remote) != null)) {
+            onNavigate(AppRoute.Session(SessionRef(remote ?: host.id, sid)))
+        } else {
+            onNavigate(AppRoute.Task(TaskRef(host.id, task.id), step?.id?.takeIf { onPage }))
         }
     }
 
@@ -799,18 +858,27 @@ fun SessionScreen(
 
     // 分组后的对话时间线与本地兜底大纲（按用户轮次增量复用，避免流式期间全表重建）
     val timelineGrouper = remember(sessionRef) { IncrementalTimelineGrouper() }
+    val runningTaskIds = remember(hostState.tasks) {
+        hostState.tasks.filter { it.status == TaskStatus.RUNNING }.mapTo(HashSet()) { it.id }
+    }
+    // Cards that cannot be asked for now must not keep what came of a workflow out of sight.
+    val suggestionsKnown = sessionState.suggestionsKnown || !isOnline
     val timelineGroupResult = remember(
         sessionState.entries,
         sessionState.suggestions,
         sessionState.turnRunState,
-        hostState.tasks,
+        sessionState.hasOlder,
+        suggestionsKnown,
+        runningTaskIds,
     ) {
         Traces.section(Traces.BUILD_ROWS) {
             timelineGrouper.group(
                 entries = sessionState.entries,
                 suggestions = sessionState.suggestions,
                 lastTurnRunState = sessionState.turnRunState,
-                tasks = hostState.tasks,
+                hasOlder = sessionState.hasOlder,
+                suggestionsKnown = suggestionsKnown,
+                runningTaskIds = runningTaskIds,
             )
         }
     }
@@ -985,6 +1053,8 @@ fun SessionScreen(
             }
         }
     }
+
+    KeepPlaceBelowWorkflowCards(listState, follows = { followBottom })
 
     // Top history pagination: detaches from bottom explicitly and anchors the visible row once
     // the older page lands above it.
@@ -1342,6 +1412,21 @@ fun SessionScreen(
     val hazeState = rememberKettuHazeState()
     val density = LocalDensity.current
     var bottomTrayHeightPx by remember(sessionRef) { mutableIntStateOf(0) }
+    var composerFocusRequests by remember(sessionRef) { mutableIntStateOf(0) }
+    val workflowCardHome = remember(host, sessionRef.sessionId, projectFolder, sessionProjectRoots) {
+        WorkflowCardHome(
+            host = host,
+            folds = app.workflowCardFolds,
+            sessionId = sessionRef.sessionId,
+            projectFolder = projectFolder,
+            projectRoots = sessionProjectRoots,
+            onNavigate = onNavigate,
+            onOpenUrl = { url -> pendingExternalUrl = url },
+            onToast = { app.showToast(it) },
+            knowsHost = { app.hostById(it) != null },
+            coveredPx = { bottomTrayHeightPx },
+        )
+    }
     val bottomTrayHeightDp = with(density) { bottomTrayHeightPx.toDp() }
     val lastTurnFailed = remember(sessionState.entries, sessionState.isRunning) {
         if (sessionState.isRunning) {
@@ -1414,17 +1499,26 @@ fun SessionScreen(
             !isSubagent &&
             (isWorkflowStepSession || (isWorkflowOriginSession && owningWorkflowTask.status == TaskStatus.RUNNING))
         val floatingTopPillCount = (if (showFloatingWorkflowCrumb) 1 else 0) + (if (showFloatingPlanStrip) 1 else 0)
-        val hasInlineOriginWorkflowRow = remember(timelineItems, owningWorkflowTask?.id) {
+        // Whether the composer is there for a message.
+        val canWriteHere = sessionState.thread != null && !isArchived && !isSubagent &&
+            summary?.isBotWork != true && view?.origin != sh.kettu.kit.model.SessionOrigin.BOT_WORK
+        val workflowShownInThread = remember(timelineItems, owningWorkflowTask?.id) {
             val tid = owningWorkflowTask?.id ?: return@remember false
             timelineItems.any { item ->
                 when (item) {
                     is SessionTimelineItem.WorkflowCard ->
                         (item.suggestion.answer as? WorkflowSuggestion.Answer.Started)?.taskId == tid
-                    is SessionTimelineItem.Entry ->
-                        (item.entry as? ThreadEntry.TaskDelivery)?.entry?.taskId == tid
+                    is SessionTimelineItem.WorkflowResult -> item.delivery.taskId == tid
                     else -> false
                 }
             }
+        }
+        // One that no card here tells of, such as one started from an artifact.
+        val looseWorkflow = owningWorkflowTask?.takeIf { task ->
+            isWorkflowOriginSession &&
+                task.archivedAt == null &&
+                !workflowShownInThread &&
+                (task.status == TaskStatus.RUNNING || (task.status == TaskStatus.CANCELLED && !sessionState.hasOlder))
         }
 
         AnimatedVisibility(
@@ -1774,9 +1868,20 @@ fun SessionScreen(
                             }
 
                             is SessionTimelineItem.WorkflowCard -> {
-                                WorkflowSuggestionTimelineCard(
-                                    suggestion = item.suggestion,
-                                    host = host,
+                                val proposal = remember(item.suggestion) { ThreadRequest.WorkflowProposal(item.suggestion) }
+                                WorkflowTimelineCard(
+                                    home = workflowCardHome,
+                                    item = item,
+                                    onAnswer = { decision, payload ->
+                                        sessionModel.answerRequest(proposal, decision, payload)
+                                    },
+                                    onEdit = if (canWriteHere) {
+                                        { composerFocusRequests += 1 }
+                                    } else {
+                                        null
+                                    },
+                                    answered = sessionState.answers.hides(proposal),
+                                    failure = sessionState.answers.failure(proposal),
                                     onJumpToPendingRequest = { reqId ->
                                         val idx = pendingRequests.indexOfFirst { it.id == reqId }
                                         if (idx >= 0) {
@@ -1784,14 +1889,15 @@ fun SessionScreen(
                                             sessionModel.setReplyInstead(false)
                                         }
                                     },
-                                    onNavigate = onNavigate,
-                                    onOpenWorkflow = ::openWorkflowActiveStepOrTask,
-                                    onStopWorkflow = { targetTask -> pendingStopWorkflowTask = targetTask },
-                                    onViewChanges = {
-                                        onNavigate(AppRoute.SessionPanel(sessionRef, SessionPanelKind.Changes))
-                                    },
                                 )
                             }
+
+                            is SessionTimelineItem.WorkflowResult -> WorkflowRunCard(
+                                home = workflowCardHome,
+                                taskId = item.delivery.taskId,
+                                place = item.place,
+                                result = true,
+                            )
 
                             is SessionTimelineItem.TurnFooter -> {
                                 TurnFooterRow(
@@ -1994,20 +2100,8 @@ fun SessionScreen(
                                         },
                                     )
 
-                                    is ThreadEntry.TaskDelivery -> TaskDeliveryCard(
-                                        entry = entry.entry,
-                                        host = host,
-                                        projectFolder = projectFolder.ifBlank {
-                                            hostState.tasks.firstOrNull { it.id == entry.entry.taskId }?.projectPath.orEmpty()
-                                        },
-                                        onNavigate = onNavigate,
-                                        onOpenUrl = { url -> pendingExternalUrl = url },
-                                        onToast = { app.showToast(it) },
-                                        projectRoots = sessionProjectRoots,
-                                        onViewChanges = {
-                                            onNavigate(AppRoute.SessionPanel(sessionRef, SessionPanelKind.Changes))
-                                        },
-                                    )
+                                    // Told by its workflow's card, or by a result of its own above.
+                                    is ThreadEntry.TaskDelivery -> Unit
 
                                     is ThreadEntry.PluginDenial -> PluginDenialCard(entry.entry)
 
@@ -2392,27 +2486,10 @@ fun SessionScreen(
                         }
                     }
 
-                    // Fallback origin workflow status line when a workflow started from this
-                    // conversation without a suggestion or delivery card in the thread.
-                    if (isWorkflowOriginSession &&
-                        owningWorkflowTask != null &&
-                        owningWorkflowTask.archivedAt == null &&
-                        (owningWorkflowTask.status == TaskStatus.RUNNING || owningWorkflowTask.status == TaskStatus.CANCELLED) &&
-                        !hasInlineOriginWorkflowRow
-                    ) {
-                        item(
-                            key = "origin_workflow_row_${owningWorkflowTask.id}",
-                            contentType = "origin_workflow_row",
-                        ) {
-                            OriginWorkflowStatusRow(
-                                task = owningWorkflowTask,
-                                isOnline = isOnline,
-                                onOpenWorkflow = { openWorkflowActiveStepOrTask(owningWorkflowTask) },
-                                onStopWorkflow = { pendingStopWorkflowTask = owningWorkflowTask },
-                                onViewChanges = {
-                                    onNavigate(AppRoute.SessionPanel(sessionRef, SessionPanelKind.Changes))
-                                },
-                            )
+                    // A workflow this conversation started that no card in the thread tells of.
+                    if (looseWorkflow != null) {
+                        item(key = "origin_workflow_card_${looseWorkflow.id}", contentType = "origin_workflow_card") {
+                            WorkflowRunCard(home = workflowCardHome, taskId = looseWorkflow.id, place = WorkflowPlace())
                         }
                     }
 
@@ -2639,15 +2716,53 @@ fun SessionScreen(
                 ) {
                     // Step session held/stopped quiet row above the composer (and above RequestDock
                     // or QueuedPromptsStrip without overlapping; measured inside bottomTrayHeightPx).
+                    val skippedTask = skippedHere?.let { note ->
+                        owningWorkflowTask?.takeIf { task ->
+                            task.id == note.taskId &&
+                                task.status != TaskStatus.CANCELLED &&
+                                task.steps.any { it.id == note.stepId && it.skipped } &&
+                                note.after == lastOwnEntryId()
+                        }
+                    }
                     val stepTray = workflowStepTray
                     val wfInterruption = workflowInterruption
-                    if (stepTray != null &&
+                    if (skippedTask != null && openFailure == null && !isArchived) {
+                        val stepId = skippedHere!!.stepId
+                        val workflow = workflowOfTask(skippedTask, owningTaskView)
+                        val next = if (skippedTask.status == TaskStatus.RUNNING && workflow != null) {
+                            stepsSinceSkip(skippedTask, workflow, stepId).firstOrNull()
+                                ?.let { id -> skippedTask.steps.firstOrNull { it.id == id } }
+                        } else {
+                            null
+                        }
+                        fun nameOf(step: TaskStepSummary) = runStepName(owningTaskView?.workflow, step, localeKey)
+                        WorkflowSkippedBar(
+                            stepName = skippedTask.steps.first { it.id == stepId }.let(::nameOf),
+                            nextName = next?.let(::nameOf),
+                            onUndo = if (skippedTask.status == TaskStatus.RUNNING) {
+                                { changeWorkflow { host.skipWorkflowStep(skippedTask.id, stepId, skip = false) } }
+                            } else {
+                                null
+                            },
+                            onOpen = { openWorkflowStep(skippedTask, next) },
+                            enabled = isOnline && !workflowActionBusy,
+                        )
+                    } else if (stepTray != null &&
                         openFailure == null &&
                         !isArchived &&
                         !isSubagent &&
                         !isBotWorkSession
                     ) {
+                        val stepTask = owningWorkflowTask
+                        val skips = stepTask != null &&
+                            canSkipTaskStep(stepTask, owningTaskView, stepTray.stepId) &&
+                            WorkflowHostCapabilities.supportsSkipStep(hostState.effectiveVersion, hostState.unsupportedTaskMethods)
                         WorkflowStepHeldBar(
+                            onSkip = if (skips) {
+                                { skipWorkflowStep(stepTray.taskId, stepTray.stepId) }
+                            } else {
+                                null
+                            },
                             tray = stepTray,
                             isOnline = isOnline,
                             busy = workflowActionBusy,
@@ -2662,6 +2777,10 @@ fun SessionScreen(
                             },
                         )
                     } else if (wfInterruption != null &&
+                        // The workflow's card above says it, and has the button for it.
+                        (!isWorkflowOriginSession ||
+                            wfInterruption.kind == WorkflowInterruptionKind.CIRCUIT_BREAKER ||
+                            !(workflowShownInThread || looseWorkflow != null)) &&
                         !isCurrentStepHeld &&
                         openFailure == null &&
                         !isArchived &&
@@ -3009,6 +3128,7 @@ fun SessionScreen(
                                 },
                                 onOpenLink = { url -> handleMarkdownLink(url) },
                                 applyBottomInsets = true,
+                                focusRequests = composerFocusRequests,
                                 topStrip = if (deliveryDock.visible) {
                                     {
                                         PendingDeliveryDock(
@@ -3061,6 +3181,18 @@ fun SessionScreen(
             showComputerPlace = showComputerPlace,
             hostSupportsSidebarPins = hostState.supportsSidebarPins,
         )
+        val leaveOut = remember(owningWorkflowTask, owningTaskView, hostState.effectiveVersion, hostState.unsupportedTaskMethods) {
+            val task = owningWorkflowTask?.takeIf { it.archivedAt == null && (isWorkflowStepSession || isWorkflowOriginSession) }
+                ?: return@remember null
+            val step = if (isWorkflowStepSession) {
+                // The session of an earlier round skips nothing.
+                task.steps.firstOrNull { it.id == summary?.task?.stepId || it.sessionId == sessionRef.sessionId }
+                    ?.takeIf { it.sessionId.isNullOrBlank() || it.sessionId == sessionRef.sessionId }
+            } else {
+                stepToSkip(task)
+            }
+            workflowLeaveOut(task, owningTaskView, step?.id, hostState)
+        }
         SessionTitleMenuSheet(
             title = title,
             summary = summary,
@@ -3252,6 +3384,15 @@ fun SessionScreen(
                         onNavigate(AppRoute.Task(TaskRef(host.id, task.id)))
                     }
                 },
+            leaveOut = leaveOut,
+            onSkipWorkflowStep = { skip ->
+                showTitleMenu = false
+                owningWorkflowTask?.let { skipWorkflowStep(it.id, skip.stepId) }
+            },
+            onFinishWorkflowEarly = {
+                showTitleMenu = false
+                owningWorkflowTask?.let { task -> changeWorkflow { host.finishWorkflowEarly(task.id) } }
+            },
             onStopWorkflow = owningWorkflowTask
                 ?.takeIf {
                     it.archivedAt == null &&
@@ -4057,6 +4198,9 @@ private fun SessionTitleMenuSheet(
     onToggleArchive: () -> Unit,
     onDetachFromBot: (() -> Unit)? = null,
     onOpenWorkflow: (() -> Unit)? = null,
+    leaveOut: WorkflowLeaveOut? = null,
+    onSkipWorkflowStep: (WorkflowLeaveOut.Skip) -> Unit = {},
+    onFinishWorkflowEarly: () -> Unit = {},
     onStopWorkflow: (() -> Unit)? = null,
     onRestartWorkflowStep: (() -> Unit)? = null,
     onDelete: () -> Unit,
@@ -4096,6 +4240,37 @@ private fun SessionTitleMenuSheet(
             // Group 1: Navigation & reading
             if (onOpenWorkflow != null) {
                 MenuSheetRow(KettuIcon.Flowchart, KettuStrings.t("Open workflow"), onClick = onOpenWorkflow)
+            }
+            // While a workflow runs, the ways to be done with it come first: they are looked for in a hurry.
+            leaveOut?.skip?.let { skip ->
+                MenuSheetRow(
+                    icon = KettuIcon.SkipAhead,
+                    label = skip.label,
+                    detail = skip.hint,
+                    enabled = isOnline,
+                    onClick = { onSkipWorkflowStep(skip) },
+                )
+            }
+            if (leaveOut?.finishes == true) {
+                MenuSheetRow(
+                    icon = KettuIcon.Flag,
+                    label = KettuStrings.t("Good as it is"),
+                    detail = KettuStrings.t("Leave out the rest and count it as done"),
+                    enabled = isOnline,
+                    onClick = onFinishWorkflowEarly,
+                )
+            }
+            if (onStopWorkflow != null) {
+                MenuSheetRow(
+                    icon = KettuIcon.StopCircle,
+                    label = KettuStrings.t("Stop workflow…"),
+                    tint = colors.dangerStrong,
+                    enabled = isOnline,
+                    onClick = onStopWorkflow,
+                )
+            }
+            if (leaveOut?.skip != null || leaveOut?.finishes == true || onStopWorkflow != null) {
+                HorizontalDivider(color = colors.lineSubtle, thickness = 0.5.dp, modifier = Modifier.padding(vertical = 4.dp))
             }
             if (hasOutline) {
                 MenuSheetRow(KettuIcon.Outline, KettuStrings.t("Outline"), onClick = onOutline)
@@ -4209,15 +4384,6 @@ private fun SessionTitleMenuSheet(
                     onClick = onRestartWorkflowStep,
                 )
             }
-            if (onStopWorkflow != null) {
-                MenuSheetRow(
-                    icon = KettuIcon.StopCircle,
-                    label = KettuStrings.t("Stop workflow…"),
-                    tint = colors.dangerStrong,
-                    enabled = isOnline,
-                    onClick = onStopWorkflow,
-                )
-            }
             MenuSheetRow(
                 icon = KettuIcon.Trash,
                 label = KettuStrings.t("Delete session"),
@@ -4236,6 +4402,8 @@ private fun MenuSheetRow(
     tint: Color = Palette.colors.ink,
     enabled: Boolean = true,
     trailingIcon: KettuIcon? = null,
+    /** What it does, in small text under [label]. */
+    detail: String? = null,
     onClick: () -> Unit,
 ) {
     val colors = Palette.colors
@@ -4253,12 +4421,16 @@ private fun MenuSheetRow(
             size = 18.dp,
             tint = if (enabled) (if (tint == colors.ink) colors.iconInk else tint) else colors.disabled,
         )
-        Text(
-            text = label,
-            style = KettuType.body,
-            color = if (enabled) tint else colors.disabled,
-            modifier = Modifier.weight(1f),
-        )
+        Column(modifier = Modifier.weight(1f)) {
+            Text(text = label, style = KettuType.body, color = if (enabled) tint else colors.disabled)
+            if (detail != null) {
+                Text(
+                    text = detail,
+                    style = KettuType.facts.copy(fontSize = 13.sp),
+                    color = if (enabled) colors.ink3 else colors.disabled,
+                )
+            }
+        }
         if (trailingIcon != null) {
             KettuIconView(
                 icon = trailingIcon,

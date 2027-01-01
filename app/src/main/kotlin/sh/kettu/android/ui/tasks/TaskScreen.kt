@@ -1,4 +1,5 @@
 package sh.kettu.android.ui.tasks
+import androidx.compose.ui.text.style.TextDecoration
 import sh.kettu.android.ui.common.ModelMenuText
 import sh.kettu.android.ui.common.topSafeInsetPadding
 
@@ -154,7 +155,12 @@ import sh.kettu.android.ui.composer.SendFace
 import sh.kettu.android.ui.home.toSegmentStates
 import sh.kettu.android.ui.main.SecondaryTopBar
 import sh.kettu.android.ui.session.StopWorkflowConfirmDialog
+import sh.kettu.android.ui.session.WorkflowLeaveOut
+import sh.kettu.android.ui.session.finishWorkflowEarly
+import sh.kettu.android.ui.session.quotedStepNames
 import sh.kettu.android.ui.session.scrollToEnd
+import sh.kettu.android.ui.session.skipWorkflowStep
+import sh.kettu.android.ui.session.workflowLeaveOut
 import sh.kettu.kit.client.addTaskNote
 import sh.kettu.kit.client.answerStep
 import sh.kettu.kit.client.artifactComments
@@ -181,6 +187,8 @@ import sh.kettu.kit.model.HostEventMessage
 import sh.kettu.kit.model.PinMenuSpec
 import sh.kettu.kit.model.PinPlace
 import sh.kettu.kit.model.PinTargetKind
+import sh.kettu.kit.model.TaskStepSummary
+import sh.kettu.kit.model.TaskSummary
 import sh.kettu.kit.model.buildPinMenuSpec
 import sh.kettu.kit.model.KettuLink
 import sh.kettu.kit.model.LocalFileLink
@@ -201,6 +209,7 @@ import sh.kettu.kit.model.TaskView
 import sh.kettu.kit.model.Workflow
 import sh.kettu.kit.model.WorkflowHostCapabilities
 import sh.kettu.kit.model.WorkflowStep
+import sh.kettu.kit.model.canSkipTaskStep
 import sh.kettu.kit.model.menuAgents
 import sh.kettu.kit.model.resolveActiveWorkflowStepName
 import java.text.SimpleDateFormat
@@ -213,6 +222,11 @@ import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
+import sh.kettu.kit.model.skippedStepIds
+import sh.kettu.kit.model.stepPlace
+import sh.kettu.kit.model.stepToSkip
+import sh.kettu.kit.model.stoppedByBringBack
+import sh.kettu.kit.model.workflowToDraw
 
 // ============================================================================
 // Workflow 任务编排主屏幕与文档审阅屏幕（1:1 复刻 iOS TaskScreen / TaskDocumentScreen）
@@ -232,6 +246,8 @@ fun TaskScreen(
     taskRef: TaskRef,
     onBack: () -> Unit,
     onNavigate: (AppRoute) -> Unit,
+    /** The step the page was opened for, whose waiting item shows first. */
+    openedAtStep: String? = null,
 ) {
     val langVersion = LocalLanguageVersion.current
     val colors = Palette.colors
@@ -260,10 +276,12 @@ fun TaskScreen(
             firstVisibleItemScrollOffset = savedScroll?.firstVisibleItemScrollOffset ?: 0,
         )
     }
-    var initialTimelineScrollApplied by remember(taskRef) {
+    // Once: coming back to the page keeps the place the user left it at.
+    var openingAtStep by rememberSaveable(taskRef.hostId, taskRef.taskId, openedAtStep) { mutableStateOf(openedAtStep) }
+    var initialTimelineScrollApplied by remember(taskRef, openedAtStep) {
         mutableStateOf(
-            restoredUiState?.initialTimelineScrollApplied == true ||
-                restoredUiState?.timelineScroll != null,
+            openingAtStep == null &&
+                (restoredUiState?.initialTimelineScrollApplied == true || restoredUiState?.timelineScroll != null),
         )
     }
     var dockExpandedOnChart by remember(taskRef) { mutableStateOf(false) }
@@ -309,9 +327,21 @@ fun TaskScreen(
         loading = false
     }
 
+    /** Brings up what waits for the user in the step the page was opened for. */
+    fun showOpenedStep() {
+        val need = taskView?.let(::activeTaskNeeds)?.firstOrNull { it.stepIdOrNull != null && it.stepIdOrNull == openingAtStep }
+            ?: return
+        dockNeedKey = taskNeedKey(need)
+        dockExpandedOnChart = true
+        openingAtStep = null
+    }
+
     // 首次载入并清未读
-    LaunchedEffect(host.id, taskRef.taskId) {
+    LaunchedEffect(host.id, taskRef.taskId, openedAtStep) {
+        showOpenedStep()
         reload(silent = taskView != null)
+        showOpenedStep()
+        openingAtStep = null
         val current = taskView
         if (current != null && current.summary.unread) {
             runCatching {
@@ -442,6 +472,44 @@ fun TaskScreen(
         }
     }
     val localeKey = remember(langVersion) { if (KettuStrings.isChinese()) "zh-CN" else "en" }
+    val canSkipSteps = host.isOnline &&
+        WorkflowHostCapabilities.supportsSkipStep(hostUi.effectiveVersion, hostUi.unsupportedTaskMethods)
+    var bringingBack by remember(taskRef) { mutableStateOf<String?>(null) }
+    fun skipStep(stepId: String, skip: Boolean) {
+        val view = currentView ?: return
+        runTaskAction { host.skipWorkflowStep(view.id, stepId, skip) }
+    }
+    val taskLeaveOut = remember(currentView, canSkipSteps, hostUi.effectiveVersion, hostUi.unsupportedTaskMethods, localeKey) {
+        currentView?.takeIf { canSkipSteps && it.summary.archivedAt == null }
+            ?.let { workflowLeaveOut(it.summary, it, stepToSkip(it.summary)?.id, hostUi) }
+    }
+
+    /** What a step's own menu offers now; nothing for most. */
+    fun stepMenu(stepId: String): List<StepMenuItem> {
+        val view = currentView ?: return emptyList()
+        val step = view.summary.steps.firstOrNull { it.id == stepId } ?: return emptyList()
+        return buildList {
+            if (view.status == TaskStatus.CANCELLED && canRetriggerStep && host.isOnline) {
+                add(StepMenuItem(KettuIcon.Refresh, KettuStrings.t("Restart this step")) { onRestartStepAction(stepId) })
+            }
+            if (!canSkipSteps || view.status != TaskStatus.RUNNING) return@buildList
+            if (step.skipped) {
+                add(
+                    StepMenuItem(KettuIcon.Undo, KettuStrings.t("Bring back")) {
+                        if (stoppedByBringBack(view.summary, view.workflow, stepId).isEmpty()) {
+                            skipStep(stepId, skip = false)
+                        } else {
+                            bringingBack = stepId
+                        }
+                    },
+                )
+            } else if (canSkipTaskStep(view.summary, view, stepId)) {
+                val now = step.startedAt != null || stepId == taskLeaveOut?.skip?.stepId
+                val label = if (now) KettuStrings.t("Skip this step") else KettuStrings.t("Leave this step out")
+                add(StepMenuItem(KettuIcon.SkipAhead, label) { skipStep(stepId, skip = true) })
+            }
+        }
+    }
     val taskPinSpec = remember(
         liveSummary?.pinnedAt,
         liveSummary?.pinScope,
@@ -470,6 +538,11 @@ fun TaskScreen(
             hostName = hostUi.name,
             pinSpec = taskPinSpec,
             localeKey = localeKey,
+            leaveOut = taskLeaveOut,
+            onSkipStep = { skipStep(it, skip = true) },
+            onFinishEarly = {
+                currentView?.let { v -> runTaskAction { host.finishWorkflowEarly(v.id) } }
+            },
             menuExpanded = menuExpanded,
             onMenuToggle = { menuExpanded = it },
             pinPlacesExpanded = pinPlacesExpanded,
@@ -596,6 +669,7 @@ fun TaskScreen(
                         nowMs = phoneNowMs.toDouble(),
                         listState = timelineListState,
                         initialScrollApplied = initialTimelineScrollApplied,
+                        openedAtStep = openedAtStep,
                         onInitialScrollApplied = { index, offset ->
                             initialTimelineScrollApplied = true
                             if (!removed && !taskDeleted) {
@@ -657,11 +731,7 @@ fun TaskScreen(
                         } else {
                             null
                         },
-                        onRestartStep = if (currentView.status == TaskStatus.CANCELLED && canRetriggerStep && host.isOnline) {
-                            onRestartStepAction
-                        } else {
-                            null
-                        },
+                        stepMenu = ::stepMenu,
                         onOpenRemoteSession = { targetHostId, sid ->
                             val resolvedHostId = targetHostId?.takeIf { it.isNotBlank() && app.hostById(it) != null } ?: host.id
                             onNavigate(AppRoute.Session(SessionRef(resolvedHostId, sid)))
@@ -834,13 +904,11 @@ fun TaskScreen(
                 } else {
                     null
                 },
-                onRestartStep = if (currentView.status == TaskStatus.CANCELLED && canRetriggerStep && host.isOnline) {
-                    {
+                menu = stepMenu(flowStep.id).map { item ->
+                    item.copy(onClick = {
                         selectedFlowStepId = null
-                        onRestartStepAction(flowStep.id)
-                    }
-                } else {
-                    null
+                        item.onClick()
+                    })
                 },
             )
         }
@@ -903,6 +971,48 @@ fun TaskScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showRenameDialog = false }) {
+                    Text(KettuStrings.t("Cancel"), color = colors.ink2)
+                }
+            },
+        )
+    }
+
+    val backStep = bringingBack
+    if (backStep != null && currentView != null) {
+        val stops = stoppedByBringBack(currentView.summary, currentView.workflow, backStep)
+            .map { currentView.workflow.stepName(it, localeKey) }
+        val name = currentView.workflow.stepName(backStep, localeKey)
+        AlertDialog(
+            onDismissRequest = { bringingBack = null },
+            containerColor = colors.card,
+            title = {
+                Text(text = KettuStrings.tf("Bring back “%@”?", name), style = KettuType.navTitle, color = colors.ink)
+            },
+            text = {
+                val line = if (stops.size == 1) {
+                    "“%@” stops, and the workflow goes on from “%@”."
+                } else {
+                    "“%@” stop, and the workflow goes on from “%@”."
+                }
+                Text(
+                    text = listOfNotNull(
+                        KettuStrings.tf(line, quotedStepNames(stops), name).takeIf { stops.isNotEmpty() },
+                        KettuStrings.t("The changed files and every step’s session stay."),
+                    ).joinToString(if (KettuStrings.isChinese()) "" else " "),
+                    style = KettuType.body,
+                    color = colors.ink2,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    bringingBack = null
+                    skipStep(backStep, skip = false)
+                }) {
+                    Text(text = KettuStrings.t("Bring back"), color = colors.primaryInk)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { bringingBack = null }) {
                     Text(KettuStrings.t("Cancel"), color = colors.ink2)
                 }
             },
@@ -1517,12 +1627,31 @@ fun TaskDocumentScreen(
 // Top bar & clean Task menu (`g7-flow/menu.html` & iOS `TaskScreen.swift`)
 // ============================================================================
 
+/** A menu item with what it does in small text under it. */
+@Composable
+private fun ExplainedMenuItem(icon: KettuIcon, label: String, detail: String, onClick: () -> Unit) {
+    val colors = Palette.colors
+    DropdownMenuItem(
+        text = {
+            Column(modifier = Modifier.padding(vertical = 6.dp)) {
+                Text(text = label, style = KettuType.body, color = colors.ink)
+                Text(text = detail, style = KettuType.facts.copy(fontSize = 13.sp), color = colors.ink3)
+            }
+        },
+        leadingIcon = { KettuIconView(icon = icon, size = 18.dp, tint = colors.ink) },
+        onClick = onClick,
+    )
+}
+
 @Composable
 private fun TaskTopBar(
     view: TaskView?,
     hostName: String,
     pinSpec: PinMenuSpec?,
     localeKey: String,
+    leaveOut: WorkflowLeaveOut?,
+    onSkipStep: (stepId: String) -> Unit,
+    onFinishEarly: () -> Unit,
     menuExpanded: Boolean,
     onMenuToggle: (Boolean) -> Unit,
     pinPlacesExpanded: Boolean,
@@ -1544,10 +1673,7 @@ private fun TaskTopBar(
     val workflowTitle = view?.workflow?.text(localeKey)?.first ?: summary?.workflowName.orEmpty()
     val subtitle = buildList {
         if (workflowTitle.isNotBlank()) add(workflowTitle)
-        if (summary != null && summary.steps.isNotEmpty()) {
-            val done = summary.steps.count { it.state == StepState.DONE }
-            add("$done/${summary.steps.size}")
-        }
+        summary?.stepPlace?.let { add("${it.at}/${it.total}") }
         summary?.branch?.takeIf { it.isNotBlank() }?.let { add(it) }
     }.joinToString(" · ")
 
@@ -1673,6 +1799,22 @@ private fun TaskTopBar(
                                 onToggleArchive()
                             },
                         )
+                        leaveOut?.skip?.let { skip ->
+                            ExplainedMenuItem(KettuIcon.SkipAhead, skip.label, skip.hint) {
+                                onMenuToggle(false)
+                                onSkipStep(skip.stepId)
+                            }
+                        }
+                        if (leaveOut?.finishes == true) {
+                            ExplainedMenuItem(
+                                icon = KettuIcon.Flag,
+                                label = KettuStrings.t("Good as it is"),
+                                detail = KettuStrings.t("Leave out the rest and count it as done"),
+                            ) {
+                                onMenuToggle(false)
+                                onFinishEarly()
+                            }
+                        }
                         if (summary.status == TaskStatus.RUNNING) {
                             DropdownMenuItem(
                                 text = {
@@ -1729,6 +1871,7 @@ private fun TaskTimelineContent(
     nowMs: Double,
     listState: LazyListState,
     initialScrollApplied: Boolean,
+    openedAtStep: String?,
     onInitialScrollApplied: (index: Int, offset: Int) -> Unit,
     onScrollPositionChanged: (index: Int, offset: Int) -> Unit,
     localeKey: String,
@@ -1749,7 +1892,7 @@ private fun TaskTimelineContent(
     canExtendCircuitBreaker: Boolean,
     onExtendCircuitBreaker: (addRounds: Int?, addDurationMinutes: Int?, unlimited: Boolean, note: String) -> Unit,
     onStopWorkflow: (() -> Unit)?,
-    onRestartStep: ((stepId: String) -> Unit)?,
+    stepMenu: (stepId: String) -> List<StepMenuItem>,
     onOpenRemoteSession: (hostId: String?, sessionId: String) -> Unit,
     onReviewRound: (roundId: String, approve: Boolean, note: String) -> Unit,
     onAnswerStep: (roundId: String, outcome: String, note: String) -> Unit,
@@ -1775,9 +1918,9 @@ private fun TaskTimelineContent(
 
     // First-entry auto-scroll: runs at most once per task when no scroll position was remembered,
     // and never overrides manual scrolling or background TaskChanged refreshes.
-    LaunchedEffect(taskRef, listState) {
+    LaunchedEffect(taskRef, listState, openedAtStep) {
         if (currentInitialScrollApplied) return@LaunchedEffect
-        val target = resolveInitialTimelineScrollTarget(currentViewForInit)
+        val target = resolveInitialTimelineScrollTarget(currentViewForInit, openedAtStep)
         when (target) {
             TimelineInitialScrollTarget.Top -> Unit
             is TimelineInitialScrollTarget.Item -> {
@@ -1974,7 +2117,7 @@ private fun TaskTimelineContent(
             item(key = TaskTimelineKeys.STEPS_HEAD) {
                 KettuSectionHeader(
                     title = KettuStrings.t("Steps"),
-                    count = view.workflow.steps.size,
+                    count = view.workflow.steps.size - view.summary.skippedStepIds.size,
                     modifier = Modifier.padding(horizontal = 0.dp),
                 )
             }
@@ -1991,6 +2134,7 @@ private fun TaskTimelineContent(
                 val state = stepSummary?.state ?: StepState.NOT_REACHED
                 val isStepHeld = view.status == TaskStatus.RUNNING &&
                     (stepSummary?.heldByUser != null || stepRounds.lastOrNull()?.heldByUser != null)
+                val leftBehind = leftBehindLabel(view.summary, stepSummary)
                 val isLast = idx == view.workflow.steps.lastIndex
 
                 Row(
@@ -2003,7 +2147,12 @@ private fun TaskTimelineContent(
                         modifier = Modifier.width(24.dp),
                     ) {
                         Spacer(Modifier.height(14.dp))
-                        StepStateGlyph(state = state, isHeld = isStepHeld, isTaskStopped = view.status == TaskStatus.CANCELLED)
+                        StepStateGlyph(
+                            state = state,
+                            isHeld = isStepHeld,
+                            isTaskStopped = view.status == TaskStatus.CANCELLED,
+                            leftBehind = leftBehind != null,
+                        )
                         if (!isLast) {
                             Spacer(Modifier.height(6.dp))
                             Box(
@@ -2044,7 +2193,8 @@ private fun TaskTimelineContent(
                             onAnswerStep(roundId, outcome, stepNotes[step.id].orEmpty())
                         },
                         onStopWorkflow = onStopWorkflow,
-                        onRestartStep = onRestartStep?.let { restart -> { restart(step.id) } },
+                        leftBehind = leftBehind,
+                        menu = stepMenu(step.id),
                         modifier = Modifier.weight(1f),
                     )
                 }
@@ -2213,7 +2363,9 @@ private fun TaskStepCard(
     onReview: (roundId: String, approve: Boolean) -> Unit,
     onAnswer: (roundId: String, outcome: String) -> Unit,
     onStopWorkflow: (() -> Unit)? = null,
-    onRestartStep: (() -> Unit)? = null,
+    /** What it says in place of its state when the workflow passed it by. */
+    leftBehind: String? = null,
+    menu: List<StepMenuItem> = emptyList(),
     modifier: Modifier = Modifier,
 ) {
     val colors = Palette.colors
@@ -2223,11 +2375,11 @@ private fun TaskStepCard(
         agents.firstOrNull { it.id == id }?.name ?: id
     }
     var showRetryInput by remember(step.id, state) { mutableStateOf(false) }
-    var stepMenuExpanded by remember(step.id) { mutableStateOf(false) }
     val isTaskStopped = view.status == TaskStatus.CANCELLED
+    val isSkipped = view.summary.steps.any { it.id == step.id && it.skipped }
 
     val borderColor = when {
-        isHeld || isTaskStopped -> colors.line
+        isHeld || isTaskStopped || leftBehind != null -> colors.line
         state == StepState.NEEDS_YOU -> colors.att.copy(alpha = 0.45f)
         state == StepState.ERROR -> colors.dangerBorder
         state == StepState.RUNNING -> colors.fox.copy(alpha = 0.40f)
@@ -2247,19 +2399,21 @@ private fun TaskStepCard(
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = stepName,
-                    style = KettuType.rowTitle,
-                    color = colors.ink,
+                    style = KettuType.rowTitle.copy(textDecoration = if (isSkipped) TextDecoration.LineThrough else null),
+                    color = if (leftBehind != null) colors.ink3 else colors.ink,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
                     text = when {
+                        leftBehind != null -> leftBehind
                         isHeld -> KettuStrings.t("Paused")
                         isTaskStopped && state != StepState.DONE -> KettuStrings.t("Stopped")
                         else -> stepStateLabel(state, rounds.size)
                     },
                     style = KettuType.facts,
                     color = when {
+                        leftBehind != null -> colors.ink3
                         isHeld -> colors.ink2
                         isTaskStopped && state != StepState.DONE -> colors.ink3
                         else -> stepStateColor(state, colors)
@@ -2273,7 +2427,7 @@ private fun TaskStepCard(
                     color = colors.paneYouInk,
                     background = colors.controlTint,
                 )
-            } else {
+            } else if (!isSkipped) {
                 // Who 指派胶囊（点击弹出 StepPickSheet）
                 Row(
                     modifier = Modifier
@@ -2306,45 +2460,7 @@ private fun TaskStepCard(
                 }
             }
 
-            if (onRestartStep != null) {
-                Box {
-                    Box(
-                        modifier = Modifier
-                            .size(32.dp)
-                            .clip(CircleShape)
-                            .semantics {
-                                contentDescription = KettuStrings.t("More")
-                                role = Role.Button
-                            }
-                            .clickable(enabled = !busy) { stepMenuExpanded = true },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        KettuIconView(icon = KettuIcon.More, size = 16.dp, tint = colors.ink3)
-                    }
-                    DropdownMenu(
-                        expanded = stepMenuExpanded,
-                        onDismissRequest = { stepMenuExpanded = false },
-                        modifier = Modifier.background(colors.card),
-                    ) {
-                        DropdownMenuItem(
-                            text = {
-                                Text(
-                                    text = KettuStrings.t("Restart this step"),
-                                    style = KettuType.body,
-                                    color = colors.ink,
-                                )
-                            },
-                            leadingIcon = {
-                                KettuIconView(icon = KettuIcon.Refresh, size = 16.dp, tint = colors.ink)
-                            },
-                            onClick = {
-                                stepMenuExpanded = false
-                                onRestartStep()
-                            },
-                        )
-                    }
-                }
-            }
+            StepMenuButton(items = menu, enabled = !busy)
         }
 
         // 轮次执行记录
@@ -3076,6 +3192,9 @@ private data class FlowLayoutNode(
     val state: StepState,
     val rounds: Int,
     val by: StepBy,
+    /** What it says in place of its state when the workflow passed it by. */
+    val leftBehind: String?,
+    val skipped: Boolean,
     val x: Float,
     val y: Float,
     val width: Float,
@@ -3114,7 +3233,7 @@ private data class FlowGraphLayout(
  * multi-incoming targets display a join dot, and send-back loops run in dedicated right-side lanes.
  */
 private fun computeFlowGraphLayout(view: TaskView, localeKey: String): FlowGraphLayout {
-    val workflow = view.workflow
+    val workflow = workflowToDraw(view)
     val stepSummaries = view.summary.steps.associateBy { it.id }
     val arrowMap = view.arrows.associateBy { "${it.from}\u0000${it.outcome}" }
 
@@ -3187,6 +3306,8 @@ private fun computeFlowGraphLayout(view: TaskView, localeKey: String): FlowGraph
                 state = sum?.state ?: StepState.NOT_REACHED,
                 rounds = sum?.rounds ?: 0,
                 by = step.by,
+                leftBehind = leftBehindLabel(view.summary, sum),
+                skipped = sum?.skipped == true,
                 x = startX + c * (w + colGap),
                 y = y,
                 width = w,
@@ -3580,12 +3701,13 @@ private fun TaskFlowchartContent(
                 val topLeft = toScreen(Offset(node.x, node.y))
                 val cardSize = Size(node.width * s, node.height * s)
                 val radius = CornerRadius(14f * s, 14f * s)
-                val accent = stepStateColor(node.state, colors)
+                val accent = if (node.leftBehind != null) colors.faint else stepStateColor(node.state, colors)
                 val isSelected = node.stepId == selectedStepId
 
-                val bgColor = when (node.state) {
-                    StepState.NEEDS_YOU -> colors.attTint
-                    StepState.ERROR -> colors.dangerTint
+                val bgColor = when {
+                    node.skipped -> colors.subtle
+                    node.state == StepState.NEEDS_YOU -> colors.attTint
+                    node.state == StepState.ERROR -> colors.dangerTint
                     else -> colors.card
                 }
                 drawRoundRect(color = bgColor, topLeft = topLeft, size = cardSize, cornerRadius = radius)
@@ -3604,7 +3726,10 @@ private fun TaskFlowchartContent(
                     topLeft = topLeft,
                     size = cardSize,
                     cornerRadius = radius,
-                    style = Stroke(width = (if (isSelected || node.state == StepState.RUNNING) 1.8f else 0.9f) * s),
+                    style = Stroke(
+                        width = (if (isSelected || node.state == StepState.RUNNING) 1.8f else 0.9f) * s,
+                        pathEffect = if (node.skipped) PathEffect.dashPathEffect(floatArrayOf(4f * s, 4f * s)) else null,
+                    ),
                 )
 
                 // Leading status dot
@@ -3615,8 +3740,9 @@ private fun TaskFlowchartContent(
                 )
 
                 drawIntoCanvas { canvas ->
-                    titlePaint.color = colors.ink.toArgb()
-                    metaPaint.color = if (node.state == StepState.NOT_REACHED || node.state == StepState.WAITING) {
+                    titlePaint.color = (if (node.leftBehind != null) colors.ink3 else colors.ink).toArgb()
+                    titlePaint.isStrikeThruText = node.skipped
+                    metaPaint.color = if (node.leftBehind != null || node.state == StepState.NOT_REACHED || node.state == StepState.WAITING) {
                         colors.ink3.toArgb()
                     } else {
                         accent.toArgb()
@@ -3632,7 +3758,7 @@ private fun TaskFlowchartContent(
                     }
 
                     val meta = buildString {
-                        append(stepStateLabel(node.state, node.rounds))
+                        append(node.leftBehind ?: stepStateLabel(node.state, node.rounds))
                         if (node.by == StepBy.YOU) append(" · ${KettuStrings.t("You")}")
                     }
                     val metaY = if (titleLines.size > 1) topLeft.y + 56f * s else topLeft.y + 47f * s
@@ -3840,7 +3966,7 @@ private fun FlowNodeDetailSheet(
     onReview: (roundId: String, approve: Boolean, note: String) -> Unit,
     onAnswer: (roundId: String, outcome: String, note: String) -> Unit,
     onStopWorkflow: (() -> Unit)? = null,
-    onRestartStep: (() -> Unit)? = null,
+    menu: List<StepMenuItem> = emptyList(),
 ) {
     val colors = Palette.colors
     val stepSummary = view.summary.steps.firstOrNull { it.id == step.id }
@@ -3853,7 +3979,8 @@ private fun FlowNodeDetailSheet(
         activeTaskNeeds(view).filter { it.stepIdOrNull == step.id }
     }
     val pin = view.pins[step.id]
-    var flowStepMenuExpanded by remember(step.id) { mutableStateOf(false) }
+    val leftBehind = leftBehindLabel(view.summary, stepSummary)
+    val isSkipped = stepSummary?.skipped == true
 
     Column(
         modifier = Modifier
@@ -3864,28 +3991,30 @@ private fun FlowNodeDetailSheet(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            StepStateGlyph(state = state, isHeld = isHeld, isTaskStopped = isTaskStopped)
+            StepStateGlyph(state = state, isHeld = isHeld, isTaskStopped = isTaskStopped, leftBehind = leftBehind != null)
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = view.workflow.stepName(step.id, localeKey),
-                    style = KettuType.navTitle,
-                    color = colors.ink,
+                    style = KettuType.navTitle.copy(textDecoration = if (isSkipped) TextDecoration.LineThrough else null),
+                    color = if (leftBehind != null) colors.ink3 else colors.ink,
                 )
                 Text(
                     text = when {
+                        leftBehind != null -> leftBehind
                         isHeld -> KettuStrings.t("Paused")
                         isTaskStopped && state != StepState.DONE -> KettuStrings.t("Stopped")
                         else -> stepStateLabel(state, rounds.size)
                     },
                     style = KettuType.facts,
                     color = when {
+                        leftBehind != null -> colors.ink3
                         isHeld -> colors.ink2
                         isTaskStopped && state != StepState.DONE -> colors.ink3
                         else -> stepStateColor(state, colors)
                     },
                 )
             }
-            if (step.by != StepBy.YOU) {
+            if (step.by != StepBy.YOU && !isSkipped) {
                 KettuButton(
                     text = pin?.agentId?.let { id -> agents.firstOrNull { it.id == id }?.name ?: id }
                         ?: KettuStrings.t("Auto"),
@@ -3895,45 +4024,7 @@ private fun FlowNodeDetailSheet(
                     onClick = onPickAgent,
                 )
             }
-            if (onRestartStep != null) {
-                Box {
-                    Box(
-                        modifier = Modifier
-                            .size(36.dp)
-                            .clip(CircleShape)
-                            .semantics {
-                                contentDescription = KettuStrings.t("More")
-                                role = Role.Button
-                            }
-                            .clickable(enabled = !busy) { flowStepMenuExpanded = true },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        KettuIconView(icon = KettuIcon.More, size = 18.dp, tint = colors.ink2)
-                    }
-                    DropdownMenu(
-                        expanded = flowStepMenuExpanded,
-                        onDismissRequest = { flowStepMenuExpanded = false },
-                        modifier = Modifier.background(colors.card),
-                    ) {
-                        DropdownMenuItem(
-                            text = {
-                                Text(
-                                    text = KettuStrings.t("Restart this step"),
-                                    style = KettuType.body,
-                                    color = colors.ink,
-                                )
-                            },
-                            leadingIcon = {
-                                KettuIconView(icon = KettuIcon.Refresh, size = 16.dp, tint = colors.ink)
-                            },
-                            onClick = {
-                                flowStepMenuExpanded = false
-                                onRestartStep()
-                            },
-                        )
-                    }
-                }
-            }
+            StepMenuButton(items = menu, enabled = !busy)
         }
 
         if (step.prompt.isNotBlank()) {
@@ -4221,9 +4312,12 @@ private fun StepStateGlyph(
     state: StepState,
     isHeld: Boolean = false,
     isTaskStopped: Boolean = false,
+    /** The workflow passed it by: left out, or ended before it. */
+    leftBehind: Boolean = false,
 ) {
     val colors = Palette.colors
     when {
+        leftBehind -> KettuIconView(icon = KettuIcon.MinusCircle, size = 17.dp, tint = colors.faint)
         isHeld -> KettuIconView(icon = KettuIcon.PauseCircle, size = 18.dp, tint = colors.ink2)
         isTaskStopped && state != StepState.DONE -> KettuIconView(icon = KettuIcon.StopCircle, size = 17.dp, tint = colors.ink3)
         state == StepState.DONE -> KettuIconView(icon = KettuIcon.CheckCircle, size = 18.dp, tint = colors.ok)
@@ -4302,6 +4396,57 @@ private fun TaskCenteredState(
     }
 }
 
+/** What a step's menu offers. */
+private data class StepMenuItem(val icon: KettuIcon, val label: String, val onClick: () -> Unit)
+
+/** The menu of a step, where it has one. */
+@Composable
+private fun StepMenuButton(items: List<StepMenuItem>, enabled: Boolean) {
+    if (items.isEmpty()) return
+    val colors = Palette.colors
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        Box(
+            modifier = Modifier
+                .size(48.dp)
+                .clip(CircleShape)
+                .semantics {
+                    contentDescription = KettuStrings.t("More")
+                    role = Role.Button
+                }
+                .clickable(enabled = enabled) { expanded = true },
+            contentAlignment = Alignment.Center,
+        ) {
+            KettuIconView(icon = KettuIcon.More, size = 16.dp, tint = colors.ink3)
+        }
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+            modifier = Modifier.background(colors.card),
+        ) {
+            items.forEach { item ->
+                DropdownMenuItem(
+                    text = { Text(text = item.label, style = KettuType.body, color = colors.ink) },
+                    leadingIcon = { KettuIconView(icon = item.icon, size = 16.dp, tint = colors.ink) },
+                    onClick = {
+                        expanded = false
+                        item.onClick()
+                    },
+                )
+            }
+        }
+    }
+}
+
+/** What a step says when its workflow passed it by; null when its own state says how it stands. */
+private fun leftBehindLabel(task: TaskSummary, step: TaskStepSummary?): String? = when {
+    step == null -> null
+    step.skipped -> KettuStrings.t("Left out (workflow step)")
+    !task.endedEarly || step.state == StepState.DONE -> null
+    step.stoppedHalfway -> KettuStrings.t("Not finished (workflow step)")
+    else -> KettuStrings.t("Not run (workflow step)")
+}
+
 private fun stepStateColor(state: StepState, colors: KettuColors): Color = when (state) {
     StepState.DONE -> colors.ok
     StepState.RUNNING -> colors.fox
@@ -4329,7 +4474,7 @@ private fun paceLabel(pace: Pace): String = when (pace) {
     Pace.THOROUGH -> KettuStrings.t("Thorough")
 }
 
-private fun stuckReasonText(reason: StuckReason, detail: String?): String {
+internal fun stuckReasonText(reason: StuckReason, detail: String?): String {
     val head = when (reason) {
         StuckReason.SEND_BACK_LIMIT -> KettuStrings.t("Send-back limit reached")
         StuckReason.NO_REPORT -> KettuStrings.t("The agent finished without reporting an outcome")
@@ -4344,7 +4489,7 @@ private fun stuckReasonText(reason: StuckReason, detail: String?): String {
     return if (detail.isNullOrBlank()) head else "$head: $detail"
 }
 
-private fun blockedReasonText(reason: BlockedReason): String = when (reason) {
+internal fun blockedReasonText(reason: BlockedReason): String = when (reason) {
     is BlockedReason.Limit -> KettuStrings.tf("%@ hit its plan limit", reason.agentId)
     is BlockedReason.Unusable -> "${reason.agentId}: ${reason.why}"
     BlockedReason.NoAgent -> KettuStrings.t("No available agent on this computer")

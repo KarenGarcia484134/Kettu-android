@@ -96,14 +96,12 @@ import coil.request.ImageRequest
 import coil.size.Scale
 import sh.kettu.android.ui.common.deliverableFileDisplayName
 import sh.kettu.android.ui.common.filesText
-import sh.kettu.android.ui.common.openDeliverableFile
 import sh.kettu.android.app.AppRoute
 import sh.kettu.android.app.HostModel
 import sh.kettu.android.app.KettuStrings
 import sh.kettu.android.app.SessionModel
 import sh.kettu.android.app.SessionRef
 import sh.kettu.android.app.SessionUiState
-import sh.kettu.android.app.TaskRef
 import sh.kettu.android.theme.AgentMark
 import sh.kettu.android.theme.KettuBrandIcon
 import sh.kettu.android.theme.KettuIcon
@@ -141,9 +139,6 @@ import sh.kettu.android.ui.subagents.SubagentRow
 import sh.kettu.kit.client.artifacts
 import sh.kettu.kit.client.issue
 import sh.kettu.kit.client.pluginLinkCard
-import sh.kettu.kit.client.cancelTask
-import sh.kettu.kit.client.publishTaskWorkflow
-import sh.kettu.kit.client.saveTaskWorkflow
 import sh.kettu.kit.client.task
 import sh.kettu.kit.client.undeleteArtifact
 import sh.kettu.kit.client.workflows
@@ -176,6 +171,7 @@ import sh.kettu.kit.model.MemoryWriteEntry
 import sh.kettu.kit.model.NoticeEntry
 import sh.kettu.kit.model.OutlineEntry
 import sh.kettu.kit.model.PermissionResult
+import sh.kettu.kit.model.PlacedRound
 import sh.kettu.kit.model.PluginDenialEntry
 import sh.kettu.kit.model.PluginLinkCard
 import sh.kettu.kit.model.PluginLinkDecl
@@ -188,6 +184,7 @@ import sh.kettu.kit.model.ProjectMcpEntry
 import sh.kettu.kit.model.PullRequest
 import sh.kettu.kit.model.QuestionEnd
 import sh.kettu.kit.model.ReplyCard
+import sh.kettu.kit.model.RoundWorkflows
 import sh.kettu.kit.model.SessionOrigin
 import sh.kettu.kit.model.SessionSummary
 import sh.kettu.kit.model.SessionWorktree
@@ -200,9 +197,6 @@ import sh.kettu.kit.model.SubagentEntry
 import sh.kettu.kit.model.SurfaceAccessEntry
 import sh.kettu.kit.model.TakeoverEntry
 import sh.kettu.kit.model.TaskDeliveryEntry
-import sh.kettu.kit.model.TaskStatus
-import sh.kettu.kit.model.TaskSummary
-import sh.kettu.kit.model.resolveActiveWorkflowStepName
 import sh.kettu.kit.model.ThoughtEntry
 import sh.kettu.kit.model.ThreadEntry
 import sh.kettu.kit.model.ToolContent
@@ -212,13 +206,16 @@ import sh.kettu.kit.model.TurnRunState
 import sh.kettu.kit.model.TurnSettlement
 import sh.kettu.kit.model.UserContent
 import sh.kettu.kit.model.UserEntry
+import sh.kettu.kit.model.WorkflowPlace
 import sh.kettu.kit.model.WorkflowSuggestion
 import sh.kettu.kit.model.parseGenUiActionNotice
+import sh.kettu.kit.model.placeWorkflows
 import sh.kettu.kit.model.plainText
 import sh.kettu.kit.model.splitHostMentionsPrompt
 import sh.kettu.kit.model.splitSessionMentionsPrompt
 import sh.kettu.kit.model.unwrapFencedOutput
 import sh.kettu.kit.model.visibleUserText
+import sh.kettu.kit.model.workflowSuggestionCardId
 import java.util.Locale
 
 // ============================================================================
@@ -249,12 +246,26 @@ internal sealed interface SessionTimelineItem {
         override val contentType: String get() = entry::class.simpleName ?: "entry"
     }
 
+    /** A workflow the agent suggested, and once it started, how it goes. */
     @Immutable
     data class WorkflowCard(
         val suggestion: WorkflowSuggestion,
+        val place: WorkflowPlace = WorkflowPlace(),
+        /** The call that made it, which has no row of its own. */
+        val callId: String? = null,
     ) : SessionTimelineItem {
         override val stableKey: String get() = "workflow:${suggestion.id}"
         override val contentType: String get() = "workflow_suggestion"
+    }
+
+    /** What came of a workflow, where the conversation went on past its card or never had one. */
+    @Immutable
+    data class WorkflowResult(
+        val delivery: TaskDeliveryEntry,
+        val place: WorkflowPlace,
+    ) : SessionTimelineItem {
+        override val stableKey: String get() = "entry:${delivery.id}"
+        override val contentType: String get() = "workflow_result"
     }
 
     /** Per-turn file changes summary card rendered once the turn settles. */
@@ -290,92 +301,28 @@ internal data class TimelineGroupResult(
 )
 
 /**
- * Returns true when a cancelled [TaskDeliveryEntry] should be omitted from the conversation
- * timeline because an accompanying `Started` workflow suggestion card in the same conversation
- * already renders the "Workflow stopped" row from [tasks] (`hostUi.tasks`):
- * 1. `entry.status == TaskDeliveryEntry.Status.CANCELLED`, no deliverables, and `written == null`.
- * 2. [suggestions] contains a suggestion with `WorkflowSuggestion.Answer.Started(entry.taskId)`.
- * 3. [tasks] still contains `entry.taskId` in a state rendered by [WorkflowSuggestionTimelineCard]
- *    (`RUNNING` or `CANCELLED`).
- *
- * `DONE`, `DROPPED`, cancelled deliveries carrying deliverables or `written`, and cancelled
- * deliveries without a matching rendered suggestion row are preserved.
- */
-internal fun shouldHideCancelledTaskDelivery(
-    entry: TaskDeliveryEntry,
-    suggestions: List<WorkflowSuggestion>,
-    tasks: List<TaskSummary>,
-): Boolean {
-    if (entry.status != TaskDeliveryEntry.Status.CANCELLED) return false
-    if (entry.deliverables.isNotEmpty() || entry.written != null) return false
-    if (entry.taskId.isBlank()) return false
-    val hasMatchingSuggestion = suggestions.any { suggestion ->
-        (suggestion.answer as? WorkflowSuggestion.Answer.Started)?.taskId == entry.taskId
-    }
-    if (!hasMatchingSuggestion) return false
-    val task = tasks.firstOrNull { it.id == entry.taskId } ?: return false
-    return task.status == TaskStatus.RUNNING || task.status == TaskStatus.CANCELLED
-}
-
-private fun redundantCancelledDeliveryTaskIds(
-    suggestions: List<WorkflowSuggestion>,
-    tasks: List<TaskSummary>,
-): Set<String> {
-    if (suggestions.isEmpty() || tasks.isEmpty()) return emptySet()
-    var ids: HashSet<String>? = null
-    for (suggestion in suggestions) {
-        val taskId = (suggestion.answer as? WorkflowSuggestion.Answer.Started)?.taskId
-            ?.takeIf { it.isNotBlank() }
-            ?: continue
-        val task = tasks.firstOrNull { it.id == taskId } ?: continue
-        if (task.status == TaskStatus.RUNNING || task.status == TaskStatus.CANCELLED) {
-            val set = ids ?: HashSet<String>(2).also { ids = it }
-            set.add(taskId)
-        }
-    }
-    return ids ?: emptySet()
-}
-
-/**
  * 将原始 `ThreadEntry` 列表分组为时间线项目（1:1 对齐 iOS `ConversationItems.swift`）：
  * - 连续的 `Thought`、普通工具调用、以及项目级记忆写入合并为一个连贯的 `WorkGroup`；
  * - 遇到不会在对话流绘制的条目（如已聚合到顶栏的 `Plan`、审批回执 `User(approval=true)`、空内容 `Agent`）时直接跳过，绝不截断前后连续的工作组；
  * - 带有待审批权限、已回答审批结果、多步提问、Plan 审批或 Elicitation 的 `Tool` 单独展示为交互卡片；
  * - 同一轮对话若出现多个 `TurnEnd`，累加耗时并仅保留末尾唯一的 `TurnFooter`；
- * - 末尾追加 `WorkflowSuggestion` 卡片。
+ * - 工作流卡片排在发起它的那一轮末尾，结果由卡片或 `WorkflowResult` 展示（见 [placeWorkflows]）。
  */
 internal fun groupSessionTimeline(
     entries: List<ThreadEntry>,
     suggestions: List<WorkflowSuggestion>,
     lastTurnRunState: TurnRunState = TurnRunState.IDLE,
-    tasks: List<TaskSummary> = emptyList(),
-): List<SessionTimelineItem> {
-    val result = ArrayList<SessionTimelineItem>(entries.size + suggestions.size)
-    val shouldOmitDelivery: (TaskDeliveryEntry) -> Boolean = { entry ->
-        shouldHideCancelledTaskDelivery(entry, suggestions, tasks)
-    }
-    var segStart = 0
-    while (segStart < entries.size) {
-        var segEnd = segStart + 1
-        while (segEnd < entries.size && !isTurnBoundaryUser(entries[segEnd])) {
-            segEnd++
-        }
-        val runState = if (segEnd == entries.size) lastTurnRunState else TurnRunState.IDLE
-        groupTimelineRange(
-            entries = entries,
-            start = segStart,
-            end = segEnd,
-            runState = runState,
-            into = result,
-            shouldOmitTaskDelivery = shouldOmitDelivery,
-        )
-        segStart = segEnd
-    }
-    for (suggestion in suggestions) {
-        result.add(SessionTimelineItem.WorkflowCard(suggestion))
-    }
-    return result
-}
+    hasOlder: Boolean = false,
+    suggestionsKnown: Boolean = true,
+    runningTaskIds: Set<String> = emptySet(),
+): List<SessionTimelineItem> = IncrementalTimelineGrouper().group(
+    entries = entries,
+    suggestions = suggestions,
+    lastTurnRunState = lastTurnRunState,
+    hasOlder = hasOlder,
+    suggestionsKnown = suggestionsKnown,
+    runningTaskIds = runningTaskIds,
+).items
 
 /**
  * 按用户轮次边界缓存已完结前缀的增量时间线分组器。
@@ -383,146 +330,130 @@ internal fun groupSessionTimeline(
  * 因此流式吐字期间前面已完成的轮次可直接按条目引用复用，仅重算尾部变动轮次。
  */
 internal class IncrementalTimelineGrouper {
-    private data class TurnSlice(
+    /** One round: from a user message, or the first entry loaded, to the next user message. */
+    private class TurnSlice(
         val entryStart: Int,
         val entryEnd: Int,
         val runState: TurnRunState,
+        val workflows: RoundWorkflows,
+        val placed: PlacedRound,
         val items: List<SessionTimelineItem>,
         val outlines: List<OutlineEntry>,
     )
 
+    private class CardCall(val entry: ToolEntry, val cardId: String?)
+
     private var lastEntries: List<ThreadEntry> = emptyList()
-    private var lastEntryItems: List<SessionTimelineItem> = emptyList()
     private var lastSuggestions: List<WorkflowSuggestion> = emptyList()
     private var lastRunState: TurnRunState = TurnRunState.IDLE
-    private var lastOmittedDeliveryTaskIds: Set<String> = emptySet()
+    private var lastHasOlder = false
+    private var lastSuggestionsKnown = true
+    private var lastRunningTaskIds: Set<String> = emptySet()
     private var lastResult: TimelineGroupResult = TimelineGroupResult(emptyList(), emptyList())
     private var slices: List<TurnSlice> = emptyList()
+
+    /** The card each call made, so a turn at work does not read all its calls again as it goes on. */
+    private val cardCalls = HashMap<String, CardCall>()
 
     /** 最近一次 [group] 调用实际重新扫描分组的条目数量（用于单测验证增量复用）。 */
     internal var lastRecomputedEntries: Int = 0
         private set
 
+    /**
+     * @param suggestionsKnown False until the session's cards were read once.
+     * @param runningTaskIds The workflows still running, which show even while their round is not
+     * loaded.
+     */
     fun group(
         entries: List<ThreadEntry>,
         suggestions: List<WorkflowSuggestion>,
         lastTurnRunState: TurnRunState = TurnRunState.IDLE,
-        tasks: List<TaskSummary> = emptyList(),
+        hasOlder: Boolean = false,
+        suggestionsKnown: Boolean = true,
+        runningTaskIds: Set<String> = emptySet(),
     ): TimelineGroupResult {
-        val omittedDeliveryTaskIds = redundantCancelledDeliveryTaskIds(suggestions, tasks)
         if (entries === lastEntries &&
             lastTurnRunState == lastRunState &&
-            omittedDeliveryTaskIds == lastOmittedDeliveryTaskIds
+            suggestions == lastSuggestions &&
+            hasOlder == lastHasOlder &&
+            suggestionsKnown == lastSuggestionsKnown &&
+            runningTaskIds == lastRunningTaskIds
         ) {
             lastRecomputedEntries = 0
-            if (suggestions == lastSuggestions) return lastResult
-            val combined = appendSuggestions(lastEntryItems, suggestions)
-            val updated = TimelineGroupResult(combined, lastResult.localOutline)
-            lastSuggestions = suggestions
-            lastResult = updated
-            return updated
+            return lastResult
         }
 
-        if (entries.isEmpty()) {
-            lastEntries = entries
-            lastEntryItems = emptyList()
-            lastSuggestions = suggestions
-            lastRunState = lastTurnRunState
-            lastOmittedDeliveryTaskIds = omittedDeliveryTaskIds
-            slices = emptyList()
-            lastRecomputedEntries = 0
-            val combined = appendSuggestions(emptyList(), suggestions)
-            val updated = TimelineGroupResult(combined, emptyList())
-            lastResult = updated
-            return updated
+        // Rounds unchanged since the last call, from the start on, keep what was read of them.
+        val kept = ArrayList<TurnSlice>(slices.size)
+        for (slice in slices) {
+            if (slice.entryEnd > entries.size) break
+            // 仅当该段末尾正好到达列表结尾，或紧接着一条轮次边界 User 时，段边界才不受尾部追加影响
+            if (slice.entryEnd < entries.size && !isTurnBoundaryUser(entries[slice.entryEnd])) break
+            if ((slice.entryStart until slice.entryEnd).any { entries[it] !== lastEntries[it] }) break
+            kept.add(slice)
         }
+        val starts = ArrayList<Int>()
+        var at = kept.lastOrNull()?.entryEnd ?: 0
+        while (at < entries.size) {
+            starts.add(at)
+            at++
+            while (at < entries.size && !isTurnBoundaryUser(entries[at])) at++
+        }
+        val rounds = ArrayList<RoundWorkflows>(kept.size + starts.size)
+        kept.mapTo(rounds) { it.workflows }
+        starts.forEachIndexed { i, start ->
+            val end = starts.getOrNull(i + 1) ?: entries.size
+            rounds.add(RoundWorkflows.of(entries.subList(start, end), ::cardIdOf))
+        }
+        val placed = placeWorkflows(rounds, suggestions, hasOlder, suggestionsKnown, runningTaskIds)
 
-        val shouldOmitDelivery: (TaskDeliveryEntry) -> Boolean = { entry ->
-            shouldHideCancelledTaskDelivery(entry, suggestions, tasks)
-        }
-        var reusedEnd = 0
-        val nextSlices = ArrayList<TurnSlice>(slices.size + 2)
-        val nextEntryItems = ArrayList<SessionTimelineItem>(entries.size)
+        var recomputed = 0
+        val nextSlices = ArrayList<TurnSlice>(rounds.size)
+        val nextItems = ArrayList<SessionTimelineItem>(entries.size + placed.trailing.size)
         val nextOutlines = ArrayList<OutlineEntry>()
-
-        if (omittedDeliveryTaskIds == lastOmittedDeliveryTaskIds) {
-            for (slice in slices) {
-                if (slice.entryEnd > entries.size) break
-                // 仅当该段末尾正好到达列表结尾，或紧接着一条轮次边界 User 时，段边界才不受尾部追加影响
-                if (slice.entryEnd < entries.size && !isTurnBoundaryUser(entries[slice.entryEnd])) break
-                val expectedRunState = if (slice.entryEnd == entries.size) lastTurnRunState else TurnRunState.IDLE
-                if (slice.runState != expectedRunState) break
-                var same = true
-                var idx = slice.entryStart
-                while (idx < slice.entryEnd) {
-                    if (entries[idx] !== lastEntries[idx]) {
-                        same = false
-                        break
-                    }
-                    idx++
-                }
-                if (!same) break
-                nextSlices.add(slice)
-                nextEntryItems.addAll(slice.items)
-                nextOutlines.addAll(slice.outlines)
-                reusedEnd = slice.entryEnd
+        for (i in rounds.indices) {
+            val old = kept.getOrNull(i)
+            val start = old?.entryStart ?: starts[i - kept.size]
+            val end = old?.entryEnd ?: starts.getOrNull(i - kept.size + 1) ?: entries.size
+            val runState = if (end == entries.size) lastTurnRunState else TurnRunState.IDLE
+            val slice = if (old != null && old.runState == runState && old.placed == placed.rounds[i]) {
+                old
+            } else {
+                recomputed += end - start
+                val items = ArrayList<SessionTimelineItem>(end - start)
+                groupTimelineRange(entries, start, end, runState, placed.rounds[i], items)
+                TurnSlice(
+                    entryStart = start,
+                    entryEnd = end,
+                    runState = runState,
+                    workflows = rounds[i],
+                    placed = placed.rounds[i],
+                    items = items,
+                    outlines = old?.outlines ?: extractOutlines(entries, start = start, end = end),
+                )
             }
-        }
-
-        lastRecomputedEntries = entries.size - reusedEnd
-        var segStart = reusedEnd
-        while (segStart < entries.size) {
-            var segEnd = segStart + 1
-            while (segEnd < entries.size && !isTurnBoundaryUser(entries[segEnd])) {
-                segEnd++
-            }
-            val segRunState = if (segEnd == entries.size) lastTurnRunState else TurnRunState.IDLE
-            val sliceItems = ArrayList<SessionTimelineItem>(segEnd - segStart)
-            groupTimelineRange(
-                entries = entries,
-                start = segStart,
-                end = segEnd,
-                runState = segRunState,
-                into = sliceItems,
-                shouldOmitTaskDelivery = shouldOmitDelivery,
-            )
-            val sliceOutlines = extractOutlines(entries, start = segStart, end = segEnd)
-            val slice = TurnSlice(
-                entryStart = segStart,
-                entryEnd = segEnd,
-                runState = segRunState,
-                items = sliceItems,
-                outlines = sliceOutlines,
-            )
             nextSlices.add(slice)
-            nextEntryItems.addAll(sliceItems)
-            nextOutlines.addAll(sliceOutlines)
-            segStart = segEnd
+            nextItems.addAll(slice.items)
+            nextOutlines.addAll(slice.outlines)
         }
+        placed.trailing.mapTo(nextItems) { SessionTimelineItem.WorkflowCard(it.suggestion, it.place) }
 
-        val combined = appendSuggestions(nextEntryItems, suggestions)
-        val updated = TimelineGroupResult(combined, nextOutlines)
+        lastRecomputedEntries = recomputed
         lastEntries = entries
-        lastEntryItems = nextEntryItems
         lastSuggestions = suggestions
         lastRunState = lastTurnRunState
-        lastOmittedDeliveryTaskIds = omittedDeliveryTaskIds
+        lastHasOlder = hasOlder
+        lastSuggestionsKnown = suggestionsKnown
+        lastRunningTaskIds = runningTaskIds
         slices = nextSlices
-        lastResult = updated
-        return updated
+        lastResult = TimelineGroupResult(nextItems, nextOutlines)
+        return lastResult
     }
 
-    private fun appendSuggestions(
-        entryItems: List<SessionTimelineItem>,
-        suggestions: List<WorkflowSuggestion>,
-    ): List<SessionTimelineItem> {
-        if (suggestions.isEmpty()) return entryItems
-        val out = ArrayList<SessionTimelineItem>(entryItems.size + suggestions.size)
-        out.addAll(entryItems)
-        for (suggestion in suggestions) {
-            out.add(SessionTimelineItem.WorkflowCard(suggestion))
-        }
-        return out
+    private fun cardIdOf(call: ToolEntry): String? {
+        val known = cardCalls[call.id]
+        if (known != null && known.entry === call) return known.cardId
+        return call.workflowSuggestionCardId().also { cardCalls[call.id] = CardCall(call, it) }
     }
 
     private fun extractOutlines(
@@ -558,8 +489,8 @@ private fun groupTimelineRange(
     start: Int,
     end: Int,
     runState: TurnRunState,
+    placed: PlacedRound,
     into: MutableList<SessionTimelineItem>,
-    shouldOmitTaskDelivery: (TaskDeliveryEntry) -> Boolean = { false },
 ) {
     val turnSlice = entries.subList(start, end)
     val allowsClosing = TurnSettlement.allowsClosingItems(turnSlice, runState)
@@ -569,6 +500,8 @@ private fun groupTimelineRange(
     var accumulatedDurationMs = 0.0
     var lastTurnEndEntry: ThreadEntry.TurnEnd? = null
     val turnStartIndex = into.size
+    // A workflow's card comes after all its turn said and did.
+    val cards = ArrayList<SessionTimelineItem.WorkflowCard>(0)
 
     fun flushWork() {
         if (buffer.isEmpty()) return
@@ -581,6 +514,12 @@ private fun groupTimelineRange(
         val entry = entries[idx]
         if (entry is ThreadEntry.Tool) {
             turnTools.add(entry.entry)
+            val card = placed.cards[entry.id]
+            if (card != null) {
+                cards.add(SessionTimelineItem.WorkflowCard(card.suggestion, card.place, callId = entry.id))
+                continue
+            }
+            if (entry.id in placed.drafts) continue
         }
         if (isCollapsibleWorkStep(entry)) {
             buffer.add(entry)
@@ -588,7 +527,7 @@ private fun groupTimelineRange(
         }
         // 不在对话流中绘制的隐藏条目绝不打断前后连续的工作组（对齐 iOS case .plan: continue）
         if (isSilentTimelineEntry(entry) ||
-            (entry is ThreadEntry.TaskDelivery && shouldOmitTaskDelivery(entry.entry))
+            (entry is ThreadEntry.TaskDelivery && entry.id !in placed.ends)
         ) {
             continue
         }
@@ -623,11 +562,17 @@ private fun groupTimelineRange(
                 // merging duration across any multiple TurnEnds in the same user turn.
                 accumulatedDurationMs += entry.entry.durationMs
                 lastTurnEndEntry = entry
+                into.addAll(cards)
+                cards.clear()
             }
+            is ThreadEntry.TaskDelivery ->
+                into.add(SessionTimelineItem.WorkflowResult(entry.entry, placed.ends.getValue(entry.id)))
             else -> into.add(SessionTimelineItem.Entry(entry))
         }
     }
     flushWork()
+    into.addAll(cards)
+    placed.loose.mapTo(into) { SessionTimelineItem.WorkflowCard(it.suggestion, it.place) }
 
     val settledEnd = lastTurnEndEntry
     if (allowsClosing && settledEnd != null) {
@@ -3860,310 +3805,6 @@ internal fun ArtifactRow(
 }
 
 @Composable
-internal fun TaskDeliveryCard(
-    entry: TaskDeliveryEntry,
-    host: HostModel,
-    projectFolder: String,
-    onNavigate: (AppRoute) -> Unit,
-    onOpenUrl: (String) -> Unit,
-    onToast: (String) -> Unit = {},
-    projectRoots: List<String> = emptyList(),
-    onViewChanges: (() -> Unit)? = null,
-) {
-    val colors = Palette.colors
-    val hostUi by host.state.collectAsState()
-    val scope = rememberCoroutineScope()
-    val taskSummary = remember(hostUi.tasks, entry.taskId) { hostUi.tasks.firstOrNull { it.id == entry.taskId } }
-    val isOnline = hostUi.effectiveLinkVisual() == HostLinkVisual.Online
-    if (entry.status == TaskDeliveryEntry.Status.CANCELLED && taskSummary != null && entry.deliverables.isEmpty() && entry.written == null) {
-        OriginWorkflowStatusRow(
-            task = taskSummary.copy(status = TaskStatus.CANCELLED),
-            isOnline = isOnline,
-            onOpenWorkflow = { onNavigate(AppRoute.Task(TaskRef(host.id, entry.taskId))) },
-            onStopWorkflow = {},
-            onViewChanges = {
-                if (onViewChanges != null) {
-                    onViewChanges()
-                } else {
-                    onNavigate(AppRoute.Task(TaskRef(host.id, entry.taskId)))
-                }
-            },
-        )
-        return
-    }
-    val isDone = entry.status == TaskDeliveryEntry.Status.DONE
-    val headIcon = when (entry.status) {
-        TaskDeliveryEntry.Status.DONE -> KettuIcon.CheckCircle
-        TaskDeliveryEntry.Status.DROPPED -> KettuIcon.MinusCircle
-        TaskDeliveryEntry.Status.CANCELLED -> KettuIcon.StopCircle
-    }
-    val headIconTint = if (isDone) colors.success else colors.ink3
-    val endedLabel = when (entry.status) {
-        TaskDeliveryEntry.Status.DONE -> KettuStrings.t("Task done")
-        TaskDeliveryEntry.Status.DROPPED -> KettuStrings.t("Task ended as not worth doing")
-        TaskDeliveryEntry.Status.CANCELLED -> KettuStrings.t("Workflow stopped")
-    }
-    val factsText = KettuStrings.tf("%lld steps · %@", entry.steps, formatShortDuration(entry.durationMs))
-
-    KettuCard(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 6.dp),
-        backgroundColor = if (isDone) colors.successTint else colors.subtle,
-        borderColor = if (isDone) colors.successEdge else colors.line,
-        cornerRadius = 18.dp,
-        padding = PaddingValues(horizontal = 13.dp, vertical = 12.dp),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable { onNavigate(AppRoute.Task(TaskRef(host.id, entry.taskId))) },
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            KettuIconView(icon = headIcon, size = 18.dp, tint = headIconTint)
-            Text(
-                text = buildAnnotatedString {
-                    withStyle(SpanStyle(fontWeight = FontWeight.SemiBold, color = colors.threadInk)) {
-                        append(endedLabel)
-                    }
-                    append(" · ")
-                    withStyle(SpanStyle(color = colors.threadText)) {
-                        append(factsText)
-                    }
-                },
-                style = KettuType.body.copy(fontSize = 14.5.sp),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(1.dp),
-            ) {
-                Text(
-                    text = KettuStrings.t("Open task"),
-                    style = KettuType.facts.copy(fontWeight = FontWeight.Medium),
-                    color = colors.primaryInk,
-                )
-                KettuIconView(icon = KettuIcon.ChevronRight, size = 14.dp, tint = colors.primaryInk)
-            }
-        }
-
-        val branch = taskSummary?.branch?.takeIf { it.isNotBlank() }
-        if (entry.deliverables.isNotEmpty() || branch != null) {
-            Spacer(Modifier.height(8.dp))
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                entry.deliverables.forEach { d ->
-                    val (ic, title, click) = when (d) {
-                        is TaskDeliveryEntry.Deliverable.PullRequest -> Triple(KettuIcon.Pr, d.url) { onOpenUrl(d.url) }
-                        is TaskDeliveryEntry.Deliverable.Document -> Triple(KettuIcon.Doc, d.title) {
-                            onNavigate(AppRoute.Artifact(host.id, d.artifactId))
-                        }
-                        is TaskDeliveryEntry.Deliverable.File -> Triple(
-                            KettuIcon.File,
-                            d.title.ifBlank { deliverableFileDisplayName(d.path) },
-                        ) {
-                            openDeliverableFile(
-                                hostId = host.id,
-                                projectPath = projectFolder,
-                                rawPath = d.path,
-                                onNavigate = onNavigate,
-                                onError = onToast,
-                                projectRoots = projectRoots,
-                            )
-                        }
-                        is TaskDeliveryEntry.Deliverable.Link -> Triple(KettuIcon.Link, d.title.ifBlank { d.url }) {
-                            onOpenUrl(d.url)
-                        }
-                    }
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(9.dp))
-                            .background(colors.card.copy(alpha = 0.72f))
-                            .clickable(onClick = click)
-                            .padding(horizontal = 10.dp, vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        KettuIconView(icon = ic, size = 15.dp, tint = colors.iconInk)
-                        Text(
-                            text = title,
-                            style = KettuType.facts,
-                            color = colors.ink,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                        KettuIconView(icon = KettuIcon.ChevronRight, size = 12.dp, tint = colors.faint)
-                    }
-                }
-                if (branch != null) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 4.dp, vertical = 2.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(7.dp),
-                    ) {
-                        KettuIconView(icon = KettuIcon.Branch, size = 14.dp, tint = colors.iconInk)
-                        Text(
-                            text = branch,
-                            style = KettuType.code.copy(fontSize = 12.5.sp),
-                            color = colors.threadText,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-            }
-        }
-
-        // Agent-written workflow block (`TaskDeliveryWritten` in iOS `TaskDelivery.swift`)
-        val written = entry.written
-        if (written != null) {
-            val agentName = remember(hostUi.agents, written.agentId) {
-                hostUi.agents.firstOrNull { it.id == written.agentId }?.name ?: written.agentId
-            }
-            var saved by remember(entry.taskId) { mutableStateOf(false) }
-            var busy by remember(entry.taskId) { mutableStateOf(false) }
-            var publishRequested by remember(entry.taskId) { mutableStateOf(entry.publishAsked != null) }
-            var writtenSteps by remember(entry.taskId) { mutableStateOf<List<String>>(emptyList()) }
-            var errorMessage by remember(entry.taskId) { mutableStateOf<String?>(null) }
-
-            LaunchedEffect(entry.taskId) {
-                val view = runCatching { host.client.task(entry.taskId) }.getOrNull()
-                if (view != null) {
-                    val localeKey = if (KettuStrings.isChinese()) "zh-CN" else "en"
-                    writtenSteps = view.workflow.steps.map { view.workflow.stepName(it.id, localeKey) }
-                    val library = runCatching { host.client.workflows() }.getOrNull()
-                    if (library != null && view.workflowHash.isNotBlank()) {
-                        saved = library.any { it.hash == view.workflowHash }
-                    }
-                }
-            }
-
-            Spacer(Modifier.height(10.dp))
-            HorizontalDivider(thickness = 0.5.dp, color = if (isDone) colors.successEdge else colors.line)
-            Spacer(Modifier.height(10.dp))
-
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = KettuStrings.tf("%@ wrote this workflow for this task, and it worked:", agentName),
-                    style = KettuType.facts,
-                    color = colors.threadText,
-                )
-                if (writtenSteps.isNotEmpty()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        writtenSteps.forEachIndexed { idx, stepLabel ->
-                            if (idx > 0) {
-                                KettuIconView(icon = KettuIcon.ChevronRight, size = 11.dp, tint = colors.ink3)
-                            }
-                            Row(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(9.dp))
-                                    .background(colors.card.copy(alpha = 0.85f))
-                                    .border(0.5.dp, colors.line, RoundedCornerShape(9.dp))
-                                    .padding(horizontal = 8.dp, vertical = 5.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            ) {
-                                AgentMark(agentId = written.agentId, size = 13.dp)
-                                Text(
-                                    text = stepLabel,
-                                    style = KettuType.tag.copy(fontWeight = FontWeight.Medium),
-                                    color = colors.ink,
-                                    maxLines = 1,
-                                )
-                            }
-                        }
-                    }
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    KettuButton(
-                        text = if (saved) {
-                            KettuStrings.t("In my workflows")
-                        } else {
-                            KettuStrings.t("Save as my workflow")
-                        },
-                        icon = if (saved) KettuIcon.Check else KettuIcon.Bookmark,
-                        style = KettuButtonStyle.Subtle,
-                        compact = true,
-                        enabled = !saved && !busy,
-                        onClick = {
-                            if (busy || saved) return@KettuButton
-                            busy = true
-                            errorMessage = null
-                            scope.launch {
-                                runCatching {
-                                    host.client.saveTaskWorkflow(entry.taskId)
-                                    saved = true
-                                    onToast(KettuStrings.t("Saved to your library"))
-                                }.onFailure { err ->
-                                    errorMessage = err.message ?: KettuStrings.t("Something went wrong")
-                                }
-                                busy = false
-                            }
-                        },
-                        modifier = Modifier.weight(1f),
-                    )
-                    KettuButton(
-                        text = KettuStrings.t("Publish to the Marketplace"),
-                        icon = KettuIcon.Marketplace,
-                        style = KettuButtonStyle.Subtle,
-                        compact = true,
-                        enabled = !busy,
-                        onClick = {
-                            if (busy) return@KettuButton
-                            busy = true
-                            errorMessage = null
-                            scope.launch {
-                                runCatching {
-                                    host.client.publishTaskWorkflow(entry.taskId)
-                                    publishRequested = true
-                                    onToast(KettuStrings.t("Publish request sent"))
-                                }.onFailure { err ->
-                                    errorMessage = err.message ?: KettuStrings.t("Something went wrong")
-                                }
-                                busy = false
-                            }
-                        },
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-                if (publishRequested) {
-                    Text(
-                        text = KettuStrings.tf(
-                            "%@ is making it general first; publishing waits for you in its card.",
-                            agentName,
-                        ),
-                        style = KettuType.tag,
-                        color = colors.threadFaint,
-                    )
-                }
-                if (!errorMessage.isNullOrBlank()) {
-                    Text(
-                        text = errorMessage!!,
-                        style = KettuType.tag,
-                        color = colors.dangerStrong,
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
 internal fun PluginDenialCard(entry: PluginDenialEntry) {
     val colors = Palette.colors
     KettuCard(
@@ -4949,71 +4590,9 @@ internal fun ThreadRequestTimelineCard(
     }
 }
 
+/** What came of a suggestion that is no card of a workflow: declined, saved or replaced. */
 @Composable
-internal fun WorkflowSuggestionTimelineCard(
-    suggestion: WorkflowSuggestion,
-    host: HostModel,
-    onJumpToPendingRequest: (String) -> Unit,
-    onNavigate: (AppRoute) -> Unit,
-    onOpenWorkflow: ((TaskSummary) -> Unit)? = null,
-    onStopWorkflow: ((TaskSummary) -> Unit)? = null,
-    onViewChanges: (() -> Unit)? = null,
-) {
-    val startedTaskId = (suggestion.answer as? WorkflowSuggestion.Answer.Started)?.taskId
-    if (!startedTaskId.isNullOrBlank()) {
-        val hostUi by host.state.collectAsState()
-        val startedTask = remember(hostUi.tasks, startedTaskId) {
-            hostUi.tasks.firstOrNull { it.id == startedTaskId }
-        }
-        if (startedTask != null && (startedTask.status == TaskStatus.RUNNING || startedTask.status == TaskStatus.CANCELLED)) {
-            val scope = rememberCoroutineScope()
-            val isOnline = hostUi.effectiveLinkVisual() == HostLinkVisual.Online
-            var confirmStop by remember(startedTask.id) { mutableStateOf(false) }
-            OriginWorkflowStatusRow(
-                task = startedTask,
-                isOnline = isOnline,
-                onOpenWorkflow = {
-                    if (onOpenWorkflow != null) {
-                        onOpenWorkflow(startedTask)
-                    } else {
-                        onNavigate(AppRoute.Task(TaskRef(host.id, startedTask.id)))
-                    }
-                },
-                onStopWorkflow = {
-                    if (onStopWorkflow != null) {
-                        onStopWorkflow(startedTask)
-                    } else {
-                        confirmStop = true
-                    }
-                },
-                onViewChanges = {
-                    if (onViewChanges != null) {
-                        onViewChanges()
-                    } else {
-                        onNavigate(AppRoute.Task(TaskRef(host.id, startedTask.id)))
-                    }
-                },
-            )
-            if (confirmStop) {
-                val localeKey = if (KettuStrings.isChinese()) "zh-CN" else "en"
-                StopWorkflowConfirmDialog(
-                    taskTitle = startedTask.title.ifBlank { startedTask.workflowName },
-                    activeStepName = resolveActiveWorkflowStepName(startedTask, localeKey = localeKey),
-                    onDismiss = { confirmStop = false },
-                    onConfirm = {
-                        confirmStop = false
-                        scope.launch {
-                            runCatching {
-                                host.client.cancelTask(startedTask.id)
-                                host.refreshAll()
-                            }
-                        }
-                    },
-                )
-            }
-            return
-        }
-    }
+internal fun WorkflowSuggestionHistoryCard(suggestion: WorkflowSuggestion, onJumpToPendingRequest: (String) -> Unit) {
     val (label, tone) = when (suggestion.answer) {
         WorkflowSuggestion.Answer.Waiting -> KettuStrings.t("Waiting for you (board)") to HistoryTone.Waiting
         is WorkflowSuggestion.Answer.Starting -> KettuStrings.t("Starting…") to HistoryTone.Waiting
@@ -5038,9 +4617,6 @@ internal fun WorkflowSuggestionTimelineCard(
         onFocusPending = if (suggestion.answer is WorkflowSuggestion.Answer.Waiting) {
             { onJumpToPendingRequest(suggestion.id) }
         } else null,
-        trailingAction = startedTaskId?.takeIf { it.isNotBlank() }?.let { tid ->
-            KettuStrings.t("Open task") to { onNavigate(AppRoute.Task(TaskRef(host.id, tid))) }
-        },
     )
 }
 

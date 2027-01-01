@@ -197,4 +197,34 @@ class ReplyCardTest {
             ),
         )
     }
+
+    @Test
+    fun `keeps the options of a literal choice card as they are written`() {
+        val rows = """
+            | Option |
+            | --- |
+            | Plan A: keep `v1` |
+            | https://two.example |
+            | 方案 B：先关掉 |
+            | 1. First (recommended) |
+            | --- |
+            | A \| 1 |
+        """.trimIndent()
+        val card = ReplyCard.parse("choice", "literal: true\n$rows", done = true)
+        assertEquals(
+            listOf(
+                listOf("Plan A: keep `v1`"),
+                listOf("https://two.example"),
+                listOf("方案 B：先关掉"),
+                listOf("1. First (recommended)"),
+                listOf("---"),
+                listOf("A | 1"),
+            ),
+            card.rows,
+        )
+        assertEquals(null, card.settings["best"])
+        // Without the setting the usual reading stays.
+        val usual = ReplyCard.parse("choice", "| Option | Why |\n|---|---|\n| Plan A: keep v1 | |", done = true)
+        assertEquals(listOf(listOf("Plan A", "keep v1")), usual.rows)
+    }
 }

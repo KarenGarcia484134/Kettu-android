@@ -144,7 +144,8 @@ sealed interface AppRoute {
         val startInEditMode: Boolean = false,
     ) : AppRoute
     @Serializable data class DiffViewer(val hostId: String, val projectPath: String, val filePath: String) : AppRoute
-    @Serializable data class Task(val ref: TaskRef) : AppRoute
+    /** @property stepId The step it is opened for, at what waits for the user there. */
+    @Serializable data class Task(val ref: TaskRef, val stepId: String? = null) : AppRoute
     @Serializable data class TaskDocument(val ref: TaskRef, val roundId: String) : AppRoute
     @Serializable data object Search : AppRoute
     @Serializable data object Overview : AppRoute

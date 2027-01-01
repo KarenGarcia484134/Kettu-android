@@ -187,7 +187,7 @@ internal data class NeedItem(
             if (replySession != null) {
                 AppRoute.Session(replySession)
             } else {
-                AppRoute.Task(TaskRef(host.id, kind.task.id))
+                AppRoute.Task(TaskRef(host.id, kind.task.id), taskNeed(taskView)?.stepIdOrNull)
             }
         }
         is Kind.Run -> AppRoute.RoutineRun(

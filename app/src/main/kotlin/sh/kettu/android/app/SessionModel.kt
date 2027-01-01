@@ -335,6 +335,8 @@ data class SessionUiState(
     /** 当前帧凝固的快照头自带 Plan 条目。 */
     val snapshotPlanEntry: PlanEntry? = thread?.planEntry,
     val suggestions: List<WorkflowSuggestion> = emptyList(),
+    /** Whether [suggestions] was asked for once since the conversation was read, answered or not. */
+    val suggestionsKnown: Boolean = false,
     val loading: Boolean = false,
     val loadingOlder: Boolean = false,
     /** Why the session could not be opened, as its page says it. */
@@ -849,6 +851,7 @@ class SessionModel(
                 isThreadLive = false,
                 contextBreakdown = null,
                 suggestions = emptyList(),
+                suggestionsKnown = false,
             )
         }
         return true
@@ -1332,14 +1335,16 @@ class SessionModel(
         val startMutationRev = suggestionsMutationRevision
         suggestionsJob?.cancel()
         suggestionsJob = scope.launch {
-            runCatching {
+            runCatchingActive {
                 val sug = host.client.workflowSuggestions(ref.sessionId)
-                if (fetchGen != suggestionsFetchGeneration) return@runCatching
+                if (fetchGen != suggestionsFetchGeneration) return@launch
                 rawSuggestions = mergeFetchedSuggestions(
                     fetched = sug,
                     startMutationRevision = startMutationRev,
                 )
-                _state.update { syncWorkflowSuggestions(it) }
+                _state.update { syncWorkflowSuggestions(it).copy(suggestionsKnown = true) }
+            }.onFailure {
+                if (fetchGen == suggestionsFetchGeneration) _state.update { it.copy(suggestionsKnown = true) }
             }
         }
     }

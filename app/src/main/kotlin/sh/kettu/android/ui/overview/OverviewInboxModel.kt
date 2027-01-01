@@ -54,6 +54,8 @@ import sh.kettu.kit.model.ToolContent
 import sh.kettu.kit.model.ToolEntry
 import sh.kettu.kit.model.UserContent
 import sh.kettu.kit.model.classifyOverviewDecisionGroup
+import sh.kettu.kit.model.countedSteps
+import sh.kettu.kit.model.doneStepCount
 import sh.kettu.kit.model.groupOverviewDecisions
 import sh.kettu.kit.model.isBatchSelectablePermission
 import sh.kettu.kit.model.isPendingBotWorktreeDelivery
@@ -810,13 +812,13 @@ internal fun buildOverviewLiveJobs(
         // 2. Running workflow tasks
         for (task in state.tasks) {
             if (task.archivedAt != null || task.status != TaskStatus.RUNNING) continue
-            val done = task.steps.count { it.state == StepState.DONE }
-            val total = task.steps.size
+            val done = task.doneStepCount
+            val total = task.countedSteps.size
             val front = task.steps.firstOrNull {
                 it.heldByUser != null
             } ?: task.steps.firstOrNull {
                 it.state == StepState.NEEDS_YOU || it.state == StepState.RUNNING || it.state == StepState.ERROR
-            } ?: task.steps.firstOrNull { it.state != StepState.DONE }
+            } ?: task.steps.firstOrNull { it.state != StepState.DONE && !it.skipped }
             for (s in task.steps) {
                 s.sessionId?.let { seenSessions.add("${host.id}/$it") }
             }

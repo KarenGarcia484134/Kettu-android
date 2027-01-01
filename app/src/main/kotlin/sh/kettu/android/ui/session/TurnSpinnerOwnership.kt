@@ -176,6 +176,7 @@ internal fun resolveActiveTurnSpinnerOwner(
                     else -> return TurnSpinnerOwner.WorkingFooter
                 }
             }
+            is SessionTimelineItem.WorkflowResult,
             is SessionTimelineItem.Changes,
             is SessionTimelineItem.TurnFooter,
             -> return TurnSpinnerOwner.WorkingFooter
@@ -234,6 +235,7 @@ internal fun countRenderedTurnSpinners(
                 }
             }
             is SessionTimelineItem.WorkflowCard,
+            is SessionTimelineItem.WorkflowResult,
             is SessionTimelineItem.Changes,
             is SessionTimelineItem.TurnFooter,
             -> Unit

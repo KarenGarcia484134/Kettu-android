@@ -213,7 +213,9 @@ fun ChangesPanelScreen(
             val st = gitWatch.loadStatus()
             status = st
             if (st.repo != null) {
+                val askedAt = host.state.value.hostNow()
                 val changedList = host.client.gitChanges(projectPath)
+                host.rememberChanges(projectPath, changedList, askedAt)
                 files = changedList
                 val existing = changedList.map { it.path }.toSet()
                 unticked = unticked.intersect(existing)
@@ -1533,7 +1535,7 @@ private fun FlatChangedFileRow(
 }
 
 @Composable
-private fun DiffCountsView(insertions: Int, deletions: Int) {
+internal fun DiffCountsView(insertions: Int, deletions: Int) {
     val colors = Palette.colors
     Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
         if (insertions > 0) {

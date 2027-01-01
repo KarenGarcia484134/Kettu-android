@@ -80,7 +80,9 @@ internal fun timelineItemMatchesEntryId(
 ): Boolean = when (item) {
     is SessionTimelineItem.Entry -> item.entry.id == entryId
     is SessionTimelineItem.WorkGroup -> item.steps.any { it.id == entryId }
-    is SessionTimelineItem.WorkflowCard -> item.suggestion.id == entryId
+    is SessionTimelineItem.WorkflowCard -> item.suggestion.id == entryId ||
+        item.callId == entryId || (!item.place.below && item.place.end?.id == entryId)
+    is SessionTimelineItem.WorkflowResult -> item.delivery.id == entryId
     is SessionTimelineItem.Changes -> item.id == entryId
     is SessionTimelineItem.TurnFooter -> item.id == entryId || item.reply.id == entryId
 }
@@ -118,6 +120,7 @@ internal fun findFirstWaitingCardTarget(
             is SessionTimelineItem.Entry -> pendingById[item.entry.id]
             is SessionTimelineItem.WorkGroup -> item.steps.firstNotNullOfOrNull { pendingById[it.id] }
             is SessionTimelineItem.WorkflowCard -> pendingById[item.suggestion.id]
+            is SessionTimelineItem.WorkflowResult,
             is SessionTimelineItem.Changes,
             is SessionTimelineItem.TurnFooter,
             -> null

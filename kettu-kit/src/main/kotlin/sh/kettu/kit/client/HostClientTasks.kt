@@ -114,6 +114,21 @@ suspend fun HostClient.retriggerStep(
     if (requestId != null) put("requestId", requestId)
 })
 
+/**
+ * Leaves a step out, or takes it in again with [skip] false. A step at work stops and the task goes
+ * on after it; taking in a step already passed stops what came after it.
+ */
+suspend fun HostClient.skipStep(taskId: String, stepId: String, skip: Boolean): TaskView =
+    call("tasks.skipStep", buildJsonObject {
+        put("taskId", taskId)
+        put("stepId", stepId)
+        put("skip", skip)
+    })
+
+/** Ends the task as done where it is: what runs stops, and the steps after it are not done. */
+suspend fun HostClient.finishTaskEarly(taskId: String): TaskView =
+    call("tasks.finishEarly", buildJsonObject { put("taskId", taskId) })
+
 suspend fun HostClient.extendCircuitBreaker(
     taskId: String,
     addRounds: Int? = null,
@@ -404,11 +419,16 @@ suspend fun HostClient.answerWorkflowSuggestion(
     reply: WorkflowSuggestion.Reply,
     agentId: String? = null,
     options: Map<String, ConfigValue> = emptyMap(),
+    /** The steps a started workflow leaves out; an older host ignores them. */
+    skip: List<String> = emptyList(),
 ): WorkflowSuggestion = call("workflows.answerSuggestion", buildJsonObject {
     put("id", id)
     put("answer", reply.rawValue)
     if (agentId != null) put("agentId", agentId)
     if (options.isNotEmpty()) put("options", JsonObject(options.mapValues { it.value.toJsonElement() }))
+    if (reply == WorkflowSuggestion.Reply.START && skip.isNotEmpty()) {
+        put("skip", JsonArray(skip.map(::JsonPrimitive)))
+    }
 })
 
 // ----------------------------------------------------------------------------

@@ -127,6 +127,8 @@ import sh.kettu.kit.model.HomeProjectLayout
 import sh.kettu.kit.model.HomeProjectSort
 import sh.kettu.kit.model.HomeProjectStyle
 import sh.kettu.kit.model.HomeSequenceOrder
+import sh.kettu.kit.model.countedSteps
+import sh.kettu.kit.model.doneStepCount
 import sh.kettu.kit.model.homeProjectFoldKey
 import sh.kettu.kit.model.HostAdminEvent
 import sh.kettu.kit.model.HostThemes
@@ -338,6 +340,17 @@ class AppModel(val context: Context) {
             }
         },
     )
+    val workflowCardFolds = WorkflowCardFolds(
+        object : WorkflowCardFoldBackend {
+            override fun read(): Map<String, Boolean> =
+                WorkflowCardFolds.decode(prefs.getString(KEY_WORKFLOW_CARD_FOLDS, null))
+
+            override fun write(folds: Map<String, Boolean>) {
+                prefs.edit().putString(KEY_WORKFLOW_CARD_FOLDS, WorkflowCardFolds.encode(folds)).apply()
+            }
+        },
+    )
+
     val stoppedWorkflowBanners = StoppedWorkflowBannerStore(
         object : StoppedWorkflowBannerBackend {
             override fun readDismissedKeys(): Set<String> =
@@ -3358,8 +3371,8 @@ class AppModel(val context: Context) {
                     hostId = h.id,
                     sessionId = t.id,
                     isTask = true,
-                    planDone = t.steps.count { it.state == sh.kettu.kit.model.StepState.DONE },
-                    planTotal = t.steps.size,
+                    planDone = t.doneStepCount,
+                    planTotal = t.countedSteps.size,
                 )
             }
         val topItems = (
@@ -3674,6 +3687,7 @@ class AppModel(val context: Context) {
         private const val KEY_TASK_DEFAULT_VIEW_MODE = "taskDefaultViewMode"
         private const val KEY_TASK_VIEW_MODES = "taskViewModes"
         private const val KEY_DISMISSED_STOPPED_WORKFLOWS = "dismissedStoppedWorkflows"
+        private const val KEY_WORKFLOW_CARD_FOLDS = "workflow_card_folds"
         private const val OFFLINE_AUTO_HEAL_COOLDOWN_MS = 60_000L
         private const val OFFLINE_AUTO_HEAL_RETRY_COOLDOWN_MS = 15_000L
         private const val COLD_START_LINK_WAIT_MS = 2_500L

@@ -382,12 +382,18 @@ class ReplyCard private constructor(
             private fun readLines(lines: List<String>) {
                 // Whether the header is one the model wrote, rather than one put in for a list.
                 var written = false
+                var ruled = false
                 lines.forEachIndexed { index, line ->
                     val partial = !done && index == lines.lastIndex
                     val isRow = OUTER_PIPE.containsMatchIn(line) ||
                         (INNER_PIPE.containsMatchIn(line) && (head != null || !STARTS_SETTING.containsMatchIn(line)))
                     if (isRow) {
-                        if (partial || RULE_ROW.containsMatchIn(line)) return@forEachIndexed
+                        if (partial) return@forEachIndexed
+                        // Past the rule under the header, an option taken as written may look like one.
+                        if (RULE_ROW.containsMatchIn(line) && !(ruled && isLiteral())) {
+                            if (head != null) ruled = true
+                            return@forEachIndexed
+                        }
                         val cells = cellsOf(line)
                         if (head != null) {
                             rows += cells
@@ -419,8 +425,16 @@ class ReplyCard private constructor(
                 }
             }
 
+            /** Whether the options are another service's own words, which stay as they are written. */
+            private fun isLiteral() = type == "choice" && set["literal"] == "true"
+
             /** Brings the usual ways to say one thing to one. */
             private fun settle() {
+                if (isLiteral()) {
+                    if ("title" !in set) set["question"]?.let { set["title"] = it }
+                    if (set["title"]?.isEmpty() == true) set.remove("title")
+                    return
+                }
                 val numbered = type != "gallery" && rows.size > 1 && rows.withIndex().all { (index, row) ->
                     NUMBER.find(row[0])?.groupValues?.get(1) == "${index + 1}"
                 }

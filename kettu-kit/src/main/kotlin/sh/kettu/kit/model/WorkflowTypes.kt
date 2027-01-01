@@ -188,6 +188,7 @@ data class Workflow(
                 rounds = summary?.rounds ?: 0,
                 agentId = summary?.agentId,
                 sessionId = summary?.sessionId,
+                skipped = summary?.skipped == true,
             )
         }
         val takenByKey = task?.arrows?.associateBy { "${it.from}\u0000${it.outcome}" }.orEmpty()
@@ -241,6 +242,8 @@ data class FlowchartNode(
     val rounds: Int = 0,
     val agentId: String? = null,
     val sessionId: String? = null,
+    /** The user left this step out. */
+    val skipped: Boolean = false,
 )
 
 /** 流程图渲染有向边（`to == null` 表示流向任务终止节点）。 */
@@ -909,6 +912,20 @@ data class TaskStepSummary(
     val state: StepState = StepState.NOT_REACHED,
     val question: String? = null,
     val heldByUser: HeldByUser? = null,
+    /** The user left this step out, so the task passes through it. */
+    val skipped: Boolean = false,
+    /**
+     * Its agent was stopped before it handed anything in, as the task ended or the user left the
+     * step out: what it changed is still there. Only the host can tell; false from older ones.
+     */
+    val stoppedHalfway: Boolean = false,
+    /**
+     * It handed in its work and only waits for the user's review or for what comes after, so it is
+     * done where the task ends early. False from older hosts.
+     */
+    val handedIn: Boolean = false,
+    /** What its latest finished round brought about, in one short line. */
+    val did: String? = null,
     val rounds: Int = 0,
     val agentId: String? = null,
     val sessionId: String? = null,
@@ -917,7 +934,27 @@ data class TaskStepSummary(
     val hostName: String? = null,
     val projectPath: String? = null,
     val startedAt: Double? = null,
+    /** When its latest round started, for a step that ran more than once. */
+    val roundStartedAt: Double? = null,
     val endedAt: Double? = null,
+    /** Its name in the host's language when that differs from [name]; null from older hosts. */
+    val displayName: String? = null,
+    /** How it is done: [MODE_INPUT] for a step of the user's own; null from older hosts. */
+    val mode: String? = null,
+) {
+    companion object {
+        const val MODE_INPUT = "input"
+    }
+}
+
+/** One arrow of a task's workflow, as its summary lists it. */
+@Serializable
+data class TaskSummaryEdge(
+    val from: String = "",
+    val outcome: String = "",
+    val to: List<String> = emptyList(),
+    val end: TaskEnd? = null,
+    val limit: Int? = null,
 )
 
 /** 任务来源会话。 */
@@ -954,6 +991,12 @@ data class TaskSummary(
     val updatedAt: Double = 0.0,
     val endedAt: Double? = null,
     val from: TaskFrom? = null,
+    /** The user called it good before its last step. */
+    val endedEarly: Boolean = false,
+    /** What it came to, in one short line; null from older hosts. */
+    val result: String? = null,
+    /** The arrows between its steps; empty from older hosts. */
+    val edges: List<TaskSummaryEdge> = emptyList(),
 ) {
     /** True while this workflow task is actively running and has not been closed or archived. */
     val isActiveWorkflowTask: Boolean
@@ -1445,6 +1488,8 @@ data class TaskDeliveryEntry(
     val deliverables: List<Deliverable> = emptyList(),
     val written: Written? = null,
     val publishAsked: Double? = null,
+    /** What the task came to, in one short line; null from older hosts. */
+    val result: String? = null,
 ) {
     @Serializable
     enum class Status {

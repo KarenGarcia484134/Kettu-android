@@ -440,7 +440,8 @@ internal fun answerCall(
         val reply = WorkflowSuggestion.Reply.entries.firstOrNull { it.rawValue == decision }
             ?: WorkflowSuggestion.Reply.DECLINE
         val agentId = payload["agentId"] as? String
-        ({ client -> client.answerWorkflowSuggestion(id = request.suggestion.id, reply = reply, agentId = agentId) })
+        val skip = (payload["skip"] as? List<*>)?.filterIsInstance<String>().orEmpty()
+        ({ client -> client.answerWorkflowSuggestion(id = request.suggestion.id, reply = reply, agentId = agentId, skip = skip) })
     }
     is ThreadRequest.BotChange -> {
         val botDecision = if (decision == "confirm" || decision == "allow") {

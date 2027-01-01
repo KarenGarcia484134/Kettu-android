@@ -2817,7 +2817,7 @@ private fun ApkFileActionPane(
     }
 }
 
-private fun fileIconForPath(path: String): KettuIcon {
+internal fun fileIconForPath(path: String): KettuIcon {
     val lower = path.lowercase(Locale.ROOT)
     return when {
         FilePath.isImage(path) -> KettuIcon.Image

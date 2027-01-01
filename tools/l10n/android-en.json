@@ -82,5 +82,19 @@
   "Waiting for you (step)": "Waiting for you",
   "Kept (storage)": "Kept",
   "Finished %@ (workflow)": "Finished %@",
-  "View changes (workflow)": "View changes"
+  "View changes (workflow)": "View changes",
+  "Working on %@ (steps)": "Working on %@",
+  "Answer (workflow step)": "Answer",
+  "Not finished (workflow step)": "Not finished",
+  "Not run (workflow step)": "Not run",
+  "%lld more files (workflow)": "%lld more files",
+  "Reading %@ (step)": "Reading %@",
+  "Editing %@ (step)": "Editing %@",
+  "Deleting %@ (step)": "Deleting %@",
+  "Moving %@ (step)": "Moving %@",
+  "Running %@ (step)": "Running %@",
+  "Searching %@ (step)": "Searching %@",
+  "Left out (workflow step)": "Left out",
+  "Edit (workflow plan)": "Edit",
+  "Open “%@” (workflow step)": "Open “%@”"
 }

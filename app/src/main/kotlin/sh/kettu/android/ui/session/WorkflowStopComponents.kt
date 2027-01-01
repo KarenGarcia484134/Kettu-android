@@ -36,6 +36,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
@@ -54,11 +55,10 @@ import sh.kettu.android.ui.common.WorkflowSegmentedRing
 import sh.kettu.android.ui.common.kettuGlass
 import sh.kettu.android.ui.common.kettuPressScale
 import sh.kettu.android.ui.home.toSegmentStates
-import sh.kettu.kit.model.StepState
-import sh.kettu.kit.model.TaskStatus
 import sh.kettu.kit.model.TaskSummary
 import sh.kettu.kit.model.WorkflowStepTrayKind
 import sh.kettu.kit.model.WorkflowStepTrayState
+import sh.kettu.kit.model.stepPlace
 
 /**
  * Pops back to an originating session on the current tab stack (or replaces the top route with it)
@@ -148,18 +148,14 @@ private data class HeldBarAction(
     val label: String,
     val primary: Boolean,
     val onClick: () -> Unit,
+    val enabled: Boolean = true,
 )
 
 /**
  * Quiet one-row strip placed directly above the composer in a workflow step session when the user
  * holds the step (`stopped` or `talking`) or after the workflow has stopped (`CANCELLED`).
  *
- * - Shares the card styling of `ComposerQueuePanel.kt`.
- * - Every button has a minimum 48dp touch target height and its own TalkBack button semantics.
- * - Uses [SubcomposeLayout] to measure whether prompt + buttons fit on one row; when they do not
- *   (e.g. English copy or large accessibility font scales), wraps automatically into a two-row
- *   layout (prompt on row 1, equal-width buttons on row 2, stacking vertically only if even two
- *   buttons cannot fit side by side).
+ * @param onSkip Leaves the step out and goes on; null where it cannot be.
  */
 @Composable
 internal fun WorkflowStepHeldBar(
@@ -170,10 +166,8 @@ internal fun WorkflowStepHeldBar(
     onStopWorkflow: () -> Unit,
     onBackToOrigin: () -> Unit,
     modifier: Modifier = Modifier,
+    onSkip: (() -> Unit)? = null,
 ) {
-    val colors = Palette.colors
-    val shape = RoundedCornerShape(14.dp)
-
     val icon = when (tray.kind) {
         WorkflowStepTrayKind.HELD_STOPPED,
         WorkflowStepTrayKind.HELD_TALKING,
@@ -188,50 +182,85 @@ internal fun WorkflowStepHeldBar(
     }
 
     val actions = when (tray.kind) {
-        WorkflowStepTrayKind.HELD_STOPPED -> listOf(
-            HeldBarAction(
-                label = KettuStrings.t("Keep going"),
-                primary = false,
-                onClick = onKeepGoing,
-            ),
-            HeldBarAction(
-                label = KettuStrings.t("Stop workflow"),
-                primary = true,
-                onClick = onStopWorkflow,
-            ),
+        WorkflowStepTrayKind.HELD_STOPPED -> listOfNotNull(
+            onSkip?.let { HeldBarAction(label = KettuStrings.t("Skip this step"), primary = false, onClick = it) },
+            HeldBarAction(label = KettuStrings.t("Keep going"), primary = false, onClick = onKeepGoing),
+            HeldBarAction(label = KettuStrings.t("Stop workflow"), primary = true, onClick = onStopWorkflow),
         )
         WorkflowStepTrayKind.HELD_TALKING -> listOf(
-            HeldBarAction(
-                label = KettuStrings.t("Stop workflow"),
-                primary = false,
-                onClick = onStopWorkflow,
-            ),
-            HeldBarAction(
-                label = KettuStrings.t("Keep going"),
-                primary = true,
-                onClick = onKeepGoing,
-            ),
+            HeldBarAction(label = KettuStrings.t("Stop workflow"), primary = false, onClick = onStopWorkflow),
+            HeldBarAction(label = KettuStrings.t("Keep going"), primary = true, onClick = onKeepGoing),
         )
         WorkflowStepTrayKind.WORKFLOW_STOPPED -> if (tray.originSessionId != null) {
-            listOf(
-                HeldBarAction(
-                    label = KettuStrings.t("Back to the conversation"),
-                    primary = false,
-                    onClick = onBackToOrigin,
-                ),
-            )
+            listOf(HeldBarAction(label = KettuStrings.t("Back to the conversation"), primary = false, onClick = onBackToOrigin))
         } else {
             emptyList()
         }
     }
 
-    val buttonsEnabled = !busy && (tray.kind == WorkflowStepTrayKind.WORKFLOW_STOPPED || isOnline)
+    WorkflowBar(
+        icon = icon,
+        prompt = prompt,
+        actions = actions,
+        enabled = !busy && (tray.kind == WorkflowStepTrayKind.WORKFLOW_STOPPED || isOnline),
+        modifier = modifier,
+    )
+}
+
+/**
+ * What takes the held bar's place once the user left the step out: the way back, and the way to
+ * where the workflow went on.
+ */
+@Composable
+internal fun WorkflowSkippedBar(
+    stepName: String,
+    /** The step the workflow is on now; null when it ended. */
+    nextName: String?,
+    /** Null once it can no longer be taken back. */
+    onUndo: (() -> Unit)?,
+    onOpen: () -> Unit,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    WorkflowBar(
+        icon = KettuIcon.SkipAhead,
+        prompt = KettuStrings.tf("Skipped “%@”", stepName),
+        actions = listOfNotNull(
+            onUndo?.let { HeldBarAction(label = KettuStrings.t("Undo"), primary = false, onClick = it, enabled = enabled) },
+            HeldBarAction(
+                label = nextName?.let { KettuStrings.tf("Open “%@” (workflow step)", it) } ?: KettuStrings.t("Open the workflow"),
+                primary = true,
+                onClick = onOpen,
+            ),
+        ),
+        enabled = true,
+        modifier = modifier,
+    )
+}
+
+/**
+ * A quiet strip above the composer with what is so and what to do about it.
+ *
+ * - Shares the card styling of `ComposerQueuePanel.kt`.
+ * - Every button has a minimum 48dp touch target height and its own TalkBack button semantics.
+ * - Uses [SubcomposeLayout] to measure whether prompt + buttons fit on one row; when they do not
+ *   (e.g. English copy or large accessibility font scales), the buttons take rows of their own
+ *   under the prompt, and no word is cut.
+ */
+@Composable
+private fun WorkflowBar(
+    icon: KettuIcon,
+    prompt: String,
+    actions: List<HeldBarAction>,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val colors = Palette.colors
+    val shape = RoundedCornerShape(14.dp)
     val density = LocalDensity.current
     val singleStartPadPx = with(density) { 12.dp.roundToPx() }
     val singleEndPadPx = with(density) { 6.dp.roundToPx() }
     val singleGapPx = with(density) { 8.dp.roundToPx() }
-    val twoHorizPadPx = with(density) { 12.dp.roundToPx() }
-    val twoBtnGapPx = with(density) { 8.dp.roundToPx() }
 
     Box(
         modifier = modifier
@@ -274,7 +303,7 @@ internal fun WorkflowStepHeldBar(
                         actions.forEach { action ->
                             HeldBarInlineButton(
                                 action = action,
-                                enabled = buttonsEnabled,
+                                enabled = enabled && action.enabled,
                             )
                         }
                     }
@@ -322,7 +351,7 @@ internal fun WorkflowStepHeldBar(
                                 actions.forEach { action ->
                                     HeldBarInlineButton(
                                         action = action,
-                                        enabled = buttonsEnabled,
+                                        enabled = enabled && action.enabled,
                                     )
                                 }
                             }
@@ -330,28 +359,6 @@ internal fun WorkflowStepHeldBar(
                     }
                 }.first().measure(constraints.copy(minWidth = maxW, maxWidth = maxW))
             } else {
-                val twoRowAvail = (maxW - twoHorizPadPx * 2).coerceAtLeast(0)
-                val sideBySideSlot = ((twoRowAvail - twoBtnGapPx) / 2).coerceAtLeast(0)
-                val buttonsFitSideBySide = if (actions.size == 2) {
-                    val w0 = subcompose("measure_btn_0") {
-                        HeldBarTwoRowButton(
-                            action = actions[0],
-                            enabled = buttonsEnabled,
-                            singleLineMeasure = true,
-                        )
-                    }.firstOrNull()?.measure(unconstrained)?.width ?: 0
-                    val w1 = subcompose("measure_btn_1") {
-                        HeldBarTwoRowButton(
-                            action = actions[1],
-                            enabled = buttonsEnabled,
-                            singleLineMeasure = true,
-                        )
-                    }.firstOrNull()?.measure(unconstrained)?.width ?: 0
-                    w0 <= sideBySideSlot && w1 <= sideBySideSlot
-                } else {
-                    false
-                }
-
                 subcompose("content_two") {
                     Column(
                         modifier = Modifier
@@ -371,12 +378,13 @@ internal fun WorkflowStepHeldBar(
                             verticalAlignment = Alignment.Top,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            KettuIconView(
-                                icon = icon,
-                                size = 16.dp,
-                                tint = colors.ink2,
-                                modifier = Modifier.padding(top = 2.dp),
-                            )
+                            // As tall as the first line, so the icon stands in the middle of it at any font size.
+                            Box(
+                                modifier = Modifier.height(with(density) { KettuType.facts.lineHeight.toDp() }),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                KettuIconView(icon = icon, size = 16.dp, tint = colors.ink2)
+                            }
                             Text(
                                 text = prompt,
                                 style = KettuType.facts.copy(fontSize = 14.sp),
@@ -386,34 +394,9 @@ internal fun WorkflowStepHeldBar(
                             )
                         }
                         if (actions.isNotEmpty()) {
-                            if (buttonsFitSideBySide) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    actions.forEach { action ->
-                                        HeldBarTwoRowButton(
-                                            action = action,
-                                            enabled = buttonsEnabled,
-                                            singleLineMeasure = false,
-                                            modifier = Modifier.weight(1f),
-                                        )
-                                    }
-                                }
-                            } else {
-                                Column(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                                ) {
-                                    actions.forEach { action ->
-                                        HeldBarTwoRowButton(
-                                            action = action,
-                                            enabled = buttonsEnabled,
-                                            singleLineMeasure = false,
-                                            modifier = Modifier.fillMaxWidth(),
-                                        )
-                                    }
+                            FilledButtonRows {
+                                actions.forEach { action ->
+                                    HeldBarTwoRowButton(action = action, enabled = enabled && action.enabled)
                                 }
                             }
                         }
@@ -478,7 +461,6 @@ private fun HeldBarInlineButton(
 private fun HeldBarTwoRowButton(
     action: HeldBarAction,
     enabled: Boolean,
-    singleLineMeasure: Boolean,
     modifier: Modifier = Modifier,
 ) {
     val colors = Palette.colors
@@ -492,12 +474,14 @@ private fun HeldBarTwoRowButton(
                 role = Role.Button,
                 onClick = action.onClick,
             )
-            .alpha(if (enabled) 1f else 0.45f),
+            .alpha(if (enabled) 1f else 0.45f)
+            // Rows of large text stay apart.
+            .padding(vertical = 3.dp),
         contentAlignment = Alignment.Center,
     ) {
         Box(
             modifier = Modifier
-                .then(if (singleLineMeasure) Modifier else Modifier.fillMaxWidth())
+                .fillMaxWidth()
                 .heightIn(min = 36.dp)
                 .clip(pillShape)
                 .then(
@@ -516,220 +500,8 @@ private fun HeldBarTwoRowButton(
                 text = action.label,
                 style = KettuType.facts.copy(fontSize = 14.sp, fontWeight = FontWeight.Medium),
                 color = if (action.primary) colors.primaryInk else colors.ink,
-                maxLines = if (singleLineMeasure) 1 else Int.MAX_VALUE,
-                softWrap = !singleLineMeasure,
+                textAlign = TextAlign.Center,
             )
-        }
-    }
-}
-
-/** Formats finished step names for the stopped workflow line in the originating conversation. */
-internal fun formatWorkflowStepNameList(names: List<String>, isChinese: Boolean = KettuStrings.isChinese()): String {
-    val clean = names.map { it.trim() }.filter { it.isNotEmpty() }
-    if (clean.isEmpty()) return ""
-    if (clean.size == 1) return clean[0]
-    return if (isChinese) {
-        if (clean.size == 2) {
-            "${clean[0]}和${clean[1]}"
-        } else {
-            clean.dropLast(1).joinToString("、") + "和" + clean.last()
-        }
-    } else {
-        if (clean.size == 2) {
-            "${clean[0]} and ${clean[1]}"
-        } else {
-            clean.dropLast(1).joinToString(", ") + " and " + clean.last()
-        }
-    }
-}
-
-/**
- * Quiet workflow status line inside the conversation the workflow started from:
- * - Running: **Workflow** · On step 4 of 5: Review [Stop workflow]
- * - Held: **Workflow** · Step 4, “Review”, has stopped [Stop workflow]
- * - Stopped: **Workflow stopped** · Finished A, B and C [View changes]
- */
-@Composable
-internal fun OriginWorkflowStatusRow(
-    task: TaskSummary,
-    isOnline: Boolean,
-    onOpenWorkflow: () -> Unit,
-    onStopWorkflow: () -> Unit,
-    onViewChanges: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val colors = Palette.colors
-    val isStopped = task.status == TaskStatus.CANCELLED
-    val heldStep = task.heldStep
-
-    val title = if (isStopped) {
-        KettuStrings.t("Workflow stopped")
-    } else {
-        KettuStrings.t("Workflow")
-    }
-
-    val subtitle = when {
-        isStopped -> {
-            val doneNames = task.steps
-                .filter { it.state == StepState.DONE }
-                .map { it.name.ifBlank { it.id } }
-            if (doneNames.isNotEmpty()) {
-                KettuStrings.tf("Finished %@ (workflow)", formatWorkflowStepNameList(doneNames))
-            } else {
-                KettuStrings.t("No steps finished")
-            }
-        }
-        heldStep != null -> {
-            val idx = task.steps.indexOfFirst { it.id == heldStep.id }
-            val name = heldStep.name.ifBlank { heldStep.id }
-            if (idx >= 0) {
-                KettuStrings.tf("Step %1\$lld, “%2\$@”, has stopped", idx + 1, name)
-            } else {
-                KettuStrings.tf("“%@” has stopped", name)
-            }
-        }
-        else -> {
-            val activeIdx = task.steps.indexOfFirst {
-                it.state == StepState.RUNNING || it.state == StepState.NEEDS_YOU || it.state == StepState.ERROR
-            }.takeIf { it >= 0 }
-                ?: task.at?.let { (it - 1).coerceIn(0, (task.steps.size - 1).coerceAtLeast(0)) }
-                    ?.takeIf { task.steps.isNotEmpty() }
-                ?: task.steps.indexOfFirst { it.state != StepState.DONE }.takeIf { it >= 0 }
-            if (activeIdx != null && task.steps.isNotEmpty()) {
-                val step = task.steps[activeIdx]
-                KettuStrings.tf(
-                    "On step %1\$lld of %2\$lld: %3\$@",
-                    activeIdx + 1,
-                    task.steps.size,
-                    step.name.ifBlank { step.id },
-                )
-            } else {
-                task.title.ifBlank { task.workflowName }
-            }
-        }
-    }
-
-    val actionLabel = if (isStopped) {
-        KettuStrings.t("View changes (workflow)")
-    } else {
-        KettuStrings.t("Stop workflow")
-    }
-    val actionEnabled = isStopped || isOnline
-    val onAction = if (isStopped) onViewChanges else onStopWorkflow
-    val fontScale = LocalDensity.current.fontScale
-    val stackActionBelow = fontScale >= 1.45f
-
-    if (stackActionBelow) {
-        Column(
-            modifier = modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 6.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(8.dp))
-                    .clickable(onClick = onOpenWorkflow)
-                    .padding(vertical = 4.dp),
-                verticalAlignment = Alignment.Top,
-                horizontalArrangement = Arrangement.spacedBy(9.dp),
-            ) {
-                WorkflowSegmentedRing(
-                    steps = task.toSegmentStates(),
-                    size = 18.dp,
-                    strokeWidth = 2.4.dp,
-                    modifier = Modifier.padding(top = 2.dp),
-                )
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    Text(
-                        text = title,
-                        style = KettuType.body.copy(fontSize = 14.5.sp, fontWeight = FontWeight.Medium),
-                        color = colors.threadInk,
-                    )
-                    Text(
-                        text = subtitle,
-                        style = KettuType.body.copy(fontSize = 14.sp),
-                        color = colors.threadText,
-                    )
-                }
-            }
-            Box(
-                modifier = Modifier
-                    .padding(start = 27.dp)
-                    .heightIn(min = 48.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .clickable(enabled = actionEnabled, role = Role.Button, onClick = onAction)
-                    .alpha(if (actionEnabled) 1f else 0.45f)
-                    .padding(horizontal = 4.dp),
-                contentAlignment = Alignment.CenterStart,
-            ) {
-                Text(
-                    text = actionLabel,
-                    style = KettuType.body.copy(fontSize = 14.5.sp, fontWeight = FontWeight.Medium),
-                    color = colors.primaryInk,
-                )
-            }
-        }
-    } else {
-        Row(
-            modifier = modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(9.dp),
-        ) {
-            Row(
-                modifier = Modifier
-                    .weight(1f)
-                    .clip(RoundedCornerShape(8.dp))
-                    .clickable(onClick = onOpenWorkflow)
-                    .padding(vertical = 4.dp),
-                verticalAlignment = Alignment.Top,
-                horizontalArrangement = Arrangement.spacedBy(9.dp),
-            ) {
-                WorkflowSegmentedRing(
-                    steps = task.toSegmentStates(),
-                    size = 18.dp,
-                    strokeWidth = 2.4.dp,
-                    modifier = Modifier.padding(top = 2.dp),
-                )
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    Text(
-                        text = title,
-                        style = KettuType.body.copy(fontSize = 14.5.sp, fontWeight = FontWeight.Medium),
-                        color = colors.threadInk,
-                    )
-                    Text(
-                        text = subtitle,
-                        style = KettuType.body.copy(fontSize = 14.sp),
-                        color = colors.threadText,
-                    )
-                }
-            }
-            Box(
-                modifier = Modifier
-                    .heightIn(min = 48.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .clickable(enabled = actionEnabled, role = Role.Button, onClick = onAction)
-                    .alpha(if (actionEnabled) 1f else 0.45f)
-                    .padding(horizontal = 8.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = actionLabel,
-                    style = KettuType.body.copy(fontSize = 14.5.sp, fontWeight = FontWeight.Medium),
-                    color = colors.primaryInk,
-                    maxLines = 1,
-                    softWrap = false,
-                )
-            }
         }
     }
 }
@@ -737,7 +509,7 @@ internal fun OriginWorkflowStatusRow(
 /**
  * Floating translucent progress capsule overlaid under the session top bar:
  * - In a step session: `[ring] <task title> › [agentMark] <step name>`
- * - In the originating conversation while running: `[ring] <task title> · <done>/<total> ›`
+ * - In the originating conversation while running: `[ring] <task title> · <step it is on>/<total> ›`
  *   (omitted once the workflow stops).
  */
 @Composable
@@ -751,12 +523,11 @@ internal fun FloatingWorkflowCrumbPill(
 ) {
     val colors = Palette.colors
     val taskTitle = task.title.ifBlank { task.workflowName }
-    val done = task.steps.count { it.state == StepState.DONE }
-    val total = task.steps.size
+    val place = task.stepPlace
     val a11yLabel = if (isStepSession && !stepName.isNullOrBlank()) {
         "$taskTitle · $stepName"
-    } else if (total > 0) {
-        "$taskTitle · $done/$total"
+    } else if (place != null) {
+        "$taskTitle · ${place.at}/${place.total}"
     } else {
         taskTitle
     }
@@ -826,14 +597,14 @@ internal fun FloatingWorkflowCrumbPill(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),
                 )
-                if (total > 0) {
+                if (place != null) {
                     Text(
                         text = "·",
                         style = KettuType.tag,
                         color = colors.faint,
                     )
                     Text(
-                        text = "$done/$total",
+                        text = "${place.at}/${place.total}",
                         style = KettuType.tag.copy(fontSize = 12.5.sp, fontWeight = FontWeight.Medium).tabular,
                         color = colors.ink2,
                         maxLines = 1,

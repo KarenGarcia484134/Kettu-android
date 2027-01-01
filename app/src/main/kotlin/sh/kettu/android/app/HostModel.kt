@@ -85,6 +85,7 @@ import sh.kettu.kit.client.dismissUpdate
 import sh.kettu.kit.client.dispatchBot
 import sh.kettu.kit.client.downloadUpdate
 import sh.kettu.kit.client.exportBot
+import sh.kettu.kit.client.gitChanges
 import sh.kettu.kit.client.gitStatus as rpcGitStatus
 import sh.kettu.kit.client.gitUnwatch as rpcGitUnwatch
 import sh.kettu.kit.client.PendingSend
@@ -127,6 +128,7 @@ import sh.kettu.kit.client.pluginRefs
 import sh.kettu.kit.client.removeProject as rpcRemoveProject
 import sh.kettu.kit.client.updateRoutine as rpcUpdateRoutine
 import sh.kettu.kit.client.updateTask as rpcUpdateTask
+import sh.kettu.kit.model.ChangedFile
 import sh.kettu.kit.model.IssueLookup
 import sh.kettu.kit.model.SessionBrowserTab
 import sh.kettu.kit.model.SessionBrowserTabsTracker
@@ -807,6 +809,10 @@ data class HostUiState(
     }
 }
 
+/** The uncommitted files of a folder as a page of this app read them. */
+@Immutable
+data class KnownChanges(val files: List<ChangedFile>, val readAt: Double)
+
 /**
  * 单台 Kettu 主机的运行时控制器（1:1 复刻 iOS HostModel.swift）。
  * 封装加密通道 `RemoteChannel`（或测试 `FixtureChannel`）、`HostClient`、离线缓存、会话状态池与实时负载轮询。
@@ -1082,6 +1088,41 @@ class HostModel(
             val updated = cur.copy(officialRelayActive = active)
             updated.copy(reachLabel = updated.displayReachLabel(snapshot, main))
         }
+    }
+
+    private val _knownChanges = MutableStateFlow<Map<String, KnownChanges>>(emptyMap())
+
+    /** The uncommitted files a page read last, by folder, for views that only mention them. */
+    val knownChanges: StateFlow<Map<String, KnownChanges>> = _knownChanges.asStateFlow()
+
+    /** Notes the uncommitted files of [folder] as they were at [readAt] by this computer's clock. */
+    fun rememberChanges(folder: String, files: List<ChangedFile>, readAt: Double) {
+        if (folder.isBlank()) return
+        _knownChanges.update { it + (folder to KnownChanges(files, readAt)) }
+    }
+
+    /** The ends of workflows whose files were read, as each result asks for them once. */
+    private val changesReadFor = HashSet<String>()
+
+    /**
+     * Reads the uncommitted files of [folder] for the result of the workflow [taskId], which ended at
+     * [endedAt]. A computer that did not answer is asked again the next time. For the main thread.
+     */
+    suspend fun readChangesOnce(taskId: String, folder: String, endedAt: Double) {
+        val result = "$taskId $endedAt"
+        if (result in changesReadFor) return
+        val askedAt = state.value.hostNow()
+        try {
+            // Asked once the end was known here, so this is what it left, whatever the two clocks say.
+            rememberChanges(folder, client.gitChanges(folder), maxOf(askedAt, endedAt))
+        } catch (_: HostRpcException) {
+            // No repository, or none it can read.
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            return
+        }
+        changesReadFor.add(result)
     }
 
     private val _state = MutableStateFlow(

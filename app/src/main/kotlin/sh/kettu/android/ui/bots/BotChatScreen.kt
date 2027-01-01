@@ -177,6 +177,7 @@ import sh.kettu.kit.model.BotTargetMode
 import sh.kettu.kit.model.ComposerTrayFoldPolicy
 import sh.kettu.kit.model.ModelOrigin
 import sh.kettu.kit.model.SessionStatus
+import sh.kettu.kit.model.TaskStatus
 import sh.kettu.kit.model.resolvePromptCacheSnapshot
 import java.util.UUID
 import sh.kettu.android.theme.KettuIcon
@@ -250,6 +251,7 @@ import sh.kettu.android.ui.session.ConversationImage
 import sh.kettu.android.ui.session.ChangesCard
 import sh.kettu.android.ui.session.FileAccessTimelineRow
 import sh.kettu.android.ui.session.GitEventRow
+import sh.kettu.android.ui.session.KeepPlaceBelowWorkflowCards
 import sh.kettu.android.ui.session.KettuDividerRow
 import sh.kettu.android.ui.session.KettuEventLine
 import sh.kettu.android.ui.session.McpChangeTimelineItem
@@ -292,7 +294,6 @@ import sh.kettu.android.ui.session.SshAlertCard
 import sh.kettu.android.ui.session.SshExecTimelineItem
 import sh.kettu.android.ui.session.SubagentCard
 import sh.kettu.android.ui.session.TakeoverDivider
-import sh.kettu.android.ui.session.TaskDeliveryCard
 import sh.kettu.android.ui.session.ThreadRequestTimelineCard
 import sh.kettu.android.ui.session.TurnEndRow
 import sh.kettu.android.ui.session.EmptyReplyUnderTurn
@@ -300,7 +301,9 @@ import sh.kettu.android.ui.session.TurnFooterRow
 import sh.kettu.android.ui.session.UnsupportedRow
 import sh.kettu.android.ui.session.UserMessageBubble
 import sh.kettu.android.ui.session.WorkGroupRow
-import sh.kettu.android.ui.session.WorkflowSuggestionTimelineCard
+import sh.kettu.android.ui.session.WorkflowCardHome
+import sh.kettu.android.ui.session.WorkflowRunCard
+import sh.kettu.android.ui.session.WorkflowTimelineCard
 import sh.kettu.android.ui.session.buildViewerGallery
 import sh.kettu.android.ui.session.groupSessionTimeline
 import sh.kettu.android.ui.session.loadConversationImageBytes
@@ -1004,11 +1007,17 @@ fun BotChatScreen(
     val expandedTools = remember(host.id, mainSessionId) { mutableStateMapOf<String, ToolEntry>() }
     var loadingToolIds by remember(host.id, mainSessionId) { mutableStateOf<Set<String>>(emptySet()) }
 
+    val runningTaskIds = remember(hostState.tasks) {
+        hostState.tasks.filter { it.status == TaskStatus.RUNNING }.mapTo(HashSet()) { it.id }
+    }
+    val suggestionsKnown = sessionState?.suggestionsKnown == true || !hostOnline
     val timelineItems = remember(
         sessionState?.entries,
         sessionState?.suggestions,
         sessionState?.turnRunState,
-        hostState.tasks,
+        sessionState?.hasOlder,
+        suggestionsKnown,
+        runningTaskIds,
     ) {
         if (sessionState == null) {
             emptyList()
@@ -1017,7 +1026,9 @@ fun BotChatScreen(
                 entries = sessionState.entries,
                 suggestions = sessionState.suggestions,
                 lastTurnRunState = sessionState.turnRunState,
-                tasks = hostState.tasks,
+                hasOlder = sessionState.hasOlder,
+                suggestionsKnown = suggestionsKnown,
+                runningTaskIds = runningTaskIds,
             )
         }
     }
@@ -1158,6 +1169,8 @@ fun BotChatScreen(
             }
         }
     }
+
+    KeepPlaceBelowWorkflowCards(listState, follows = { followBottom })
 
     fun loadOlder() {
         val model = sessionModel ?: return
@@ -1303,6 +1316,21 @@ fun BotChatScreen(
     )
     val hazeState = rememberKettuHazeState()
     var bottomTrayHeightPx by remember(bot.id, activeChatId) { mutableIntStateOf(0) }
+    var composerFocusRequests by remember(bot.id, activeChatId) { mutableIntStateOf(0) }
+    val workflowCardHome = remember(host, mainSessionId) {
+        WorkflowCardHome(
+            host = host,
+            folds = app.workflowCardFolds,
+            sessionId = mainSessionId.orEmpty(),
+            projectFolder = "",
+            projectRoots = emptyList(),
+            onNavigate = onNavigate,
+            onOpenUrl = { url -> pendingExternalUrl = url },
+            onToast = { app.showToast(it) },
+            knowsHost = { app.hostById(it) != null },
+            coveredPx = { bottomTrayHeightPx },
+        )
+    }
     val threadBottomPadding = with(density) { bottomTrayHeightPx.toDp() } + 10.dp
 
     val activeAgent = remember(activeAgentId, hostState.agents) {
@@ -1737,11 +1765,25 @@ fun BotChatScreen(
                                     onOpenFile = { _, _ -> },
                                 )
 
-                                is SessionTimelineItem.WorkflowCard -> WorkflowSuggestionTimelineCard(
-                                    suggestion = item.suggestion,
-                                    host = host,
-                                    onJumpToPendingRequest = {},
-                                    onNavigate = onNavigate,
+                                is SessionTimelineItem.WorkflowCard -> {
+                                    val proposal = remember(item.suggestion) { ThreadRequest.WorkflowProposal(item.suggestion) }
+                                    WorkflowTimelineCard(
+                                        home = workflowCardHome,
+                                        item = item,
+                                        onAnswer = sessionModel?.let { model ->
+                                            { decision, payload -> model.answerRequest(proposal, decision, payload) }
+                                        },
+                                        onEdit = { composerFocusRequests += 1 },
+                                        answered = sessionState?.answers?.hides(proposal) == true,
+                                        failure = sessionState?.answers?.failure(proposal),
+                                    )
+                                }
+
+                                is SessionTimelineItem.WorkflowResult -> WorkflowRunCard(
+                                    home = workflowCardHome,
+                                    taskId = item.delivery.taskId,
+                                    place = item.place,
+                                    result = true,
                                 )
 
                                 is SessionTimelineItem.TurnFooter -> TurnFooterRow(
@@ -2004,17 +2046,8 @@ fun BotChatScreen(
                                             onNavigate = onNavigate,
                                         )
 
-                                        is ThreadEntry.TaskDelivery -> TaskDeliveryCard(
-                                            entry = entry.entry,
-                                            host = host,
-                                            projectFolder = hostState.tasks
-                                                .firstOrNull { it.id == entry.entry.taskId }
-                                                ?.projectPath
-                                                .orEmpty(),
-                                            onNavigate = onNavigate,
-                                            onOpenUrl = { url -> pendingExternalUrl = url },
-                                            onToast = { app.showToast(it) },
-                                        )
+                                        // Told by its workflow's card, or by a result of its own above.
+                                        is ThreadEntry.TaskDelivery -> Unit
 
                                         is ThreadEntry.PluginDenial -> PluginDenialCard(entry.entry)
                                         is ThreadEntry.GenUi -> GenUiTimelineCard(
@@ -2535,6 +2568,7 @@ fun BotChatScreen(
                         footerMetrics = botFooterMetrics,
                         onOpenSessionInfo = if (sessionModel != null) ({ showSessionInfo = true }) else null,
                         onOpenBotProjects = if (host.isOnline) ({ showProjectsSheet = true }) else null,
+                        focusRequests = composerFocusRequests,
                         agentId = composerAgentId,
                         modeOption = resolvedModeOption,
                         modePickerOpen = showModePicker,
@@ -3806,6 +3840,8 @@ private fun BotComposerBar(
     onStop: () -> Unit,
     applyBottomInsets: Boolean = true,
     topStrip: (@Composable () -> Unit)? = null,
+    /** Grows each time something above asks the user to write here. */
+    focusRequests: Int = 0,
 ) {
     val colors = Palette.colors
     val haptics = rememberKettuHaptics()
@@ -3821,6 +3857,10 @@ private fun BotComposerBar(
     val foldFooterForSoftIme = ComposerTrayFoldPolicy.shouldFoldFooter(softImeVisible = imeVisible)
 
     val editorFocusRequester = remember { FocusRequester() }
+    val focusRequestsAtFirst = remember { focusRequests }
+    LaunchedEffect(focusRequests) {
+        if (focusRequests != focusRequestsAtFirst) runCatching { editorFocusRequester.requestFocus() }
+    }
     var textFieldValue by remember(composerKey) {
         mutableStateOf(programmaticDraftValue(text))
     }

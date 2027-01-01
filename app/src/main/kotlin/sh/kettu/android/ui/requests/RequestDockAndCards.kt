@@ -120,6 +120,7 @@ import sh.kettu.android.ui.session.mcpChangeHeadline
 import sh.kettu.android.ui.session.sshAccessHeadline
 import sh.kettu.android.ui.session.sshExecHeadline
 import sh.kettu.android.ui.session.sshRolloutHeadline
+import sh.kettu.android.ui.session.workflowStartPayload
 import sh.kettu.android.ui.settings.formatByteSize
 import sh.kettu.kit.model.BotChangeEntry
 import sh.kettu.kit.model.BotHostProjectMode
@@ -2458,7 +2459,10 @@ private fun WorkflowProposalRequestBody(
                 secondaryDecision = WorkflowSuggestion.Reply.ANOTHER.rawValue,
                 declineLabel = KettuStrings.t("Decline"),
                 declineDecision = WorkflowSuggestion.Reply.DECLINE.rawValue,
-                onAnswer = onAnswer,
+                onAnswer = { decision, payload ->
+                    val starts = decision == WorkflowSuggestion.Reply.START.rawValue
+                    onAnswer(decision, if (starts) payload + workflowStartPayload(s) else payload)
+                },
             )
         }
     }

@@ -59,14 +59,23 @@ import sh.kettu.android.ui.common.view
 import sh.kettu.android.ui.hosts.HostBanner
 import sh.kettu.kit.model.BotDelivery
 import sh.kettu.kit.model.ThreadRequest
+import sh.kettu.kit.model.WorkflowSuggestion
+
+/**
+ * True for requests answered in the conversation itself, by a card that leaves the composer free:
+ * questions, and a suggested workflow, which the user may rather change with a message.
+ */
+internal val ThreadRequest.isAnsweredInThread: Boolean
+    get() = this is ThreadRequest.Questions ||
+        (this is ThreadRequest.WorkflowProposal && suggestion.purpose != WorkflowSuggestion.Purpose.SAVE)
 
 /**
  * True for requests that take over the bottom [RequestDock] in place of the composer.
- * Questions are answered inline in the thread, and pending code deliveries live in the
+ * Some are answered inline in the thread, and pending code deliveries live in the
  * collapsible [PendingDeliveryDock] above the composer so typing stays unobstructed.
  */
 internal val ThreadRequest.usesBlockingBottomDock: Boolean
-    get() = this !is ThreadRequest.Questions && this !is ThreadRequest.BotDelivery
+    get() = !isAnsweredInThread && this !is ThreadRequest.BotDelivery
 
 /** Partition of pending session requests into blocking dock requests and non-blocking deliveries. */
 internal data class BottomDockRequestPartition(
@@ -80,9 +89,9 @@ internal fun partitionBottomDockRequests(requests: List<ThreadRequest>): BottomD
     val blocking = ArrayList<ThreadRequest>(requests.size)
     val deliveries = ArrayList<ThreadRequest.BotDelivery>()
     for (req in requests) {
-        when (req) {
-            is ThreadRequest.Questions -> Unit
-            is ThreadRequest.BotDelivery -> deliveries.add(req)
+        when {
+            req.isAnsweredInThread -> Unit
+            req is ThreadRequest.BotDelivery -> deliveries.add(req)
             else -> blocking.add(req)
         }
     }

@@ -1578,7 +1578,7 @@ sealed class BotRequestStatus {
 
     /** True once the request has reached an end state. */
     val isTerminal: Boolean
-        get() = this == Delivered || this == Failed || this == Cancelled || this == Expired
+        get() = this == Delivered || this == Failed || this == Cancelled || this == Expired || this == ApprovalTimeout
 
     companion object {
         fun fromRaw(raw: String?): BotRequestStatus = when (raw) {

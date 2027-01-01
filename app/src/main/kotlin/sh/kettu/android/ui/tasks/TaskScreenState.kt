@@ -346,6 +346,7 @@ internal object TaskTimelineKeys {
 /**
  * Computes the first-entry scroll target for `TaskTimelineContent`'s `LazyColumn`:
  * - Non-running tasks stay at [TimelineInitialScrollTarget.Top] so outcome/deliverables show first.
+ * - A running task opened for one step targets [openedAtStep].
  * - Running tasks target the first step needing action (`needs` -> `NEEDS_YOU`), else the first
  *   `RUNNING` step (or actively running round), else the first `ERROR`/`STUCK` step, else the last
  *   step with execution rounds, else a `WAITING` / `summary.at` step, else [TimelineInitialScrollTarget.Bottom]
@@ -354,7 +355,7 @@ internal object TaskTimelineKeys {
  * Item indices mirror `TaskTimelineContent`'s `LazyColumn` order:
  * `0: brief`, optional `kept_worktrees` and `deliverables`, `steps_head`, then `view.workflow.steps`.
  */
-internal fun resolveInitialTimelineScrollTarget(view: TaskView): TimelineInitialScrollTarget {
+internal fun resolveInitialTimelineScrollTarget(view: TaskView, openedAtStep: String? = null): TimelineInitialScrollTarget {
     if (view.status != TaskStatus.RUNNING) {
         return TimelineInitialScrollTarget.Top
     }
@@ -405,7 +406,8 @@ internal fun resolveInitialTimelineScrollTarget(view: TaskView): TimelineInitial
     }.takeIf { it >= 0 }
     val atIndex = view.summary.at?.takeIf { it in steps.indices }
 
-    val targetStepIndex = activeNeedIndex
+    val targetStepIndex = openedAtStep?.let { stepIndexById[it] }
+        ?: activeNeedIndex
         ?: needsYouIndex
         ?: runningIndex
         ?: errorIndex

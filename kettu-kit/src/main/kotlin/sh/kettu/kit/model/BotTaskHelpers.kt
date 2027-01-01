@@ -58,8 +58,7 @@ data class BotTaskSections(
             var weekCount = 0
 
             for (req in rows) {
-                val ended = req.status.isTerminal || req.status == BotRequestStatus.ApprovalTimeout
-                if (ended && req.endTimestampMs >= weekStartMs) {
+                if (req.status.isTerminal && req.endTimestampMs >= weekStartMs) {
                     weekCount += 1
                 }
                 if (req.archivedAt != null) continue
@@ -169,7 +168,7 @@ val BotRequest.canArchive: Boolean
     get() {
         if (archivedAt != null) return false
         if (status == BotRequestStatus.Delivered && awaitsDeliveryAction) return false
-        return status.isTerminal || status == BotRequestStatus.ApprovalTimeout
+        return status.isTerminal
     }
 
 /** Collapses a raw error string into a single compact line suitable for list rows. */
